@@ -74,11 +74,17 @@ class Policy(nn.Module):
         pred = self.forward(self._norm_in(obs))
         return nn.functional.mse_loss(pred, self._norm_out(act))
 
+    @property
+    def device(self) -> torch.device:
+        """Where the policy's weights and norm buffers live (follows `.to()`)."""
+        return self.in_mean.device
+
     @torch.no_grad()
     def predict(self, obs):
-        """Raw obs (obs_dim,) or (B, obs_dim) → raw action, same leading shape."""
+        """Raw obs (obs_dim,) or (B, obs_dim) → raw action, same leading shape.
+        Runs on the policy's device (CPU, MPS, CUDA); always returns NumPy."""
         was_1d = False
-        t = torch.as_tensor(np.asarray(obs, dtype=np.float32))
+        t = torch.as_tensor(np.asarray(obs, dtype=np.float32), device=self.device)
         if t.dim() == 1:
             t = t.unsqueeze(0)
             was_1d = True
@@ -182,7 +188,9 @@ class ACTLite(Policy):
         self._buf.append(o)
         pad = self.history - len(self._buf)
         window = [self._first] * pad + list(self._buf)  # left-pad with the episode's first obs
-        hist = torch.as_tensor(np.stack(window)).view(1, self.history, self.obs_dim)
+        hist = torch.as_tensor(np.stack(window), device=self.device).view(
+            1, self.history, self.obs_dim
+        )
         chunk = self._denorm_out(self.forward(self._norm_in(hist)))  # [1,K,A]
         return chunk[0, 0].cpu().numpy().astype(np.float32)
 

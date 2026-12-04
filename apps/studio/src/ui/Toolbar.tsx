@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
-import { useStore } from "../store";
+import { ask, open } from "@tauri-apps/plugin-dialog";
+import { flushSession, useStore } from "../store";
 import { installPendingUpdate, type UpdateOffer } from "../update";
 import { baseName } from "../commands";
 import "./panels.css";
@@ -129,7 +129,20 @@ export function Toolbar({
           className="btn accent update-chip"
           disabled={installing}
           title={update.notes ?? `update to v${update.version} and relaunch`}
-          onClick={() => {
+          onClick={async () => {
+            // The relaunch ends this process: a running live session stops and
+            // a take still being recorded is lost (finished takes are on disk).
+            if (
+              useStore.getState().live &&
+              !(await ask(
+                "Updating relaunches Caliper Studio. The live session stops, and a take that " +
+                  "is still recording is lost (finished takes are already saved). Update now?",
+                { title: `Update to v${update.version}`, kind: "warning" },
+              ))
+            ) {
+              return;
+            }
+            flushSession(); // robot, mode, pose and open task come back after the relaunch
             setInstalling(true);
             installPendingUpdate().catch((e) => {
               setInstalling(false);

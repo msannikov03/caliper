@@ -84,8 +84,11 @@ def test_coarse_sampling_matches_fine_sampling():
     np.testing.assert_allclose(q_coarse, q_fine[::20], atol=1e-9)
 
 
-def test_more_than_64_substeps_runs():
-    sim = _sim(dt=1e-3, substeps=65)
+@pytest.mark.parametrize("substeps", [65, 114, 125, 191, 2000])
+def test_any_substep_count_runs(substeps):
+    """65 hit the old fixed budget of 64; 114/125/191 hit a float ceil that
+    asked for substeps + 1 (dt / (dt / n) rounding a few ulps above n)."""
+    sim = _sim(dt=1e-3, substeps=substeps)
     sim.step()
     assert np.isfinite(sim.q).all()
 

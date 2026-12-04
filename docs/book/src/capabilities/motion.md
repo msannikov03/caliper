@@ -54,7 +54,8 @@ scalar bounds
 and a rest-to-rest bang-bang (trapezoid/triangle) profile in `s` over `[0,1]` is
 time-optimal subject to those bounds. Segments are concatenated (rest between
 them) and resampled onto a uniform knot grid no coarser than `dt` (and at
-least 32 knots per segment, ending exactly on the true duration), so a coarse
+least 32 knots per segment down to 1 ms spacing, ending exactly on the true
+duration), so a coarse
 `dt` cannot cut a corner or stretch the timing.
 
 ## How motion is verified

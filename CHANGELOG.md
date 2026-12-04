@@ -21,7 +21,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Python `Simulator`: `rollout(sample_dt > dt)` (e.g. 50 Hz sampling) and
   `substeps > 64` failed with a false "simulation diverged". Sample intervals
   are now integrated in pieces of at most `dt` (identical to fine sampling),
-  and the step budget grows with `substeps`. A non-finite or non-positive
+  the step budget grows with `substeps`, and the engine's substep count
+  tolerates the few-ulp rounding of `dt / (dt / n)` (which demanded n + 1
+  substeps for e.g. n = 114). A non-finite or non-positive
   `dt` is a `ValueError` instead of a silent fallback to 1 ms.
 - `lint_path` (and every call taking `MotionLimits`) with limits of the wrong
   length raised a Rust panic across PyO3; it is a `ValueError` now.
@@ -31,7 +33,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   corners off the planned path (0.5 rad at `dt = 3`), stretched the duration
   (3.2 s for a 3 s move at `dt = 0.4`) and could report `qd = 0` mid-move.
   The knot grid is now no coarser than `dt`, has at least 32 knots per
-  segment, and ends exactly on the true duration.
+  segment (never finer than 1 ms unless `dt` is), and ends exactly on the
+  true duration.
 - Capsule–capsule distance used an absolute "parallel" threshold on a
   length⁴ quantity, so segments around 1 mm were all treated as parallel
   (0.51 mm reported for a 0.1 mm gap); the test is now relative.

@@ -206,18 +206,23 @@ impl Trajectory {
 /// interpolated, not hit: with too few knots per segment the curve cuts the
 /// (collision-checked) corner and can even read `qd = 0` mid-move.
 const MIN_KNOTS_PER_SEGMENT: f64 = 32.0;
-/// Refinement never grows the grid past this many intervals (a micro-segment
-/// must not cost gigabytes); the caller's own `dt` grid is always honoured.
+/// Refinement never goes finer than this spacing (seconds) on its own: at
+/// 1 ms the interpolation error around a rest corner is ~a·h²/8 (≈1e-6 rad
+/// for a = 8 rad/s²), so a micro-segment (a 1e-8 rad step) must not drive the
+/// grid to tens of thousands of knots. A finer caller `dt` is still honoured.
+const REFINE_FLOOR_S: f64 = 1e-3;
+/// Hard cap on refinement intervals; the caller's own `dt` grid always wins.
 const MAX_REFINED_INTERVALS: usize = 100_000;
 
 /// Uniform knot grid for a waypoint path lasting `total` seconds whose
 /// shortest rest-to-rest segment lasts `min_seg`: spacing at most the caller's
-/// `dt` and at most `min_seg / MIN_KNOTS_PER_SEGMENT`, then shrunk so the last
-/// knot lands exactly on `total` (no stretched final interval). Returns
-/// `(intervals, spacing)`; knot `k` sits at `k · spacing`.
+/// `dt` and at most `max(min_seg / MIN_KNOTS_PER_SEGMENT, REFINE_FLOOR_S)`,
+/// then shrunk so the last knot lands exactly on `total` (no stretched final
+/// interval). Returns `(intervals, spacing)`; knot `k` sits at `k · spacing`.
 pub(crate) fn path_knot_grid(total: f64, min_seg: f64, dt: f64) -> (usize, f64) {
     let requested = ((total / dt).ceil() as usize).max(1);
-    let refined = ((total / (min_seg / MIN_KNOTS_PER_SEGMENT)).ceil() as usize).max(1);
+    let refine = (min_seg / MIN_KNOTS_PER_SEGMENT).max(REFINE_FLOOR_S);
+    let refined = ((total / refine).ceil() as usize).max(1);
     let n = refined
         .min(requested.max(MAX_REFINED_INTERVALS))
         .max(requested);

@@ -201,6 +201,29 @@ impl Trajectory {
     }
 }
 
+/// Knot intervals per rest-to-rest segment, at least, when a waypoint path is
+/// resampled onto the uniform Hermite knot grid. A corner between two knots is
+/// interpolated, not hit: with too few knots per segment the curve cuts the
+/// (collision-checked) corner and can even read `qd = 0` mid-move.
+const MIN_KNOTS_PER_SEGMENT: f64 = 32.0;
+/// Refinement never grows the grid past this many intervals (a micro-segment
+/// must not cost gigabytes); the caller's own `dt` grid is always honoured.
+const MAX_REFINED_INTERVALS: usize = 100_000;
+
+/// Uniform knot grid for a waypoint path lasting `total` seconds whose
+/// shortest rest-to-rest segment lasts `min_seg`: spacing at most the caller's
+/// `dt` and at most `min_seg / MIN_KNOTS_PER_SEGMENT`, then shrunk so the last
+/// knot lands exactly on `total` (no stretched final interval). Returns
+/// `(intervals, spacing)`; knot `k` sits at `k · spacing`.
+pub(crate) fn path_knot_grid(total: f64, min_seg: f64, dt: f64) -> (usize, f64) {
+    let requested = ((total / dt).ceil() as usize).max(1);
+    let refined = ((total / (min_seg / MIN_KNOTS_PER_SEGMENT)).ceil() as usize).max(1);
+    let n = refined
+        .min(requested.max(MAX_REFINED_INTERVALS))
+        .max(requested);
+    (n, total / n as f64)
+}
+
 #[inline]
 fn hermite(t: f64) -> (f64, f64, f64, f64) {
     let t2 = t * t;

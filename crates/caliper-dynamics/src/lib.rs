@@ -14,7 +14,10 @@ pub const GRAVITY_EARTH: Vector3<f64> = Vector3::new(0.0, 0.0, -9.81);
 
 #[derive(thiserror::Error, Debug)]
 pub enum DynError {
-    #[error("model has no inertial data; dynamics needs <inertial> blocks on every link")]
+    #[error(
+        "model has no usable inertial data; dynamics needs an <inertial> with positive mass \
+         on every moving link (massless fixed frames such as tool0 are fine)"
+    )]
     NoInertia,
     #[error("expected {expected} dofs, got {got}")]
     Dim { expected: usize, got: usize },

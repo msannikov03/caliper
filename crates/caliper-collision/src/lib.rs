@@ -673,8 +673,11 @@ fn segment_segment_dist2(
         } else {
             // general non-degenerate case
             let b = d1.dot(&d2);
-            let denom = a * e - b * b; // always ≥ 0
-            let s0 = if denom > EPS {
+            let denom = a * e - b * b; // = a·e·sin²θ ≥ 0
+            // Parallel test RELATIVE to the segment lengths: `denom` scales with
+            // length⁴, so an absolute 1e-12 called every pair of ~1 mm segments
+            // "parallel" and returned a wrong closest pair.
+            let s0 = if denom > EPS * a * e {
                 ((b * f - c * e) / denom).clamp(0.0, 1.0)
             } else {
                 0.0 // parallel segments → pick an arbitrary point on segment 1
@@ -1226,6 +1229,30 @@ fn epa(pa: &Prim, pb: &Prim, tetra: [Sv; 4]) -> Option<Contact> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Skew, perpendicular 1 mm segments 0.1 mm apart: the closest pair is
+    /// their midpoints. The old absolute parallel threshold treated them as
+    /// parallel and reported ~0.51 mm.
+    #[test]
+    fn small_perpendicular_segments_distance_is_exact() {
+        let (h, gap) = (0.5e-3, 1e-4);
+        let d2 = segment_segment_dist2(
+            &Vector3::new(-h, 0.0, 0.0),
+            &Vector3::new(h, 0.0, 0.0),
+            &Vector3::new(0.0, -h, gap),
+            &Vector3::new(0.0, h, gap),
+        );
+        assert!((d2.sqrt() - gap).abs() < 1e-12, "got {}", d2.sqrt());
+        // the same geometry scaled up 1000x was always right; stays right
+        let k = 1000.0;
+        let d2 = segment_segment_dist2(
+            &Vector3::new(-h * k, 0.0, 0.0),
+            &Vector3::new(h * k, 0.0, 0.0),
+            &Vector3::new(0.0, -h * k, gap * k),
+            &Vector3::new(0.0, h * k, gap * k),
+        );
+        assert!((d2.sqrt() - gap * k).abs() < 1e-9);
+    }
     use std::path::Path;
 
     fn model(name: &str) -> Arc<Model> {

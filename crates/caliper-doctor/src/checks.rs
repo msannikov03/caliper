@@ -228,6 +228,14 @@ fn check_duplicate_names(v: &View, out: &mut Vec<Finding>) {
 }
 
 /// A001 (missing/zero inertial), A002 (implausible tensor), A010 (zero-mass root).
+/// True when `link` is the `<child>` of a `type="fixed"` joint.
+fn welded_by_fixed_joint(v: &View, link: &str) -> bool {
+    v.joints.iter().any(|(_, j)| {
+        j.attr("type") == Some("fixed")
+            && j.child("child").and_then(|c| c.attr("link")) == Some(link)
+    })
+}
+
 fn check_inertials(v: &View, out: &mut Vec<Finding>) {
     let statuses: Vec<(&String, &Element, InertialStatus)> = v
         .links
@@ -287,13 +295,35 @@ fn check_inertials(v: &View, out: &mut Vec<Finding>) {
                             ),
                         );
                     }
+                } else if welded_by_fixed_joint(v, name) {
+                    // A massless fixed link is a frame (tool0, sensor mounts): fine
+                    // for dynamics and MJCF. Only worth a word when it has geometry,
+                    // i.e. a real body whose weight the model now ignores.
+                    if has_repair_geometry(link) {
+                        out.push(
+                            Finding::warn(
+                                codes::MISSING_INERTIAL,
+                                format!(
+                                    "link `{name}` (fixed joint) has {what} but carries \
+                                     geometry: caliper treats it as massless, so gravity, \
+                                     dynamics and MJCF export ignore its weight"
+                                ),
+                            )
+                            .hint(
+                                "repair with compute_inertials derives mass/COM/inertia from \
+                                 the link's collision (or visual) geometry at a given density \
+                                 (default 1000 kg/m³)",
+                            )
+                            .auto(),
+                        );
+                    }
                 } else {
                     let mut f = Finding::error(
                         codes::MISSING_INERTIAL,
                         format!(
-                            "link `{name}` has {what}: caliper compiles it as massless, which \
-                             disables dynamics for the WHOLE model (has_inertia = false) and \
-                             makes MJCF export fail outright"
+                            "link `{name}` has {what}: caliper compiles this moving link as \
+                             massless, which disables dynamics for the WHOLE model \
+                             (has_inertia = false) and makes MJCF export fail outright"
                         ),
                     )
                     .hint(
@@ -905,6 +935,44 @@ mod tests {
         );
         let m = caliper_model::Model::from_urdf(&fixture("doctor_clean.urdf")).unwrap();
         assert!(m.has_inertia, "the clean fixture carries full inertials");
+    }
+
+    /// showcase6 + one extra fixed child of `flange` (body = the link's inner XML).
+    fn showcase6_with_fixed_child(tag: &str, body: &str) -> DoctorReport {
+        let text = std::fs::read_to_string(fixture("showcase6.urdf")).unwrap();
+        let head = text.trim_end().strip_suffix("</robot>").unwrap();
+        let urdf = format!(
+            "{head}<link name=\"tool0\">{body}</link>\
+             <joint name=\"flange-tool0\" type=\"fixed\"><parent link=\"flange\"/>\
+             <child link=\"tool0\"/><origin xyz=\"0 0 0.05\"/></joint></robot>"
+        );
+        let p =
+            std::env::temp_dir().join(format!("caliper-doctor-{tag}-{}.urdf", std::process::id()));
+        std::fs::write(&p, urdf).unwrap();
+        diagnose(&p).unwrap()
+    }
+
+    #[test]
+    fn massless_fixed_frame_is_not_a_finding() {
+        let r = showcase6_with_fixed_child("frame", "");
+        assert!(
+            with_code(&r, codes::MISSING_INERTIAL).is_empty(),
+            "a tool0 frame is massless by design:\n{}",
+            r.render_text()
+        );
+    }
+
+    #[test]
+    fn massless_fixed_link_with_geometry_is_a_warning() {
+        let r = showcase6_with_fixed_child(
+            "body",
+            "<collision><geometry><box size=\"0.04 0.04 0.04\"/></geometry></collision>",
+        );
+        let f = with_code(&r, codes::MISSING_INERTIAL);
+        assert_eq!(f.len(), 1, "{}", r.render_text());
+        assert_eq!(f[0].severity, Severity::Warn);
+        assert!(f[0].auto_fixable);
+        assert!(f[0].message.contains("`tool0`") && f[0].message.contains("ignore its weight"));
     }
 
     #[test]

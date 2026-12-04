@@ -11,7 +11,30 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+- **Massless fixed frames no longer disable dynamics.** A fixed link without
+  `<inertial>` (a ROS-Industrial `tool0`, a sensor mount) is massless per
+  URDF and now folds in as zero mass; only a massless *moving* link still
+  sets `has_inertia = false`. Asset doctor `A001` follows: no finding for a
+  geometry-less fixed frame, `Warn` for a fixed link that has geometry,
+  `Error` for a moving link (unchanged).
+- Python `Simulator`: `rollout(sample_dt > dt)` (e.g. 50 Hz sampling) and
+  `substeps > 64` failed with a false "simulation diverged". Sample intervals
+  are now integrated in pieces of at most `dt` (identical to fine sampling),
+  and the step budget grows with `substeps`. A non-finite or non-positive
+  `dt` is a `ValueError` instead of a silent fallback to 1 ms.
+- `lint_path` (and every call taking `MotionLimits`) with limits of the wrong
+  length raised a Rust panic across PyO3; it is a `ValueError` now.
+- `calibrate_joint_offsets` takes the regularizer as `lambda_=` (the name the
+  type stub already used); `**{"lambda": x}` still works.
+- `retime_time_optimal` / `Planner.plan_trajectory` with a coarse `dt` cut
+  corners off the planned path (0.5 rad at `dt = 3`), stretched the duration
+  (3.2 s for a 3 s move at `dt = 0.4`) and could report `qd = 0` mid-move.
+  The knot grid is now no coarser than `dt`, has at least 32 knots per
+  segment, and ends exactly on the true duration.
+- Capsule–capsule distance used an absolute "parallel" threshold on a
+  length⁴ quantity, so segments around 1 mm were all treated as parallel
+  (0.51 mm reported for a 0.1 mm gap); the test is now relative.
 
 ## [0.2.1] — 2026-07-30
 

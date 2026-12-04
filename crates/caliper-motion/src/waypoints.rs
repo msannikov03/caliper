@@ -12,7 +12,7 @@
 use crate::MotionError;
 use crate::limits::MotionLimits;
 use crate::scurve::{ScurveProfile, plan_scurve};
-use crate::trajectory::{TrajKind, Trajectory};
+use crate::trajectory::{TrajKind, Trajectory, path_knot_grid};
 
 struct Seg {
     q0: Vec<f64>,
@@ -24,7 +24,9 @@ struct Seg {
 
 const EPS_DQ: f64 = 1e-9;
 
-/// Retime `waypoints` (≥1 rows, each length = ndof) onto a uniform `dt` grid.
+/// Retime `waypoints` (≥1 rows, each length = ndof) onto a uniform knot grid
+/// no coarser than `dt` (see `path_knot_grid`: ≥ 32 knots per segment, last
+/// knot exactly on the true duration).
 pub fn retime_waypoints(
     waypoints: &[Vec<f64>],
     limits: &MotionLimits,
@@ -92,13 +94,20 @@ pub fn retime_waypoints(
         ));
     }
 
-    // sample on a uniform global grid (last sample lands exactly on `total`)
-    let nsteps = (total / dt).ceil() as usize;
+    // Resample on a uniform global grid: spacing <= dt, fine enough that every
+    // segment gets MIN_KNOTS_PER_SEGMENT intervals (so corners are not cut
+    // between knots), last knot exactly on `total` (no stretched last interval).
+    let min_seg = segs.iter().map(|s| s.dur).fold(f64::INFINITY, f64::min);
+    let (nsteps, h) = path_knot_grid(total, min_seg, dt);
     let mut qs = Vec::with_capacity(nsteps + 1);
     let mut qds = Vec::with_capacity(nsteps + 1);
     let mut qdds = Vec::with_capacity(nsteps + 1);
     for k in 0..=nsteps {
-        let t = (k as f64 * dt).min(total);
+        let t = if k == nsteps {
+            total
+        } else {
+            (k as f64 * h).min(total)
+        };
         let (q, v, a) = sample_at(&segs, t);
         qs.push(q);
         qds.push(v);
@@ -107,7 +116,7 @@ pub fn retime_waypoints(
 
     Ok(Trajectory::from_knots(
         TrajKind::Plan,
-        dt,
+        h,
         qs,
         qds,
         qdds,

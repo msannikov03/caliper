@@ -3507,8 +3507,28 @@ fn urdf_doctor_impl(path: &str, repair: bool) -> Result<UrdfDoctorDto, String> {
 /// asset doctor (stable codes A001–A014). Findings are DATA — the command only
 /// errors when the file cannot even be inspected (or a repair write fails).
 #[tauri::command]
-fn urdf_doctor(path: String, repair: bool) -> Result<UrdfDoctorDto, String> {
+fn urdf_doctor(app: tauri::AppHandle, path: String, repair: bool) -> Result<UrdfDoctorDto, String> {
+    if repair && inside_bundle(Path::new(&path), app.path().resource_dir().ok().as_deref()) {
+        return logged(
+            "urdf_doctor",
+            Err(
+                "this sample ships inside the app, and a repair writes next to the file: \
+                 copy it to a folder of yours (File → Open) and repair that copy"
+                    .into(),
+            ),
+        );
+    }
     logged("urdf_doctor", urdf_doctor_impl(&path, repair))
+}
+
+/// True when `path` lies under the app's resource dir (a bundled sample):
+/// nothing may be written there, it is part of the signed app.
+fn inside_bundle(path: &Path, resource_dir: Option<&Path>) -> bool {
+    let Some(res) = resource_dir else {
+        return false;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(path).starts_with(canon(res))
 }
 
 /// One dataset-doctor finding. `episode`/`dof`/`frame` are the machine-readable
@@ -3619,7 +3639,7 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 if let Ok(mut f) = state.pose_file.lock() {
                     *f = Some(dir.join("poses.json"));
-                }
+                };
             }
             Ok(())
         })
@@ -3792,6 +3812,21 @@ mod tests {
         assert!(dev.iter().all(|(_, p)| Path::new(p).is_file()));
         // a resource dir without the samples falls back to the checkout too
         assert_eq!(fixture_paths(Some(dir.join("nothing-here").as_path())), dev);
+    }
+
+    #[test]
+    fn repairs_never_write_inside_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("studio_res_guard_{}", std::process::id()));
+        let robots = dir.join("fixtures/robots");
+        std::fs::create_dir_all(&robots).unwrap();
+        let sample = robots.join("showcase6.urdf");
+        std::fs::copy(fixture("showcase6.urdf"), &sample).unwrap();
+        assert!(inside_bundle(&sample, Some(dir.as_path())));
+        assert!(!inside_bundle(
+            &fixture("showcase6.urdf"),
+            Some(dir.as_path())
+        ));
+        assert!(!inside_bundle(&sample, None));
     }
 
     // -- saved poses survive a reload and a restart (audit 3g-2) --

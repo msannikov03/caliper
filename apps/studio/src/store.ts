@@ -712,8 +712,11 @@ export const useStore = create<StudioState>((set, get) => ({
         if (st.robot && !st.error && st.task?.path === taskPath) {
           if (st.urdfPath === sess.urdfPath) {
             const plan = sessionRestorePlan(sess, st.robot);
-            if (plan.q) plan.q.forEach((v, i) => get().setJoint(i, v));
+            // mode FIRST: a task lands in Simulate, where the sim owns the pose
+            // and setJoint is a no-op. A session saved in Jog/Motion gets its
+            // pose back; one saved in Simulate starts from the task's q0.
             if (plan.mode && plan.mode !== get().mode) get().setMode(plan.mode);
+            if (plan.q) plan.q.forEach((v, i) => get().setJoint(i, v));
           }
           return;
         }

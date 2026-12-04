@@ -11,7 +11,30 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+- **Half-turn target rotations** (e.g. a tool-down grasp, `diag(-1, 1, -1)`)
+  were converted with nalgebra's iterative `UnitQuaternion::from_matrix`,
+  which can stall at the identity. Numeric `ik` could then report
+  `success=True` with the wrong orientation, and `analytic_ik` could return
+  `[]` for reachable poses or tool-up branches (180° off, position exact).
+  Every pose entry point (Python, CLI, graph, Studio) now uses the new
+  closed-form `caliper_spatial::rotation_from_matrix` (SVD projection onto
+  SO(3)); slightly non-orthonormal bases are still projected.
+- Pose inputs with a non-finite, rank-deficient or reflecting rotation block
+  are rejected with an error instead of being silently projected.
+- Python pose inputs whose homogeneous row is not `[0, 0, 0, 1]` (typically
+  row-major `fk()` output passed back in) raise `ValueError` with a transpose
+  hint instead of solving for a different target.
+- `analytic_ik` at a wrist gimbal (q5 = 0 or π) now picks a q4/q6 split that
+  keeps both joints inside their limits, instead of dropping the branch when
+  the default split pushed q6 past a stop.
+- `analytic_ik` with the wrist centre on the base axis (zero shoulder offset)
+  returns verified branches (seeded q1 first) instead of `[]`.
+
+### Added
+- `caliper_spatial::rotation_from_matrix`, `RotationError`,
+  `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
+  (`pose_to_se3` is kept, unchanged in signature).
 
 ## [0.2.1] — 2026-07-30
 

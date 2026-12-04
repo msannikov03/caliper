@@ -27,7 +27,7 @@ pub use exec::{
 };
 pub use ir::{
     ClipData, Edge, GraphDoc, GraphMeta, InPort, Node, NodeKind, OutPort, PortRef, PortType,
-    PortValue, ReportData, pose_to_se3, se3_to_pose,
+    PortValue, ReportData, pose_to_se3, se3_to_pose, try_pose_to_se3,
 };
 pub use validate::{Diagnostics, EdgeDiag, NodeDiag, Signal, parse_signal, validate};
 
@@ -38,6 +38,28 @@ mod tests {
     use caliper_model::Robot;
     use caliper_motion::{CartesianMoveOpts, MotionLimits, MotionLimitsConfig, move_j, move_l};
     use std::path::Path;
+
+    /// Pose → Se3 must keep exact half-turns (tool-down) and refuse mirrors;
+    /// the legacy infallible `pose_to_se3` agrees with it on valid input.
+    #[test]
+    fn pose_conversion_half_turn_and_reflection() {
+        let mut m = [0.0_f64; 16];
+        m[0] = -1.0;
+        m[5] = 1.0;
+        m[10] = -1.0;
+        m[12] = 0.3;
+        m[15] = 1.0;
+        let t = try_pose_to_se3(&m).unwrap();
+        assert!(
+            se3_to_pose(&t)
+                .iter()
+                .zip(m.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-12)
+        );
+        assert_eq!(se3_to_pose(&pose_to_se3(&m)), se3_to_pose(&t));
+        m[10] = 1.0;
+        assert!(try_pose_to_se3(&m).unwrap_err().contains("reflection"));
+    }
 
     fn robot(name: &str) -> Robot {
         Robot::from_urdf(Path::new(&format!(

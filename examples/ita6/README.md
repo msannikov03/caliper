@@ -160,35 +160,39 @@ Specific caveats, each of them measurable in `analysis.json`:
   grid*, so scores compare candidates to each other and carry no absolute
   meaning.
 
-## Known engine bug (found by building this)
+## Engine bug found by building this (fixed after 0.2.1)
 
-`Robot.analytic_ik` returns an **empty branch list for reachable, in-limits
-poses**. It is a knife-edge, not a region:
+On caliper ≤ 0.2.1, tool-down targets (an **exact half-turn** rotation, e.g.
+`Rz(yaw)·Ry(180°)`) were converted with an iterative quaternion projection
+that can stall at the identity. Both IK solvers then worked on the wrong
+target rotation:
 
 ```python
 r = caliper.Robot.from_urdf("oracle/fixtures/robots/showcase6.urdf")
 q = [0.0, radians(30), radians(100.2), 0.0, radians(49.8), 0.0]
 pose = r.fk(q)                                    # q is well inside every limit
-r.analytic_ik(transpose(pose), seed=q)            # -> []  (should contain q)
+r.analytic_ik(transpose(pose), seed=q)            # 0.2.1: []   fixed: [q, ...]
 ```
 
-Reproducible on the shipped `showcase6` fixture, so it is not specific to
-ITA-6. It fires for **every** pose with y = 0 exactly — where the tool-down
-target rotation is symmetric — while the same pose at y = 1e-12 solves fine,
-and erratically for about 5 % of a dense slice elsewhere. Numeric `Robot.ik`
-fails on the same poses too. `fk` of the hand-derived q lands on the target to
-1e-16, so the configurations are real.
+Measured on a dense tool-down slice of this arm (5,658 poses, y ∈ {0, 0.03,
+0.1} m), 0.2.1 vs the fix:
 
-Two consequences here, both documented at the call site in `design_ita6.py`:
+| | 0.2.1 | fixed |
+|---|---|---|
+| poses with branches returned | 1,757 | 2,216 |
+| … all branches truly reach the target | 1,366 | 2,216 |
+| … include a **tool-up** branch (exactly 180° off, position exact) | 391 | 0 |
+| rescued by the micro-nudge retry (judged against the true target) | 32 | 0 |
 
-1. The work zone is sampled with an **even** number of points across y, so the
-   grid straddles the symmetry plane instead of lying on it. Sampling the plane
-   charged the bug to the robot: it read 80 % reachability instead of 100 %.
-2. `solve_pose` retries a failed solve with the target displaced by a
-   micrometre. That cannot change what the machine can reach at millimetre
-   sample spacing, and caliper still verifies every branch it returns against
-   the target.
+The tool-up branches are the important part: their position residual is
+~1e-16 m, so a position-only check passes them. The figures and tables in
+this README were produced on 0.2.1 with such a check (the `_working_branches`
+filter looks at q5 only), so **they may count tool-up configurations as
+reached** and have not been regenerated yet.
 
-The retries do not fully cover the folded-elbow region above z ≈ 0.34 m, where
-the miss rate is much higher, so the workspace figure plots the working
-envelope below it.
+`design_ita6.py` keeps its two 0.2.1 workarounds so those published numbers
+still reproduce: the work zone is sampled with an even number of points
+across y (straddling the y = 0 plane), and `solve_pose` retries a failed
+solve with the target displaced by a micrometre. On the fixed engine a
+nudged target never solves where the exact one failed (0 of 5,658 above,
+measured on raw `analytic_ik` output, before the q5 filter).

@@ -14,7 +14,7 @@ use caliper::motion::{
 };
 use caliper::planning::reach::{ReachChecker as EngineReach, ReachConfig, ReachStatus};
 use caliper::planning::{PlanError, Planner as EnginePlanner, PlannerConfig};
-use caliper::spatial::{Se3, Twist};
+use caliper::spatial::{Se3, Twist, rotation_from_matrix};
 use caliper_collision::{CollisionError, CollisionModel as EngineCollision, WorldScene};
 use caliper_dataset::{
     DatasetReader as EngineReaderV3, DatasetSpec as DatasetSpecV3, DatasetWriter as EngineWriterV3,
@@ -24,7 +24,7 @@ use caliper_sim_mujoco::mjcf::{
     Actuation, ContactMaterial, MjcfOptions, PropSpec, mjcf_from_model,
 };
 use caliper_sim_mujoco::task::TaskProp;
-use nalgebra::{DMatrix, Matrix3, UnitQuaternion, Vector3};
+use nalgebra::{DMatrix, Matrix3, Vector3};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use std::sync::{Arc, Mutex};
@@ -925,9 +925,12 @@ enum PoseInput {
 }
 
 /// The ONE pose extractor behind every pose-accepting method: [`PoseInput`]
-/// → `Se3`. The rotation block is projected onto SO(3) by `from_matrix` (the
-/// caller-supplied basis may be slightly non-orthonormal), matching the
-/// historical ik()/Studio se3_from_col_major path.
+/// → `Se3`. The rotation block is projected onto SO(3) by
+/// [`rotation_from_matrix`] (closed form; slightly non-orthonormal bases are
+/// projected, exact half-turns stay exact). The homogeneous part must read
+/// `[0, 0, 0, 1]` in the column-major layout: a ROW-major matrix (e.g. the
+/// output of `fk()`) is rejected with a hint instead of being silently
+/// transposed into a different target.
 fn se3_from_pose(label: &str, pose: &PoseInput) -> PyResult<Se3> {
     let shape_err = || {
         pyo3::exceptions::PyValueError::new_err(format!(
@@ -964,7 +967,27 @@ fn se3_from_pose(label: &str, pose: &PoseInput) -> PyResult<Se3> {
         at(2, 2),
     );
     let trans = Vector3::new(at(3, 0), at(3, 1), at(3, 2));
-    Ok(Se3::from_parts(trans, UnitQuaternion::from_matrix(&rot)))
+    let bottom = [at(0, 3), at(1, 3), at(2, 3), at(3, 3)];
+    let tol = 1e-6;
+    if bottom[..3].iter().any(|v| v.abs() > tol) || (bottom[3] - 1.0).abs() > tol {
+        let looks_row_major = at(3, 0).abs() <= tol
+            && at(3, 1).abs() <= tol
+            && at(3, 2).abs() <= tol
+            && (at(3, 3) - 1.0).abs() <= tol;
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{label}: the homogeneous row must be [0, 0, 0, 1] in the COLUMN-major layout \
+             (pose[3] = [tx, ty, tz, 1]); got bottom row {bottom:?}{}",
+            if looks_row_major {
+                ". This looks like a ROW-major matrix (fk() returns row-major): pass its \
+                 transpose, e.g. numpy `pose.T` or `[list(c) for c in zip(*pose)]`"
+            } else {
+                ""
+            }
+        )));
+    }
+    let q = rotation_from_matrix(&rot)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{label}: {e}")))?;
+    Ok(Se3::from_parts(trans, q))
 }
 
 /// `Planner.plan_to_pose`'s pose extractor: the unified forms of
@@ -992,10 +1015,9 @@ fn se3_from_12(t: &[f64]) -> PyResult<Se3> {
         )));
     }
     let rot = Matrix3::new(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
-    Ok(Se3::from_parts(
-        Vector3::new(t[9], t[10], t[11]),
-        UnitQuaternion::from_matrix(&rot),
-    ))
+    let q = rotation_from_matrix(&rot)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("target: {e}")))?;
+    Ok(Se3::from_parts(Vector3::new(t[9], t[10], t[11]), q))
 }
 
 /// A torque-driven gravity simulator (fixed-base, no contact).
@@ -2259,9 +2281,9 @@ fn log6(m: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
         m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2],
     );
     let trans = Vector3::new(m[0][3], m[1][3], m[2][3]);
-    // from_matrix projects onto SO(3) (the caller-supplied basis may be slightly
-    // non-orthonormal), matching the ik()/Studio path.
-    let quat = UnitQuaternion::from_matrix(&rot);
+    // Closed-form projection onto SO(3) (exact on half-turns), same as ik().
+    let quat = rotation_from_matrix(&rot)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("m: {e}")))?;
     let se3 = Se3::from_parts(trans, quat);
     Ok(se3.log().0.as_slice().to_vec())
 }

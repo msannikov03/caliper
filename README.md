@@ -196,8 +196,9 @@ maturin develop -m crates/caliper-py/Cargo.toml      # or: just py
 ```python
 import caliper
 robot = caliper.Robot.from_urdf("robot.urdf")
-q = robot.ik(target, seed)          # target: 4x4 column-major pose
-pose = robot.fk(q)                  # world pose of the tip frame
+res = robot.ik(target, seed)        # target: 4x4 column-major pose
+q = res["q"]                        # also res["success"], res["residual"]
+pose = robot.fk(q)                  # world pose of the tip frame (row-major)
 J = robot.jacobian(q)               # 6xN geometric Jacobian, [v; ω]
 traj = robot.move_l(q, target)      # jerk-limited Cartesian line
 branches = robot.analytic_ik(target)  # closed-form 6R IK (when canonical)
@@ -214,7 +215,10 @@ typed in your editor.
 > argument takes a frame **name** (a raw index still works where one was
 > accepted before). `Planner.plan_to_pose` additionally grandfathers the
 > legacy flat 12-element row-major form for back-compat. (`Robot.fk()`
-> returns **row-major** — transpose to feed it back into `ik()`.)
+> returns **row-major** — transpose to feed it back into `ik()`; a pose whose
+> homogeneous row is not `[0, 0, 0, 1]` in the column-major layout is rejected
+> with a hint, so passing `fk()` output straight in fails loudly instead of
+> solving for a different target.)
 
 ### Studio (desktop app)
 

@@ -57,17 +57,26 @@ pub fn analytic_ik_6r(
 
     // ----- q1: shoulder front / back -----
     let r = (wx * wx + wy * wy).sqrt();
-    if r < STRUCT_TOL {
-        // wrist centre on the base axis: q1 indeterminate, skip (singular).
-        return Some(out);
-    }
-    let ratio = p.d_y / r;
-    if ratio.abs() > 1.0 + 1e-9 {
-        return Some(out); // shoulder offset unreachable
-    }
-    let asin_s = ratio.clamp(-1.0, 1.0).asin();
-    let phi = wy.atan2(wx);
-    for &q1 in &[phi - asin_s, phi - (PI - asin_s)] {
+    let q1_candidates: [f64; 2] = if r < STRUCT_TOL {
+        // Wrist centre on the base axis: q1 is free (shoulder singularity). With
+        // a shoulder lateral offset the centre cannot lie on the axis at all;
+        // without one, every q1 works, so take the seed's (or 0) and its flip
+        // instead of reporting a reachable pose as unreachable.
+        if p.d_y.abs() > STRUCT_TOL {
+            return Some(out);
+        }
+        let q1 = seed.map(|s| s[0]).unwrap_or(0.0);
+        [q1, q1 + PI]
+    } else {
+        let ratio = p.d_y / r;
+        if ratio.abs() > 1.0 + 1e-9 {
+            return Some(out); // shoulder offset unreachable
+        }
+        let asin_s = ratio.clamp(-1.0, 1.0).asin();
+        let phi = wy.atan2(wx);
+        [phi - asin_s, phi - (PI - asin_s)]
+    };
+    for &q1 in &q1_candidates {
         let (c1, s1) = (q1.cos(), q1.sin());
         // planar target relative to the joint-2 pivot, in the F1 (post-q1) plane.
         let x_f1 = wx * c1 + wy * s1;
@@ -87,7 +96,7 @@ pub fn analytic_ik_6r(
             let m = r03.transpose() * r_target * r_f_t;
             let seed_q4 = seed.map(|s| s[3]);
             // ----- q4,q5,q6: wrist flip -----
-            for wrist in zyz_branches(&m, seed_q4) {
+            for wrist in zyz_branches(&m, seed_q4, model.limits[3], model.limits[5]) {
                 let raw = [q1, q2, q3, wrist[0], wrist[1], wrist[2]];
                 if let Some(q) = fit_limits(model, &raw) {
                     // independent FK re-check: only keep branches that truly land.
@@ -222,20 +231,30 @@ fn intersect_lines(lines: &[(Vector3<f64>, Vector3<f64>)]) -> Option<Vector3<f64
 }
 
 /// The two ZYZ Euler solutions of `M = Rz(a)·Ry(b)·Rz(c)` (wrist flip). At a wrist
-/// gimbal (b≈0 or b≈π) only one branch survives, parametrised by `seed_q4`.
-fn zyz_branches(m: &Matrix3<f64>, seed_q4: Option<f64>) -> Vec<[f64; 3]> {
+/// gimbal (b≈0 or b≈π) only `q4 ± q6` is determined; the split is chosen nearest
+/// `seed_q4` (or 0) among the splits that keep BOTH q4 and q6 inside their limits
+/// (`lim4`, `lim6`), so a valid singular configuration is never discarded just
+/// because the default split pushed q6 past a stop.
+fn zyz_branches(
+    m: &Matrix3<f64>,
+    seed_q4: Option<f64>,
+    lim4: Option<(f64, f64)>,
+    lim6: Option<(f64, f64)>,
+) -> Vec<[f64; 3]> {
     let (m02, m12, m22) = (m[(0, 2)], m[(1, 2)], m[(2, 2)]);
     let (m20, m21) = (m[(2, 0)], m[(2, 1)]);
     let sb = (m02 * m02 + m12 * m12).sqrt(); // = |sin b|
     if sb < 1e-8 {
-        let q4 = seed_q4.unwrap_or(0.0);
+        let pref = seed_q4.unwrap_or(0.0);
         if m22 >= 0.0 {
-            // b≈0: only (q4+q6) is determined.
+            // b≈0: only (q4+q6) is determined: q6 = total − q4.
             let total = m[(1, 0)].atan2(m[(0, 0)]);
+            let q4 = gimbal_q4(pref, lim4, lim6, |q4| total - q4);
             vec![[q4, 0.0, total - q4]]
         } else {
-            // b≈π: only (q4−q6) is determined.
+            // b≈π: only (q4−q6) is determined: q6 = q4 − diff.
             let diff = (-m[(0, 1)]).atan2(-m[(0, 0)]);
+            let q4 = gimbal_q4(pref, lim4, lim6, |q4| q4 - diff);
             vec![[q4, PI, q4 - diff]]
         }
     } else {
@@ -245,6 +264,40 @@ fn zyz_branches(m: &Matrix3<f64>, seed_q4: Option<f64>) -> Vec<[f64; 3]> {
             [(-m12).atan2(-m02), -b, (-m21).atan2(m20)],
         ]
     }
+}
+
+/// Pick q4 for a wrist gimbal: the value nearest `pref` such that q4 is inside
+/// `lim4` and `q6(q4)` (an affine map with slope ±1) is inside `lim6` up to a
+/// multiple of 2π (`fit_limits` wraps afterwards). Falls back to `pref` when no
+/// split is feasible, which `fit_limits` then rejects as before.
+fn gimbal_q4(
+    pref: f64,
+    lim4: Option<(f64, f64)>,
+    lim6: Option<(f64, f64)>,
+    q6_of: impl Fn(f64) -> f64,
+) -> f64 {
+    let (lo4, hi4) = lim4.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+    let Some((lo6, hi6)) = lim6 else {
+        return pref.clamp(lo4, hi4); // q6 continuous: any q4 split works
+    };
+    // q6 is affine in q4 with slope s = ±1: q6 = c + s·q4.
+    let c = q6_of(0.0);
+    let s = q6_of(1.0) - c;
+    let mut best: Option<f64> = None;
+    for k in -3..=3 {
+        let shift = (k as f64) * 2.0 * PI;
+        // lo6 <= c + s·q4 + shift <= hi6  →  interval of q4
+        let (a, b) = ((lo6 - c - shift) / s, (hi6 - c - shift) / s);
+        let (lo, hi) = (a.min(b).max(lo4), a.max(b).min(hi4));
+        if lo > hi {
+            continue;
+        }
+        let cand = pref.clamp(lo, hi);
+        if best.is_none_or(|b| (cand - pref).abs() < (b - pref).abs()) {
+            best = Some(cand);
+        }
+    }
+    best.unwrap_or(pref)
 }
 
 /// Map each raw joint angle into its limits (wrapping by 2π where that helps);

@@ -3,8 +3,8 @@
 Every Cartesian pose in Caliper is a 4×4 homogeneous transform, but the
 **memory layout differs between outputs and inputs** — this page is the one
 table to check before wiring poses between calls. It exists because the
-mismatch fails *silently* (see [the transpose trap](#the-transpose-trap)
-below).
+mismatch used to fail *silently* (see [the transpose trap](#the-transpose-trap)
+below); the Python face now rejects it with a hint.
 
 ## The one rule
 
@@ -29,18 +29,21 @@ column-major form is the standard graphics-stack layout (three.js, WebGL,
 
 ## The transpose trap
 
-The most common new-user mistake, and it does not error:
+The most common new-user mistake:
 
 ```python
-q2 = robot.ik(robot.fk(q), seed)["q"]      # WRONG — silently solves the transpose
+q2 = robot.ik(robot.fk(q), seed)["q"]      # WRONG — ValueError (row-major input)
 ```
 
 `fk` returns a nested list of ROWS; `ik` reads a nested list as COLUMNS
 (`pose[col][row]`). The same bytes therefore parse as the **transpose**: the
 target rotation becomes `Rᵀ` (the inverse rotation) and the target
-translation becomes the homogeneous `[0, 0, 0]` bottom row — so IK happily
-"solves" toward a wrong orientation at the origin, converging or not, with no
-exception anywhere.
+translation becomes the homogeneous `[0, 0, 0]` bottom row. Up to 0.2.1 IK
+then silently "solved" toward a wrong orientation at the origin. Since the
+Unreleased fix, every Python pose input checks that its homogeneous row reads
+`[0, 0, 0, 1]` in the column-major layout and raises `ValueError` naming the
+transpose otherwise. (A pose whose translation is exactly zero still looks
+valid either way, so transpose at the boundary regardless.)
 
 Transpose at the boundary and the round-trip works:
 
@@ -62,9 +65,16 @@ surface.
 
 ## Rotation handling
 
-Pose inputs project the rotation block onto SO(3) (`from_matrix`), so a
-slightly non-orthonormal basis is tolerated and cleaned up. This is a
-feature for numerically-drifted matrices — and part of why the transpose trap
-is silent: a transposed rotation is still a perfectly valid rotation. An
-orthonormality/handedness *acceptance* check is a candidate future
-tightening, not current behavior.
+Pose inputs project the rotation block onto SO(3) in closed form
+(`caliper_spatial::rotation_from_matrix`: SVD projection `U·Vᵀ`, then the
+standard quaternion extraction), so a slightly non-orthonormal basis is
+tolerated and cleaned up, and exact half-turns (a tool-down `diag(-1, 1, -1)`)
+stay exact. Up to 0.2.1 the projection was nalgebra's iterative
+`UnitQuaternion::from_matrix`, which can stall at the identity on exact
+half-turns; see the CHANGELOG.
+
+The projection refuses, with an error on every face (Python `ValueError`,
+CLI non-zero exit, Studio/graph error string), a rotation block that is
+non-finite, rank-deficient, or a **reflection** (negative determinant).
+A transposed rotation is still a valid rotation, so the rotation check alone
+cannot catch the transpose trap; the homogeneous-row check above does.

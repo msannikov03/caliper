@@ -16,14 +16,14 @@ use caliper::motion::{
 use caliper::planning::path_length;
 use caliper::planning::reach::{ReachChecker, ReachConfig, ReachStatus};
 use caliper::planning::{Planner, PlannerConfig};
-use caliper::spatial::Se3;
+use caliper::spatial::{Se3, rotation_from_matrix};
 use caliper_collision::{CollisionModel, WorldScene};
 use caliper_dataset::{
     DatasetReader as DatasetReaderV3, DatasetSpec as DatasetSpecV3, DatasetWriter, FeatureSpec,
 };
 use caliper_sim_mujoco::mjcf::{Actuation, MjcfOptions, mjcf_from_model};
 use clap::{Parser, Subcommand, ValueEnum};
-use nalgebra::{Matrix3, Matrix4, UnitQuaternion, Vector3};
+use nalgebra::{Matrix3, Matrix4, Vector3};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -726,8 +726,8 @@ fn main() -> anyhow::Result<()> {
                 target[7], target[8],
             );
             let trans = Vector3::new(target[9], target[10], target[11]);
-            // from_matrix projects onto SO(3) (the supplied basis may be non-orthonormal).
-            let quat = UnitQuaternion::from_matrix(&rot);
+            // Closed-form projection onto SO(3): exact on half-turns (tool-down).
+            let quat = rotation_from_matrix(&rot).map_err(|e| anyhow::anyhow!("--target: {e}"))?;
             let target_se3 = Se3::from_parts(trans, quat);
             let tip = m.frame_name(f);
             if analytic {
@@ -927,7 +927,10 @@ fn main() -> anyhow::Result<()> {
                 );
                 let rot = Matrix3::new(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
                 let trans = Vector3::new(t[9], t[10], t[11]);
-                let goal_se3 = Se3::from_parts(trans, UnitQuaternion::from_matrix(&rot));
+                let goal_se3 = Se3::from_parts(
+                    trans,
+                    rotation_from_matrix(&rot).map_err(|e| anyhow::anyhow!("--target: {e}"))?,
+                );
                 let f = resolve_frame(m, &frame)?;
                 let opts = CartesianMoveOpts::defaults(limits.clone());
                 if let Some(v) = via {
@@ -2127,7 +2130,10 @@ fn target_to_se3(t: &[f64]) -> anyhow::Result<Se3> {
     );
     let rot = Matrix3::new(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
     let trans = Vector3::new(t[9], t[10], t[11]);
-    Ok(Se3::from_parts(trans, UnitQuaternion::from_matrix(&rot)))
+    Ok(Se3::from_parts(
+        trans,
+        rotation_from_matrix(&rot).map_err(|e| anyhow::anyhow!("--target: {e}"))?,
+    ))
 }
 
 /// Lowercase kind tag for `analyze --json` (same spelling as the Python face).
@@ -2278,5 +2284,6 @@ fn parse_pose(v: &serde_json::Value) -> anyhow::Result<Se3> {
     );
     let rot = h.fixed_view::<3, 3>(0, 0).into_owned();
     let trans = Vector3::new(h[(0, 3)], h[(1, 3)], h[(2, 3)]);
-    Ok(Se3::from_parts(trans, UnitQuaternion::from_matrix(&rot)))
+    let q = rotation_from_matrix(&rot).map_err(|e| anyhow::anyhow!("`pose`: {e}"))?;
+    Ok(Se3::from_parts(trans, q))
 }

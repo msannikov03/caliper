@@ -3,10 +3,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   rust:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,7 +29,7 @@ jobs:
       - run: cargo bench --workspace --exclude studio --no-run
 
   studio:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +46,7 @@ jobs:
       - run: cargo build -p studio
 
   python:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -54,7 +55,7 @@ jobs:
       # (it importorskips otherwise) — the independent FK/Jacobian cross-validation.
       # pyarrow makes oracle/tests/test_lerobot_dataset.py actually RUN (it
       # importorskips otherwise) — the LeRobotDataset v2.1 writer cross-validation.
-      - run: uv venv && uv pip install maturin pytest numpy pin pyarrow
+      - run: uv venv -p 3.12 && uv pip install maturin pytest numpy pin pyarrow
       - run: uv run maturin develop -m crates/caliper-py/Cargo.toml
       - run: uv run python -m pytest oracle -v
 
@@ -71,12 +72,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --exclude studio
       - uses: astral-sh/setup-uv@v5
-      - run: uv venv && uv pip install maturin pytest numpy scipy pyarrow
+      - run: uv venv -p 3.12 && uv pip install maturin pytest numpy scipy pyarrow
       - run: uv run maturin develop -m crates/caliper-py/Cargo.toml
       - run: uv run python -m pytest oracle -q
 
   learn:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -84,13 +85,13 @@ jobs:
       # Phase-7 learning sidecar (learn/caliper_learn): CPU-only torch oracle —
       # a 2-sample overfit smoke, checkpoint round-trip, and a closed-loop sim
       # rollout. Needs caliper (PyO3) built into the same env as torch.
-      - run: uv venv && uv pip install maturin pytest numpy pyarrow torch
+      - run: uv venv -p 3.12 && uv pip install maturin pytest numpy pyarrow torch
       - run: uv run maturin develop -m crates/caliper-py/Cargo.toml
       - run: uv pip install -e learn
       - run: uv run python -m pytest learn -v
 
   docs:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       # mdBook docs site must BUILD (catches broken SUMMARY links, malformed

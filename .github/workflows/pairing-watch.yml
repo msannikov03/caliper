@@ -35,7 +35,13 @@ jobs:
           python -c "import lerobot; print('lerobot', lerobot.__version__)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Run the lerobot pairing gates
         run: |
-          python -m pytest oracle -k "lerobot" -q --junit-xml=pairing.xml
+          # Name the lerobot gate files explicitly: `-k lerobot` over all of
+          # oracle/ also COLLECTS unrelated modules whose module-level skips
+          # (pinocchio, scipy, ruckig, mujoco are not installed here) tripped
+          # the dead-canary gate below on every run since Aug.
+          python -m pytest oracle/tests/test_lerobot_dataset.py oracle/tests/test_lerobot_roundtrip.py \
+            oracle/tests/test_dataset_v3.py oracle/tests/test_exporters.py \
+            -k "lerobot" -q --junit-xml=pairing.xml
       - name: A skipped gate is a dead canary — fail on any skip
         run: |
           python - <<'EOF'

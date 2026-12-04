@@ -149,10 +149,18 @@ def test_lerobot_parses_if_available(tmp_path):
             continue
     if LeRobotDataset is None:
         pytest.skip(f"lerobot {getattr(lerobot, '__version__', '?')} has no known LeRobotDataset entry point")
-    try:
-        from lerobot.datasets.backward_compatibility import BackwardCompatibilityError
-    except Exception:
-        BackwardCompatibilityError = ()  # pre-0.4: no version gate existed
+    # The error class MOVED (0.4-0.6: datasets.backward_compatibility; 0.7+:
+    # datasets.utils). Pre-0.4 had no version gate at all, so () is right there.
+    BackwardCompatibilityError = ()
+    for modname in ("lerobot.datasets.utils", "lerobot.datasets.backward_compatibility"):
+        try:
+            BackwardCompatibilityError = getattr(
+                __import__(modname, fromlist=["BackwardCompatibilityError"]),
+                "BackwardCompatibilityError",
+            )
+            break
+        except (ImportError, AttributeError):
+            continue
     try:
         ds = LeRobotDataset(repo_id="caliper/test", root=str(root))
     except BackwardCompatibilityError as e:

@@ -41,7 +41,7 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
           - platform: manylinux-x86_64
             os: ubuntu-latest

@@ -120,7 +120,7 @@ pub fn mesh_props(tris: &[Point3<f64>]) -> Option<MassProps> {
     // every shared edge once in each direction.
     let mut mean = Vector3::zeros();
     let mut edges: std::collections::HashMap<(VKey, VKey), i64> = std::collections::HashMap::new();
-    for t in tris.chunks_exact(3) {
+    for t in tris.as_chunks::<3>().0 {
         for p in t {
             if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
                 return None;
@@ -146,7 +146,7 @@ pub fn mesh_props(tris: &[Point3<f64>]) -> Option<MassProps> {
     // pass 2: the integrals, about the centroid
     let mut scale: f64 = 0.0;
     let mut intg = [0.0f64; 10];
-    for t in tris.chunks_exact(3) {
+    for t in tris.as_chunks::<3>().0 {
         let (p0, p1, p2) = (t[0] - mean, t[1] - mean, t[2] - mean);
         for p in [&p0, &p1, &p2] {
             scale = scale.max(p.coords.amax());
@@ -392,7 +392,7 @@ pub mod testmesh {
     /// ignores them).
     pub fn ascii_stl(tris: &[Point3<f64>]) -> String {
         let mut s = String::from("solid t\n");
-        for t in tris.chunks_exact(3) {
+        for t in tris.as_chunks::<3>().0 {
             s.push_str("facet normal 0 0 0\nouter loop\n");
             for p in t {
                 s.push_str(&format!("vertex {} {} {}\n", p.x, p.y, p.z));
@@ -469,7 +469,7 @@ mod tests {
     #[test]
     fn reversed_winding_is_normalized() {
         let mut tris = cube_tris(0.5, Vector3::zeros());
-        for t in tris.chunks_exact_mut(3) {
+        for t in tris.as_chunks_mut::<3>().0 {
             t.swap(1, 2); // flip every face inward
         }
         let p = mesh_props(&tris).unwrap();

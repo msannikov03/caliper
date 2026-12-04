@@ -128,8 +128,10 @@ pub fn decode_frame(buf: &[u8]) -> Result<(RemoteCmd, Vec<f64>), Error> {
         return Err(Error::Backend("remote frame crc mismatch".into()));
     }
     let values = buf[HEADER_LEN..crc_at]
-        .chunks_exact(8)
-        .map(|c| f64::from_be_bytes(c.try_into().expect("chunks_exact(8)")))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_be_bytes(*c))
         .collect();
     Ok((cmd, values))
 }

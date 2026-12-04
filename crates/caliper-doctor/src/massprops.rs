@@ -469,7 +469,7 @@ mod tests {
     #[test]
     fn reversed_winding_is_normalized() {
         let mut tris = cube_tris(0.5, Vector3::zeros());
-        for t in tris.chunks_exact_mut(3) {
+        for t in tris.as_chunks_mut::<3>().0 {
             t.swap(1, 2); // flip every face inward
         }
         let p = mesh_props(&tris).unwrap();

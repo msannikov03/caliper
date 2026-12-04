@@ -17,7 +17,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   URDF and now folds in as zero mass; only a massless *moving* link still
   sets `has_inertia = false`. Asset doctor `A001` follows: no finding for a
   geometry-less fixed frame, `Warn` for a fixed link that has geometry,
-  `Error` for a moving link (unchanged).
+  `Error` for a moving link (unchanged). The zoo's `panda` (massless
+  `panda_link8` / `panda_hand_tcp` frames) now has dynamics and reports only
+  `A003`.
 - Python `Simulator`: `rollout(sample_dt > dt)` (e.g. 50 Hz sampling) and
   `substeps > 64` failed with a false "simulation diverged". Sample intervals
   are now integrated in pieces of at most `dt` (identical to fine sampling),

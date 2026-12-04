@@ -3,10 +3,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   rust:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,7 +29,7 @@ jobs:
       - run: cargo bench --workspace --exclude studio --no-run
 
   studio:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +46,7 @@ jobs:
       - run: cargo build -p studio
 
   python:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -76,7 +77,7 @@ jobs:
       - run: uv run python -m pytest oracle -q
 
   learn:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -90,7 +91,7 @@ jobs:
       - run: uv run python -m pytest learn -v
 
   docs:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       # mdBook docs site must BUILD (catches broken SUMMARY links, malformed

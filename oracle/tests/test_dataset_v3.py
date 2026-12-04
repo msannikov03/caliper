@@ -181,15 +181,30 @@ def test_readerv3_reads_back_writer_output(native):
 
 def test_readerv3_reads_lerobot_written_dataset(tmp_path):
     """Cross-direction: lerobot's OFFICIAL tooling writes, our reader reads."""
-    convert_mod = pytest.importorskip(
-        "lerobot.datasets.v30.convert_dataset_v21_to_v30",
-        reason="this lerobot has no v2.1->v3.0 converter (need lerobot >= 0.4)",
-    )
+    # The converter MOVED: lerobot >= 0.5 ships it under lerobot.scripts and
+    # treats `root` as the dataset dir itself; 0.4.x ships it under
+    # lerobot.datasets.v30 and resolves `Path(root) / repo_id`. Try new first
+    # (same dual path as test_lerobot_roundtrip.py) so this gate runs on every
+    # generation instead of silently skipping on 0.5+.
+    try:
+        import lerobot.scripts.convert_dataset_v21_to_v30 as convert_mod
+
+        root_is_dataset_dir = True
+    except ImportError:
+        convert_mod = pytest.importorskip(
+            "lerobot.datasets.v30.convert_dataset_v21_to_v30",
+            reason="this lerobot ships no v2.1->v3.0 converter under either known path",
+        )
+        root_is_dataset_dir = False
     repo_id = "caliper/cross"
     ds_root = tmp_path / repo_id
     _, states, actions, times = _record(ds_root, fps=FPS, ticks=60)
     # Converts IN PLACE: v3.0 replaces ds_root, pristine v2.1 at `<name>_old`.
-    convert_mod.convert_dataset(repo_id=repo_id, root=str(tmp_path), push_to_hub=False)
+    convert_mod.convert_dataset(
+        repo_id=repo_id,
+        root=str(ds_root if root_is_dataset_dir else tmp_path),
+        push_to_hub=False,
+    )
 
     rd = caliper.DatasetReaderV3.open(str(ds_root))
     assert rd.total_episodes == 1

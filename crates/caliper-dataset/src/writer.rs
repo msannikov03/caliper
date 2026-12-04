@@ -222,9 +222,54 @@ struct EpisodeRecord {
 
 struct OpenDataFile {
     writer: ArrowWriter<File>,
+    /// Final path; the file is written as `<path>.partial` and renamed here
+    /// only once its parquet footer is on disk (see [`seal`]).
+    path: PathBuf,
     chunk_index: u64,
     file_index: u64,
     frames: u64,
+}
+
+/// `<path>.partial`: where a file is written before it is renamed into place.
+fn partial_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".partial");
+    PathBuf::from(os)
+}
+
+/// Close a data file (writes the parquet footer) and rename it into place, so
+/// a reader never sees a footer-less file under a real name.
+fn seal(data: OpenDataFile) -> Result<(), Error> {
+    data.writer.close()?;
+    fs::rename(partial_path(&data.path), &data.path)?;
+    Ok(())
+}
+
+/// Write `bytes` to `<path>.partial`, then rename onto `path` (replace is
+/// atomic on one filesystem: a reader sees the old or the new file, never half).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let tmp = partial_path(path);
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// True when `dir` exists and holds any regular file at any depth.
+fn has_any_file(dir: &Path) -> Result<bool, Error> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            if has_any_file(&path)? {
+                return Ok(true);
+            }
+        } else {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Per-channel pixel statistics of ONE decoded frame, in lerobot's normalized
@@ -278,6 +323,8 @@ pub struct DatasetWriter {
     next_chunk: u64,
     next_file: u64,
     finalized: bool,
+    /// See [`DatasetWriter::set_commit_every_episode`].
+    commit_every_episode: bool,
 }
 
 impl DatasetWriter {
@@ -396,6 +443,16 @@ impl DatasetWriter {
                 root.display()
             )));
         }
+        // A crashed recording leaves data files (and possibly partial meta)
+        // without info.json: still someone's data, never write over it.
+        // (`videos/` is the caller's: video recorders may set it up first.)
+        if has_any_file(&root.join("meta"))? || has_any_file(&root.join("data"))? {
+            return Err(Error::State(format!(
+                "refusing to write into {}: its meta/ or data/ already holds files (an \
+                 unfinished or crashed recording?) — pick a new folder",
+                root.display()
+            )));
+        }
         fs::create_dir_all(root.join("meta"))?;
         fs::create_dir_all(root.join("data"))?;
         let buf = spec
@@ -421,7 +478,24 @@ impl DatasetWriter {
             next_chunk: 0,
             next_file: 0,
             finalized: false,
+            commit_every_episode: false,
         })
+    }
+
+    /// Crash safety for live recording. When on, every
+    /// [`save_episode`](Self::save_episode) seals that episode's data file
+    /// (footer written, renamed into place) and rewrites `meta/` (each file
+    /// written under a temporary name, then renamed; `info.json` last). A
+    /// process that is killed afterwards leaves a dataset that opens with
+    /// every saved episode — only the take in progress is lost. Files are not
+    /// fsynced, so this covers process crashes and kills, not power loss.
+    ///
+    /// Costs one data file per episode (still the standard v3.0 layout,
+    /// addressed by `data/chunk_index` + `data/file_index`) and a `meta/`
+    /// rewrite per episode. Off by default, which keeps the size-rolled
+    /// layout for offline writers.
+    pub fn set_commit_every_episode(&mut self, on: bool) {
+        self.commit_every_episode = on;
     }
 
     /// Append one frame with an auto timestamp of `frame_index / fps` seconds.
@@ -462,6 +536,28 @@ impl DatasetWriter {
         images: &[(&str, &[u8])],
         timestamp: f64,
     ) -> Result<(), Error> {
+        self.add_frame_impl(values, images, timestamp, true)
+    }
+
+    /// [`add_frame_at_with_images`](Self::add_frame_at_with_images) without the
+    /// increasing-timestamp check: the offline edit ops replay an existing
+    /// dataset's frames verbatim, and an old dataset must stay editable.
+    pub(crate) fn add_frame_replay(
+        &mut self,
+        values: &[(&str, &[f64])],
+        images: &[(&str, &[u8])],
+        timestamp: f64,
+    ) -> Result<(), Error> {
+        self.add_frame_impl(values, images, timestamp, false)
+    }
+
+    fn add_frame_impl(
+        &mut self,
+        values: &[(&str, &[f64])],
+        images: &[(&str, &[u8])],
+        timestamp: f64,
+        require_increasing: bool,
+    ) -> Result<(), Error> {
         if self.finalized {
             return Err(Error::State("writer already finalized".into()));
         }
@@ -472,6 +568,18 @@ impl DatasetWriter {
             return Err(Error::State(format!(
                 "timestamp {timestamp} is not a finite f32 — NaN/inf timestamps poison \
                  delta-timestamp windowing and every timestamp stat"
+            )));
+        }
+        // Within an episode, stored (f32) timestamps must strictly increase:
+        // lerobot pairs frames by timestamp, and a repeated or backwards one
+        // silently desyncs delta windows and video decoding.
+        if require_increasing
+            && let Some(&last) = self.buf_times.last()
+            && (timestamp as f32) <= (last as f32)
+        {
+            return Err(Error::State(format!(
+                "timestamp {timestamp} does not increase past the previous frame's {last} \
+                 (stored as f32) — timestamps within an episode must strictly increase"
             )));
         }
         // Video features take no per-frame payload here at all — their frames
@@ -887,6 +995,18 @@ impl DatasetWriter {
             }
         }
         self.buf_times.clear();
+        if self.commit_every_episode {
+            // The episode is saved in memory either way; meta is rewritten
+            // whole at the next save and at finalize, so a failed commit here
+            // is reported, not undone.
+            self.commit().map_err(|e| {
+                Error::State(format!(
+                    "episode {} was saved, but committing it to disk failed ({e}); \
+                     it is written again at the next save and at finalize",
+                    self.episodes.len() - 1
+                ))
+            })?;
+        }
         Ok(())
     }
 
@@ -944,11 +1064,35 @@ impl DatasetWriter {
         // Close the data file BEFORE the video gate below: whatever else is
         // wrong, the recorded frames must land with a valid parquet footer.
         if let Some(data) = self.data.take() {
-            data.writer.close()?;
+            seal(data)?;
         }
         self.check_videos_complete()?;
-        self.write_episodes_parquet()?;
+        self.write_meta()
+    }
+
+    /// Seal the open data file and rewrite `meta/` — the per-episode commit of
+    /// [`set_commit_every_episode`](Self::set_commit_every_episode). Unlike
+    /// finalize it skips the video-stats gate (callers set those stats only
+    /// before close) and leaves the writer open.
+    fn commit(&mut self) -> Result<(), Error> {
+        if let Some(data) = self.data.take() {
+            // Advance first: even if sealing fails, the next episode must not
+            // reopen (and truncate) this file's path.
+            let (nc, nf) =
+                next_chunk_file(data.chunk_index, data.file_index, self.spec.chunks_size);
+            self.next_chunk = nc;
+            self.next_file = nf;
+            seal(data)?;
+        }
+        self.write_meta()
+    }
+
+    /// Every `meta/` file, each atomically, in dependency order: tasks before
+    /// the episodes that name them, `info.json` last. A kill between two
+    /// renames leaves each file either at the previous or the new commit.
+    fn write_meta(&self) -> Result<(), Error> {
         self.write_tasks_parquet()?;
+        self.write_episodes_parquet()?;
         let stats_maps: Vec<BTreeMap<String, FeatureStats>> =
             self.episodes.iter().map(|e| e.stats.clone()).collect();
         let aggregated = aggregate_stats(&stats_maps);
@@ -973,13 +1117,13 @@ impl DatasetWriter {
         for (name, s) in &self.video_stats {
             entries.insert(name, StatsJson::Image(NestedFeatureStats::from(s)));
         }
-        fs::write(
-            self.root.join("meta/stats.json"),
-            serde_json::to_string_pretty(&entries)?,
+        write_atomic(
+            &self.root.join("meta/stats.json"),
+            serde_json::to_string_pretty(&entries)?.as_bytes(),
         )?;
-        fs::write(
-            self.root.join("meta/info.json"),
-            serde_json::to_string_pretty(&self.build_info())?,
+        write_atomic(
+            &self.root.join("meta/info.json"),
+            serde_json::to_string_pretty(&self.build_info())?.as_bytes(),
         )?;
         Ok(())
     }
@@ -1156,7 +1300,7 @@ impl DatasetWriter {
         if size_mb + avg * incoming as f64 >= self.spec.data_files_size_in_mb {
             let data = self.data.take().expect("checked above");
             let (chunk_index, file_index) = (data.chunk_index, data.file_index);
-            data.writer.close()?;
+            seal(data)?;
             let (c, f) = next_chunk_file(chunk_index, file_index, self.spec.chunks_size);
             self.next_chunk = c;
             self.next_file = f;
@@ -1170,13 +1314,14 @@ impl DatasetWriter {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = File::create(&path)?;
+        let file = File::create(partial_path(&path))?;
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .build();
         let writer = ArrowWriter::try_new(file, schema, Some(props))?;
         self.data = Some(OpenDataFile {
             writer,
+            path,
             chunk_index: self.next_chunk,
             file_index: self.next_file,
             frames: 0,
@@ -1441,13 +1586,14 @@ impl DatasetWriter {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = File::create(&path)?;
+        let file = File::create(partial_path(&path))?;
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .build();
         let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
         writer.write(&batch)?;
         writer.close()?;
+        fs::rename(partial_path(&path), &path)?;
         Ok(())
     }
 
@@ -1488,7 +1634,8 @@ impl DatasetWriter {
                 Arc::new(names) as ArrayRef,
             ],
         )?;
-        let file = File::create(self.root.join("meta/tasks.parquet"))?;
+        let tasks_path = self.root.join("meta/tasks.parquet");
+        let file = File::create(partial_path(&tasks_path))?;
         // pandas restores `DataFrame.index` from a top-level `pandas` entry in
         // the parquet footer key-value metadata. parquet-rs only embeds arrow
         // schema metadata inside the base64 `ARROW:schema` blob, so write the
@@ -1503,6 +1650,7 @@ impl DatasetWriter {
         let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
         writer.write(&batch)?;
         writer.close()?;
+        fs::rename(partial_path(&tasks_path), &tasks_path)?;
         Ok(())
     }
 

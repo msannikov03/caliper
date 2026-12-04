@@ -2002,9 +2002,11 @@ pub(crate) fn live_record_start_impl(
                     FeatureSpec::vector("action", ndof, names),
                 ],
             );
-            Some(Box::new(
-                DatasetWriter::create(&req.root, spec).map_err(|e| e.to_string())?,
-            ))
+            let mut w = DatasetWriter::create(&req.root, spec).map_err(|e| e.to_string())?;
+            // Teleop takes are hours of human time: commit each saved take
+            // to disk so a crash or a closed window loses only the open one.
+            w.set_commit_every_episode(true);
+            Some(Box::new(w))
         }
     };
 

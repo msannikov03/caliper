@@ -1505,7 +1505,10 @@ impl RecorderV3 {
                 name, height, width, channels, codec, pix_fmt,
             ));
         }
-        let inner = EngineWriterV3::create(out, spec).map_err(ds_err)?;
+        let mut inner = EngineWriterV3::create(out, spec).map_err(ds_err)?;
+        // Live recording: every finalize_episode lands on disk (data file
+        // sealed + meta rewritten), so a crash loses only the open take.
+        inner.set_commit_every_episode(true);
         Ok(RecorderV3 {
             inner: Mutex::new(Some(inner)),
             task: None,
@@ -1618,9 +1621,14 @@ impl RecorderV3 {
         // (unregistered video, no frames) leaves the buffered frames in the
         // writer, so the episode must stay open for the caller to fix and
         // retry — dropping the task here would strand them.
-        self.with_writer(|w| w.save_episode(&task))?;
-        self.task = None;
-        Ok(())
+        let before = self.with_writer(|w| Ok(w.total_episodes()))?;
+        let saved = self.with_writer(|w| w.save_episode(&task));
+        // A per-episode disk commit can fail AFTER the episode was accepted
+        // (e.g. disk full while rewriting meta/): it is saved, so close it.
+        if saved.is_ok() || self.with_writer(|w| Ok(w.total_episodes()))? > before {
+            self.task = None;
+        }
+        saved
     }
     /// Finalize the dataset (writes meta/) and return its path. Consumes the recorder.
     fn close(&mut self) -> PyResult<String> {

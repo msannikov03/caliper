@@ -97,6 +97,8 @@ def test_native_layout_is_v30_on_disk(native):
     assert info["total_frames"] == total
     assert info["total_tasks"] == 2
     assert (ds_root / "data/chunk-000/file-000.parquet").exists()
+    # RecorderV3 commits every finalized episode to disk: one data file each.
+    assert (ds_root / "data/chunk-000/file-001.parquet").exists()
     assert (ds_root / "meta/episodes/chunk-000/file-000.parquet").exists()
     assert (ds_root / "meta/tasks.parquet").exists()
     assert (ds_root / "meta/stats.json").exists()
@@ -159,6 +161,22 @@ def test_one_optimizer_step_on_native_batch(native):
     loss_after = torch.nn.functional.mse_loss(model(obs), act)
     assert torch.isfinite(loss_before) and torch.isfinite(loss_after)
     assert loss_after.item() < loss_before.item()
+
+
+def test_lerobot_loads_a_crashed_recording(tmp_path):
+    """A RecorderV3 killed mid-take (no close) leaves a dataset lerobot loads,
+    holding every finalized episode."""
+    from test_dataset_durability import LENGTHS, _crash
+
+    root = tmp_path / "caliper" / "crashed"
+    _crash("v3", root)
+    ds = LeRobotDataset("caliper/crashed", root=str(root))
+    assert ds.num_episodes == len(LENGTHS)
+    assert len(ds) == sum(LENGTHS)
+    last = ds[len(ds) - 1]
+    assert int(last["episode_index"]) == len(LENGTHS) - 1
+    # child writes state[0] = episode + 0.01 * k; last frame of episode 1
+    assert float(last["observation.state"][0]) == pytest.approx(1.06, abs=1e-6)
 
 
 def test_readerv3_reads_back_writer_output(native):

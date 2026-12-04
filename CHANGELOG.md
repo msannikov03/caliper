@@ -11,7 +11,22 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- Dataset crash safety. A `RecorderV3` (or Studio teleop) session that was
+  killed lost every episode: `meta/` was written only at `close()`. Each
+  finished episode is now committed to disk (data file sealed, `meta/` rewritten
+  atomically), so a kill loses only the open take. Not fsynced: covers crashes
+  and kills, not power loss. Rust: opt-in via
+  `DatasetWriter::set_commit_every_episode(true)`.
+- A new v3.0 writer no longer writes into a crashed recording: a folder whose
+  `meta/` or `data/` already holds files is refused, not only one with
+  `meta/info.json`.
+- Repeated or backwards timestamps within an episode are rejected (v3.0 and
+  v2.1). Offline edit ops still replay old datasets verbatim.
+- Legacy v2.1 `Recorder`: rejects NaN/Inf timestamps and values, keeps the
+  buffered episode when its parquet write fails (the call can be retried), and
+  rewrites `meta/` after every `finalize_episode`.
 
 ## [0.2.1] — 2026-07-30
 

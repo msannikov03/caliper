@@ -181,10 +181,30 @@ impl Recorder {
                 got: state.len().min(action.len()),
             });
         }
+        if state.iter().chain(action).any(|v| !v.is_finite()) {
+            return Err(Error::Backend(
+                "state/action contains a non-finite value (NaN/Inf)".into(),
+            ));
+        }
+        if !(t as f32).is_finite() {
+            return Err(Error::Backend(format!(
+                "timestamp {t} is not a finite f32 (it is stored as float32)"
+            )));
+        }
         let ep = self
             .cur
             .as_mut()
             .ok_or_else(|| Error::Backend("no open episode".into()))?;
+        // Stored as f32: lerobot pairs frames by timestamp, so a repeated or
+        // backwards one silently desyncs delta windows.
+        if let Some(&last) = ep.timestamps.last()
+            && (t as f32) <= (last as f32)
+        {
+            return Err(Error::Backend(format!(
+                "timestamp {t} does not increase past the previous frame's {last} (stored as \
+                 f32) — timestamps within an episode must strictly increase"
+            )));
+        }
         ep.states.push(state.to_vec());
         ep.actions.push(action.to_vec());
         ep.timestamps.push(t);
@@ -196,12 +216,24 @@ impl Recorder {
         self.append_frame(&f.measured, &f.command, f.t)
     }
 
-    /// Write the current episode's parquet + accumulate its meta.
+    /// Write the current episode's parquet, then rewrite `meta/` (each file
+    /// written under a temporary name and renamed into place, `info.json`
+    /// last), so a process killed after this returns leaves a dataset that
+    /// opens with every finalized episode. If the parquet write fails (disk
+    /// full, …) the episode stays buffered and this can be retried.
     pub fn finalize_episode(&mut self) -> Result<(), Error> {
         let ep = self
             .cur
             .take()
             .ok_or_else(|| Error::Backend("no open episode".into()))?;
+        if let Err(e) = self.write_episode(&ep) {
+            self.cur = Some(ep);
+            return Err(e);
+        }
+        self.write_meta()
+    }
+
+    fn write_episode(&mut self, ep: &EpisodeBuf) -> Result<(), Error> {
         let ep_index = self.next_episode as i64;
         let len = ep.timestamps.len();
         let n = self.spec.ndof;
@@ -246,7 +278,8 @@ impl Recorder {
         let chunk_dir = self.root.join(chunk_rel_path(self.next_episode));
         fs::create_dir_all(&chunk_dir).map_err(|e| Error::Backend(e.to_string()))?;
         let path = chunk_dir.join(format!("episode_{ep_index:06}.parquet"));
-        let file = File::create(&path).map_err(|e| Error::Backend(e.to_string()))?;
+        let tmp = partial_path(&path);
+        let file = File::create(&tmp).map_err(|e| Error::Backend(e.to_string()))?;
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .build();
@@ -256,6 +289,7 @@ impl Recorder {
             .write(&batch)
             .map_err(|e| Error::Backend(e.to_string()))?;
         writer.close().map_err(|e| Error::Backend(e.to_string()))?;
+        fs::rename(&tmp, &path).map_err(|e| Error::Backend(e.to_string()))?;
 
         // ---- meta ----
         let task = self.tasks[ep.task_index as usize].clone();
@@ -299,6 +333,12 @@ impl Recorder {
 
     /// Write `meta/info.json`, `episodes.jsonl`, `tasks.jsonl`, `episodes_stats.jsonl`.
     pub fn close(self) -> Result<PathBuf, Error> {
+        self.write_meta()?;
+        Ok(self.root)
+    }
+
+    /// Every `meta/` file, each atomically, `info.json` last.
+    fn write_meta(&self) -> Result<(), Error> {
         let n = self.spec.ndof;
         let names = serde_json::Value::Array(
             self.spec
@@ -332,7 +372,6 @@ impl Recorder {
                 "task_index": feat_scalar("int64"),
             }
         });
-        write_json(&self.root.join("meta/info.json"), &info)?;
         write_jsonl(&self.root.join("meta/episodes.jsonl"), &self.episodes_meta)?;
         write_jsonl(
             &self.root.join("meta/episodes_stats.jsonl"),
@@ -345,7 +384,8 @@ impl Recorder {
             .map(|(i, t)| serde_json::json!({"task_index": i, "task": t}))
             .collect();
         write_jsonl(&self.root.join("meta/tasks.jsonl"), &tasks)?;
-        Ok(self.root)
+        write_json(&self.root.join("meta/info.json"), &info)?;
+        Ok(())
     }
 }
 
@@ -360,9 +400,23 @@ fn fixed_list(rows: &[Vec<f64>], width: usize) -> arrow::array::FixedSizeListArr
     b.finish()
 }
 
+/// `<path>.partial`: where a file is written before it is renamed into place.
+fn partial_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".partial");
+    PathBuf::from(os)
+}
+
+/// Write to `<path>.partial`, then rename onto `path` (atomic on one filesystem).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let tmp = partial_path(path);
+    fs::write(&tmp, bytes).map_err(|e| Error::Backend(e.to_string()))?;
+    fs::rename(&tmp, path).map_err(|e| Error::Backend(e.to_string()))
+}
+
 fn write_json(path: &Path, v: &serde_json::Value) -> Result<(), Error> {
     let s = serde_json::to_string_pretty(v).map_err(|e| Error::Backend(e.to_string()))?;
-    fs::write(path, s).map_err(|e| Error::Backend(e.to_string()))
+    write_atomic(path, s.as_bytes())
 }
 fn write_jsonl(path: &Path, rows: &[serde_json::Value]) -> Result<(), Error> {
     let mut s = String::new();
@@ -370,7 +424,7 @@ fn write_jsonl(path: &Path, rows: &[serde_json::Value]) -> Result<(), Error> {
         s.push_str(&serde_json::to_string(r).map_err(|e| Error::Backend(e.to_string()))?);
         s.push('\n');
     }
-    fs::write(path, s).map_err(|e| Error::Backend(e.to_string()))
+    write_atomic(path, s.as_bytes())
 }
 
 // ===== reader / replay =====

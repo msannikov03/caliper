@@ -11,7 +11,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.2.2] — 2026-12-05
+
 ### Added
+- Linux aarch64 (Jetson / Raspberry Pi class) wheels and a source package
+  (sdist) on PyPI; every wheel is installed and smoke-tested in a clean venv
+  before upload.
 - `caliper_spatial::rotation_from_matrix`, `RotationError`,
   `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
   (`pose_to_se3` is kept, unchanged in signature).
@@ -25,6 +32,28 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - `SafetyMonitor::propose`/`commit` (`gate` = both) and
   `SafetyMonitor::anchored` (validated, unclamped anchor).
 - `ControlLoop::hold` and `ControlLoop::stop_after_error`.
+
+### Changed
+Safety and correctness fixes that change visible behaviour. The stability
+contract allows them in a patch ("a bug is not an interface"): each one was a
+way to damage hardware or lose data.
+- The unpaced runners (`run_to`, `run_record`, `run_stream`) refuse a
+  `real_time()` backend (CAN, Dynamixel, remote): they ran as fast as the bus
+  answered, not at `dt`. Drive hardware with `ControlLoop::run_paced`.
+- A runner whose tick fails now sends the mode's hold before returning the
+  error (before, the last command stayed in force). A completed `run_paced`
+  settles and holds; pass `PacedOpts { hold_at_end: false, .. }` to chain runs.
+- `SafetyBackend::enable` and `clear_estop` read the arm's state to re-anchor
+  the rate limiter, and fail (staying disabled / e-stopped) when it cannot be
+  read or is not finite.
+- A new v3.0 dataset writer refuses a folder whose `meta/` or `data/` already
+  holds files, so a crashed recording is never written into. Python
+  `RecorderV3` commits after every episode by default
+  (`commit_every_episode=False` for bulk generation).
+- Timestamps must strictly increase within an episode (v3.0 and v2.1
+  writers); repeated or backwards timestamps are rejected.
+- `try_pose_to_se3` rejects non-finite entries and a bottom row other than
+  `[0, 0, 0, 1]`.
 
 ### Deprecated
 - Python `caliper.Recorder` (LeRobot v2.1) now emits a `DeprecationWarning` on
@@ -448,5 +477,6 @@ from one Rust engine.
 - Full-system multi-agent audit + first-principles math re-derivation; all
   face-reachable findings fixed (see `docs/VERIFICATION_REPORT.md`).
 
-[Unreleased]: https://github.com/msannikov03/caliper/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/msannikov03/caliper/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/msannikov03/caliper/compare/v0.2.1...v0.2.2
 [0.1.0]: https://github.com/msannikov03/caliper/releases/tag/v0.1.0

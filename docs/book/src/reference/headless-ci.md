@@ -102,9 +102,11 @@ bindings (this is exactly how Caliper's own `python` CI job works):
           EOF
 ```
 
-Prebuilt abi3 wheels (macOS arm64 + manylinux x86_64) are attached to each
+Prebuilt abi3 wheels (macOS arm64, manylinux x86_64 and, from 0.2.2,
+manylinux aarch64) are on PyPI and attached to each
 [GitHub release](https://github.com/msannikov03/caliper/releases) — `pip
 install <wheel-url>` skips the Rust toolchain entirely once you pin a release.
+Other platforms build from the source package (needs a Rust toolchain).
 
 **Policy eval batch** — the learning sidecar's eval harness
 (`caliper-learn eval --json`, seeded success-scored rollouts with Wilson-95

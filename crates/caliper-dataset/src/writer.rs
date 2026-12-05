@@ -1115,10 +1115,10 @@ impl DatasetWriter {
         let staged = self.stage_meta();
         // The data rename does not wait for the meta: if staging failed, the
         // sealed file still lands, and the next commit publishes its episode.
-        if let Some((path, ci, fi)) = sealed {
-            if let Err(e) = fs::rename(partial_path(&path), &path) {
-                return Err(self.lose_open_file(ci, fi, e.into()));
-            }
+        if let Some((path, ci, fi)) = sealed
+            && let Err(e) = fs::rename(partial_path(&path), &path)
+        {
+            return Err(self.lose_open_file(ci, fi, e.into()));
         }
         publish(&staged?)
     }

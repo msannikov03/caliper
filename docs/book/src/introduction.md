@@ -53,10 +53,10 @@ All nine phases of the build (0–8) exist and compile:
   by ~156 Rust tests and a Python oracle, and put through an independent
   first-principles re-derivation plus a large multi-agent correctness/safety
   audit.
-- The **Studio GUI** compiles, type-checks, builds, and was statically
-  reviewed — **but it has never been launched at runtime.** Its rendering and
-  interactions are *not* verified. This is deliberate (build now, human-review
-  later), and it is called out honestly throughout this book and in the
+- The **Studio GUI** compiles, type-checks, builds, and has Rust unit tests
+  for its backend and vitest tests for its frontend logic — **but there is no automated GUI or
+  end-to-end test**, so its rendering and interactions are outside what CI
+  verifies. This is called out throughout this book and in the
   [verification chapter](./verification.md).
 
 This documentation describes only what is actually implemented. Where something

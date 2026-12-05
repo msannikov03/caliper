@@ -32,8 +32,9 @@ The umbrella crate's re-exports (`caliper::spatial`, `caliper::kinematics`,
 `caliper::collision`, `caliper::trajopt`, `caliper::hal`, `caliper::calib`,
 `caliper::graph`, `caliper::model`) map one-to-one onto the crates above.
 
-`apps/studio` is excluded from the default workspace build (it needs a built
-frontend); build it with `npm run tauri dev` from `apps/studio`.
+`apps/studio/src-tauri` is a workspace member, but `just test` and CI pass
+`--exclude studio` because it needs a built frontend; build it with
+`npm run tauri dev` from `apps/studio`.
 
 ## Design principles
 

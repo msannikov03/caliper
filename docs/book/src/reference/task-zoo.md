@@ -62,7 +62,7 @@ To score a checkpoint against one:
 
 ```bash
 caliper-learn eval --task tasks/01_lift.caliper-task.json path/to/checkpoint
-caliper-learn autopsy --task tasks/01_lift.caliper-task.json path/to/checkpoint
+caliper-learn autopsy --task tasks/01_lift.caliper-task.json path/to/checkpoint path/to/dataset
 ```
 
 `--task` supplies the robot, scene, start pose, fps and step budget, so

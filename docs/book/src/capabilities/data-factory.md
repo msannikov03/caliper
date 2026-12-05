@@ -21,12 +21,13 @@ from caliper_learn import RandomizationSpec, sample
 from caliper_learn.randomize import apply_to_mjcf, apply_to_env
 
 spec = RandomizationSpec(
-    mass=(0.8, 1.2),          # per-body mass multiplier range
-    joint_damping=(0.5, 2.0), # multiplier
-    gains=(0.9, 1.1),         # kp/kd multiplier
-    camera_pos=0.02,          # absolute jitter (m)
-    spawn_pose=0.01,          # absolute jitter (m / rad)
-    gravity=0.1,              # absolute jitter on |g|
+    mass_scale=(0.8, 1.2),            # per-body multiplier (mass and inertia)
+    joint_damping=(0.0, 0.5),         # ABSOLUTE N·m·s/rad, sets <joint damping>
+    kp_scale=(0.9, 1.1),              # PD gain multipliers
+    kd_scale=(0.9, 1.1),
+    camera_pos_jitter=(-0.02, 0.02),  # m, added per axis
+    spawn_jitter=(-0.01, 0.01),       # per dof, added to the reset pose
+    gravity_jitter=(-0.1, 0.1),       # m/s², added per component
 )
 draw = sample(spec, rng, ndof)     # a plain, JSON-serializable dict
 ```

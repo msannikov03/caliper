@@ -11,7 +11,19 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
-Nothing yet.
+### Documentation
+- Corrected docs that disagreed with the code:
+  - `move --time-optimal` (not `--topp`);
+  - `ik` needs `--seed`;
+  - `graph run`;
+  - the real `RandomizationSpec` field names;
+  - `autopsy` takes a dataset root;
+  - Studio is a workspace member;
+  - MJCF hull meshes are opt-in via `--hull-meshes`;
+  - the release dmg is notarized;
+  - Studio's launch-time update check;
+  - which oracle gates skip in CI;
+  - what is (not) verified for the Studio GUI.
 
 ## [0.2.1] — 2026-07-30
 

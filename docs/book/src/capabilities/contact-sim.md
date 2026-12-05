@@ -150,10 +150,12 @@ mapping bugs, not truncation error).
 ## Honest scope & gaps
 
 - Fixed-base trees of 1-dof joints only (free/ball joints are rejected).
-- **Mesh colliders are not exported**: `CollisionShape::ConvexHull` entries
-  are *counted* (`skipped_hull_colliders`) rather than silently dropped, so a
-  MuJoCo model can have less collision coverage than `caliper-collision` on
-  the same robot. MJCF mesh assets are deferred.
+- **Mesh colliders are opt-in**: by default `CollisionShape::ConvexHull`
+  entries are *counted* (`skipped_hull_colliders`) rather than silently
+  dropped, so a MuJoCo model can have less collision coverage than
+  `caliper-collision` on the same robot. `export_hull_meshes` (CLI
+  `caliper mjcf --hull-meshes`) exports them as inline-vertex `<mesh>` assets.
+  Python's `model_to_mjcf` does not expose it yet (it warns on skipped hulls).
 - URDF is not fed to MuJoCo directly (MuJoCo parses URDF but cannot express
   actuators/solver options there); caliper generates MJCF instead, and joint
   addressing is resolved **by name** at load — never by assuming index order.
@@ -216,8 +218,8 @@ Honest caveats:
 - The `.dmg` grows by ~9 MB (the universal2 `libmujoco.3.9.0.dylib` is
   8.6 MB).
 - The staged dylib is ad-hoc signed, then re-signed with whatever identity
-  signs the app (currently an Apple Development cert, not notarized) — the
-  usual right-click → Open applies, same as the plain release.
+  signs the app. A build that is not notarized needs right-click → Open on
+  first launch (the published release dmg is notarized).
 - `--features mujoco` **without** the overlay config produces a binary whose
   `@rpath/libmujoco...` load command resolves nowhere — always pass both
   flags together (or neither).

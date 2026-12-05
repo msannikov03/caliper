@@ -31,6 +31,13 @@ column-major form is the standard graphics-stack layout (three.js, WebGL,
 
 The most common new-user mistake:
 
+<!-- snippet-setup
+import caliper
+robot = caliper.Robot.from_urdf("robot.urdf")
+q = [0.2] * robot.ndof
+seed = [0.1] * robot.ndof
+-->
+<!-- snippet: skip (shows the error on purpose) -->
 ```python
 q2 = robot.ik(robot.fk(q), seed)["q"]      # WRONG — ValueError (row-major input)
 ```

@@ -163,6 +163,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   after the grace period plus a second.
 
 ### Documentation
+- CI runs every Python snippet in the README and the book
+  (`scripts/check_snippets.py`); it found two that failed as written — the
+  repaired-URDF example asserted "clean" (repair leaves non-auto-fixable
+  findings such as A005), and the dataset-doctor example passed `~/…`, which
+  is not expanded. Both corrected.
 - Corrected docs that disagreed with the code:
   - `move --time-optimal` (not `--topp`);
   - `ik` needs `--seed`;

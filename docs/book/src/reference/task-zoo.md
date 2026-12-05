@@ -49,6 +49,7 @@ label and fps, and hands the success predicate to the live session — the
 
 From Python:
 
+<!-- snippet: skip (needs MuJoCo) -->
 ```python
 from caliper_learn.task import load_task
 from caliper_learn.vec_env import VecSimEnv

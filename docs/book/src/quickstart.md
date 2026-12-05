@@ -230,6 +230,7 @@ same doctor behind a button — findings click through to the offending episode.
 
 Pure-PyTorch, CPU, about a minute — the point is the loop, not the score:
 
+<!-- snippet: skip (needs the dataset collected above; the full Quickstart is run by hand before releases) -->
 ```python
 # train_tiny.py — run inside the venv: python train_tiny.py
 from caliper_learn.data import DataConfig, make_datasets
@@ -253,6 +254,7 @@ Then close the loop in sim — deploy at the **collection cadence** (`dt = 1/fps
 deploying a lookahead policy at the wrong rate is a classic silent failure,
 documented in [Learning sidecar](capabilities/learning.md)):
 
+<!-- snippet: skip (needs the checkpoint trained above) -->
 ```python
 import caliper
 import numpy as np
@@ -273,6 +275,7 @@ The loss went down. Did the *policy* actually work? Ask the eval harness —
 seeded closed-loop episodes with Wilson-95 confidence bounds, so 0/5 stays
 honest instead of hiding behind an average:
 
+<!-- snippet: skip (needs the checkpoint trained above) -->
 ```python
 from caliper_learn.deploy import make_obs
 from caliper_learn.eval import EvalConfig, evaluate, reach_eval_task, render_text

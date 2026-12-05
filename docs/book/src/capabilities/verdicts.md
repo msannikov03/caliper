@@ -106,6 +106,7 @@ alone cannot rank near-misses — returns stay uninformative and E002-style
 noise cannot be diagnosed away. Fix: wire a `reward_fn` into `EvalTask`
 (e.g. `reach_eval_task`).
 
+<!-- snippet: skip (needs a trained policy checkpoint) -->
 ```python
 from caliper_learn import EvalConfig, evaluate, reach_eval_task, sweep
 
@@ -157,6 +158,7 @@ first (chunk refills — the refill/pop split shows them), then background
 load and GC pauses; pin the process or lower the fps until the period
 stabilizes.
 
+<!-- snippet: skip (needs a trained policy checkpoint) -->
 ```python
 import caliper
 from caliper_learn import profile_rollout
@@ -244,6 +246,7 @@ parser crashes on these, so the debugger diagnoses them **statically from
 network re-runs every tick and throws away all but one predicted action —
 legal, just wasteful (the profiler's L002 will usually confirm).
 
+<!-- snippet: skip (needs a trained policy checkpoint) -->
 ```python
 from caliper_learn import analyze_policy, render_policy_findings
 
@@ -344,6 +347,7 @@ same command again — the report is the regression test.
 
 Programmatic use mirrors the CLI one-to-one:
 
+<!-- snippet: skip (needs a trained policy checkpoint) -->
 ```python
 from caliper_learn import autopsy, reach_eval_task
 

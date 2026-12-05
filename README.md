@@ -195,6 +195,12 @@ pip install maturin
 maturin develop -m crates/caliper-py/Cargo.toml      # or: just py
 ```
 
+<!-- snippet-setup
+import caliper
+_r = caliper.Robot.from_urdf("robot.urdf")
+seed = [0.1] * _r.ndof
+target = [list(col) for col in zip(*_r.fk([0.2] * _r.ndof))]  # column-major
+-->
 ```python
 import caliper
 robot = caliper.Robot.from_urdf("robot.urdf")

@@ -31,10 +31,10 @@ jobs:
   wheels:
     # abi3 wheels (workspace pyo3 is abi3-py310): ONE wheel per platform covers
     # every CPython >= 3.10. The engine is pure Rust with no OS-gated crates,
-    # so the same manifest builds on both targets; on linux maturin-action runs
+    # so the same manifest builds on every target; on linux maturin-action runs
     # inside a manylinux container so the wheel is portable across distros.
-    # No sdist: maturin sdists of a workspace member drag in the whole cargo
-    # workspace (incl. the Tauri app) — binary wheels are the supported path.
+    # linux aarch64 (Jetson / Raspberry Pi class) builds on a native arm runner.
+    # Each wheel is installed into a clean venv and smoke-tested before upload.
     needs: version-check
     strategy:
       fail-fast: false
@@ -46,6 +46,10 @@ jobs:
           - platform: manylinux-x86_64
             os: ubuntu-latest
             target: x86_64
+            manylinux: auto
+          - platform: manylinux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
             manylinux: auto
     runs-on: ${{ matrix.os }}
     steps:
@@ -59,15 +63,52 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           args: --release --manifest-path crates/caliper-py/Cargo.toml --out dist
+      - name: Install the wheel in a clean venv and smoke-test it
+        run: |
+          python -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q dist/*.whl numpy
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/v/bin/python" - <<'EOF'
+          import caliper, numpy as np
+          r = caliper.Robot.from_urdf("${{ github.workspace }}/oracle/fixtures/robots/showcase6.urdf")
+          T = np.asarray(r.fk([0.1] * r.ndof))
+          assert T.shape == (4, 4) and np.isfinite(T).all(), T
+          print("ok", caliper.__version__, r.ndof)
+          EOF
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.platform }}
           path: dist/*.whl
           if-no-files-found: error
 
+  sdist:
+    # Source package, for platforms without a wheel. It carries only the
+    # library crates the binding needs (not the Tauri app); it is built, then
+    # installed FROM SOURCE in a clean venv and smoke-tested before upload.
+    needs: version-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --manifest-path crates/caliper-py/Cargo.toml --out dist
+      - name: Build and install from the sdist in a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q -U pip
+          "$RUNNER_TEMP/v/bin/pip" install -q dist/*.tar.gz numpy
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/v/bin/python" -c "import caliper; r = caliper.Robot.from_urdf('${{ github.workspace }}/oracle/fixtures/robots/showcase6.urdf'); print('ok', r.ndof)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   release-assets:
-    # Attach the wheels to the GitHub release for the tag (created if missing).
-    needs: wheels
+    # Attach the wheels + sdist to the GitHub release for the tag (created if
+    # missing).
+    needs: [wheels, sdist]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -80,14 +121,16 @@ jobs:
           path: dist
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.whl
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
 
   publish-pypi:
     # Uploads the wheels to PyPI as `caliper-robotics` (bare `caliper` is
     # taken; the import name stays `caliper`). Skips with a notice until the
     # PYPI_API_TOKEN repo secret exists — add it, then re-run this workflow
     # from the tag. --skip-existing makes the re-run idempotent.
-    needs: wheels
+    needs: [wheels, sdist]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -112,7 +155,7 @@ jobs:
         if: steps.token.outputs.present == 'true'
         with:
           command: upload
-          args: --non-interactive --skip-existing dist/*.whl
+          args: --non-interactive --skip-existing dist/*.whl dist/*.tar.gz
         env:
           MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
 

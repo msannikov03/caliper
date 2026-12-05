@@ -92,7 +92,8 @@ def collect_demos(
     boxes = _DEFAULT_BOXES if boxes is None else boxes
     robot = caliper.Robot.from_urdf(_resolve_urdf(backend, urdf))
     n = robot.ndof
-    rec = caliper.Recorder(robot, str(out_dir), fps=fps)
+    # v3.0 (lerobot >= 0.4 loads it directly); bulk + regenerable: packed layout
+    rec = caliper.RecorderV3(robot, str(out_dir), fps=fps, commit_every_episode=False)
 
     if backend == "planner":
         cm = caliper.CollisionModel(robot, ground=ground, boxes=boxes, margin=0.0)

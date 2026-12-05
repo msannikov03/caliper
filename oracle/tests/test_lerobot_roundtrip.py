@@ -62,7 +62,7 @@ lerobot_dataset_mod = pytest.importorskip("lerobot.datasets.lerobot_dataset")
 LeRobotDataset = lerobot_dataset_mod.LeRobotDataset
 
 pytestmark = pytest.mark.skipif(
-    not all(hasattr(caliper, c) for c in ("ControlLoop", "Recorder", "DatasetReader")),
+    not all(hasattr(caliper, c) for c in ("ControlLoop", "RecorderV21", "DatasetReader")),
     reason="caliper lacks Phase-5 dataset bindings — rebuild (maturin develop)",
 )
 

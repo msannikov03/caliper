@@ -9,8 +9,8 @@ from ._caliper import (
     MotionLimits,
     Planner,
     ReachChecker,
-    Recorder,
     RecorderV3,
+    RecorderV21,
     Robot,
     SafetyMonitor,
     Simulator,
@@ -32,7 +32,11 @@ from ._caliper import (
     validate_graph,
     version,
 )
-from .interop import (
+# `Recorder` is the v3.0 writer since 0.3.0 (it wrote v2.1 before, which current
+# lerobot refuses); the v2.1 writer is `RecorderV21`, kept for the 0.3 series.
+Recorder = RecorderV3
+
+from .interop import (  # noqa: E402
     export_lerobot_calibration,
     export_robomimic_hdf5,
 )
@@ -46,6 +50,7 @@ __all__ = [
     "Recorder",
     "DatasetReader",
     "RecorderV3",
+    "RecorderV21",
     "DatasetReaderV3",
     "CollisionModel",
     "SafetyMonitor",

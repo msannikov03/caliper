@@ -82,7 +82,7 @@ def test_v21_recorder_crash_keeps_every_finalized_episode(tmp_path):
 def test_v21_meta_rows_match_episodes_after_close(tmp_path):
     r = caliper.Robot.from_urdf(URDF)
     root = tmp_path / "v21"
-    rec = caliper.Recorder(r, str(root), fps=30)
+    rec = caliper.RecorderV21(r, str(root), fps=30)
     for ep in range(4):
         rec.start_episode(f"task {ep % 2}")
         for k in range(3):
@@ -132,7 +132,7 @@ def test_timestamps_must_increase_within_an_episode(tmp_path, kind, bad):
 @pytest.mark.parametrize("t", [float("nan"), float("inf")])
 def test_v21_recorder_rejects_non_finite_timestamps(tmp_path, t):
     r = caliper.Robot.from_urdf(URDF)
-    rec = caliper.Recorder(r, str(tmp_path / "v21"), fps=30)
+    rec = caliper.RecorderV21(r, str(tmp_path / "v21"), fps=30)
     rec.start_episode("t")
     with pytest.raises(ValueError, match="finite"):
         rec.append([0.0] * 6, [0.0] * 6, t)
@@ -145,7 +145,7 @@ def test_v21_recorder_rejects_non_finite_timestamps(tmp_path, t):
 def test_v21_failed_write_keeps_the_episode_for_a_retry(tmp_path):
     r = caliper.Robot.from_urdf(URDF)
     root = tmp_path / "v21"
-    rec = caliper.Recorder(r, str(root), fps=30)
+    rec = caliper.RecorderV21(r, str(root), fps=30)
     rec.start_episode("t")
     for k in range(4):
         rec.append([0.1 * k] * 6, [0.0] * 6, k / 30)

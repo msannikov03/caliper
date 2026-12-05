@@ -73,7 +73,7 @@ def rollout_policy(
         policy.reset()  # fresh per-rollout state (ACT history, diffusion RNG)
     rec = None
     if record_to is not None:
-        rec = caliper.Recorder(robot, str(record_to), fps=fps)
+        rec = caliper.RecorderV3(robot, str(record_to), fps=fps)
         rec.start_episode("policy rollout")
 
     res = RolloutResult()

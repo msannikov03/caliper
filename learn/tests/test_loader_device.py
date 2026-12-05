@@ -49,7 +49,7 @@ def _record(out_dir, recorder_cls, n_eps=3, n_frames=20, fps=50):
     return rec.close()
 
 
-@pytest.mark.parametrize("recorder", ["Recorder", "RecorderV3"])
+@pytest.mark.parametrize("recorder", ["RecorderV21", "RecorderV3"])
 def test_load_episodes_reads_v21_and_v30(tmp_path, recorder):
     root = _record(tmp_path / recorder, getattr(caliper, recorder))
     eps, meta = load_episodes(root)
@@ -62,7 +62,7 @@ def test_load_episodes_reads_v21_and_v30(tmp_path, recorder):
 
 
 def test_v21_and_v30_recordings_load_identically(tmp_path):
-    a, _ = load_episodes(_record(tmp_path / "v21", caliper.Recorder))
+    a, _ = load_episodes(_record(tmp_path / "v21", caliper.RecorderV21))
     b, _ = load_episodes(_record(tmp_path / "v30", caliper.RecorderV3))
     for x, y in zip(a, b):
         np.testing.assert_array_equal(x.states, y.states)

@@ -26,7 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 ROBOTS = ROOT / "oracle" / "fixtures" / "robots"
 
 pytestmark = pytest.mark.skipif(
-    not all(hasattr(caliper, c) for c in ("ControlLoop", "Recorder", "DatasetReader")),
+    not all(hasattr(caliper, c) for c in ("ControlLoop", "RecorderV21", "DatasetReader")),
     reason="caliper lacks Phase-5 dataset bindings — rebuild (maturin develop)",
 )
 
@@ -36,7 +36,7 @@ def _record(out: pathlib.Path, fps=50, ticks=200):
     cl = caliper.ControlLoop(r, dt=1.0 / fps)
     goal = [0.2, -0.1, 0.3, 0.0, 0.1, 0.0]
     times, states, actions = cl.rollout_to(goal, ticks)
-    rec = caliper.Recorder(r, str(out), fps)
+    rec = caliper.RecorderV21(r, str(out), fps)
     rec.start_episode("reach a pose")
     for s, a, t in zip(states, actions, times):
         rec.append(s, a, t)

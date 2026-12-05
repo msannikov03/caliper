@@ -1403,9 +1403,10 @@ impl ControlLoop {
     }
 }
 
-/// Writes a LeRobotDataset v2.1 episode to disk. Deprecated: current lerobot
-/// (codebase v3.0) refuses v2.1 datasets without a conversion; use `RecorderV3`.
-#[pyclass]
+/// `caliper.RecorderV21`: writes a LeRobotDataset v2.1 episode to disk.
+/// Legacy, kept for the 0.3 series: current lerobot (codebase v3.0) refuses
+/// v2.1 datasets without a conversion. `caliper.Recorder` is the v3.0 writer.
+#[pyclass(name = "RecorderV21")]
 struct Recorder {
     inner: Option<EngineRecorder>,
 }
@@ -1418,8 +1419,9 @@ impl Recorder {
         PyErr::warn(
             py,
             &py.get_type::<pyo3::exceptions::PyDeprecationWarning>(),
-            c"caliper.Recorder writes the legacy LeRobot v2.1 layout, which current lerobot \
-              (codebase v3.0) refuses to load without a conversion; use caliper.RecorderV3",
+            c"caliper.RecorderV21 writes the legacy LeRobot v2.1 layout, which current lerobot \
+              (codebase v3.0) refuses to load without a conversion; use caliper.Recorder \
+              (the v3.0 writer, also named RecorderV3)",
             1,
         )?;
         let spec = DatasetSpec::from_model(&robot.inner.model, fps);

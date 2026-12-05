@@ -26,7 +26,9 @@ export async function openUrdf(): Promise<void> {
   const picked = await open({
     multiple: false,
     directory: false,
-    filters: [{ name: "URDF / xacro", extensions: ["urdf", "xml", "xacro"] }],
+    // only what the backend loads: an .xml pick was refused AFTER the current
+    // robot and live session were already dropped
+    filters: [{ name: "URDF / xacro", extensions: ["urdf", "xacro"] }],
   });
   if (typeof picked !== "string") return; // dialog cancelled
   await selectRobot(picked, true);

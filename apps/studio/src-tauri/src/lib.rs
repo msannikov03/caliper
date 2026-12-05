@@ -1188,9 +1188,7 @@ fn persist_poses(state: &AppState) {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let tmp = file.with_extension("json.partial");
-        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+        write_replacing(&file, json.as_bytes()).map_err(|e| e.to_string())
     });
     if let Err(e) = result {
         log::warn!(target: "studio::cmd", "saved poses not written to disk: {e}");
@@ -2690,6 +2688,20 @@ fn graphs_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Replace `path` with `bytes` without ever truncating the old file first: the
+/// bytes go to `<name>.partial` in the same folder, then a rename swaps it in.
+/// A failed write (disk full, permissions) leaves the previous file intact.
+fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".partial");
+    let tmp = path.with_file_name(name);
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp); // our own temp, never the target
+    }
+    written
+}
+
 #[tauri::command]
 fn save_graph(app: tauri::AppHandle, name: String, graph_json: String) -> Result<(), String> {
     // Reject garbage before persisting so list/load always round-trips a GraphDoc.
@@ -2698,7 +2710,7 @@ fn save_graph(app: tauri::AppHandle, name: String, graph_json: String) -> Result
     let dir = graphs_dir(&app)?;
     let safe = sanitize_name(&name)?;
     let path = dir.join(format!("{safe}.caliper-graph.json"));
-    std::fs::write(&path, graph_json).map_err(|e| e.to_string())?;
+    write_replacing(&path, graph_json.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2747,7 +2759,8 @@ fn delete_graph(app: tauri::AppHandle, name: String) -> Result<(), String> {
 fn save_graph_file(path: String, graph_json: String) -> Result<(), String> {
     let _doc: caliper::graph::GraphDoc =
         serde_json::from_str(&graph_json).map_err(|e| format!("invalid graph JSON: {e}"))?;
-    std::fs::write(&path, graph_json).map_err(|e| format!("could not write `{path}`: {e}"))
+    write_replacing(std::path::Path::new(&path), graph_json.as_bytes())
+        .map_err(|e| format!("could not write `{path}`: {e}"))
 }
 
 /// Read a graph file picked in the native open dialog, validating that it
@@ -3812,6 +3825,30 @@ mod tests {
         assert!(dev.iter().all(|(_, p)| Path::new(p).is_file()));
         // a resource dir without the samples falls back to the checkout too
         assert_eq!(fixture_paths(Some(dir.join("nothing-here").as_path())), dev);
+    }
+
+    #[test]
+    fn a_failed_graph_save_keeps_the_previous_file() {
+        let root = std::env::temp_dir().join(format!("studio_graph_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("g.caliper-graph.json");
+        let doc = |name: &str| {
+            let mut d = caliper::graph::GraphDoc::default();
+            d.metadata.name = Some(name.into());
+            serde_json::to_string(&d).unwrap()
+        };
+        let p = path.to_string_lossy().to_string();
+        save_graph_file(p.clone(), doc("first")).unwrap();
+        // make the write fail: the temp name is taken by a directory
+        std::fs::create_dir(root.join("g.caliper-graph.json.partial")).unwrap();
+        assert!(save_graph_file(p.clone(), doc("second")).is_err());
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("first"), "previous file lost: {kept}");
+        // and a normal save still replaces it
+        std::fs::remove_dir(root.join("g.caliper-graph.json.partial")).unwrap();
+        save_graph_file(p, doc("third")).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("third"));
+        assert!(!root.join("g.caliper-graph.json.partial").exists());
     }
 
     #[test]

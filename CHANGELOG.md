@@ -25,6 +25,12 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   in the file), then restores pose and mode. Before an update relaunch the
   session is written immediately, and Studio asks first when a live session
   is running.
+- Studio: graph saves (`save_graph`, Export…) and the pose book write to a
+  `.partial` file and rename it into place, so a failed write (disk full)
+  leaves the previous file intact instead of truncated.
+- Studio: the robot file picker no longer offers `.xml`. The backend loads only
+  `.urdf`/`.xacro`, and an `.xml` pick was refused only after the current robot
+  and live session had been dropped.
 
 ## [0.2.1] — 2026-07-30
 

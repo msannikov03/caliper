@@ -38,6 +38,12 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sidecar's `collect`/`deploy` still write v2.1.
 
 ### Fixed
+- **A massless moving link with a massive body welded to it no longer
+  disables dynamics.** The body that moves is the link plus everything
+  welded below it, so `has_inertia` now asks whether that composite has mass:
+  Kinova gen3_lite (massless `end_effector_link`, gripper welded on) now
+  simulates and exports to MJCF. The doctor reports such a link as an A001
+  Warn (its own weight is ignored) instead of an Error.
 - Studio: quitting (Cmd+Q, or closing the last window) during a live session
   now stops it the way Stop does, so an open recording is closed by the app
   instead of the process exiting mid-write. Not covered by an automated GUI

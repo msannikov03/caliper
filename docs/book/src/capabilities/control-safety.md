@@ -60,19 +60,28 @@ What the loop guarantees on every tick:
 `run_to`, `run_record` and `run_stream` step back to back. In simulation a tick
 *is* `dt`; on hardware that makes the `vmax·dt` limit apply per bus round trip.
 So they refuse a backend whose `real_time()` is true (the CAN, Dynamixel and
-remote backends say so). `run_paced(sp, ticks, clock, opts, sink)` issues tick
-`k+1` no earlier than `dt` after tick `k`, by an injected `Clock` (`WallClock`
-in practice, a fake one in tests).
+remote backends say so; every backend must answer). `run_paced(sp, ticks,
+clock, opts, sink)` starts tick `k+1` no earlier than `dt` after tick `k`'s
+step ended, by an injected `Clock` (`WallClock` in practice, a fake one in
+tests).
 
-A tick that starts late is absorbed by re-anchoring the next deadline on the
-actual start time, never by a catch-up burst. One later than `opts.max_late`
-(default two periods) stops the run with a hold and an "overran" error. Cancel
+A tick that starts late is absorbed by scheduling the next one from the
+actual end of its step, never by a catch-up burst. One later than
+`opts.max_late` (default two periods), or a step that takes longer than
+`dt + max_late`, stops the run with a hold and `Error::Overrun`. Cancel
 (the sink returns `false`) is a **stop**: the arm is held at its measured pose
 with zero target velocity for `opts.settle` seconds (default 0.5), then given the
 mode's hold. A run that completes also ends with the mode's hold
 (`opts.hold_at_end`, default on), so a velocity-mode arm does not keep moving
 after the runner returns; turn it off only to chain runs back to back. In
 `run_stream` a cancel stays a pause, so a stream can be resumed.
+
+Two more rules apply to a `real_time()` backend only. Dropping its
+`ControlLoop` while the arm is still enabled sends the mode's hold (an e-stop
+if the hold fails), so no velocity or torque stays in force once the loop is
+gone; `into_backend()` hands the backend back without one. And in torque mode
+it refuses to arm unless every joint has a finite, positive effort limit,
+because the effort cap is the only thing bounding a torque command.
 
 ## Setpoint sources and teleop
 

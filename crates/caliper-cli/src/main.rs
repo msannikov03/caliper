@@ -1162,7 +1162,7 @@ fn main() -> anyhow::Result<()> {
             let model = Arc::new(m.clone());
             let mut backend = PhysicsSimBackend::new(model.clone())?;
             backend.set_state(&start, &vec![0.0; m.ndof])?;
-            let mut loopy = ControlLoop::new(backend, model, dt)?.with_gains(Gains { kp, kd });
+            let mut loopy = ControlLoop::new(backend, model, dt)?.with_gains(Gains::torque(kp, kd));
             let mut sp = HoldSetpoint::new(goal.clone());
             loopy.run_to(&mut sp, ticks)?;
             let q = loopy.backend().joint_positions();

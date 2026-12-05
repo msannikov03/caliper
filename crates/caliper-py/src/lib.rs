@@ -1247,7 +1247,7 @@ impl ControlLoop {
         }
         let mut inner = EngineLoop::new(backend, model, dt)
             .map_err(hal_err)?
-            .with_gains(Gains { kp, kd });
+            .with_gains(Gains::torque(kp, kd));
         if let Some(g) = gravity {
             inner = inner.with_gravity(grav(Some(g)));
         }

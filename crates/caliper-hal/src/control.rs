@@ -22,27 +22,39 @@ use caliper_model::Model;
 use nalgebra::{DVector, Vector3};
 use std::sync::Arc;
 
-/// Gains for the velocity and torque command laws (position mode ignores them).
-/// The same numbers mean different things per mode:
-/// - velocity: `q̇_cmd = q̇* + kp·e`, so `kp` is in 1/s (`kd` unused). The default
-///   100 is a 10 ms time constant: stiff, bounded only by the velocity cap.
-/// - torque (computed torque): `a_des = q̈* + kp·e + kd·ė`, so `kp` is in 1/s² and
-///   `kd` in 1/s (the comment on `default` below).
-///
-/// Set them per mode with `with_gains`.
-#[derive(Clone, Copy, Debug)]
+/// Gains for the velocity and torque command laws, one set per mode (they
+/// have different units). Position mode sends the target itself and uses none.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gains {
-    pub kp: f64,
-    pub kd: f64,
+    /// Velocity mode: `q̇_cmd = q̇* + velocity_kp·e`, in 1/s. The default 100 is
+    /// a 10 ms time constant: stiff, bounded by the velocity cap.
+    pub velocity_kp: f64,
+    /// Torque mode (computed torque): `a_des = q̈* + torque_kp·e + torque_kd·ė`,
+    /// in 1/s². With `torque_kd`, the error dynamics `ë + kd·ė + kp·e = 0`:
+    /// kp = ωn², kd = 2ζωn.
+    pub torque_kp: f64,
+    /// Torque-mode damping, in 1/s.
+    pub torque_kd: f64,
 }
 impl Default for Gains {
-    // Computed-torque gains define the linear error dynamics `ë + kd·ė + kp·e = 0`:
-    // kp = ωn², kd = 2ζωn. Here ωn ≈ 10 rad/s, ζ = 1 (critically damped) → ~0.4 s
-    // settling, robust on any robot. Tune per task via `with_gains`.
+    // Torque: ωn ≈ 10 rad/s, ζ = 1 (critically damped) → ~0.4 s settling,
+    // robust on any robot. Velocity: the same 100, as before the split.
     fn default() -> Self {
         Gains {
-            kp: 100.0,
-            kd: 20.0,
+            velocity_kp: 100.0,
+            torque_kp: 100.0,
+            torque_kd: 20.0,
+        }
+    }
+}
+impl Gains {
+    /// Torque-mode gains `kp` (1/s²) and `kd` (1/s); velocity mode keeps its
+    /// default.
+    pub fn torque(kp: f64, kd: f64) -> Self {
+        Gains {
+            torque_kp: kp,
+            torque_kd: kd,
+            ..Gains::default()
         }
     }
 }
@@ -206,6 +218,11 @@ impl<B: RobotBackend> ControlLoop<B> {
     ) -> Result<Frame, Error> {
         let n = self.model.ndof;
         let t = self.tick as f64 * self.dt;
+        // A monitor installed with `with_monitor` may never have been
+        // validated (`SafetyMonitor::new` does not): a NaN or inverted limit
+        // makes the limit checks below all false, so feed-forward motion would
+        // pass a joint whose target the monitor froze. Refuse the tick.
+        self.monitor.config().validate()?;
         let measured = be!(self).read_state()?;
         // Computed torque damps with the MEASURED velocity (kd·ė, and the
         // Coriolis bias): taking an unmeasured one as zero would silently drop
@@ -474,8 +491,11 @@ impl<B: RobotBackend> ControlLoop<B> {
         qd: &[f64],
     ) -> Result<Vec<f64>, Error> {
         let n = self.model.ndof;
-        let kp = self.gains.kp;
-        let kd = self.gains.kd;
+        let Gains {
+            velocity_kp,
+            torque_kp,
+            torque_kd,
+        } = self.gains;
         let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
         // Output magnitude caps from the SAME model limits the monitor enforces, so
         // the command itself — not just the position reference — is bounded. A large
@@ -499,7 +519,7 @@ impl<B: RobotBackend> ControlLoop<B> {
             ControlMode::Velocity => (0..n)
                 .map(|i| {
                     cap(
-                        at(target_qd, i) + kp * (target_q[i] - q[i]),
+                        at(target_qd, i) + velocity_kp * (target_q[i] - q[i]),
                         cfg.vmax.get(i).copied().flatten(),
                         "velocity",
                         i,
@@ -508,6 +528,7 @@ impl<B: RobotBackend> ControlLoop<B> {
                 .collect(),
             ControlMode::Torque => {
                 // computed torque: τ = M·a_des + (C·q̇ + g),  a_des = q̈* + kp·e + kd·ė
+                let (kp, kd) = (torque_kp, torque_kd);
                 let a_des = DVector::from_iterator(
                     n,
                     (0..n).map(|i| {

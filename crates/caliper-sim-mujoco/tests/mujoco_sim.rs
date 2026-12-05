@@ -330,7 +330,7 @@ fn control_loop_drives_mujoco_backend() {
     let dt = 1e-3; // == MJCF timestep default, so loop tick == one mj_step
     let mut lp = ControlLoop::new(backend, m.clone(), dt)
         .unwrap()
-        .with_gains(Gains { kp: 50.0, kd: 14.0 });
+        .with_gains(Gains::torque(50.0, 14.0));
     let target = vec![0.2, -0.3, 0.3, 0.2, -0.2, 0.2];
     let e0: f64 = target.iter().map(|t| t * t).sum::<f64>().sqrt(); // q0 = 0
     let mut sp = HoldSetpoint::new(target.clone());

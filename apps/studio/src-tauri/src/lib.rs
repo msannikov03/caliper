@@ -1547,7 +1547,7 @@ fn control_run_impl(
     let ctrl_dt = 1e-3;
     let mut loopy = ControlLoop::new(backend, arc.clone(), ctrl_dt)
         .map_err(|e| e.to_string())?
-        .with_gains(Gains { kp, kd })
+        .with_gains(Gains::torque(kp, kd))
         .with_gravity(gravity);
     let mut sp = HoldSetpoint::new(req.goal.clone());
     let steps_per_sample = ((render_dt / ctrl_dt).round() as usize).max(1);
@@ -1959,7 +1959,7 @@ fn sim_contact_run_on(arc: Arc<Model>, req: SimContactReq) -> Result<SimTrajecto
                 .map_err(|e| e.to_string())?;
             let mut loopy = ControlLoop::new(backend, arc.clone(), h)
                 .map_err(|e| e.to_string())?
-                .with_gains(Gains { kp, kd });
+                .with_gains(Gains::torque(kp, kd));
             let mut sp = HoldSetpoint::new(goal.clone());
             record(&mut bake, loopy.backend().sim(), loopy.time());
             for _ in 0..nsamp {

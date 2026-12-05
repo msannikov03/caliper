@@ -54,9 +54,9 @@ All nine phases of the build (0–8) exist and compile:
   first-principles re-derivation plus a large multi-agent correctness/safety
   audit.
 - The **Studio GUI** compiles, type-checks, builds, and has Rust unit tests
-  for its backend and vitest tests for its frontend logic — **but there is no automated GUI or
-  end-to-end test**, so its rendering and interactions are outside what CI
-  verifies. This is called out throughout this book and in the
+  for its backend and vitest tests for its frontend logic, and has been used by
+  hand since July 2026 — **but there is no automated GUI or end-to-end test**,
+  so its rendering and interactions are outside what CI verifies. This is called out throughout this book and in the
   [verification chapter](./verification.md).
 
 This documentation describes only what is actually implemented. Where something

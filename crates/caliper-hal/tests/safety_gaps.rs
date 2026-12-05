@@ -566,3 +566,30 @@ fn dropping_right_after_a_completed_paced_run_sends_no_second_hold() {
     drop(lp);
     assert_eq!(log.lock().unwrap().len(), n, "the hold already went out");
 }
+
+#[test]
+fn a_command_through_backend_mut_after_a_hold_is_held_again_on_drop() {
+    let (mut b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    b.rt = true;
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    lp.hold().unwrap();
+    lp.backend_mut()
+        .command_joint_velocities(&[0.3, 0.0])
+        .unwrap();
+    drop(lp);
+    assert_eq!(
+        last(&log),
+        Cmd::Vel(vec![0.0, 0.0]),
+        "the stray command is held"
+    );
+}
+
+#[test]
+fn infinite_position_limits_still_arm() {
+    let m = pendulum();
+    let mut cfg = SafetyConfig::from_model(&m);
+    cfg.pos[0] = Some((f64::NEG_INFINITY, f64::INFINITY));
+    assert!(cfg.validate().is_ok());
+    cfg.pos[1] = Some((1.0, -1.0));
+    assert!(cfg.validate().is_err());
+}

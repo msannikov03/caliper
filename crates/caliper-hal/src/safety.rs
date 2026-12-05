@@ -45,16 +45,16 @@ impl SafetyConfig {
         }
     }
     /// Every limit must be usable before a monitor arms on it: position
-    /// limits finite with `lo <= hi`, velocity and effort caps not NaN (an
-    /// infinite cap means "no cap"). A NaN would otherwise make the clamps
-    /// panic mid-control.
+    /// limits with `lo <= hi` (so neither is NaN; infinite bounds mean "no
+    /// limit"), velocity and effort caps not NaN (an infinite cap means "no
+    /// cap"). These are exactly the inputs that make `f64::clamp` panic.
     pub fn validate(&self) -> Result<(), Error> {
         for (i, p) in self.pos.iter().enumerate() {
             if let Some((lo, hi)) = *p
-                && !(lo.is_finite() && hi.is_finite() && lo <= hi)
+                && (lo.is_nan() || hi.is_nan() || lo > hi)
             {
                 return Err(Error::Backend(format!(
-                    "joint {i}: position limits [{lo}, {hi}] are not a finite range"
+                    "joint {i}: position limits [{lo}, {hi}] are not a range (lo <= hi)"
                 )));
             }
         }

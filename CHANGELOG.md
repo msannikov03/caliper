@@ -72,14 +72,17 @@ The entries under "Changed (breaking)" break the API, so the next release is 0.3
   fails the next step (a runner then stops the arm, once). An effort vector
   shorter than the model counts as missing caps.
 - `SafetyMonitor::anchored` (so `ControlLoop::new`) refuses a `SafetyConfig`
-  whose position limits are not a finite `lo <= hi` range or whose velocity
-  or effort cap is NaN (`SafetyConfig::validate`); a NaN cap reaching a
-  clamp anyway is refused instead of panicking.
+  with a NaN or inverted (`lo > hi`) position limit, or a NaN velocity or
+  effort cap (`SafetyConfig::validate`); infinite bounds still mean "no
+  limit". A NaN cap reaching a clamp anyway is refused instead of panicking.
+- After `ControlLoop::backend_mut()`, which can command the arm directly,
+  dropping the loop sends the hold again even if the last loop command was
+  one.
 
 ### Documentation
 - ITA-6 example: `analysis.json` and the figures regenerated on 0.2.2. The
   winner and the README's tables are unchanged; 8 of 36 off-band sweep
-  candidates lose one tool-up pose each.
+  candidates lose one reached pose each.
 - CI runs every Python snippet in the README and the book
   (`scripts/check_snippets.py`); it found two that failed as written — the
   repaired-URDF example asserted "clean" (repair leaves non-auto-fixable

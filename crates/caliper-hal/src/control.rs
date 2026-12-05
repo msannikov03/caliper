@@ -161,7 +161,10 @@ impl<B: RobotBackend> ControlLoop<B> {
     pub fn backend(&self) -> &B {
         self.backend.as_ref().expect(PRESENT)
     }
+    /// Direct access can command the arm behind the loop's back, so it
+    /// forgets that the last command was a hold: `Drop` then sends one again.
     pub fn backend_mut(&mut self) -> &mut B {
+        self.held = false;
         self.backend.as_mut().expect(PRESENT)
     }
     /// Tear the loop down and hand the backend back. Lets a caller reseed the

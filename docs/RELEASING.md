@@ -10,8 +10,8 @@ release.
 | What | Where | Notes |
 |---|---|---|
 | Developer ID cert | login keychain | `Developer ID Application: Business Lion LLC (2RHJ5N9TTT)` |
-| Notary API key | `~/.appstoreconnect/private_keys/AuthKey_5D3A7A3552.p8` | Key ID `5D3A7A3552`, issuer `6c69efbc-e664-4159-a39f-4e7f776b3198`; pass DIRECTLY (`--key/--key-id/--issuer`) — keychain profiles are unreadable non-interactively |
-| Updater signing key | `~/.config/agentos-secrets/signing/caliper-updater.key` (+ `.pub`) | minisign; pubkey is baked into `tauri.conf.json`. **Losing it means shipped apps can never auto-update again.** Keep 0600. |
+| Notary API key | `AuthKey_5D3A7A3552.p8`, kept outside the repo (`~/.appstoreconnect/private_keys/` is where `notarytool` also looks) | Key ID `5D3A7A3552`, issuer `6c69efbc-e664-4159-a39f-4e7f776b3198`; pass DIRECTLY (`--key/--key-id/--issuer`) — keychain profiles are unreadable non-interactively |
+| Updater signing key | `caliper-updater.key` (+ `.pub`), kept outside the repo; its path is called `$UPDATER_KEY` below | minisign; pubkey is baked into `tauri.conf.json`. **Losing it means shipped apps can never auto-update again.** Keep 0600. |
 
 ## Flow
 
@@ -28,17 +28,19 @@ release.
    cd apps/studio
    MUJOCO_DYNAMIC_LINK_DIR="$PWD/src-tauri/vendor" \
    APPLE_SIGNING_IDENTITY="Developer ID Application: Business Lion LLC (2RHJ5N9TTT)" \
-   TAURI_SIGNING_PRIVATE_KEY="$HOME/.config/agentos-secrets/signing/caliper-updater.key" \
+   TAURI_SIGNING_PRIVATE_KEY="$(cat "$UPDATER_KEY")" \
    TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
    npm run tauri build -- --features mujoco --config "$PWD/src-tauri/tauri.mujoco.conf.json"
    ```
    Artifacts land in `target/release/bundle/`: the `.dmg`, and (because
    `createUpdaterArtifacts` is on) `macos/Caliper Studio.app.tar.gz` + `.sig`.
-   tauri-cli 2.x does not read `TAURI_SIGNING_PRIVATE_KEY_PATH` (0.2.2 found
-   this: the build ends with "A public key has been found, but no private
-   key" after the dmg is made). If the `.sig` is missing, sign the archive
-   without rebuilding:
-   `npm run tauri signer sign -- -f <updater key> -p "" "<…>/Caliper Studio.app.tar.gz"`.
+   The variable takes the key's CONTENTS (as for 0.2.1); tauri-cli 2.x
+   ignores `TAURI_SIGNING_PRIVATE_KEY_PATH`, and the build then ends with "A
+   public key has been found, but no private key" after the dmg is made.
+   Either way, the archive tauri makes here holds the app BEFORE stapling:
+   after step 4, re-tar the stapled app and sign that (0.2.2 first missed this):
+   `COPYFILE_DISABLE=1 tar --no-xattrs -czf Caliper.Studio_aarch64.app.tar.gz "Caliper Studio.app"`
+   then `npm run tauri signer sign -- -f "$UPDATER_KEY" -p "" Caliper.Studio_aarch64.app.tar.gz`.
 4. Notarize the dmg (submit WITHOUT `--wait` if a Tailscale exit node is
    active — long polls drop; poll `notarytool info` instead), then staple the
    app and the dmg, then `spctl --assess` both.

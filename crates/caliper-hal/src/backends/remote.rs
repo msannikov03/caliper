@@ -186,6 +186,10 @@ impl RemoteBackend {
 }
 
 impl RobotBackend for RemoteBackend {
+    /// Physical hardware: only the paced runner may drive it.
+    fn real_time(&self) -> bool {
+        true
+    }
     fn dof(&self) -> usize {
         self.dof
     }

@@ -30,6 +30,50 @@ directly into the safety path. `ControlLoop.step_with_target` exposes a
 `last_warn` channel so a caller (or the learning sidecar) can see when the safety
 layer intervened.
 
+What the loop guarantees on every tick:
+
+- **Armed only on a trusted reading.** `ControlLoop::new` refuses a non-finite
+  or wrong-length initial state, and anchors the rate limiter at the *measured*
+  pose (`SafetyMonitor::anchored`). An arm that starts outside a position limit
+  is walked back at `vmax`, not commanded to jump to the limit.
+- **No NaN reaches a command.** The measured state and the computed command are
+  checked every tick; a non-finite value fails the tick before anything is sent.
+- **The anchor moves only when a command was sent.** The gate is split into
+  `propose` (the safe target) and `commit` (it becomes the anchor and resets the
+  watchdog), and the loop and `SafetyBackend` commit only after the write
+  succeeded. A rejected (collision) or failed command can no longer let the next
+  one jump several `vmax·dt` steps. `gate` (= both at once) is kept.
+- **A target clamped at a limit stops pushing.** Its velocity/acceleration
+  feed-forward is zeroed when it points past the limit, so velocity and torque
+  modes do not drive through the limit the clamp enforced.
+- **Torques are capped.** `SafetyBackend` clamps torque commands to each joint's
+  effort limit (joints without one pass through), as it already did for
+  velocities.
+- **An error stops the arm.** When a tick fails inside a runner, the loop sends
+  the mode's hold once (position: last safe target; velocity: zeros; torque:
+  gravity torque at the last good reading, refused for a joint without an effort
+  limit). If the hold fails too, it latches the e-stop. The original error is
+  what the caller gets.
+
+### Paced runs (hardware)
+
+`run_to`, `run_record` and `run_stream` step back to back. In simulation a tick
+*is* `dt`; on hardware that makes the `vmax·dt` limit apply per bus round trip.
+So they refuse a backend whose `real_time()` is true (the CAN, Dynamixel and
+remote backends say so). `run_paced(sp, ticks, clock, opts, sink)` issues tick
+`k+1` no earlier than `dt` after tick `k`, by an injected `Clock` (`WallClock`
+in practice, a fake one in tests).
+
+A tick that starts late is absorbed by re-anchoring the next deadline on the
+actual start time, never by a catch-up burst. One later than `opts.max_late`
+(default two periods) stops the run with a hold and an "overran" error. Cancel
+(the sink returns `false`) is a **stop**: the arm is held at its measured pose
+with zero target velocity for `opts.settle` seconds (default 0.5), then given the
+mode's hold. A run that completes also ends with the mode's hold
+(`opts.hold_at_end`, default on), so a velocity-mode arm does not keep moving
+after the runner returns; turn it off only to chain runs back to back. In
+`run_stream` a cancel stays a pause, so a stream can be resumed.
+
 ## Setpoint sources and teleop
 
 `Setpoint` sources drive the loop, including a **teleop** leader–follower source

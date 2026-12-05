@@ -15,6 +15,16 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - `caliper_spatial::rotation_from_matrix`, `RotationError`,
   `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
   (`pose_to_se3` is kept, unchanged in signature).
+- `ControlLoop::run_paced` with an injectable `Clock` (`WallClock`): wall-clock
+  pacing at `dt`, overrun detection (late ticks re-anchor, no catch-up burst;
+  beyond `max_late` the run stops with a hold), cancel = settle + hold, and a
+  completed run ends with the mode's hold (`PacedOpts::hold_at_end`).
+- `RobotBackend::real_time()` (default `false`; the CAN, Dynamixel and remote
+  backends return `true`). `run_to`/`run_record`/`run_stream` refuse such a
+  backend: they step back to back, with no pacing.
+- `SafetyMonitor::propose`/`commit` (`gate` = both) and
+  `SafetyMonitor::anchored` (validated, unclamped anchor).
+- `ControlLoop::hold` and `ControlLoop::stop_after_error`.
 
 ### Deprecated
 - Python `caliper.Recorder` (LeRobot v2.1) now emits a `DeprecationWarning` on
@@ -101,6 +111,19 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   buffered episode when its parquet write fails (the call can be retried), and
   commits `meta/` after every `finalize_episode` (new rows appended, so the
   cost per episode stays constant).
+- A rejected (collision) or failed position command no longer advances the rate
+  limiter's anchor, so the next command can no longer jump several `vmax·dt`
+  steps. Same in `ControlLoop::step`: the anchor moves after the write.
+- `SafetyBackend` now caps torque commands at the effort limits.
+- `ControlLoop::new` refuses a non-finite initial state; an arm starting
+  outside a position limit is walked back at `vmax` instead of being commanded
+  straight to the limit. Measured state and computed commands are checked for
+  NaN/Inf every tick.
+- A target clamped at a position limit no longer keeps pushing past it through
+  its velocity/acceleration feed-forward.
+- An error inside `run_to`/`run_record`/`run_stream` now sends the mode's hold
+  (and latches the e-stop if that fails too) instead of leaving the last command
+  in force.
 
 ## [0.2.1] — 2026-07-30
 

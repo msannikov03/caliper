@@ -199,9 +199,11 @@ pub trait RobotBackend: Send {
     /// The unpaced runners (`run_to`, `run_record`, `run_stream`) step back to
     /// back, which on hardware means a ramp as fast as the bus answers, so they
     /// refuse such a backend: run it with [`ControlLoop::run_paced`].
-    fn real_time(&self) -> bool {
-        false
-    }
+    ///
+    /// Required (no default): a new hardware backend must not be driven
+    /// unpaced just because it forgot to say what it is. Simulations return
+    /// `false`.
+    fn real_time(&self) -> bool;
 
     /// Advance the backend's own dynamics by `dt`. Sim backends integrate; real
     /// backends are a no-op (hardware advances itself). Tick-driven.

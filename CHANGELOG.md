@@ -17,6 +17,32 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   silently ignored. It used to share code A001 with the moving-link error.
 - Python `model_to_mjcf(..., hull_meshes=True)` exports convex-hull (mesh)
   colliders, as the CLI's `mjcf --hull-meshes` does.
+
+### Fixed
+- **A massless moving link with a massive body welded to it no longer
+  disables dynamics.** The body that moves is the link plus everything
+  welded below it, so `has_inertia` now asks whether that composite has mass:
+  Kinova gen3_lite (massless `end_effector_link`, gripper welded on) now
+  simulates and exports to MJCF. The doctor reports such a link as an A001
+  Warn (its own weight is ignored) instead of an Error.
+- Studio: quitting (Cmd+Q, or closing the last window) during a live session
+  now stops it the way Stop does, so an open recording is closed by the app
+  instead of the process exiting mid-write. Not covered by an automated GUI
+  test.
+
+### Documentation
+- CI runs every Python snippet in the README and the book
+  (`scripts/check_snippets.py`); it found two that failed as written — the
+  repaired-URDF example asserted "clean" (repair leaves non-auto-fixable
+  findings such as A005), and the dataset-doctor example passed `~/…`, which
+  is not expanded. Both corrected.
+
+## [0.2.2] — 2026-12-05
+
+### Added
+- Linux aarch64 (Jetson / Raspberry Pi class) wheels and a source package
+  (sdist) on PyPI; every wheel is installed and smoke-tested in a clean venv
+  before upload.
 - `caliper_spatial::rotation_from_matrix`, `RotationError`,
   `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
   (`pose_to_se3` is kept, unchanged in signature).
@@ -31,6 +57,28 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   `SafetyMonitor::anchored` (validated, unclamped anchor).
 - `ControlLoop::hold` and `ControlLoop::stop_after_error`.
 
+### Changed
+Safety and correctness fixes that change visible behaviour. The stability
+contract allows them in a patch ("a bug is not an interface"): each one was a
+way to damage hardware or lose data.
+- The unpaced runners (`run_to`, `run_record`, `run_stream`) refuse a
+  `real_time()` backend (CAN, Dynamixel, remote): they ran as fast as the bus
+  answered, not at `dt`. Drive hardware with `ControlLoop::run_paced`.
+- A runner whose tick fails now sends the mode's hold before returning the
+  error (before, the last command stayed in force). A completed `run_paced`
+  settles and holds; pass `PacedOpts { hold_at_end: false, .. }` to chain runs.
+- `SafetyBackend::enable` and `clear_estop` read the arm's state to re-anchor
+  the rate limiter, and fail (staying disabled / e-stopped) when it cannot be
+  read or is not finite.
+- A new v3.0 dataset writer refuses a folder whose `meta/` or `data/` already
+  holds files, so a crashed recording is never written into. Python
+  `RecorderV3` commits after every episode by default
+  (`commit_every_episode=False` for bulk generation).
+- Timestamps must strictly increase within an episode (v3.0 and v2.1
+  writers); repeated or backwards timestamps are rejected.
+- `try_pose_to_se3` rejects non-finite entries and a bottom row other than
+  `[0, 0, 0, 1]`.
+
 ### Deprecated
 - Python `caliper.Recorder` (LeRobot v2.1) now emits a `DeprecationWarning` on
   construction: current lerobot (codebase v3.0) refuses v2.1 datasets without a
@@ -38,16 +86,39 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sidecar's `collect`/`deploy` still write v2.1.
 
 ### Fixed
-- **A massless moving link with a massive body welded to it no longer
-  disables dynamics.** The body that moves is the link plus everything
-  welded below it, so `has_inertia` now asks whether that composite has mass:
-  Kinova gen3_lite (massless `end_effector_link`, gripper welded on) now
-  simulates and exports to MJCF. The doctor reports such a link as an A001
-  Warn (its own weight is ignored) instead of an Error.
-- Studio: quitting (Cmd+Q, or closing the last window) during a live session
-  now stops it the way Stop does, so an open recording is closed by the app
-  instead of the process exiting mid-write. Not covered by an automated GUI
-  test.
+- **Control loop, second pass** (found by an independent review of the merged
+  fixes): `ControlLoop::new` disables the backend again when it refuses to arm
+  on an untrusted first reading; in velocity mode an arm measured AT a
+  position limit gets no outward command at all (neither feed-forward nor a
+  P term toward a target the limiter has not yet walked back inside); a
+  non-finite velocity/acceleration feed-forward counts as zero instead of
+  being clamped to full speed; `run_paced` spaces writes from the END of each
+  step, so a slow read followed by a fast one can no longer put two writes
+  ~1 ms apart (a step longer than `dt + max_late` is an overrun); a completed `run_paced` settles (as on a cancel) before its end
+  hold, so a torque-mode arm does not coast.
+- **Resuming after an e-stop or a release no longer pulls the arm back.**
+  `SafetyBackend::clear_estop` and `enable` re-anchor the rate limiter at the
+  MEASURED pose (an untrusted reading keeps the e-stop latched / the backend
+  disabled); before, the next target was rate-limited from the pose before
+  the stop, so an arm moved by hand meanwhile was driven back toward it. New:
+  `SafetyMonitor::reanchor` (Python: `reanchor(q)` and `clear_estop(q=None)`)
+  and `JogSource::reanchor`.
+- **`try_pose_to_se3`** also rejects a non-finite entry anywhere (a NaN
+  translation used to pass) and a bottom row other than `[0, 0, 0, 1]`.
+- **Dataset writer, failed seals**: if a data file cannot be sealed (disk
+  full, I/O error) its episodes are dropped from the writer and the error
+  says so, instead of a later commit, `finalize` or `Drop` publishing
+  metadata that names a missing file; a failed roll never reopens (truncates)
+  that file's path. Each per-episode commit now writes every meta file first
+  and renames them back to back, so a kill mid-commit has a window of a few
+  renames instead of the time it takes to write the metadata.
+- **v2.1 `Recorder`**: a metadata append that fails part-way is cut back to
+  the old length, so the retry does not append after half a row; a metadata
+  failure after the episode's data was written says that the next
+  `finalize_episode()`/`close()` writes it.
+- **Studio**: a policy that fails mid-drive while the driver is stuck writing
+  to it (the child stopped reading) is now killed after the grace period, and
+  the drive ends with its `error` event without anyone pressing Stop.
 - **Half-turn target rotations** (e.g. a tool-down grasp, `diag(-1, 1, -1)`)
   were converted with nalgebra's iterative `UnitQuaternion::from_matrix`,
   which can stall at the identity. Numeric `ik` could then report
@@ -163,11 +234,6 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   after the grace period plus a second.
 
 ### Documentation
-- CI runs every Python snippet in the README and the book
-  (`scripts/check_snippets.py`); it found two that failed as written — the
-  repaired-URDF example asserted "clean" (repair leaves non-auto-fixable
-  findings such as A005), and the dataset-doctor example passed `~/…`, which
-  is not expanded. Both corrected.
 - Corrected docs that disagreed with the code:
   - `move --time-optimal` (not `--topp`);
   - `ik` needs `--seed`;
@@ -435,5 +501,6 @@ from one Rust engine.
 - Full-system multi-agent audit + first-principles math re-derivation; all
   face-reachable findings fixed (see `docs/VERIFICATION_REPORT.md`).
 
-[Unreleased]: https://github.com/msannikov03/caliper/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/msannikov03/caliper/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/msannikov03/caliper/compare/v0.2.1...v0.2.2
 [0.1.0]: https://github.com/msannikov03/caliper/releases/tag/v0.1.0

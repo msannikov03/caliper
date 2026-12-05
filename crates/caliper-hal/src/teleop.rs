@@ -152,6 +152,15 @@ impl JogSource {
             h,
         )
     }
+    /// Restart integration from the MEASURED pose `q`. After a release or an
+    /// e-stop the arm may have moved; integrating on from the old pose would
+    /// steer it back toward where it was.
+    pub fn reanchor(&mut self, q: &[f64]) -> Result<(), crate::Error> {
+        crate::check_len(q.len(), self.q.len())?;
+        crate::check_finite("measured joint state", q)?;
+        self.q.copy_from_slice(q);
+        Ok(())
+    }
     /// Override the staleness budget (ticks a jog velocity may persist un-refreshed).
     pub fn with_tick_budget(mut self, ticks: u64) -> Self {
         self.budget = ticks;

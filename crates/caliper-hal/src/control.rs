@@ -88,9 +88,18 @@ impl<B: RobotBackend> ControlLoop<B> {
         }
         backend.enable()?;
         // Refuse to arm on a reading it cannot trust (NaN, wrong length): the
-        // rate limiter's anchor must be where the arm REALLY is.
-        let q0 = backend.read_state()?.q;
-        let monitor = SafetyMonitor::anchored(SafetyConfig::from_model(&model), &q0)?;
+        // rate limiter's anchor must be where the arm REALLY is. The backend is
+        // already enabled here, so a refusal disables it again before returning.
+        let armed = backend
+            .read_state()
+            .and_then(|s| SafetyMonitor::anchored(SafetyConfig::from_model(&model), &s.q));
+        let monitor = match armed {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = backend.disable();
+                return Err(e);
+            }
+        };
         Ok(Self {
             backend,
             model,
@@ -185,16 +194,25 @@ impl<B: RobotBackend> ControlLoop<B> {
                 } else {
                     vec![0.0; n]
                 };
-                // A target clamped at a position limit must not keep pushing
-                // outward through its feed-forward (velocity/torque mode would
-                // drive past the limit the clamp just enforced).
+                // A non-finite feed-forward contributes nothing (like a
+                // non-finite target position, which holds): clamping +inf to
+                // the velocity cap would command full speed.
+                for v in qd.iter_mut().chain(qdd.iter_mut()) {
+                    if !v.is_finite() {
+                        *v = 0.0;
+                    }
+                }
+                // A target at a position limit must not keep pushing outward
+                // through its feed-forward (velocity/torque mode would drive
+                // past the limit the clamp just enforced) — nor may an arm
+                // that is already AT the limit be pushed further.
                 let pos = &self.monitor.config().pos;
                 for i in 0..n {
                     if let Some(Some((lo, hi))) = pos.get(i).copied() {
-                        // beyond the limit, or clamped onto it
+                        // beyond the limit, clamped onto it, or measured on it
                         let want = tg.q.get(i).copied().unwrap_or(0.0);
-                        let at_hi = want > hi || safe[i] >= hi;
-                        let at_lo = want < lo || safe[i] <= lo;
+                        let at_hi = want > hi || safe[i] >= hi || q_now[i] >= hi;
+                        let at_lo = want < lo || safe[i] <= lo || q_now[i] <= lo;
                         let outward = (at_hi && (qd[i] > 0.0 || qdd[i] > 0.0))
                             || (at_lo && (qd[i] < 0.0 || qdd[i] < 0.0));
                         if outward {
@@ -245,9 +263,22 @@ impl<B: RobotBackend> ControlLoop<B> {
         }
 
         let mode = self.backend.mode();
-        let cmd =
+        let mut cmd =
             self.compute_command(mode, &target_q, &target_qd, &target_qdd, &q_now, &qd_now)?;
         crate::check_finite("computed joint command", &cmd)?;
+        if mode == ControlMode::Velocity {
+            // An arm measured AT a limit is never driven further out — not by
+            // the feed-forward (zeroed above), nor by the P term when the
+            // rate-limited target still lies outside (an arm that started
+            // beyond the limit and came back faster than the limiter walks).
+            for (i, v) in cmd.iter_mut().enumerate() {
+                if let Some(Some((lo, hi))) = self.monitor.config().pos.get(i).copied()
+                    && ((q_now[i] >= hi && *v > 0.0) || (q_now[i] <= lo && *v < 0.0))
+                {
+                    *v = 0.0;
+                }
+            }
+        }
         match mode {
             ControlMode::Torque => self.backend.command_joint_torques(&cmd)?,
             ControlMode::Position => self.backend.command_joint_positions(&cmd)?,

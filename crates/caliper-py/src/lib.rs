@@ -1933,8 +1933,20 @@ impl SafetyMonitor {
     fn estop(&mut self) {
         self.inner.estop();
     }
-    fn clear_estop(&mut self) {
+    /// Unlatch. Pass the MEASURED pose `q` when the arm may have moved during
+    /// the e-stop: the rate limiter is re-anchored there first (otherwise the
+    /// next target is limited from the old pose and pulls the arm back).
+    #[pyo3(signature = (q=None))]
+    fn clear_estop(&mut self, q: Option<Vec<f64>>) -> PyResult<()> {
+        if let Some(q) = q {
+            self.inner.reanchor(&q).map_err(hal_err)?;
+        }
         self.inner.clear_estop();
+        Ok(())
+    }
+    /// Move the rate limiter's anchor to the MEASURED pose `q`.
+    fn reanchor(&mut self, q: Vec<f64>) -> PyResult<()> {
+        self.inner.reanchor(&q).map_err(hal_err)
     }
     #[getter]
     fn is_estopped(&self) -> bool {

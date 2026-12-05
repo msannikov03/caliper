@@ -68,9 +68,10 @@ pub struct PacedOpts {
     pub max_late: Option<f64>,
     /// How long (seconds) a cancel settles the arm before the final hold.
     pub settle: f64,
-    /// Send the mode's hold when all `ticks` ran (default `true`): otherwise
-    /// the last command stays in force after the runner returns — in velocity
-    /// mode the arm keeps moving. Turn off only to chain runs back to back.
+    /// When all `ticks` ran, settle (as on a cancel) and send the mode's hold
+    /// (default `true`): otherwise the last command stays in force after the
+    /// runner returns — in velocity mode the arm keeps moving, in torque mode
+    /// it coasts. Turn off only to chain runs back to back.
     pub hold_at_end: bool,
 }
 
@@ -116,9 +117,7 @@ impl<B: RobotBackend> ControlLoop<B> {
         let mut report = PacedReport::default();
         let mut next = clock.now();
         for _ in 0..ticks {
-            let start = self.paced_slot(clock, &mut next, max_late, &mut report)?;
-            let frame = self.step_or_stop(sp, None)?;
-            next = start + dt; // re-anchored on the actual issue time: no burst
+            let frame = self.paced_step(sp, clock, &mut next, max_late, &mut report)?;
             report.ticks += 1;
             if !sink(&frame) {
                 report.cancelled = true;
@@ -127,20 +126,28 @@ impl<B: RobotBackend> ControlLoop<B> {
             }
         }
         if opts.hold_at_end {
-            self.hold().map_err(|e| self.stop_after_error(e))?;
+            // same as a cancel: a torque-mode arm still moving at the end
+            // would otherwise get gravity compensation only and coast
+            self.settle(clock, &mut next, max_late, opts, &mut report)?;
         }
         Ok(report)
     }
 
-    /// Wait for the slot at `*next`; returns the actual start time, or stops
-    /// the run when the loop fell more than `max_late` behind.
-    fn paced_slot(
+    /// One paced tick. Waits for `*next`, steps, then sets `*next` to the
+    /// END of this step plus `dt`: this tick's write happened before the step
+    /// returned and the next one happens after `*next`, so consecutive writes
+    /// are always at least `dt` apart, whatever the read/write latency does
+    /// (anchoring on the step's start let a slow read followed by a fast one
+    /// put two `vmax·dt` steps ~1 ms apart). A wake-up later than `max_late`,
+    /// or a step that itself takes longer than `max_late`, stops the run.
+    fn paced_step(
         &mut self,
+        sp: &mut dyn Setpoint,
         clock: &mut dyn Clock,
         next: &mut f64,
         max_late: f64,
         report: &mut PacedReport,
-    ) -> Result<f64, Error> {
+    ) -> Result<Frame, Error> {
         clock.sleep_until(*next);
         let start = clock.now();
         let late = start - *next;
@@ -149,11 +156,24 @@ impl<B: RobotBackend> ControlLoop<B> {
                 "control loop overran: tick started {late:.4} s after its slot (limit {max_late:.4} s)"
             ))));
         }
-        if late > 0.0 {
-            report.late_ticks += 1;
-            report.worst_late = report.worst_late.max(late);
+        let frame = self.step_or_stop(sp, None)?;
+        let end = clock.now();
+        let took = end - start;
+        // same budget as before the end-anchored schedule: a step may use its
+        // own `dt` plus `max_late` (a longer one used to make the NEXT wake-up
+        // later than `max_late`)
+        if took > self.dt() + max_late {
+            return Err(self.stop_after_error(Error::Backend(format!(
+                "control loop overran: a tick took {took:.4} s (limit dt + {max_late:.4} s)"
+            ))));
         }
-        Ok(start)
+        let over = late.max(took - self.dt());
+        if over > 0.0 {
+            report.late_ticks += 1;
+            report.worst_late = report.worst_late.max(over);
+        }
+        *next = end + self.dt();
+        Ok(frame)
     }
 
     /// Bring the arm to rest after a cancel: `opts.settle` seconds of paced
@@ -168,16 +188,17 @@ impl<B: RobotBackend> ControlLoop<B> {
         report: &mut PacedReport,
     ) -> Result<(), Error> {
         let dt = self.dt();
+        let n = (opts.settle.max(0.0) / dt).ceil() as usize;
+        if n == 0 {
+            return self.hold().map_err(|e| self.stop_after_error(e));
+        }
         let q_here = match self.backend_mut().read_state() {
             Ok(st) => st.q,
             Err(e) => return Err(self.stop_after_error(e)), // still stop the arm
         };
         let mut hold = HoldSetpoint::new(q_here);
-        let n = (opts.settle.max(0.0) / dt).ceil() as usize;
         for _ in 0..n {
-            let start = self.paced_slot(clock, next, max_late, report)?;
-            self.step_or_stop(&mut hold, None)?;
-            *next = start + dt;
+            self.paced_step(&mut hold, clock, next, max_late, report)?;
         }
         self.hold().map_err(|e| self.stop_after_error(e))
     }
@@ -239,6 +260,9 @@ mod tests {
         cost: f64,
         log: Log,
         hw: bool,
+        /// fake latency of successive `read_state` calls (cycled)
+        reads: Vec<f64>,
+        nread: usize,
     }
     impl RobotBackend for Timed {
         fn dof(&self) -> usize {
@@ -256,6 +280,10 @@ mod tests {
             self.inner.command_joint_positions(q)
         }
         fn read_state(&mut self) -> Result<JointState, Error> {
+            if !self.reads.is_empty() {
+                self.time.add(self.reads[self.nread % self.reads.len()]);
+                self.nread += 1;
+            }
             self.inner.read_state()
         }
         fn joint_positions(&self) -> Vec<f64> {
@@ -297,6 +325,8 @@ mod tests {
             cost,
             log: log.clone(),
             hw,
+            reads: Vec::new(),
+            nread: 0,
         };
         let lp = ControlLoop::new(b, model("dyn_pendulum2.urdf"), 1e-3).unwrap();
         (lp, time, log)
@@ -306,10 +336,12 @@ mod tests {
     fn a_fast_backend_is_paced_at_dt_never_faster() {
         let (mut lp, mut clock, log) = timed(0.0, true); // the bus answers instantly
         let mut sp = HoldSetpoint::new(vec![2.0, -2.0]); // far: rate-limited ramp
+        let opts = PacedOpts {
+            settle: 0.0,
+            ..PacedOpts::default()
+        };
         let rep = lp
-            .run_paced(&mut sp, 200, &mut clock, &PacedOpts::default(), &mut |_| {
-                true
-            })
+            .run_paced(&mut sp, 200, &mut clock, &opts, &mut |_| true)
             .unwrap();
         assert_eq!(rep.ticks, 200);
         let log = log.lock().unwrap();
@@ -329,6 +361,49 @@ mod tests {
         let (t1, q1) = &log[log.len() - 1];
         let speed = (q1[0] - q0[0]).abs() / (t1 - t0);
         assert!(speed <= 10.0 + 1e-9, "{speed} rad/s");
+    }
+
+    #[test]
+    fn jittery_reads_never_put_two_writes_closer_than_dt() {
+        // a slow read (0.9·dt) then a fast one, alternating: anchoring on the
+        // step START put the writes 0.1·dt apart every other tick
+        let (mut lp, mut clock, log) = timed(0.0, true);
+        lp.backend_mut().reads = vec![0.9e-3, 0.0];
+        let mut sp = HoldSetpoint::new(vec![2.0, -2.0]);
+        let opts = PacedOpts {
+            settle: 0.0,
+            ..PacedOpts::default()
+        };
+        lp.run_paced(&mut sp, 100, &mut clock, &opts, &mut |_| true)
+            .unwrap();
+        let log = log.lock().unwrap();
+        // 100 tick writes, then the end hold (re-sends the last target: a stop)
+        assert_eq!(log.len(), 101);
+        assert_eq!(log[100].1, log[99].1);
+        let log = &log[..100];
+        for w in log.windows(2) {
+            assert!(
+                w[1].0 - w[0].0 >= 1e-3 - 1e-12,
+                "writes {} s apart",
+                w[1].0 - w[0].0
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_within_its_dt_is_not_an_overrun_even_with_zero_lateness_allowed() {
+        let (mut lp, mut clock, _log) = timed(0.0, true);
+        lp.backend_mut().reads = vec![0.5e-3]; // half of dt per step
+        let mut sp = HoldSetpoint::new(vec![0.1, 0.0]);
+        let opts = PacedOpts {
+            max_late: Some(0.0),
+            settle: 0.0,
+            ..PacedOpts::default()
+        };
+        let rep = lp
+            .run_paced(&mut sp, 20, &mut clock, &opts, &mut |_| true)
+            .unwrap();
+        assert_eq!(rep.ticks, 20);
     }
 
     #[test]

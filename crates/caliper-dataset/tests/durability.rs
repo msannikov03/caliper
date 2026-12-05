@@ -256,3 +256,64 @@ fn video_datasets_commit_before_their_stats_exist() {
         serde_json::from_str(&fs::read_to_string(root.join("meta/stats.json")).unwrap()).unwrap();
     assert!(stats.get(KEY).is_some(), "video stats land at finalize");
 }
+
+/// A directory squatting on episode 1's data path makes its seal (the rename
+/// into place) fail — the stand-in for a full disk or an I/O error.
+fn block_data_file(dir: &Path, file: usize) -> PathBuf {
+    let blocker = dir.join(format!("data/chunk-000/file-{file:03}.parquet"));
+    fs::create_dir_all(blocker.join("x")).unwrap();
+    blocker
+}
+
+#[test]
+fn a_failed_seal_loses_only_its_episode_and_meta_never_names_it() {
+    let dir = tmpdir("sealfail");
+    let mut w = DatasetWriter::create(&dir, spec()).unwrap();
+    w.set_commit_every_episode(true);
+    add(&mut w, 5, 0.0);
+    w.save_episode("a").unwrap();
+    let blocker = block_data_file(&dir, 1);
+    add(&mut w, 6, 100.0);
+    let err = w.save_episode("b").unwrap_err().to_string();
+    assert!(err.contains("lost"), "{err}");
+    assert_eq!(w.total_episodes(), 1);
+    // on disk: still the first commit
+    assert_eq!(assert_consistent(&dir), 1);
+    // the next episode goes to a NEW file (the failed one is never reopened)
+    fs::remove_dir_all(&blocker).unwrap();
+    add(&mut w, 7, 200.0);
+    w.save_episode("c").unwrap();
+    w.finalize().unwrap();
+    assert_eq!(assert_consistent(&dir), 2);
+    assert!(dir.join("data/chunk-000/file-002.parquet").is_file());
+    assert!(!dir.join("data/chunk-000/file-001.parquet").exists());
+}
+
+#[test]
+fn drop_after_a_failed_seal_does_not_publish_the_lost_episode() {
+    let dir = tmpdir("sealdrop");
+    let mut w = DatasetWriter::create(&dir, spec()).unwrap();
+    w.set_commit_every_episode(true);
+    add(&mut w, 5, 0.0);
+    w.save_episode("a").unwrap();
+    block_data_file(&dir, 1);
+    add(&mut w, 6, 100.0);
+    assert!(w.save_episode("b").is_err());
+    drop(w); // auto-finalize
+    assert_eq!(assert_consistent(&dir), 1);
+}
+
+#[test]
+fn a_failed_seal_at_finalize_keeps_the_episodes_already_sealed() {
+    // packed mode (no per-episode commit): one open file holds both episodes
+    let dir = tmpdir("sealfin");
+    let mut w = DatasetWriter::create(&dir, spec()).unwrap();
+    add(&mut w, 5, 0.0);
+    w.save_episode("a").unwrap();
+    add(&mut w, 6, 100.0);
+    w.save_episode("b").unwrap();
+    block_data_file(&dir, 0);
+    let err = w.finalize().unwrap_err().to_string();
+    assert!(err.contains("2 episode(s) from 0 on were lost"), "{err}");
+    assert_eq!(assert_consistent(&dir), 0);
+}

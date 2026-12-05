@@ -77,6 +77,20 @@ def test_safety_estop_latches():
     assert not sm.is_estopped
 
 
+def test_clear_estop_reanchors_at_the_measured_pose():
+    r = caliper.Robot.from_urdf(urdf("dyn_pendulum2"))
+    sm = caliper.SafetyMonitor(r, [0.0, 0.0], dt=1e-3)
+    sm.estop()
+    # the arm was moved by hand while e-stopped; resume from where it IS
+    sm.clear_estop([0.4, -0.2])
+    safe, v = sm.gate([0.4, -0.2])
+    assert v["ok"] and safe == [0.4, -0.2]  # not rate-limited back toward 0
+    sm.reanchor([0.1, 0.1])
+    assert sm.gate([0.1, 0.1])[0] == [0.1, 0.1]
+    with pytest.raises(ValueError):
+        sm.reanchor([float("nan"), 0.0])
+
+
 # ---------- teleop ----------
 
 def test_teleop_leader_follower_tracks():

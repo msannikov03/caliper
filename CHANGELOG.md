@@ -44,6 +44,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   test.
 
 ### Documentation
+- ITA-6 example: `analysis.json` and the figures regenerated on 0.2.2. The
+  winner and the README's tables are unchanged; 8 of 36 off-band sweep
+  candidates lose one tool-up pose each.
 - CI runs every Python snippet in the README and the book
   (`scripts/check_snippets.py`); it found two that failed as written — the
   repaired-URDF example asserted "clean" (repair leaves non-auto-fixable

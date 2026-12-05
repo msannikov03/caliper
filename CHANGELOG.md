@@ -24,6 +24,11 @@ The entries under "Changed (breaking)" break the API, so the next release is 0.3
   robot (and task file) is reopened at startup.
 
 ### Changed (breaking)
+- `caliper_hal::Gains` has one set of gains per mode: `velocity_kp` (1/s),
+  `torque_kp` (1/s²) and `torque_kd` (1/s). The shared `kp`/`kd` meant
+  different units in each mode. `Gains::torque(kp, kd)` builds torque gains;
+  the defaults are unchanged. The CLI's `--kp/--kd`, the graph `Control` node
+  and Studio set the torque gains, as they did before.
 - `caliper.Recorder` is now the LeRobot **v3.0** writer (the same class as
   `RecorderV3`). The v2.1 writer is renamed `caliper.RecorderV21`; it still
   warns, and goes after the 0.3 series. `caliper_learn` `collect_demos` and

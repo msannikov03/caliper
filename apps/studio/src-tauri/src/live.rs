@@ -1559,7 +1559,7 @@ pub(crate) fn live_start_on<E: LiveEmitter>(
     if !requested_hz.is_finite() {
         return Err("emitHz must be finite".into());
     }
-    let gains = Gains { kp, kd };
+    let gains = Gains::torque(kp, kd);
 
     // The channel is resolved BEFORE the engine is built: a bad override must
     // fail with nothing constructed, and the attach link comes from it.
@@ -3642,10 +3642,7 @@ mod tests {
             // steps twice must be bitwise identical — the MujocoSim::reset
             // (mj_resetData incl. warmstart) guarantee surviving the live path.
             let m = Arc::new(Model::from_urdf(&fixture("dyn_pendulum2.urdf")).unwrap());
-            let gains = Gains {
-                kp: 100.0,
-                kd: 20.0,
-            };
+            let gains = Gains::torque(100.0, 20.0);
             let q0 = vec![0.3, -0.2];
             let (engine, h) =
                 build_engine(&m, "mujoco", &q0, &[box_prop()], 0.0, gains, None).unwrap();

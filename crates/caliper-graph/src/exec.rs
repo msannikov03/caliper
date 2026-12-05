@@ -345,7 +345,7 @@ fn control_rollout(
         .map_err(|e| e.to_string())?;
     let mut loopy = ControlLoop::new(backend, model.clone(), CONTROL_DT)
         .map_err(|e| e.to_string())?
-        .with_gains(Gains { kp, kd });
+        .with_gains(Gains::torque(kp, kd));
     let ticks = (traj.duration() / CONTROL_DT).ceil() as usize + CONTROL_SETTLE_TICKS;
     let mut sp = TrajectorySetpoint::new(traj);
     let frames = loopy

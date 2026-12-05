@@ -2,8 +2,9 @@
 //! against a recording mock backend (no hardware exists yet).
 
 use caliper_hal::{
-    Clock, ControlLoop, ControlMode, Error, HoldSetpoint, JointState, PacedOpts, RobotBackend,
-    SafetyBackend, SafetyCheck, SafetyConfig, SafetyMonitor, Setpoint, Target, WatchdogAction,
+    Clock, ControlLoop, ControlMode, Error, Gains, HoldSetpoint, JointState, PacedOpts,
+    RobotBackend, SafetyBackend, SafetyCheck, SafetyConfig, SafetyMonitor, Setpoint, Target,
+    WatchdogAction,
 };
 use caliper_model::Model;
 use std::path::Path;
@@ -635,4 +636,28 @@ fn torque_mode_without_a_measured_velocity_is_refused() {
         .unwrap_err();
     assert!(err.to_string().contains("velocity"), "{err}");
     assert_eq!(count(&log, |c| matches!(c, Cmd::Tau(_))), 0);
+}
+
+#[test]
+fn velocity_and_torque_gains_are_separate() {
+    let vel_cmd = |g: Gains| {
+        let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+        let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap().with_gains(g);
+        lp.step(&mut HoldSetpoint::new(vec![0.2, 0.0]), None)
+            .unwrap();
+        match last(&log) {
+            Cmd::Vel(v) => v[0],
+            c => panic!("{c:?}"),
+        }
+    };
+    let base = vel_cmd(Gains::default());
+    assert!(base > 0.0);
+    // retuning the torque law leaves velocity mode alone ...
+    assert_eq!(vel_cmd(Gains::torque(1.0, 1.0)), base);
+    // ... and the velocity gain scales the velocity command
+    let half = vel_cmd(Gains {
+        velocity_kp: 50.0,
+        ..Gains::default()
+    });
+    assert!((half - base / 2.0).abs() < 1e-12, "{half} vs {base}");
 }

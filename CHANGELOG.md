@@ -41,6 +41,10 @@ The entries under "Changed (breaking)" break the API, so the next release is 0.3
   it drives hardware in wall-clock time.
 
 ### Fixed
+- Datasets whose `meta/info.json` stores a feature's `fps` as a float (`10.0`,
+  as `lerobot/pusht` on the Hugging Face hub does) now open; before, every
+  reader and the dataset doctor failed to parse them. A fractional fps is
+  refused with a clear error.
 - Torque mode refuses a backend that reports no joint velocity. Before, the
   missing velocity was taken as zero, which silently dropped the damping term.
 - Dataset reader: a `tasks.parquet` whose `task_index` values are not exactly

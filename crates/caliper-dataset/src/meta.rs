@@ -33,8 +33,13 @@ pub struct FeatureInfo {
     /// kept as raw JSON to stay lossless.
     #[serde(default)]
     pub names: serde_json::Value,
-    /// lerobot's converter stamps every feature with the dataset fps.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// lerobot's converter stamps every feature with the dataset fps (some
+    /// hub datasets write it as a float, `10.0`: read as the whole number).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "whole_fps::de_opt"
+    )]
     pub fps: Option<u32>,
     /// `dtype: "video"` features carry the container facts lerobot's
     /// `get_video_info` reads back (`video.codec`, `video.pix_fmt`, …); absent
@@ -60,11 +65,33 @@ pub struct Info {
     pub data_files_size_in_mb: f64,
     #[serde(with = "mb_size")]
     pub video_files_size_in_mb: f64,
+    #[serde(deserialize_with = "whole_fps::de")]
     pub fps: u32,
     pub splits: BTreeMap<String, String>,
     pub data_path: String,
     pub video_path: Option<String>,
     pub features: BTreeMap<String, FeatureInfo>,
+}
+
+/// Read an fps written as an integer (`10`) or a whole float (`10.0`, as some
+/// lerobot hub datasets store it); a fractional fps is an error, not rounded.
+mod whole_fps {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer};
+
+    fn whole<E: Error>(v: f64) -> Result<u32, E> {
+        if v.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&v) {
+            Ok(v as u32)
+        } else {
+            Err(E::custom(format!("fps {v} is not a whole number")))
+        }
+    }
+    pub fn de<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        whole(f64::deserialize(d)?)
+    }
+    pub fn de_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+        Option::<f64>::deserialize(d)?.map(whole).transpose()
+    }
 }
 
 /// Serialize an `f64` megabyte size as a JSON integer when integral (lerobot
@@ -252,5 +279,45 @@ mod tests {
         let back: Info = serde_json::from_str(&s).unwrap();
         assert_eq!(back.data_files_size_in_mb, 0.25);
         assert_eq!(back.video_files_size_in_mb, 200.0);
+    }
+
+    #[test]
+    fn fps_written_as_a_whole_float_reads() {
+        // lerobot/pusht (a v3.0 hub dataset) stamps every feature `"fps": 10.0`
+        let f: FeatureInfo =
+            serde_json::from_str(r#"{"dtype":"float32","shape":[2],"names":null,"fps":10.0}"#)
+                .unwrap();
+        assert_eq!(f.fps, Some(10));
+        let f: FeatureInfo =
+            serde_json::from_str(r#"{"dtype":"float32","shape":[2],"names":null}"#).unwrap();
+        assert_eq!(f.fps, None);
+        let f: FeatureInfo =
+            serde_json::from_str(r#"{"dtype":"float32","shape":[2],"names":null,"fps":null}"#)
+                .unwrap();
+        assert_eq!(f.fps, None);
+        let err = serde_json::from_str::<FeatureInfo>(
+            r#"{"dtype":"float32","shape":[2],"names":null,"fps":29.97}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("whole number"), "{err}");
+        // written back as an integer, as lerobot's own writer does
+        assert!(
+            serde_json::to_string(&FeatureInfo {
+                fps: Some(10),
+                ..f_info()
+            })
+            .unwrap()
+            .contains("\"fps\":10}")
+        );
+    }
+
+    fn f_info() -> FeatureInfo {
+        FeatureInfo {
+            dtype: "float32".into(),
+            shape: vec![2],
+            names: serde_json::Value::Null,
+            fps: None,
+            info: None,
+        }
     }
 }

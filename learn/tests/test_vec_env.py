@@ -279,7 +279,7 @@ def test_from_task_wires_the_whole_artifact():
         assert env._max_episode_steps == task.steps(25) == 500
 
 
-def test_obs_images_smoke(robot):
+def test_obs_images_smoke(robot, offscreen_gl):
     n = robot.ndof
     with VecSimEnv(robot, 2, fps=50, obs_images=True, image_size=(64, 64), seed=0) as env:
         obs = env.reset()
@@ -293,7 +293,7 @@ def test_obs_images_smoke(robot):
         assert obs["image"].max() > 0
 
 
-def test_obs_images_render_the_props_too(robot):
+def test_obs_images_render_the_props_too(robot, offscreen_gl):
     """The render scene must BE the scene: a prop the policy is meant to grasp
     cannot be missing from the images it trains on. The scene's qpos layout has
     to match the env's for `render(full qpos)` to be accepted at all."""

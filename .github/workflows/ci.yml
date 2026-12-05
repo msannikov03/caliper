@@ -84,7 +84,17 @@ jobs:
       - run: uv run python -m pytest oracle -q
 
   learn:
+    name: learn (mujoco ${{ matrix.mujoco }})
     runs-on: macos-15
+    # The mujoco Python package changes its API between releases (MjData.qM
+    # and the mj_fullM argument order went in 3.x/4.x), and the MuJoCo tests
+    # skip without it. "none" = the default install; a pinned version must
+    # pass; "latest" is a canary that reports a break without failing CI.
+    strategy:
+      fail-fast: false
+      matrix:
+        mujoco: [none, "3.17.0", latest]
+    continue-on-error: ${{ matrix.mujoco == 'latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -93,12 +103,18 @@ jobs:
       # a 2-sample overfit smoke, checkpoint round-trip, and a closed-loop sim
       # rollout. Needs caliper (PyO3) built into the same env as torch.
       - run: uv venv -p 3.12 && uv pip install maturin pytest numpy pyarrow torch
+      - if: matrix.mujoco == 'latest'
+        run: uv pip install mujoco
+      - if: matrix.mujoco != 'none' && matrix.mujoco != 'latest'
+        run: uv pip install "mujoco==${{ matrix.mujoco }}"
       - run: uv run maturin develop -m crates/caliper-py/Cargo.toml
       - run: uv pip install -e learn
-      - run: uv run python -m pytest learn -v
+      - run: uv run python -c "import importlib.util as u; print('mujoco', __import__('mujoco').__version__ if u.find_spec('mujoco') else 'not installed')"
+      - run: uv run python -m pytest learn -v -rs
       # Every ```python snippet in the README and the book, run page by page
       # (setup/skip markers: see the script's docstring).
-      - run: uv run python scripts/check_snippets.py
+      - if: matrix.mujoco == 'none'
+        run: uv run python scripts/check_snippets.py
 
   docs:
     runs-on: macos-15

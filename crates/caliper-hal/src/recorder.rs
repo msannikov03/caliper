@@ -468,8 +468,11 @@ fn write_json(path: &Path, v: &serde_json::Value) -> Result<(), Error> {
 fn sync_jsonl(path: &Path, rows: &[serde_json::Value], on_disk: &mut usize) -> Result<(), Error> {
     if *on_disk == 0 {
         write_jsonl(path, rows)?;
-    } else {
-        append_jsonl(path, &rows[*on_disk..])?;
+    } else if let Err(e) = append_jsonl(path, &rows[*on_disk..]) {
+        // The file may now end in half a row (if the rollback failed too):
+        // the next commit rewrites it whole (temp + rename) instead.
+        *on_disk = 0;
+        return Err(e);
     }
     *on_disk = rows.len();
     Ok(())

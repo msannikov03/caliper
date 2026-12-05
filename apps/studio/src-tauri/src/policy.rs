@@ -674,7 +674,7 @@ fn run_reader(
 ) {
     read_policy(stdout, &live, &ps, ndof, &limits);
     if ps.fail_detail().is_some() {
-        unwedge_driver(&ps, &child);
+        unwedge_driver(&child);
     }
 }
 
@@ -682,16 +682,17 @@ fn run_reader(
 /// A driver stuck writing to a child that stopped reading its stdin never sees
 /// it: no `error` event, no teardown, the child left running until someone
 /// presses Stop. Same remedy as [`PolicyHandle::shutdown`]: give the driver the
-/// grace period plus a margin to leave its loop, then kill the child — the
+/// grace period plus a margin to reach its reap, then kill the child — the
 /// blocked write fails and the driver runs its normal teardown (the child stays
 /// in the slot for it to reap).
-fn unwedge_driver(ps: &PolicyShared, child: &Mutex<Option<Child>>) {
+fn unwedge_driver(child: &Mutex<Option<Child>>) {
+    // The driver takes the child out of the slot only once its stop line is
+    // written and stdin dropped — the writes that can block. Until then it may
+    // be stuck in either the drive loop or that stop write.
+    let reaping = || child.lock().map_or(true, |s| s.is_none());
     let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(1);
-    while ps.driving.load(Ordering::Relaxed) && Instant::now() < deadline {
+    while !reaping() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
-    }
-    if !ps.driving.load(Ordering::Relaxed) {
-        return;
     }
     if let Ok(mut slot) = child.lock() {
         if let Some(c) = slot.as_mut() {

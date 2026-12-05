@@ -263,9 +263,22 @@ impl<B: RobotBackend> ControlLoop<B> {
         }
 
         let mode = self.backend.mode();
-        let cmd =
+        let mut cmd =
             self.compute_command(mode, &target_q, &target_qd, &target_qdd, &q_now, &qd_now)?;
         crate::check_finite("computed joint command", &cmd)?;
+        if mode == ControlMode::Velocity {
+            // An arm measured AT a limit is never driven further out — not by
+            // the feed-forward (zeroed above), nor by the P term when the
+            // rate-limited target still lies outside (an arm that started
+            // beyond the limit and came back faster than the limiter walks).
+            for (i, v) in cmd.iter_mut().enumerate() {
+                if let Some(Some((lo, hi))) = self.monitor.config().pos.get(i).copied()
+                    && ((q_now[i] >= hi && *v > 0.0) || (q_now[i] <= lo && *v < 0.0))
+                {
+                    *v = 0.0;
+                }
+            }
+        }
         match mode {
             ControlMode::Torque => self.backend.command_joint_torques(&cmd)?,
             ControlMode::Position => self.backend.command_joint_positions(&cmd)?,

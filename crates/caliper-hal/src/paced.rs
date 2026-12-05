@@ -159,9 +159,12 @@ impl<B: RobotBackend> ControlLoop<B> {
         let frame = self.step_or_stop(sp, None)?;
         let end = clock.now();
         let took = end - start;
-        if took > max_late {
+        // same budget as before the end-anchored schedule: a step may use its
+        // own `dt` plus `max_late` (a longer one used to make the NEXT wake-up
+        // later than `max_late`)
+        if took > self.dt() + max_late {
             return Err(self.stop_after_error(Error::Backend(format!(
-                "control loop overran: a tick took {took:.4} s (limit {max_late:.4} s)"
+                "control loop overran: a tick took {took:.4} s (limit dt + {max_late:.4} s)"
             ))));
         }
         let over = late.max(took - self.dt());
@@ -185,12 +188,15 @@ impl<B: RobotBackend> ControlLoop<B> {
         report: &mut PacedReport,
     ) -> Result<(), Error> {
         let dt = self.dt();
+        let n = (opts.settle.max(0.0) / dt).ceil() as usize;
+        if n == 0 {
+            return self.hold().map_err(|e| self.stop_after_error(e));
+        }
         let q_here = match self.backend_mut().read_state() {
             Ok(st) => st.q,
             Err(e) => return Err(self.stop_after_error(e)), // still stop the arm
         };
         let mut hold = HoldSetpoint::new(q_here);
-        let n = (opts.settle.max(0.0) / dt).ceil() as usize;
         for _ in 0..n {
             self.paced_step(&mut hold, clock, next, max_late, report)?;
         }
@@ -382,6 +388,22 @@ mod tests {
                 w[1].0 - w[0].0
             );
         }
+    }
+
+    #[test]
+    fn a_step_within_its_dt_is_not_an_overrun_even_with_zero_lateness_allowed() {
+        let (mut lp, mut clock, _log) = timed(0.0, true);
+        lp.backend_mut().reads = vec![0.5e-3]; // half of dt per step
+        let mut sp = HoldSetpoint::new(vec![0.1, 0.0]);
+        let opts = PacedOpts {
+            max_late: Some(0.0),
+            settle: 0.0,
+            ..PacedOpts::default()
+        };
+        let rep = lp
+            .run_paced(&mut sp, 20, &mut clock, &opts, &mut |_| true)
+            .unwrap();
+        assert_eq!(rep.ticks, 20);
     }
 
     #[test]

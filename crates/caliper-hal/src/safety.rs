@@ -366,10 +366,12 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
         self.inner.estop()
     }
     fn clear_estop(&mut self) -> Result<(), Error> {
-        self.inner.clear_estop()?;
-        // The monitor stays latched until it is anchored at the measured pose:
-        // an arm that moved during the e-stop must not be pulled back.
+        // Anchor at the measured pose BEFORE un-latching anything: an arm that
+        // moved during the e-stop must not be pulled back, and an untrusted
+        // reading must leave the hardware latched too (a backend may resume
+        // its last command the moment it is cleared).
         self.reanchor_measured()?;
+        self.inner.clear_estop()?;
         self.monitor.clear_estop();
         Ok(())
     }
@@ -623,6 +625,7 @@ mod tests {
         b.inner.q = vec![f64::NAN, 0.0];
         assert!(b.clear_estop().is_err());
         assert!(b.is_estopped());
+        assert!(b.inner.estopped, "the hardware latch must stay set too");
     }
 
     #[test]

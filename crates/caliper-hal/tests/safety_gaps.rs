@@ -200,6 +200,24 @@ fn an_arm_already_at_the_limit_is_not_pushed_further() {
 }
 
 #[test]
+fn an_arm_back_at_the_limit_is_not_pushed_out_by_a_stale_anchor() {
+    // armed OUTSIDE the limit (the limiter walks it back at vmax), then the
+    // arm came back to the limit faster: the rate-limited target is still
+    // outside, so the P term alone would command outward motion
+    let m = pendulum();
+    let hi = m.limits[0].unwrap().1;
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![hi + 0.5, 0.0]);
+    let mut lp = ControlLoop::new(b, m, 1e-3).unwrap();
+    lp.backend_mut().q = vec![hi, 0.0];
+    let mut sp = Fixed(Target::hold(vec![hi, 0.0]));
+    lp.step(&mut sp, None).unwrap();
+    let Cmd::Vel(v) = last(&log) else {
+        panic!("expected a velocity command")
+    };
+    assert!(v[0] <= 0.0, "commands {} rad/s past the limit", v[0]);
+}
+
+#[test]
 fn an_infinite_feed_forward_is_not_turned_into_full_speed() {
     let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
     let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();

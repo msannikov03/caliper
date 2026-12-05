@@ -658,9 +658,10 @@ class RecorderV3:
     Crash-safe by default: every ``finalize_episode()`` commits that episode to
     disk (one data file per episode, ``meta/`` rewritten atomically), so a
     killed process loses only the open take. Each commit rewrites the episode
-    table, so its cost grows with the episode count (~45 ms per episode at
-    1,000 episodes): bulk generators pass ``commit_every_episode=False`` to get
-    the packed layout, written at ``close()``. A folder whose ``meta/`` or ``data/``
+    table, so its cost grows with the episode count (fine for live takes,
+    slow for thousands of generated ones): bulk generators pass
+    ``commit_every_episode=False`` to get the packed layout, written at
+    ``close()``. A folder whose ``meta/`` or ``data/``
     already holds files is refused (``ValueError``), and timestamps must
     strictly increase within an episode."""
 

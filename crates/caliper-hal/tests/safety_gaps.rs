@@ -37,6 +37,8 @@ struct Mock {
     log: Arc<Mutex<Vec<Cmd>>>,
     fail_from: Option<usize>,
     estopped: bool,
+    /// plays a hardware backend (`real_time()`)
+    rt: bool,
 }
 
 impl Mock {
@@ -48,6 +50,7 @@ impl Mock {
             log: log.clone(),
             fail_from: None,
             estopped: false,
+            rt: false,
         };
         (m, log)
     }
@@ -67,7 +70,7 @@ impl Mock {
 
 impl RobotBackend for Mock {
     fn real_time(&self) -> bool {
-        false // simulated time: a tick is `dt` of model time, not wall time
+        self.rt
     }
     fn dof(&self) -> usize {
         self.q.len()
@@ -405,4 +408,40 @@ fn a_completed_paced_run_ends_with_the_mode_hold() {
     lp.run_paced(&mut sp, 10, &mut clock, &opts, &mut |_| true)
         .unwrap();
     assert_eq!(log.lock().unwrap().len(), 10);
+}
+
+// ---- decision 8: dropping a loop on hardware leaves no command in force ----
+
+#[test]
+fn dropping_a_loop_on_hardware_sends_the_hold() {
+    let drive = |rt: bool| {
+        let (mut b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+        b.rt = rt;
+        let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+        lp.step(&mut HoldSetpoint::new(vec![0.2, 0.0]), None)
+            .unwrap();
+        assert!(matches!(last(&log), Cmd::Vel(v) if v[0] > 0.0));
+        (lp, log)
+    };
+    let (lp, log) = drive(true);
+    drop(lp);
+    assert_eq!(
+        last(&log),
+        Cmd::Vel(vec![0.0, 0.0]),
+        "hardware: hold on drop"
+    );
+
+    let (lp, log) = drive(false);
+    let n = log.lock().unwrap().len();
+    drop(lp);
+    assert_eq!(log.lock().unwrap().len(), n, "a sim is left as it is");
+
+    let (lp, log) = drive(true);
+    let n = log.lock().unwrap().len();
+    let _backend = lp.into_backend();
+    assert_eq!(
+        log.lock().unwrap().len(),
+        n,
+        "a handed-back backend is the caller's"
+    );
 }

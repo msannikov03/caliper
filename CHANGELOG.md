@@ -17,6 +17,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   silently ignored. It used to share code A001 with the moving-link error.
 - Python `model_to_mjcf(..., hull_meshes=True)` exports convex-hull (mesh)
   colliders, as the CLI's `mjcf --hull-meshes` does.
+- Studio keeps unsaved sim props and the graph canvas across a quit or
+  relaunch: they are saved as a draft as you edit, and restored when the same
+  robot (and task file) is reopened at startup.
 
 ### Fixed
 - **A massless moving link with a massive body welded to it no longer

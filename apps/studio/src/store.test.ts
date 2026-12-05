@@ -69,6 +69,10 @@ import {
   clampQ,
   sessionRestorePlan,
   sessionSnapshot,
+  validateDraft,
+  draftSnapshot,
+  flushDraft,
+  _setDraftArmed,
   _resetNodeSeq,
   _flushLive,
   _resetLive,
@@ -335,9 +339,10 @@ describe("session — the open task is part of it (audit 3g-3)", () => {
   /** restoreSession with the file-opening actions stubbed (they need the
    *  backend) and the REAL setJoint/setMode, so the resulting pose and mode are
    *  what is checked. The task's own start pose is [0, 0], in Simulate. */
-  async function restoreWith(stored: object, taskExists: boolean) {
-    // this jsdom setup has no Web Storage: a one-key in-memory stand-in
+  async function restoreWith(stored: object, taskExists: boolean, draft?: object) {
+    // this jsdom setup has no Web Storage: an in-memory stand-in
     const mem = new Map<string, string>([["caliper.session", JSON.stringify(stored)]]);
+    if (draft) mem.set("caliper.draft", JSON.stringify(draft));
     vi.stubGlobal("localStorage", {
       getItem: (k: string) => mem.get(k) ?? null,
       setItem: (k: string, v: string) => void mem.set(k, v),
@@ -372,8 +377,64 @@ describe("session — the open task is part of it (audit 3g-3)", () => {
       vi.unstubAllGlobals();
     }
     const st = useStore.getState();
-    return { openTask, load, mode: st.mode, q: st.q, task: st.task?.path ?? null };
+    return {
+      openTask,
+      load,
+      mode: st.mode,
+      q: st.q,
+      task: st.task?.path ?? null,
+      props: st.simProps,
+      graph: st.graphNodes.map((n) => n.id),
+      graphName: st.graphName,
+    };
   }
+
+  const BOX: SimProp = {
+    name: "box0",
+    kind: "box",
+    halfExtents: [0.05, 0.05, 0.05],
+    pos: [0.3, 0, 0.05],
+    quat: null,
+    mass: 0.2,
+    rgba: null,
+  };
+  const draftOn = (urdfPath: string, taskPath?: string) => ({
+    urdfPath,
+    ...(taskPath ? { taskPath } : {}),
+    props: [BOX],
+    graphJson: serializeGraph([makeNode("moveJ", "mj0")], [], "wave", "mock"),
+    graphName: "wave",
+  });
+
+  it("unsaved props and graph come back onto the same robot", async () => {
+    const r = await restoreWith({ ...GOOD, mode: "jog" }, true, draftOn(GOOD.urdfPath));
+    expect(r.props).toEqual([BOX]);
+    expect(r.graph).toEqual(["mj0"]);
+    expect(r.graphName).toBe("wave");
+  });
+
+  it("unsaved task edits come back onto the reopened task", async () => {
+    const r = await restoreWith(
+      { ...GOOD, mode: "jog", taskPath: TASK },
+      true,
+      draftOn(GOOD.urdfPath, TASK),
+    );
+    expect(r.task).toBe(TASK);
+    expect(r.props).toEqual([BOX]);
+  });
+
+  it("a draft made on another robot, or for a task that did not reopen, is left alone", async () => {
+    let r = await restoreWith({ ...GOOD, mode: "jog" }, true, draftOn("/robots/other.urdf"));
+    expect(r.props).toEqual([]);
+    expect(r.graph).toEqual([]);
+    r = await restoreWith(
+      { ...GOOD, mode: "jog", taskPath: TASK },
+      false,
+      draftOn(GOOD.urdfPath, TASK),
+    );
+    expect(r.task).toBeNull();
+    expect(r.props).toEqual([]);
+  });
 
   it("a task session saved in Jog reopens the task, then gets its pose back", async () => {
     const r = await restoreWith({ ...GOOD, mode: "jog", taskPath: TASK }, true);
@@ -398,6 +459,58 @@ describe("session — the open task is part of it (audit 3g-3)", () => {
     expect(r.task).toBeNull();
     expect(r.mode).toBe("motion");
     expect(r.q).toEqual([0.1, -0.2]);
+  });
+});
+
+describe("drafts — unsaved props/graph kept across a relaunch", () => {
+  const PROP = { name: "b", kind: "box", halfExtents: [0.1, 0.1, 0.1], pos: [0, 0, 0.1] };
+  const GOOD_DRAFT = { urdfPath: "/r.urdf", props: [PROP], graphName: "" };
+
+  it("validateDraft accepts a well-formed draft and rejects malformed ones", () => {
+    expect(validateDraft(GOOD_DRAFT)).toEqual(GOOD_DRAFT);
+    for (const bad of [
+      null,
+      [GOOD_DRAFT],
+      { ...GOOD_DRAFT, urdfPath: "" },
+      { ...GOOD_DRAFT, props: "x" },
+      { ...GOOD_DRAFT, props: [{ ...PROP, kind: "torus" }] },
+      { ...GOOD_DRAFT, props: [{ ...PROP, pos: [0, Number.NaN, 0] }] },
+      { ...GOOD_DRAFT, props: [{ ...PROP, quat: [1, 0, 0] }] },
+      { ...GOOD_DRAFT, graphName: 3 },
+      { ...GOOD_DRAFT, graphJson: {} },
+      { ...GOOD_DRAFT, taskPath: "" },
+    ]) {
+      expect(validateDraft(bad)).toBeNull();
+    }
+  });
+
+  it("draftSnapshot carries the graph only when the canvas has nodes", () => {
+    useStore.setState({ robot: MOCK_ROBOT, urdfPath: "/r.urdf", simProps: [], graphNodes: [] });
+    expect(draftSnapshot(useStore.getState())).not.toHaveProperty("graphJson");
+    useStore.setState({ graphNodes: [makeNode("moveJ", "mj0")] });
+    expect(draftSnapshot(useStore.getState())?.graphJson).toContain("mj0");
+    useStore.setState({ robot: null });
+    expect(draftSnapshot(useStore.getState())).toBeNull();
+  });
+
+  it("nothing is written before the startup restore has run", () => {
+    const mem = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => void mem.set(k, v),
+      removeItem: (k: string) => void mem.delete(k),
+    });
+    try {
+      useStore.setState({ robot: MOCK_ROBOT, urdfPath: "/r.urdf", simProps: [] });
+      _setDraftArmed(false);
+      flushDraft();
+      expect(mem.has("caliper.draft")).toBe(false);
+      _setDraftArmed(true);
+      flushDraft();
+      expect(validateDraft(JSON.parse(mem.get("caliper.draft")!))?.urdfPath).toBe("/r.urdf");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

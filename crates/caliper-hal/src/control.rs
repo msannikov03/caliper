@@ -161,7 +161,10 @@ impl<B: RobotBackend> ControlLoop<B> {
     pub fn backend(&self) -> &B {
         self.backend.as_ref().expect(PRESENT)
     }
+    /// Direct access can command the arm behind the loop's back, so it
+    /// forgets that the last command was a hold: `Drop` then sends one again.
     pub fn backend_mut(&mut self) -> &mut B {
+        self.held = false;
         self.backend.as_mut().expect(PRESENT)
     }
     /// Tear the loop down and hand the backend back. Lets a caller reseed the
@@ -185,6 +188,10 @@ impl<B: RobotBackend> ControlLoop<B> {
     }
 
     /// Advance one tick. Returns the recorded [`Frame`] and pushes it to `sink`.
+    ///
+    /// On an error `step` sends nothing more, so the previous command stays in
+    /// force. A caller driving the loop tick by tick should call
+    /// [`stop_after_error`](Self::stop_after_error), as the runners do.
     pub fn step(
         &mut self,
         sp: &mut dyn Setpoint,
@@ -313,12 +320,14 @@ impl<B: RobotBackend> ControlLoop<B> {
                 }
             }
         }
+        // Cleared before the write: a failed write may still have reached the
+        // arm, so Drop must not assume the hold is in force.
+        self.held = false;
         match mode {
             ControlMode::Torque => be!(self).command_joint_torques(&cmd)?,
             ControlMode::Position => be!(self).command_joint_positions(&cmd)?,
             ControlMode::Velocity => be!(self).command_joint_velocities(&cmd)?,
         }
-        self.held = false;
         // The command is out: only now does the target become the anchor.
         if let Some(safe) = &proposed {
             self.monitor.commit(safe, &verdict);

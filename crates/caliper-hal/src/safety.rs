@@ -45,16 +45,16 @@ impl SafetyConfig {
         }
     }
     /// Every limit must be usable before a monitor arms on it: position
-    /// limits finite with `lo <= hi`, velocity and effort caps not NaN (an
-    /// infinite cap means "no cap"). A NaN would otherwise make the clamps
-    /// panic mid-control.
+    /// limits with `lo <= hi` (so neither is NaN; infinite bounds mean "no
+    /// limit"), velocity and effort caps not NaN (an infinite cap means "no
+    /// cap"). These are exactly the inputs that make `f64::clamp` panic.
     pub fn validate(&self) -> Result<(), Error> {
         for (i, p) in self.pos.iter().enumerate() {
             if let Some((lo, hi)) = *p
-                && !(lo.is_finite() && hi.is_finite() && lo <= hi)
+                && (lo.is_nan() || hi.is_nan() || lo > hi)
             {
                 return Err(Error::Backend(format!(
-                    "joint {i}: position limits [{lo}, {hi}] are not a finite range"
+                    "joint {i}: position limits [{lo}, {hi}] are not a range (lo <= hi)"
                 )));
             }
         }
@@ -137,7 +137,11 @@ impl SafetyMonitor {
             if !qi.is_finite() {
                 qi = 0.0;
             }
-            if let Some(Some((lo, hi))) = cfg.pos.get(i).copied() {
+            // An unusable range (NaN, lo > hi) is left to `validate`/`propose`
+            // rather than panicking inside clamp.
+            if let Some(Some((lo, hi))) = cfg.pos.get(i).copied()
+                && lo <= hi
+            {
                 qi = qi.clamp(lo, hi);
             }
             *slot = qi;
@@ -236,9 +240,14 @@ impl SafetyMonitor {
             if !target.is_finite() {
                 target = self.q_prev[i];
             }
-            // 1) position clamp
+            // 1) position clamp; an unusable range (NaN, lo > hi: possible
+            // through `new`, which does not validate) freezes the joint
             if let Some(Some((lo, hi))) = self.cfg.pos.get(i).copied() {
-                let c = target.clamp(lo, hi);
+                let c = if lo <= hi {
+                    target.clamp(lo, hi)
+                } else {
+                    self.q_prev[i]
+                };
                 if c != target {
                     v.clamped_position = true;
                 }
@@ -246,7 +255,12 @@ impl SafetyMonitor {
             }
             // 2) velocity (per-tick step) clamp
             if let Some(Some(vmax)) = self.cfg.vmax.get(i).copied() {
-                let max_step = vmax.abs() * dt.max(0.0);
+                // a NaN cap would compare false and disable the limit: freeze
+                let max_step = if vmax.is_nan() {
+                    0.0
+                } else {
+                    vmax.abs() * dt.max(0.0)
+                };
                 let delta = target - self.q_prev[i];
                 if delta.abs() > max_step {
                     target = self.q_prev[i] + delta.signum() * max_step;

@@ -566,3 +566,58 @@ fn dropping_right_after_a_completed_paced_run_sends_no_second_hold() {
     drop(lp);
     assert_eq!(log.lock().unwrap().len(), n, "the hold already went out");
 }
+
+#[test]
+fn a_command_through_backend_mut_after_a_hold_is_held_again_on_drop() {
+    let (mut b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    b.rt = true;
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    lp.hold().unwrap();
+    lp.backend_mut()
+        .command_joint_velocities(&[0.3, 0.0])
+        .unwrap();
+    drop(lp);
+    assert_eq!(
+        last(&log),
+        Cmd::Vel(vec![0.0, 0.0]),
+        "the stray command is held"
+    );
+}
+
+#[test]
+fn infinite_position_limits_still_arm() {
+    let m = pendulum();
+    let mut cfg = SafetyConfig::from_model(&m);
+    cfg.pos[0] = Some((f64::NEG_INFINITY, f64::INFINITY));
+    assert!(cfg.validate().is_ok());
+    cfg.pos[1] = Some((1.0, -1.0));
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn a_failed_write_after_a_hold_still_gets_the_drop_hold() {
+    let (mut b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    b.rt = true;
+    b.fail_from = Some(1); // the hold goes out, the next write "fails" after sending
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    lp.hold().unwrap();
+    assert!(
+        lp.step(&mut HoldSetpoint::new(vec![0.2, 0.0]), None)
+            .is_err()
+    );
+    drop(lp);
+    // the drop tried the hold (it fails on this bus too), then e-stopped
+    assert_eq!(last(&log), Cmd::EStop);
+}
+
+#[test]
+fn an_unvalidated_monitor_freezes_joints_with_unusable_limits() {
+    let m = pendulum();
+    let mut cfg = SafetyConfig::from_model(&m);
+    cfg.pos[0] = Some((1.0, -1.0));
+    cfg.vmax[1] = Some(f64::NAN);
+    let mon = SafetyMonitor::new(cfg, &[0.0, 0.0]); // no panic
+    let (q, v) = mon.propose(&[0.5, 0.5], 1e-3);
+    assert_eq!(q, vec![0.0, 0.0]);
+    assert!(v.clamped_position && v.limited_velocity);
+}

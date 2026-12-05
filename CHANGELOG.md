@@ -11,7 +11,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
-Nothing yet.
+### Deprecated
+- Python `caliper.Recorder` (LeRobot v2.1) now emits a `DeprecationWarning` on
+  construction: current lerobot (codebase v3.0) refuses v2.1 datasets without a
+  conversion. Behaviour is unchanged; use `caliper.RecorderV3`. The learn
+  sidecar's `collect`/`deploy` still write v2.1.
 
 ## [0.2.1] — 2026-07-30
 

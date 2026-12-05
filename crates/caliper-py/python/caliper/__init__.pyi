@@ -600,7 +600,12 @@ class ControlLoop:
     def __repr__(self) -> str: ...
 
 class Recorder:
-    """Writes a LeRobotDataset v2.1 episode to disk."""
+    """Writes a LeRobotDataset v2.1 episode to disk.
+
+    Deprecated: constructing it emits a ``DeprecationWarning``. Current lerobot
+    (codebase v3.0) refuses v2.1 datasets without a conversion; use
+    :class:`RecorderV3`.
+    """
 
     def __init__(self, robot: "Robot", out: str, fps: int = ...) -> None: ...
 

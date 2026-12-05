@@ -1357,7 +1357,8 @@ impl ControlLoop {
     }
 }
 
-/// Writes a LeRobotDataset v2.1 episode to disk.
+/// Writes a LeRobotDataset v2.1 episode to disk. Deprecated: current lerobot
+/// (codebase v3.0) refuses v2.1 datasets without a conversion; use `RecorderV3`.
 #[pyclass]
 struct Recorder {
     inner: Option<EngineRecorder>,
@@ -1367,7 +1368,14 @@ struct Recorder {
 impl Recorder {
     #[new]
     #[pyo3(signature = (robot, out, fps=30))]
-    fn new(robot: &Robot, out: &str, fps: u32) -> PyResult<Self> {
+    fn new(py: Python<'_>, robot: &Robot, out: &str, fps: u32) -> PyResult<Self> {
+        PyErr::warn(
+            py,
+            &py.get_type::<pyo3::exceptions::PyDeprecationWarning>(),
+            c"caliper.Recorder writes the legacy LeRobot v2.1 layout, which current lerobot \
+              (codebase v3.0) refuses to load without a conversion; use caliper.RecorderV3",
+            1,
+        )?;
         let spec = DatasetSpec::from_model(&robot.inner.model, fps);
         let inner = EngineRecorder::create(out, spec).map_err(hal_err)?;
         Ok(Recorder { inner: Some(inner) })

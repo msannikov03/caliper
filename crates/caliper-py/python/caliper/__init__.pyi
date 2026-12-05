@@ -655,9 +655,12 @@ class RecorderV3:
     ``register_episode_video()`` per episode plus ``set_video_stats()`` before
     ``close()``.
 
-    Crash-safe: every ``finalize_episode()`` commits that episode to disk (one
-    data file per episode, ``meta/`` rewritten atomically), so a killed
-    process loses only the open take. A folder whose ``meta/`` or ``data/``
+    Crash-safe by default: every ``finalize_episode()`` commits that episode to
+    disk (one data file per episode, ``meta/`` rewritten atomically), so a
+    killed process loses only the open take. Each commit rewrites the episode
+    table, so its cost grows with the episode count (~45 ms per episode at
+    1,000 episodes): bulk generators pass ``commit_every_episode=False`` to get
+    the packed layout, written at ``close()``. A folder whose ``meta/`` or ``data/``
     already holds files is refused (``ValueError``), and timestamps must
     strictly increase within an episode."""
 
@@ -668,6 +671,7 @@ class RecorderV3:
         fps: int = ...,
         image_features: Optional[Sequence[tuple[str, int, int, int]]] = ...,
         video_features: Optional[Sequence[tuple[str, int, int, int, str, str]]] = ...,
+        commit_every_episode: bool = ...,
     ) -> None: ...
 
     def start_episode(self, task: str) -> None: ...

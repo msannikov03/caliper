@@ -1487,13 +1487,14 @@ impl RecorderV3 {
     /// `register_episode_video()` per episode plus `set_video_stats()` before
     /// `close()`.
     #[new]
-    #[pyo3(signature = (robot, out, fps=30, image_features=None, video_features=None))]
+    #[pyo3(signature = (robot, out, fps=30, image_features=None, video_features=None, commit_every_episode=true))]
     fn new(
         robot: &Robot,
         out: &str,
         fps: u32,
         image_features: Option<Vec<(String, usize, usize, usize)>>,
         video_features: Option<Vec<VideoFeatureArg>>,
+        commit_every_episode: bool,
     ) -> PyResult<Self> {
         let mut spec = dataset_spec_v3(&robot.inner.model, fps);
         for (name, height, width, channels) in image_features.unwrap_or_default() {
@@ -1507,8 +1508,9 @@ impl RecorderV3 {
         }
         let mut inner = EngineWriterV3::create(out, spec).map_err(ds_err)?;
         // Live recording: every finalize_episode lands on disk (data file
-        // sealed + meta rewritten), so a crash loses only the open take.
-        inner.set_commit_every_episode(true);
+        // sealed + meta rewritten), so a crash loses only the open take. Bulk
+        // generators opt out (one file per episode, meta rewritten each time).
+        inner.set_commit_every_episode(commit_every_episode);
         Ok(RecorderV3 {
             inner: Mutex::new(Some(inner)),
             task: None,

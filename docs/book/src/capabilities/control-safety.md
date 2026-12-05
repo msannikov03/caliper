@@ -55,16 +55,19 @@ used for imitation-learning data — in two versions:
   process is killed, the folder opens with every finished episode and only the
   take in progress is lost. Files are not fsynced, so this covers crashes and
   kills, not power loss. The cost is one data file per episode (still standard
-  v3.0, addressed by `data/chunk_index` + `data/file_index`). In Rust it is
-  opt-in: `DatasetWriter::set_commit_every_episode(true)`. A writer refuses a
+  v3.0, addressed by `data/chunk_index` + `data/file_index`) and a rewrite of
+  the episode table per commit, which grows with the episode count: fine for
+  live takes, slow for thousands of generated ones, so bulk generators pass
+  `RecorderV3(..., commit_every_episode=False)` and get the packed layout at
+  `close()`. In Rust it is opt-in: `DatasetWriter::set_commit_every_episode(true)`. A writer refuses a
   folder whose `meta/` or `data/` already holds files, so a crashed recording
   is never overwritten. Within an episode, timestamps must strictly increase
   (as stored, in float32).
 - **legacy v2.1** (`caliper-hal`, feature `dataset`): kept for older toolchains
   (`--format v21`, `Recorder` / `DatasetReader`); lerobot >= 0.4 needs its
   official v2.1→v3.0 converter to load these. The Phase-7 learning sidecar's
-  collector still emits this layout. It also rewrites `meta/` after every
-  `finalize_episode`, rejects non-finite or non-increasing timestamps, and keeps
+  collector still emits this layout. It also commits `meta/` after every
+  `finalize_episode` (appending the new rows), rejects non-finite or non-increasing timestamps, and keeps
   the buffered episode when its parquet write fails, so the call can be
   retried.
 

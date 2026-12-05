@@ -74,6 +74,39 @@ def test_v21_recorder_crash_keeps_every_finalized_episode(tmp_path):
     root = tmp_path / "crashed_v21"
     _crash("v21", root)
     _check_episodes(caliper.DatasetReader.open(str(root)))
+    # per-episode rows are appended, never duplicated
+    for f in ("episodes.jsonl", "episodes_stats.jsonl"):
+        assert len((root / "meta" / f).read_text().splitlines()) == len(LENGTHS), f
+
+
+def test_v21_meta_rows_match_episodes_after_close(tmp_path):
+    r = caliper.Robot.from_urdf(URDF)
+    root = tmp_path / "v21"
+    rec = caliper.Recorder(r, str(root), fps=30)
+    for ep in range(4):
+        rec.start_episode(f"task {ep % 2}")
+        for k in range(3):
+            rec.append([0.0] * 6, [0.0] * 6, k / 30)
+        rec.finalize_episode()
+    rec.close()
+    for f, n in (("episodes.jsonl", 4), ("episodes_stats.jsonl", 4), ("tasks.jsonl", 2)):
+        assert len((root / "meta" / f).read_text().splitlines()) == n, f
+    assert caliper.DatasetReader.open(str(root)).total_episodes == 4
+
+
+def test_v3_bulk_opt_out_keeps_the_packed_layout(tmp_path):
+    r = caliper.Robot.from_urdf(URDF)
+    root = tmp_path / "bulk"
+    rec = caliper.RecorderV3(r, str(root), fps=30, commit_every_episode=False)
+    for ep in range(5):
+        rec.start_episode("t")
+        for k in range(3):
+            rec.append([0.0] * 6, [0.0] * 6, k / 30)
+        rec.finalize_episode()
+    assert not (root / "meta" / "info.json").exists()  # nothing committed yet
+    rec.close()
+    assert [p.name for p in (root / "data").rglob("*.parquet")] == ["file-000.parquet"]
+    assert caliper.DatasetReaderV3.open(str(root)).total_episodes == 5
 
 
 @pytest.mark.parametrize("kind", ["v3", "v21"])

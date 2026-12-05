@@ -16,6 +16,12 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
   (`pose_to_se3` is kept, unchanged in signature).
 
+### Deprecated
+- Python `caliper.Recorder` (LeRobot v2.1) now emits a `DeprecationWarning` on
+  construction: current lerobot (codebase v3.0) refuses v2.1 datasets without a
+  conversion. Behaviour is unchanged; use `caliper.RecorderV3`. The learn
+  sidecar's `collect`/`deploy` still write v2.1.
+
 ### Fixed
 - **Half-turn target rotations** (e.g. a tool-down grasp, `diag(-1, 1, -1)`)
   were converted with nalgebra's iterative `UnitQuaternion::from_matrix`,

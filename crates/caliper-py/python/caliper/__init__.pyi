@@ -606,11 +606,16 @@ class ControlLoop:
 class Recorder:
     """Writes a LeRobotDataset v2.1 episode to disk.
 
-    ``finalize_episode()`` writes the episode's parquet, then rewrites
+    ``finalize_episode()`` writes the episode's parquet, then commits
     ``meta/``, so a process killed later still leaves a readable dataset. If
     the write fails (disk full, …) the episode stays open for a retry.
     ``append()`` raises ``ValueError`` on non-finite values or a timestamp that
-    does not increase within the episode."""
+    does not increase within the episode.
+
+    Deprecated: constructing it emits a ``DeprecationWarning``. Current lerobot
+    (codebase v3.0) refuses v2.1 datasets without a conversion; use
+    :class:`RecorderV3`.
+    """
 
     def __init__(self, robot: "Robot", out: str, fps: int = ...) -> None: ...
 

@@ -99,7 +99,9 @@ The entries under "Changed (breaking)" break the API, so the next release is 0.3
 - `SafetyMonitor::new` (which does not validate) no longer panics on a NaN
   or inverted position limit, and `propose` freezes a joint whose position
   limit or velocity cap is unusable. Before, a NaN velocity cap silently
-  turned the rate limit off.
+  turned the rate limit off. `ControlLoop` itself refuses to step with such a
+  monitor (installed through `with_monitor`), since a feed-forward velocity
+  could still move the frozen joint.
 
 ### Documentation
 - ITA-6 example: `analysis.json` and the figures regenerated on 0.2.2. The

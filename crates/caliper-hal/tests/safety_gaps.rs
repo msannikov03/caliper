@@ -661,3 +661,21 @@ fn velocity_and_torque_gains_are_separate() {
     });
     assert!((half - base / 2.0).abs() < 1e-12, "{half} vs {base}");
 }
+
+#[test]
+fn an_unvalidated_monitor_with_a_nan_limit_refuses_the_tick() {
+    // Codex pre-0.3.0: the monitor froze the target, but a velocity
+    // feed-forward still drove the joint (every NaN comparison is false)
+    let m = pendulum();
+    let mut cfg = SafetyConfig::from_model(&m);
+    cfg.pos[0] = Some((f64::NAN, 10.0));
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, m, 1e-3)
+        .unwrap()
+        .with_monitor(SafetyMonitor::new(cfg, &[0.0, 0.0]));
+    let err = lp
+        .step(&mut HoldSetpoint::new(vec![0.0, 0.0]), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("position limits"), "{err}");
+    assert_eq!(count(&log, |c| matches!(c, Cmd::Vel(_))), 0);
+}

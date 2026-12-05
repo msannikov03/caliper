@@ -218,6 +218,11 @@ impl<B: RobotBackend> ControlLoop<B> {
     ) -> Result<Frame, Error> {
         let n = self.model.ndof;
         let t = self.tick as f64 * self.dt;
+        // A monitor installed with `with_monitor` may never have been
+        // validated (`SafetyMonitor::new` does not): a NaN or inverted limit
+        // makes the limit checks below all false, so feed-forward motion would
+        // pass a joint whose target the monitor froze. Refuse the tick.
+        self.monitor.config().validate()?;
         let measured = be!(self).read_state()?;
         // Computed torque damps with the MEASURED velocity (kd·ė, and the
         // Coriolis bias): taking an unmeasured one as zero would silently drop

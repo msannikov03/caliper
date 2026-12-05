@@ -79,7 +79,10 @@ impl JointState {
     }
 }
 
+/// Non-exhaustive: new failure kinds arrive in minor releases, so a `match`
+/// outside this crate needs a `_` arm.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     #[error("expected {expected} joints, got {got}")]
     DofMismatch { expected: usize, got: usize },
@@ -113,6 +116,10 @@ pub enum Error {
     Timeout,
     #[error(transparent)]
     Dyn(#[from] DynError),
+    /// A paced runner fell behind its schedule (a wake-up or a step later than
+    /// `PacedOpts::max_late` allows); the mode's hold was sent.
+    #[error("control loop overran: {0}")]
+    Overrun(String),
     /// Escape hatch for backend-specific messages.
     #[error("backend error: {0}")]
     Backend(String),

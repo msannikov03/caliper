@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub const GRAVITY_EARTH: Vector3<f64> = Vector3::new(0.0, 0.0, -9.81);
 
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum DynError {
     #[error(
         "model has no usable inertial data; dynamics needs an <inertial> with positive mass \
@@ -25,6 +26,13 @@ pub enum DynError {
     NotSpd,
     #[error("simulation diverged: non-finite state")]
     Diverged,
+    /// Keeping every substep at or below `h_max` would take more than
+    /// `max_substeps` substeps; the step is refused rather than coarsened.
+    #[error(
+        "step needs {needed} substeps to keep h <= h_max, but the budget is {max} \
+         (raise max_substeps or h_max, or take shorter steps)"
+    )]
+    StepBudget { needed: usize, max: usize },
 }
 
 fn check_dims(model: &Model, slices: &[(&str, usize)]) -> Result<(), DynError> {
@@ -438,7 +446,10 @@ impl Simulator {
         if n_ideal > self.max_substeps as f64 {
             // Would require h > h_max to fit the substep budget; refuse instead
             // of silently coarsening the integration step.
-            return Err(DynError::Diverged);
+            return Err(DynError::StepBudget {
+                needed: n_ideal.min(usize::MAX as f64) as usize,
+                max: self.max_substeps,
+            });
         }
         let n = (n_ideal as usize).clamp(1, self.max_substeps);
         let h = dt / n as f64;
@@ -660,7 +671,10 @@ mod tests {
         let mut s = Simulator::new(m).unwrap();
         s.h_max = 1e-4;
         s.max_substeps = 2;
-        assert!(s.step(1e-3).is_err()); // dt/h_max = 10 > 2 substeps
+        assert!(matches!(
+            s.step(1e-3),
+            Err(DynError::StepBudget { needed: 10, max: 2 })
+        )); // dt/h_max = 10 > 2 substeps
         assert!(s.step(2e-4).is_ok()); // dt/h_max = 2 fits the budget exactly
     }
 

@@ -59,6 +59,14 @@ mod tests {
         assert_eq!(se3_to_pose(&pose_to_se3(&m)), se3_to_pose(&t));
         m[10] = 1.0;
         assert!(try_pose_to_se3(&m).unwrap_err().contains("reflection"));
+        // a NaN translation or a broken bottom row is not a pose either
+        let eye: [f64; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
+        let mut nan = eye;
+        nan[12] = f64::NAN;
+        assert!(try_pose_to_se3(&nan).unwrap_err().contains("not finite"));
+        let mut row = eye;
+        row[3] = 1.0;
+        assert!(try_pose_to_se3(&row).unwrap_err().contains("bottom row"));
     }
 
     fn robot(name: &str) -> Robot {

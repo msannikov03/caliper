@@ -42,6 +42,15 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   step, so a slow read followed by a fast one can no longer put two writes
   ~1 ms apart; a completed `run_paced` settles (as on a cancel) before its end
   hold, so a torque-mode arm does not coast.
+- **Resuming after an e-stop or a release no longer pulls the arm back.**
+  `SafetyBackend::clear_estop` and `enable` re-anchor the rate limiter at the
+  MEASURED pose (an untrusted reading keeps the e-stop latched / the backend
+  disabled); before, the next target was rate-limited from the pose before
+  the stop, so an arm moved by hand meanwhile was driven back toward it. New:
+  `SafetyMonitor::reanchor` (Python: `reanchor(q)` and `clear_estop(q=None)`)
+  and `JogSource::reanchor`.
+- **`try_pose_to_se3`** also rejects a non-finite entry anywhere (a NaN
+  translation used to pass) and a bottom row other than `[0, 0, 0, 1]`.
 - **Dataset writer, failed seals**: if a data file cannot be sealed (disk
   full, I/O error) its episodes are dropped from the writer and the error
   says so, instead of a later commit, `finalize` or `Drop` publishing

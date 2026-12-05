@@ -160,9 +160,24 @@ impl SafetyMonitor {
     pub fn estop(&mut self) {
         self.estopped = true;
     }
+    /// Unlatch. The anchor stays where it was: if the arm may have moved
+    /// meanwhile, [`reanchor`](Self::reanchor) it at the measured pose first
+    /// ([`SafetyBackend::clear_estop`] does).
     pub fn clear_estop(&mut self) {
         self.estopped = false;
         self.idle = 0.0;
+    }
+    /// Move the rate limiter's anchor to the MEASURED pose `q` (same checks as
+    /// [`anchored`](Self::anchored)). Needed whenever the arm may have moved
+    /// without this monitor commanding it — during an e-stop, while released
+    /// — or the next target is rate-limited from the stale pose and the arm
+    /// is pulled back toward where it was.
+    pub fn reanchor(&mut self, q: &[f64]) -> Result<(), Error> {
+        crate::check_len(q.len(), self.cfg.dof())?;
+        crate::check_finite("measured joint state", q)?;
+        self.q_prev = q.to_vec();
+        self.idle = 0.0;
+        Ok(())
     }
 
     /// Sanitize a desired target: clamp to position limits, then rate-limit the
@@ -309,6 +324,10 @@ impl<B: RobotBackend> SafetyBackend<B> {
             dt,
         }
     }
+    fn reanchor_measured(&mut self) -> Result<(), Error> {
+        let q = self.inner.read_state()?.q;
+        self.monitor.reanchor(&q)
+    }
     pub fn add_check(&mut self, check: Box<dyn SafetyCheck>) {
         self.checks.push(check);
     }
@@ -328,7 +347,13 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
         self.inner.joint_names()
     }
     fn enable(&mut self) -> Result<(), Error> {
-        self.inner.enable()
+        self.inner.enable()?;
+        // The arm may have moved while it was released: anchor where it IS.
+        if let Err(e) = self.reanchor_measured() {
+            let _ = self.inner.disable();
+            return Err(e);
+        }
+        Ok(())
     }
     fn disable(&mut self) -> Result<(), Error> {
         self.inner.disable()
@@ -341,8 +366,12 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
         self.inner.estop()
     }
     fn clear_estop(&mut self) -> Result<(), Error> {
+        self.inner.clear_estop()?;
+        // The monitor stays latched until it is anchored at the measured pose:
+        // an arm that moved during the e-stop must not be pulled back.
+        self.reanchor_measured()?;
         self.monitor.clear_estop();
-        self.inner.clear_estop()
+        Ok(())
     }
     fn is_estopped(&self) -> bool {
         self.monitor.is_estopped() || self.inner.is_estopped()
@@ -481,6 +510,9 @@ mod tests {
     #[derive(Default)]
     struct RecBackend {
         dof: usize,
+        /// measured pose (zeros when empty)
+        q: Vec<f64>,
+        last_q: Vec<f64>,
         last_qd: Vec<f64>,
         last_tau: Vec<f64>,
         estopped: bool,
@@ -500,7 +532,8 @@ mod tests {
         fn is_estopped(&self) -> bool {
             self.estopped
         }
-        fn command_joint_positions(&mut self, _q: &[f64]) -> Result<(), Error> {
+        fn command_joint_positions(&mut self, q: &[f64]) -> Result<(), Error> {
+            self.last_q = q.to_vec();
             Ok(())
         }
         fn command_joint_velocities(&mut self, qd: &[f64]) -> Result<(), Error> {
@@ -515,7 +548,11 @@ mod tests {
             Ok(JointState {
                 tick: 0,
                 t: 0.0,
-                q: vec![0.0; self.dof],
+                q: if self.q.is_empty() {
+                    vec![0.0; self.dof]
+                } else {
+                    self.q.clone()
+                },
                 qd: None,
                 tau: None,
             })
@@ -557,6 +594,35 @@ mod tests {
             b.command_joint_torques(&[0.1, 0.1]),
             Err(Error::EStopActive)
         ));
+    }
+
+    #[test]
+    fn clear_estop_and_enable_anchor_at_the_measured_pose() {
+        // cfg2: vmax 2 rad/s, dt 0.1 -> one step moves at most 0.2 rad
+        let mut b = SafetyBackend::new(
+            RecBackend {
+                dof: 2,
+                ..Default::default()
+            },
+            SafetyMonitor::new(cfg2(), &[0.0, 0.0]),
+            0.1,
+        );
+        b.estop().unwrap();
+        b.inner.q = vec![0.9, 0.0]; // moved by hand while e-stopped
+        b.clear_estop().unwrap();
+        b.command_joint_positions(&[0.9, 0.0]).unwrap();
+        assert_eq!(b.inner().last_q, vec![0.9, 0.0], "pulled back toward 0");
+        // same after a release: disable, move, enable
+        b.disable().unwrap();
+        b.inner.q = vec![-0.5, 0.3];
+        b.enable().unwrap();
+        b.command_joint_positions(&[-0.5, 0.3]).unwrap();
+        assert_eq!(b.inner().last_q, vec![-0.5, 0.3]);
+        // an untrusted reading keeps the e-stop latched
+        b.estop().unwrap();
+        b.inner.q = vec![f64::NAN, 0.0];
+        assert!(b.clear_estop().is_err());
+        assert!(b.is_estopped());
     }
 
     #[test]

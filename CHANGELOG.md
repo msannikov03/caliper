@@ -38,6 +38,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sidecar's `collect`/`deploy` still write v2.1.
 
 ### Fixed
+- Studio: quitting (Cmd+Q, or closing the last window) during a live session
+  now stops it the way Stop does, so an open recording is closed by the app
+  instead of the process exiting mid-write. Not covered by an automated GUI
+  test.
 - **Half-turn target rotations** (e.g. a tool-down grasp, `diag(-1, 1, -1)`)
   were converted with nalgebra's iterative `UnitQuaternion::from_matrix`,
   which can stall at the identity. Numeric `ik` could then report

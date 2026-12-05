@@ -911,7 +911,6 @@ fn compile(t: &RobotTree) -> Result<Model, CompileError> {
     // per-MOVABLE-joint composite spatial inertia in that joint's frame, summed over
     // the movable link itself + every fixed-welded descendant (folded). Grows with ndof.
     let mut inertia_accum: Vec<SpatialInertia> = Vec::new();
-    let mut full_inertia = true; // false if any MOVABLE link lacked its own <inertial>
     register_frame(&mut m, &t.links[root], None, Se3::identity());
 
     let mut stack = vec![root];
@@ -955,13 +954,8 @@ fn compile(t: &RobotTree) -> Result<Model, CompileError> {
                     register_frame(&mut m, &t.links[j.child], Some(mi), Se3::identity());
                     // seed this movable joint's composite with its own child link
                     // (placement is identity in the joint's own frame).
-                    match t.link_inertia[j.child] {
-                        Some(g) => inertia_accum.push(g),
-                        None => {
-                            inertia_accum.push(SpatialInertia::zero());
-                            full_inertia = false;
-                        }
-                    }
+                    inertia_accum
+                        .push(t.link_inertia[j.child].unwrap_or_else(SpatialInertia::zero));
                     m.ndof += 1;
                 }
             }
@@ -977,6 +971,14 @@ fn compile(t: &RobotTree) -> Result<Model, CompileError> {
             .unwrap_or_default();
         return Err(CompileError::Disconnected(orphan));
     }
+    // Dynamics need every moving body to have mass. A body is the moving link
+    // PLUS everything welded to it, so a moving link without its own
+    // <inertial> is fine when a welded descendant carries mass (gen3_lite's
+    // end_effector_link + gripper); only a composite with no mass is singular
+    // (and MuJoCo rejects massless moving bodies; MJCF exports the composite).
+    let full_inertia = inertia_accum
+        .iter()
+        .all(|g| g.mass().is_finite() && g.mass() > 0.0);
     m.inertia = inertia_accum;
     m.has_inertia = full_inertia && m.ndof > 0;
     // Resolve mimic sources to full-space movable-joint indices. Chains (a mimic
@@ -1116,6 +1118,36 @@ mod tests {
         for g in &m.inertia {
             assert_eq!(g.mass(), 0.0);
         }
+    }
+
+    #[test]
+    fn a_massless_moving_link_with_a_welded_massive_body_has_dynamics() {
+        // gen3_lite's shape: joint_6 moves end_effector_link (no <inertial>),
+        // and the gripper base is welded to it with mass
+        let urdf = r#"<robot name="w">
+  <link name="base"><inertial><mass value="1"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <link name="ee"/>
+  <link name="grip"><inertial><origin xyz="0 0 0.05"/><mass value="0.4"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial></link>
+  <joint name="j" type="revolute"><parent link="base"/><child link="ee"/><axis xyz="1 0 0"/><limit lower="-1" upper="1" effort="10" velocity="1"/></joint>
+  <joint name="w" type="fixed"><parent link="ee"/><child link="grip"/><origin xyz="0 0 0.1"/></joint>
+</robot>"#;
+        let dir = std::env::temp_dir().join(format!("caliper_model_weld_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.urdf");
+        std::fs::write(&path, urdf).unwrap();
+        let m = Model::from_urdf(&path).unwrap();
+        assert!(
+            m.has_inertia,
+            "the welded gripper gives joint j's body mass"
+        );
+        assert!((m.inertia[0].mass() - 0.4).abs() < 1e-12);
+        // with nothing welded on, the moving link is still massless
+        std::fs::write(
+            &path,
+            urdf.replace("<mass value=\"0.4\"/>", "<mass value=\"0\"/>"),
+        )
+        .unwrap();
+        assert!(!Model::from_urdf(&path).unwrap().has_inertia);
     }
 
     #[test]

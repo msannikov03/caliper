@@ -10,8 +10,8 @@ release.
 | What | Where | Notes |
 |---|---|---|
 | Developer ID cert | login keychain | `Developer ID Application: Business Lion LLC (2RHJ5N9TTT)` |
-| Notary API key | `~/Downloads/AuthKey_5D3A7A3552.p8` | Key ID `5D3A7A3552`, issuer `6c69efbc-e664-4159-a39f-4e7f776b3198`; pass DIRECTLY (`--key/--key-id/--issuer`) — keychain profiles are unreadable non-interactively |
-| Updater signing key | `~/Downloads/caliper-updater.key` (+ `.pub`) | minisign; pubkey is baked into `tauri.conf.json`. **Losing it means shipped apps can never auto-update again.** Keep 0600. |
+| Notary API key | `~/.appstoreconnect/private_keys/AuthKey_5D3A7A3552.p8` | Key ID `5D3A7A3552`, issuer `6c69efbc-e664-4159-a39f-4e7f776b3198`; pass DIRECTLY (`--key/--key-id/--issuer`) — keychain profiles are unreadable non-interactively |
+| Updater signing key | `~/.config/agentos-secrets/signing/caliper-updater.key` (+ `.pub`) | minisign; pubkey is baked into `tauri.conf.json`. **Losing it means shipped apps can never auto-update again.** Keep 0600. |
 
 ## Flow
 
@@ -28,11 +28,17 @@ release.
    cd apps/studio
    MUJOCO_DYNAMIC_LINK_DIR="$PWD/src-tauri/vendor" \
    APPLE_SIGNING_IDENTITY="Developer ID Application: Business Lion LLC (2RHJ5N9TTT)" \
-   TAURI_SIGNING_PRIVATE_KEY_PATH="$HOME/Downloads/caliper-updater.key" \
+   TAURI_SIGNING_PRIVATE_KEY="$HOME/.config/agentos-secrets/signing/caliper-updater.key" \
+   TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
    npm run tauri build -- --features mujoco --config "$PWD/src-tauri/tauri.mujoco.conf.json"
    ```
    Artifacts land in `target/release/bundle/`: the `.dmg`, and (because
    `createUpdaterArtifacts` is on) `macos/Caliper Studio.app.tar.gz` + `.sig`.
+   tauri-cli 2.x does not read `TAURI_SIGNING_PRIVATE_KEY_PATH` (0.2.2 found
+   this: the build ends with "A public key has been found, but no private
+   key" after the dmg is made). If the `.sig` is missing, sign the archive
+   without rebuilding:
+   `npm run tauri signer sign -- -f <updater key> -p "" "<…>/Caliper Studio.app.tar.gz"`.
 4. Notarize the dmg (submit WITHOUT `--wait` if a Tailscale exit node is
    active — long polls drop; poll `notarytool info` instead), then staple the
    app and the dmg, then `spctl --assess` both.
@@ -45,6 +51,9 @@ release.
    ```
 6. Tag + release: `git tag vX.Y.Z && git push origin vX.Y.Z`, then
    `gh release create vX.Y.Z <dmg> <app.tar.gz> latest.json --title … --notes …`.
+   Attach `latest.json` only after the built app has been launched once
+   (samples load, a pose saves): it is what pushes the update to every
+   installed Studio. Until then, release the dmg and archive without it.
    The tag also triggers the release workflow (version-check, wheels attached
    to the same release, PyPI publish if `PYPI_API_TOKEN` is set; the crates
    dry-run is non-blocking until a first real crates.io publish exists).

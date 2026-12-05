@@ -2666,7 +2666,7 @@ fn prop_specs(props: &Bound<'_, PyAny>) -> PyResult<Vec<PropSpec>> {
 /// and impossible dimensions raise; `extra_xml` still composes (it is injected
 /// before the robot bodies, props after).
 #[pyfunction]
-#[pyo3(signature = (robot, ground=None, extra_xml=None, timestep=1e-3, joint_damping=0.0, material=None, actuators=false, kp=100.0, kv=10.0, props=None))]
+#[pyo3(signature = (robot, ground=None, extra_xml=None, timestep=1e-3, joint_damping=0.0, material=None, actuators=false, kp=100.0, kv=10.0, props=None, hull_meshes=false))]
 #[allow(clippy::too_many_arguments)]
 fn model_to_mjcf(
     py: Python<'_>,
@@ -2680,8 +2680,10 @@ fn model_to_mjcf(
     kp: f64,
     kv: f64,
     props: Option<&Bound<'_, PyAny>>,
+    hull_meshes: bool,
 ) -> PyResult<String> {
     let opt = MjcfOptions {
+        export_hull_meshes: hull_meshes,
         timestep,
         joint_damping,
         ground_plane: ground,
@@ -2700,7 +2702,8 @@ fn model_to_mjcf(
     if doc.skipped_hull_colliders > 0 {
         let msg = std::ffi::CString::new(format!(
             "model_to_mjcf: {} convex-hull (mesh) collider(s) were NOT exported — the MuJoCo \
-             model has less collision coverage than caliper on the same robot",
+             model has less collision coverage than caliper on the same robot (pass \
+             hull_meshes=True to export them)",
             doc.skipped_hull_colliders
         ))
         .expect("no NUL in message");

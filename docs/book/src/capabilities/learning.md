@@ -54,6 +54,7 @@ The sidecar can also run a **real lerobot Hub-convention ACT checkpoint**
 closed-loop in the deterministic sim — no lerobot server, no network, CPU
 only:
 
+<!-- snippet: skip (needs a trained policy checkpoint) -->
 ```python
 import caliper
 from caliper_learn import load_lerobot_policy, run_policy

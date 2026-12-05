@@ -16,6 +16,13 @@ factory, not an RL framework** — you get the substrate; you bring the task.
 scenes, seeded so a run is reproducible and its draw is a diffable JSON record
 (you can commit the exact randomization a dataset was collected under).
 
+<!-- snippet-setup
+import caliper
+import numpy as np
+robot = caliper.Robot.from_urdf("robot.urdf")
+rng = np.random.default_rng(0)
+ndof = robot.ndof
+-->
 ```python
 from caliper_learn.randomize import RandomizationSpec, sample, apply_to_mjcf, apply_to_env
 
@@ -46,6 +53,7 @@ draw = sample(spec, rng, ndof)     # a plain, JSON-serializable dict
 
 `VecSimEnv` takes a spec directly and draws **per environment** at every reset:
 
+<!-- snippet: skip (needs MuJoCo) -->
 ```python
 from caliper_learn import VecSimEnv
 env = VecSimEnv(robot, num_envs=8, randomization=spec, seed=0)
@@ -75,6 +83,7 @@ doctor to show the occupancy delta.
 caliper-learn coverage INPUT_DATASET OUTPUT_DATASET --urdf robot.urdf -n 40 --seed 0
 ```
 
+<!-- snippet: skip (needs a recorded dataset) -->
 ```python
 from caliper_learn import generate_coverage
 report = generate_coverage(dataset_root, robot, out_root, episodes=40, seed=0)

@@ -230,6 +230,7 @@ same doctor behind a button — findings click through to the offending episode.
 
 Pure-PyTorch, CPU, about a minute — the point is the loop, not the score:
 
+<!-- snippet: skip (needs the dataset collected above; the full Quickstart is run by hand before releases) -->
 ```python
 # train_tiny.py — run inside the venv: python train_tiny.py
 from caliper_learn.data import DataConfig, make_datasets
@@ -251,8 +252,10 @@ save_checkpoint(policy, "bc_tiny.pt")
 
 Then close the loop in sim — deploy at the **collection cadence** (`dt = 1/fps`;
 deploying a lookahead policy at the wrong rate is a classic silent failure,
-documented in [Learning sidecar](capabilities/learning.md)):
+documented in [Learning sidecar](capabilities/learning.md)). Append this, and
+the eval in step 9, to `train_tiny.py`: they use its `policy`.
 
+<!-- snippet: skip (needs the checkpoint trained above) -->
 ```python
 import caliper
 import numpy as np
@@ -264,8 +267,10 @@ res = rollout_policy(policy, robot, goal, ticks=120, dt=1 / 30, fps=30)
 print("final |q - goal|:", np.abs(np.array(res.states[-1]) - goal).max())
 ```
 
-Four episodes and 300 steps won't reach the goal — expect the residual to
-*shrink*, not vanish. That gap is precisely what the next step is for.
+Four episodes and 300 steps won't reach the goal. The residual may not even
+shrink: on a 0.2.2 run it ended at 0.88 rad, further than the 0.50 it started
+from, with a training loss of 0.0002. That gap is precisely what the next step
+is for.
 
 ## 9 · Judge the result — eval and the autopsy
 
@@ -273,6 +278,7 @@ The loss went down. Did the *policy* actually work? Ask the eval harness —
 seeded closed-loop episodes with Wilson-95 confidence bounds, so 0/5 stays
 honest instead of hiding behind an average:
 
+<!-- snippet: skip (needs the checkpoint trained above) -->
 ```python
 from caliper_learn.deploy import make_obs
 from caliper_learn.eval import EvalConfig, evaluate, reach_eval_task, render_text

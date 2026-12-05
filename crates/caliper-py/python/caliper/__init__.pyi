@@ -105,6 +105,7 @@ def model_to_mjcf(
     kp: float = ...,
     kv: float = ...,
     props: Optional[Sequence[_Prop]] = ...,
+    hull_meshes: bool = ...,
 ) -> str:
     """Generate a minimal MuJoCo MJCF document (XML string) from the robot.
 
@@ -112,7 +113,9 @@ def model_to_mjcf(
     an infinite ground plane at that world height; `extra_xml` is injected
     verbatim inside `<worldbody>` (after the ground plane, before the robot
     bodies) — the hook for `<camera>`/`<geom>`/`<light>` elements. Convex-hull
-    (mesh) colliders are not exported; a `UserWarning` reports any skipped.
+    (mesh) colliders are skipped by default, with a `UserWarning` naming the
+    count; `hull_meshes=True` exports each as an inline-vertex `<mesh>` asset
+    plus a mesh geom (the CLI's `mjcf --hull-meshes`).
 
     `material` stamps a contact material (solref/solimp/friction attributes)
     on every emitted geom — a preset name or a custom dict (see `_Material`);

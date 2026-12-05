@@ -176,3 +176,16 @@ def test_mujoco_compiles_props_behind_the_robot_dofs():
     mujoco.mj_forward(m, d)
     bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "prop_cube")
     assert list(d.xpos[bid]) == pytest.approx(CUBE["pos"])
+
+
+def test_hull_meshes_exports_the_mesh_colliders_the_default_skips():
+    r = _robot("doctor_clean")  # inertial + two mesh colliders
+    with pytest.warns(UserWarning, match="hull_meshes=True"):
+        plain = caliper.model_to_mjcf(r)
+    assert 'type="mesh"' not in plain
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing skipped -> no warning
+        xml = caliper.model_to_mjcf(r, hull_meshes=True)
+    assert "<mesh" in xml and 'type="mesh"' in xml

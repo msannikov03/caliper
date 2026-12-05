@@ -5,7 +5,7 @@
 
 use crate::checks::{
     InertialStatus, PlacedShape, Shape, View, inertial_status, mesh_basename, mesh_refs, parse_f,
-    parse_vec3, placed_shapes,
+    parse_vec3, placed_shapes, welded_by_fixed_joint,
 };
 use crate::massprops::{
     MassProps, box_props, capsule_props, cylinder_props, extract_mass_com_inertia, mesh_props,
@@ -290,6 +290,7 @@ fn repair_inertials(
         /// one link receive an inertial computed from another's geometry.
         idx: usize,
         link: String,
+        code: &'static str,
         inertial: Element,
         detail: String,
     }
@@ -303,6 +304,12 @@ fn repair_inertials(
             if matches!(inertial_status(link), InertialStatus::Present { .. }) {
                 continue;
             }
+            // the finding this addresses: A017 for a welded (fixed) link, A001 otherwise
+            let code = if welded_by_fixed_joint(&v, name) {
+                codes::FIXED_LINK_NO_INERTIAL
+            } else {
+                codes::MISSING_INERTIAL
+            };
             let mut shapes: Vec<PlacedShape> = placed_shapes(link, "collision");
             let mut src = "collision";
             if shapes.is_empty() {
@@ -311,7 +318,7 @@ fn repair_inertials(
             }
             if shapes.is_empty() {
                 skipped.push(RepairAction {
-                    code: codes::MISSING_INERTIAL.to_string(),
+                    code: code.to_string(),
                     target: name.clone(),
                     detail: "no usable <collision> or <visual> geometry to derive an \
                              inertial from"
@@ -333,7 +340,7 @@ fn repair_inertials(
             }
             if let Some(reason) = failure {
                 skipped.push(RepairAction {
-                    code: codes::MISSING_INERTIAL.to_string(),
+                    code: code.to_string(),
                     target: name.clone(),
                     detail: reason,
                 });
@@ -342,7 +349,7 @@ fn repair_inertials(
             let (mass, com, i_com) = extract_mass_com_inertia(&total);
             if !(mass.is_finite() && mass > 1e-12) {
                 skipped.push(RepairAction {
-                    code: codes::MISSING_INERTIAL.to_string(),
+                    code: code.to_string(),
                     target: name.clone(),
                     detail: format!("integrated mass is ~0 ({mass:.3e} kg) — refusing to write it"),
                 });
@@ -351,6 +358,7 @@ fn repair_inertials(
             plans.push(Plan {
                 idx,
                 link: name.clone(),
+                code,
                 inertial: inertial_element(mass, &com, &i_com),
                 detail: format!(
                     "computed mass {mass:.6} kg from {} {src} shape(s) at density \
@@ -375,7 +383,7 @@ fn repair_inertials(
             .retain(|n| !matches!(n, Node::Element(e) if e.name == "inertial"));
         link.children.insert(0, Node::Element(plan.inertial));
         applied.push(RepairAction {
-            code: codes::MISSING_INERTIAL.to_string(),
+            code: plan.code.to_string(),
             target: plan.link,
             detail: plan.detail,
         });

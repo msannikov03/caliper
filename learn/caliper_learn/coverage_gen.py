@@ -198,7 +198,8 @@ def generate_coverage(
 
     bounds = _bounds(robot)
     hist = np.zeros((ndof, bins), dtype=np.int64)
-    rec = caliper.RecorderV3(robot, str(out_root), fps=fps)
+    # bulk + regenerable: the packed layout, written at close()
+    rec = caliper.RecorderV3(robot, str(out_root), fps=fps, commit_every_episode=False)
 
     # 1) replay the input verbatim (never mutate it) and seed the histogram.
     for i in range(rd.total_episodes):

@@ -604,7 +604,13 @@ class ControlLoop:
     def __repr__(self) -> str: ...
 
 class Recorder:
-    """Writes a LeRobotDataset v2.1 episode to disk."""
+    """Writes a LeRobotDataset v2.1 episode to disk.
+
+    ``finalize_episode()`` writes the episode's parquet, then rewrites
+    ``meta/``, so a process killed later still leaves a readable dataset. If
+    the write fails (disk full, …) the episode stays open for a retry.
+    ``append()`` raises ``ValueError`` on non-finite values or a timestamp that
+    does not increase within the episode."""
 
     def __init__(self, robot: "Robot", out: str, fps: int = ...) -> None: ...
 
@@ -651,7 +657,17 @@ class RecorderV3:
     never reach ``append()`` — the caller writes the mp4s (see
     ``caliper_learn.video.VideoRecorder``) and calls
     ``register_episode_video()`` per episode plus ``set_video_stats()`` before
-    ``close()``."""
+    ``close()``.
+
+    Crash-safe by default: every ``finalize_episode()`` commits that episode to
+    disk (one data file per episode, ``meta/`` rewritten atomically), so a
+    killed process loses only the open take. Each commit rewrites the episode
+    table, so its cost grows with the episode count (fine for live takes,
+    slow for thousands of generated ones): bulk generators pass
+    ``commit_every_episode=False`` to get the packed layout, written at
+    ``close()``. A folder whose ``meta/`` or ``data/``
+    already holds files is refused (``ValueError``), and timestamps must
+    strictly increase within an episode."""
 
     def __init__(
         self,
@@ -660,6 +676,7 @@ class RecorderV3:
         fps: int = ...,
         image_features: Optional[Sequence[tuple[str, int, int, int]]] = ...,
         video_features: Optional[Sequence[tuple[str, int, int, int, str, str]]] = ...,
+        commit_every_episode: bool = ...,
     ) -> None: ...
 
     def start_episode(self, task: str) -> None: ...

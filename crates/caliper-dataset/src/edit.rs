@@ -509,7 +509,7 @@ fn build_into(
                         })?;
                     images.push((name.as_str(), png.as_slice()));
                 }
-                writer.add_frame_at_with_images(&values, &images, t)?;
+                writer.add_frame_replay(&values, &images, t)?;
                 let ti = usize::try_from(ep.task_indices[i])
                     .ok()
                     .filter(|&x| x < all_tasks.len());

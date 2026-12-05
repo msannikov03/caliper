@@ -186,9 +186,14 @@ Measured on a dense tool-down slice of this arm (5,658 poses, y ∈ {0, 0.03,
 
 The tool-up branches are the important part: their position residual is
 ~1e-16 m, so a position-only check passes them. The figures and tables in
-this README were produced on 0.2.1 with such a check (the `_working_branches`
-filter looks at q5 only), so **they may count tool-up configurations as
-reached** and have not been regenerated yet.
+this README were first produced before the fix with such a check (the
+`_working_branches` filter looks at q5 only), so they could count tool-up
+configurations as reached.
+
+Regenerated on 0.2.2 (5 Dec 2026): 8 of the 36 sweep candidates each lose one
+pose (reach fraction −0.01), all of them outside the 450 mm band. The winner,
+both URDFs (byte-identical) and every number in the tables above are
+unchanged; `analysis.json` and the figures are the 0.2.2 run.
 
 `design_ita6.py` keeps its two 0.2.1 workarounds so those published numbers
 still reproduce: the work zone is sampled with an even number of points

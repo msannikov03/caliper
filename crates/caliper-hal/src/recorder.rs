@@ -240,7 +240,16 @@ impl Recorder {
             self.cur = Some(ep);
             return Err(e);
         }
-        self.commit_meta()
+        // The episode's data is on disk now and the episode is closed; only
+        // its metadata can still fail. Nothing to retry here: the next
+        // finalize_episode or close() writes every pending row.
+        self.commit_meta().map_err(|e| {
+            Error::Backend(format!(
+                "episode {} was written, but its metadata was not ({e}); the next \
+                 finalize_episode() or close() writes it — call close() before dropping",
+                self.episodes_meta.len() - 1
+            ))
+        })
     }
 
     /// Per-episode meta commit, O(1) per episode: `tasks.jsonl` (only when a
@@ -459,15 +468,20 @@ fn write_json(path: &Path, v: &serde_json::Value) -> Result<(), Error> {
 fn sync_jsonl(path: &Path, rows: &[serde_json::Value], on_disk: &mut usize) -> Result<(), Error> {
     if *on_disk == 0 {
         write_jsonl(path, rows)?;
-    } else {
-        append_jsonl(path, &rows[*on_disk..])?;
+    } else if let Err(e) = append_jsonl(path, &rows[*on_disk..]) {
+        // The file may now end in half a row (if the rollback failed too):
+        // the next commit rewrites it whole (temp + rename) instead.
+        *on_disk = 0;
+        return Err(e);
     }
     *on_disk = rows.len();
     Ok(())
 }
 
 /// Append `rows` to an existing jsonl file in ONE write (a killed process
-/// leaves the previous lines intact; not fsynced).
+/// leaves the previous lines intact; not fsynced). A write that fails part-way
+/// (disk full) is cut back to the old length, so the retry at the next commit
+/// does not append after half a row.
 fn append_jsonl(path: &Path, rows: &[serde_json::Value]) -> Result<(), Error> {
     use std::io::Write;
     let mut s = String::new();
@@ -475,11 +489,14 @@ fn append_jsonl(path: &Path, rows: &[serde_json::Value]) -> Result<(), Error> {
         s.push_str(&serde_json::to_string(r).map_err(|e| Error::Backend(e.to_string()))?);
         s.push('\n');
     }
-    fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .and_then(|mut f| f.write_all(s.as_bytes()))
-        .map_err(|e| Error::Backend(e.to_string()))
+    let io = |e: std::io::Error| Error::Backend(format!("{}: {e}", path.display()));
+    let mut f = fs::OpenOptions::new().append(true).open(path).map_err(io)?;
+    let before = f.metadata().map_err(io)?.len();
+    if let Err(e) = f.write_all(s.as_bytes()) {
+        let _ = f.set_len(before);
+        return Err(io(e));
+    }
+    Ok(())
 }
 
 fn write_jsonl(path: &Path, rows: &[serde_json::Value]) -> Result<(), Error> {

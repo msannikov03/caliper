@@ -376,9 +376,21 @@ pub fn se3_to_pose(t: &Se3) -> [f64; 16] {
 
 /// 16-element **column-major** homogeneous matrix → `Se3`. The rotation block
 /// is projected onto SO(3) in closed form ([`caliper_spatial::rotation_from_matrix`]),
-/// so exact half-turns (tool-down targets) stay exact. Errors on a non-finite,
+/// so exact half-turns (tool-down targets) stay exact. Errors on any
+/// non-finite entry, a bottom row other than `[0, 0, 0, 1]`, or a
 /// rank-deficient or reflecting rotation block.
 pub fn try_pose_to_se3(m: &[f64; 16]) -> Result<Se3, String> {
+    if let Some(i) = m.iter().position(|v| !v.is_finite()) {
+        return Err(format!("pose: entry {i} is not finite ({})", m[i]));
+    }
+    let bottom = [m[3], m[7], m[11], m[15]];
+    let tol = 1e-6;
+    if bottom[..3].iter().any(|v| v.abs() > tol) || (bottom[3] - 1.0).abs() > tol {
+        return Err(format!(
+            "pose: the bottom row must be [0, 0, 0, 1] (column-major: entries 3, 7, 11, 15); \
+             got {bottom:?}"
+        ));
+    }
     let h = Matrix4::from_column_slice(m);
     let rot = h.fixed_view::<3, 3>(0, 0).into_owned();
     let trans = Vector3::new(h[(0, 3)], h[(1, 3)], h[(2, 3)]);

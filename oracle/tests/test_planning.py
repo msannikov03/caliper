@@ -174,7 +174,7 @@ def test_verify_releases_the_gil():
     while True:
         t0 = time.perf_counter()
         p.verify(path * reps)
-        if time.perf_counter() - t0 >= 0.1 or reps > 10**6:
+        if time.perf_counter() - t0 >= 0.3 or reps > 10**6:
             break
         reps *= 4
     long_path = path * reps
@@ -197,13 +197,13 @@ def test_verify_releases_the_gil():
         t0 = time.perf_counter()
         p.verify(long_path)
         took = time.perf_counter() - t0
-        during = ticks - before
+        share = (ticks - before) / (rate * took)
     finally:
         done.set()
         t.join()
-    if took < 0.05:
+    if took < 0.2:
         pytest.skip(f"verify took only {took * 1000:.0f} ms: too short to tell")
-    # Held, the spinner only gets the switch intervals around the call (a few
-    # ms); released, it runs for the whole call.
-    share = during / (rate * took)
-    assert share > 0.5, f"the other thread ran {share:.0%} of the call: the GIL was held"
+    # Held, the spinner only gets the 5 ms switch intervals around a >= 0.3 s
+    # call (2% measured); released, it runs alongside (30% on a 3-core CI
+    # runner whose cores the native check also uses, ~100% on a big machine).
+    assert share > 0.12, f"the other thread ran {share:.0%} of the call: the GIL was held"

@@ -185,6 +185,10 @@ impl DynamixelBackend {
 }
 
 impl RobotBackend for DynamixelBackend {
+    /// Physical hardware: only the paced runner may drive it.
+    fn real_time(&self) -> bool {
+        true
+    }
     fn dof(&self) -> usize {
         self.servos.len()
     }

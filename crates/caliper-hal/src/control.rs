@@ -87,8 +87,10 @@ impl<B: RobotBackend> ControlLoop<B> {
             return Err(Error::Backend(format!("control dt must be > 0, got {dt}")));
         }
         backend.enable()?;
+        // Refuse to arm on a reading it cannot trust (NaN, wrong length): the
+        // rate limiter's anchor must be where the arm REALLY is.
         let q0 = backend.read_state()?.q;
-        let monitor = SafetyMonitor::new(SafetyConfig::from_model(&model), &q0);
+        let monitor = SafetyMonitor::anchored(SafetyConfig::from_model(&model), &q0)?;
         Ok(Self {
             backend,
             model,
@@ -162,26 +164,60 @@ impl<B: RobotBackend> ControlLoop<B> {
         // A malformed backend state must not propagate into the dynamics / gate.
         crate::check_len(q_now.len(), n)?;
         crate::check_len(qd_now.len(), n)?;
+        // Every tick, not just at arm time: NaN survives clamp() and would
+        // reach the command.
+        crate::check_finite("measured joint positions", &q_now)?;
+        crate::check_finite("measured joint velocities", &qd_now)?;
 
         // Resolve the target through the safety gate, or hold via the watchdog.
-        let (target_q, target_qd, target_qdd, verdict) = match sp.target(self.tick, t) {
+        // A gated target is only PROPOSED here and committed as the new
+        // rate-limit anchor once the command was actually written.
+        let (target_q, target_qd, target_qdd, verdict, proposed) = match sp.target(self.tick, t) {
             Some(tg) => {
-                let (safe, v) = self.monitor.gate(&tg.q, self.dt);
-                let qd = if tg.qd.len() == n {
+                let (safe, v) = self.monitor.propose(&tg.q, self.dt);
+                let mut qd = if tg.qd.len() == n {
                     tg.qd
                 } else {
                     vec![0.0; n]
                 };
-                let qdd = if tg.qdd.len() == n {
+                let mut qdd = if tg.qdd.len() == n {
                     tg.qdd
                 } else {
                     vec![0.0; n]
                 };
-                (safe, qd, qdd, v)
+                // A target clamped at a position limit must not keep pushing
+                // outward through its feed-forward (velocity/torque mode would
+                // drive past the limit the clamp just enforced).
+                let pos = &self.monitor.config().pos;
+                for i in 0..n {
+                    if let Some(Some((lo, hi))) = pos.get(i).copied() {
+                        // beyond the limit, or clamped onto it
+                        let want = tg.q.get(i).copied().unwrap_or(0.0);
+                        let at_hi = want > hi || safe[i] >= hi;
+                        let at_lo = want < lo || safe[i] <= lo;
+                        let outward = (at_hi && (qd[i] > 0.0 || qdd[i] > 0.0))
+                            || (at_lo && (qd[i] < 0.0 || qdd[i] < 0.0));
+                        if outward {
+                            qd[i] = 0.0;
+                            qdd[i] = 0.0;
+                        }
+                    }
+                }
+                if v.estopped {
+                    self.monitor.gate(&tg.q, self.dt); // counts the refused tick
+                }
+                let proposal = (!v.estopped).then(|| safe.clone());
+                (safe, qd, qdd, v, proposal)
             }
             None => {
                 let v = self.monitor.tick_idle(self.dt);
-                (self.monitor.last().to_vec(), vec![0.0; n], vec![0.0; n], v)
+                (
+                    self.monitor.last().to_vec(),
+                    vec![0.0; n],
+                    vec![0.0; n],
+                    v,
+                    None,
+                )
             }
         };
         let warn = !verdict.ok();
@@ -211,13 +247,18 @@ impl<B: RobotBackend> ControlLoop<B> {
         let mode = self.backend.mode();
         let cmd =
             self.compute_command(mode, &target_q, &target_qd, &target_qdd, &q_now, &qd_now)?;
+        crate::check_finite("computed joint command", &cmd)?;
         match mode {
-            ControlMode::Torque => {
-                self.backend.command_joint_torques(&cmd)?;
-                self.backend.step(self.dt)?; // integrate AFTER setting torque
-            }
+            ControlMode::Torque => self.backend.command_joint_torques(&cmd)?,
             ControlMode::Position => self.backend.command_joint_positions(&cmd)?,
             ControlMode::Velocity => self.backend.command_joint_velocities(&cmd)?,
+        }
+        // The command is out: only now does the target become the anchor.
+        if let Some(safe) = &proposed {
+            self.monitor.commit(safe, &verdict);
+        }
+        if mode == ControlMode::Torque {
+            self.backend.step(self.dt)?; // integrate AFTER setting torque
         }
 
         let frame = Frame {
@@ -235,19 +276,94 @@ impl<B: RobotBackend> ControlLoop<B> {
         Ok(frame)
     }
 
-    /// Run `n` ticks (no recording).
+    /// Run `n` ticks (no recording), back to back: no wall-clock pacing, a
+    /// simulation runner. Refuses a [`real_time`](RobotBackend::real_time)
+    /// backend. On an error the mode's hold is sent (see
+    /// [`stop_after_error`](Self::stop_after_error)).
     pub fn run_to(&mut self, sp: &mut dyn Setpoint, n: usize) -> Result<(), Error> {
+        self.refuse_unpaced()?;
         for _ in 0..n {
-            self.step(sp, None)?;
+            self.step_or_stop(sp, None)?;
         }
         Ok(())
     }
 
+    pub(crate) fn refuse_unpaced(&self) -> Result<(), Error> {
+        if self.backend.real_time() {
+            return Err(Error::Backend(
+                "this backend drives real hardware: run_to/run_record/run_stream step back to \
+                 back with no wall-clock pacing (a ramp as fast as the bus answers) — use \
+                 run_paced"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`step`](Self::step), and on an error [`stop_after_error`](Self::stop_after_error).
+    pub(crate) fn step_or_stop(
+        &mut self,
+        sp: &mut dyn Setpoint,
+        sink: Option<&mut dyn FrameSink>,
+    ) -> Result<Frame, Error> {
+        self.step(sp, sink).map_err(|e| self.stop_after_error(e))
+    }
+
+    /// After a failed tick, make the arm stop instead of keeping its last
+    /// command: send the mode's [`hold`](Self::hold) once, and if that fails
+    /// too, latch the e-stop (monitor and backend). Returns `e` unchanged — a
+    /// hold failure never masks the original error.
+    pub fn stop_after_error(&mut self, e: Error) -> Error {
+        if self.hold().is_err() {
+            self.monitor.estop();
+            let _ = self.backend.estop();
+        }
+        e
+    }
+
+    /// One-shot hold for the backend's mode: Position re-sends the last safe
+    /// target; Velocity sends zeros; Torque sends the gravity torque `g(q)` at
+    /// the last good reading, clamped to the effort caps (refused if a joint
+    /// has none). A torque hold cancels gravity, not momentum: a moving arm is
+    /// brought to rest by [`run_paced`](Self::run_paced)'s settle on cancel.
+    pub fn hold(&mut self) -> Result<(), Error> {
+        let n = self.model.ndof;
+        match self.backend.mode() {
+            ControlMode::Position => {
+                let q = self.monitor.last().to_vec();
+                self.backend.command_joint_positions(&q)
+            }
+            ControlMode::Velocity => self.backend.command_joint_velocities(&vec![0.0; n]),
+            ControlMode::Torque => {
+                let q = self
+                    .backend
+                    .read_state()
+                    .ok()
+                    .map(|s| s.q)
+                    .filter(|q| q.len() == n && q.iter().all(|x| x.is_finite()))
+                    .unwrap_or_else(|| self.monitor.last().to_vec());
+                let zeros = vec![0.0; n];
+                let g = rnea(&self.model, &q, &zeros, &zeros, &self.gravity)?;
+                let cfg = self.monitor.config();
+                let tau = (0..n)
+                    .map(|i| match cfg.effort.get(i).copied().flatten() {
+                        Some(c) => Ok(g[i].clamp(-c.abs(), c.abs())),
+                        None => Err(Error::Backend(format!(
+                            "no effort limit for joint {i}; refusing an unbounded hold torque"
+                        ))),
+                    })
+                    .collect::<Result<Vec<f64>, Error>>()?;
+                self.backend.command_joint_torques(&tau)
+            }
+        }
+    }
+
     /// Run `n` ticks into a fresh [`VecSink`] and return the recorded frames.
     pub fn run_record(&mut self, sp: &mut dyn Setpoint, n: usize) -> Result<Vec<Frame>, Error> {
+        self.refuse_unpaced()?;
         let mut sink = VecSink::default();
         for _ in 0..n {
-            self.step(sp, Some(&mut sink))?;
+            self.step_or_stop(sp, Some(&mut sink))?;
         }
         Ok(sink.frames)
     }

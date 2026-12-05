@@ -61,10 +61,13 @@ impl<B: RobotBackend> ControlLoop<B> {
                 "run_stream emit_every must be >= 1, got 0".into(),
             ));
         }
+        self.refuse_unpaced()?;
         for i in 0..ticks {
             // Reuse the exact batch-path step; `None` sink means the frame lives
             // only here, so the streamed frame is identical to the recorded one.
-            let frame = self.step(sp, None)?;
+            // A cancel below is a PAUSE (the caller may resume): no hold. An
+            // error stops the arm (see `stop_after_error`).
+            let frame = self.step_or_stop(sp, None)?;
             if i % emit_every == 0 && !sink(&frame) {
                 // Cooperative cancel: the tick HAS executed, so it counts.
                 return Ok(i + 1);

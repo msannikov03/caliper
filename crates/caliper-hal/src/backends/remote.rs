@@ -112,7 +112,7 @@ pub fn decode_frame(buf: &[u8]) -> Result<(RemoteCmd, Vec<f64>), Error> {
     let cmd = RemoteCmd::from_u8(buf[2])
         .ok_or_else(|| Error::Backend(format!("remote frame unknown cmd 0x{:02X}", buf[2])))?;
     let payload_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if payload_len % 8 != 0 {
+    if !payload_len.is_multiple_of(8) {
         return Err(Error::Backend(
             "remote frame payload not f64-aligned".into(),
         ));
@@ -238,8 +238,8 @@ mod tests {
     fn command_frame_roundtrips_exactly() {
         let q = [
             0.0,
-            -1.5707963267948966,
-            3.141592653589793,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
             0.25,
             -0.75,
             2.5,

@@ -13,7 +13,7 @@ export type AssetSeverity = "error" | "warn" | "info";
 /** Dataset-doctor severities (the engine spells the middle one out). */
 export type DataSeverity = "error" | "warning" | "info";
 
-/** One `urdf_doctor` finding (stable codes A001…A014). */
+/** One `urdf_doctor` finding (stable codes A001…A017). */
 export interface DoctorFinding {
   code: string;
   severity: AssetSeverity;

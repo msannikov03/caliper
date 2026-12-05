@@ -18,7 +18,7 @@
 //!
 //! | code | severity | check | auto-fix ([`RepairOpts`]) |
 //! |---|---|---|---|
-//! | A001 | Error/Warn | missing/zero `<inertial>` on a non-root link — Error on a moving link (disables dynamics), Warn on a fixed link that has geometry; a geometry-less fixed frame (tool0) is not a finding | `compute_inertials` (divergence-theorem mesh integrals / analytic primitives × density) |
+//! | A001 | Error/Warn | missing/zero `<inertial>` on a MOVING non-root link — Error when nothing welded to it has mass (disables dynamics), Warn when a welded descendant does (dynamics work, its own weight is ignored) | `compute_inertials` (divergence-theorem mesh integrals / analytic primitives × density) |
 //! | A002 | Error | implausible inertia: non-finite, zero tensor with mass, negative principal moment, or triangle-inequality violation (checked on EIGENVALUES, so converter-dropped off-diagonals are caught) | — |
 //! | A003 | Error/Warn | mesh unresolvable (says which paths were tried), unloadable, or degenerate under the model's own hull test (collider silently dropped) — Error on `<collision>`, Warn on `<visual>` | — |
 //! | A004 | Warn | duplicate mesh basenames pointing at DIFFERENT files | `dedupe_mesh_basenames` (rename + copy plan) |
@@ -34,6 +34,7 @@
 //! | A014 | Error | `<limit>` missing `velocity=` (urdf-rs rejects the whole file; `effort=` safely defaults to 0) | `inject_limits` |
 //! | A015 | Error | duplicate link/joint names — every by-name reference binds ambiguously | — |
 //! | A016 | Error | numeric attribute present but unparseable (`<limit>` floats, `<origin>` xyz/rpy) — urdf-rs rejects the whole file while the doctor would otherwise silently read a default | `inject_limits` (revolute `lower=`/`upper=` only) |
+//! | A017 | Warn | missing/zero `<inertial>` on a FIXED link that carries geometry: compiled as massless, so gravity, dynamics and MJCF ignore its weight (a geometry-less frame such as tool0 is not a finding) | `compute_inertials` |
 
 use std::path::{Path, PathBuf};
 
@@ -64,6 +65,7 @@ pub mod codes {
     pub const LIMIT_MISSING_ATTRS: &str = "A014";
     pub const DUPLICATE_NAME: &str = "A015";
     pub const UNPARSEABLE_NUMBER: &str = "A016";
+    pub const FIXED_LINK_NO_INERTIAL: &str = "A017";
 }
 
 /// Finding severity: how broken things are if the finding is ignored.

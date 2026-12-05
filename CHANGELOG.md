@@ -11,7 +11,17 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
-These changes break the API, so the next release is 0.3.0.
+The entries under "Changed (breaking)" break the API, so the next release is 0.3.0.
+
+### Added
+- Doctor finding **A017** (Warn, auto-fixable with `compute_inertials`): a
+  fixed link that carries geometry but has no `<inertial>`, so its weight is
+  silently ignored. It used to share code A001 with the moving-link error.
+- Python `model_to_mjcf(..., hull_meshes=True)` exports convex-hull (mesh)
+  colliders, as the CLI's `mjcf --hull-meshes` does.
+- Studio keeps unsaved sim props and the graph canvas across a quit or
+  relaunch: they are saved as a draft as you edit, and restored when the same
+  robot (and task file) is reopened at startup.
 
 ### Changed (breaking)
 - `caliper.Recorder` is now the LeRobot **v3.0** writer (the same class as
@@ -31,6 +41,26 @@ These changes break the API, so the next release is 0.3.0.
   it drives hardware in wall-clock time.
 
 ### Fixed
+- **A massless moving link with a massive body welded to it no longer
+  disables dynamics.** The body that moves is the link plus everything
+  welded below it, so `has_inertia` now asks whether that composite has mass:
+  Kinova gen3_lite (massless `end_effector_link`, gripper welded on) now
+  simulates and exports to MJCF. The doctor reports such a link as an A001
+  Warn (its own weight is ignored) instead of an Error.
+- `caliper_learn` closed-loop eval (`VecSimEnv`, `evaluate`) works with
+  current MuJoCo Python bindings (3.17 and 4.x). It failed on every robot
+  ("compiled as MuJoCo joint type 3, expected hinge or slide": the enum no
+  longer equals a numpy int when compared enum-first), and then on
+  `MjData.qM`, which those releases removed (`mj_fullM` now takes the data).
+  Found by running the Quickstart end to end; its step 9 failed with a plain
+  `pip install mujoco`.
+- Quickstart: the deploy and eval snippets say to append them to
+  `train_tiny.py` (they use its `policy`), and no longer promise the residual
+  shrinks (on a 0.2.2 run it grew from 0.50 to 0.88 rad).
+- Studio: quitting (Cmd+Q, or closing the last window) during a live session
+  now stops it the way Stop does, so an open recording is closed by the app
+  instead of the process exiting mid-write. Not covered by an automated GUI
+  test.
 - Dropping a `ControlLoop` that owns a `real_time()` backend sends the mode's
   hold (an e-stop if the hold fails); before, the last command stayed in force.
   `into_backend()` hands the backend back without one; simulations, a
@@ -45,6 +75,17 @@ These changes break the API, so the next release is 0.3.0.
   whose position limits are not a finite `lo <= hi` range or whose velocity
   or effort cap is NaN (`SafetyConfig::validate`); a NaN cap reaching a
   clamp anyway is refused instead of panicking.
+
+### Documentation
+- ITA-6 example: `analysis.json` and the figures regenerated on 0.2.2. The
+  winner and the README's tables are unchanged; 8 of 36 off-band sweep
+  candidates lose one tool-up pose each.
+- CI runs every Python snippet in the README and the book
+  (`scripts/check_snippets.py`); it found two that failed as written — the
+  repaired-URDF example asserted "clean" (repair leaves non-auto-fixable
+  findings such as A005), and the dataset-doctor example passed `~/…`, which
+  is not expanded. Both corrected.
+
 
 ## [0.2.2] — 2026-12-05
 

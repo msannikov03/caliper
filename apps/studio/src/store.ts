@@ -701,53 +701,60 @@ export const useStore = create<StudioState>((set, get) => ({
   },
 
   async restoreSession(load) {
-    const sess = readSession();
-    if (sess?.taskPath) {
-      // the task file brings its own robot + scene; restore pose/mode on top
-      const taskPath = sess.taskPath;
-      const exists = await invoke<boolean>("path_exists", { path: taskPath }).catch(() => false);
-      if (exists) {
-        await get().openTask(taskPath);
-        const st = get();
-        if (st.robot && !st.error && st.task?.path === taskPath) {
-          if (st.urdfPath === sess.urdfPath) {
+    try {
+      const sess = readSession();
+      if (sess?.taskPath) {
+        // the task file brings its own robot + scene; restore pose/mode on top
+        const taskPath = sess.taskPath;
+        const exists = await invoke<boolean>("path_exists", { path: taskPath }).catch(() => false);
+        if (exists) {
+          await get().openTask(taskPath);
+          const st = get();
+          if (st.robot && !st.error && st.task?.path === taskPath) {
+            if (st.urdfPath === sess.urdfPath) {
+              const plan = sessionRestorePlan(sess, st.robot);
+              // mode FIRST: a task lands in Simulate, where the sim owns the pose
+              // and setJoint is a no-op. A session saved in Jog/Motion gets its
+              // pose back; one saved in Simulate starts from the task's q0.
+              if (plan.mode && plan.mode !== get().mode) get().setMode(plan.mode);
+              if (plan.q) plan.q.forEach((v, i) => get().setJoint(i, v));
+            }
+            return;
+          }
+        }
+        // task gone or failed to open → fall through to the robot-only restore
+      }
+      if (sess) {
+        // sample fixtures are trusted without a probe; anything else must still
+        // exist on disk (path_exists errors count as missing — fall back).
+        const isFixture = get().fixtures.some(([, p]) => p === sess.urdfPath);
+        const exists =
+          isFixture ||
+          (await invoke<boolean>("path_exists", { path: sess.urdfPath }).catch(() => false));
+        if (exists) {
+          await load(sess.urdfPath, get().recentUrdfs.includes(sess.urdfPath));
+          const st = get();
+          if (st.robot && !st.error && st.urdfPath === sess.urdfPath) {
             const plan = sessionRestorePlan(sess, st.robot);
-            // mode FIRST: a task lands in Simulate, where the sim owns the pose
-            // and setJoint is a no-op. A session saved in Jog/Motion gets its
-            // pose back; one saved in Simulate starts from the task's q0.
+            if (plan.q) {
+              // per-joint set path (mode is "jog" right after a load) → one
+              // rAF-coalesced FK refresh, ikOk/ikResidual reset ride along
+              plan.q.forEach((v, i) => get().setJoint(i, v));
+            }
             if (plan.mode && plan.mode !== get().mode) get().setMode(plan.mode);
-            if (plan.q) plan.q.forEach((v, i) => get().setJoint(i, v));
+            return;
           }
-          return;
         }
       }
-      // task gone or failed to open → fall through to the robot-only restore
+      // no / stale / failed session → the original first-fixture startup load
+      const f = get().fixtures;
+      if (f.length && !get().robot && !get().loading) await get().loadRobot(f[0][1]);
+    } finally {
+      // unsaved prop/graph edits come back only onto the workspace they were
+      // made in (same robot, same task); then edits start being saved again
+      restoreDraft(get, set);
+      draftArmed = true;
     }
-    if (sess) {
-      // sample fixtures are trusted without a probe; anything else must still
-      // exist on disk (path_exists errors count as missing — fall back).
-      const isFixture = get().fixtures.some(([, p]) => p === sess.urdfPath);
-      const exists =
-        isFixture ||
-        (await invoke<boolean>("path_exists", { path: sess.urdfPath }).catch(() => false));
-      if (exists) {
-        await load(sess.urdfPath, get().recentUrdfs.includes(sess.urdfPath));
-        const st = get();
-        if (st.robot && !st.error && st.urdfPath === sess.urdfPath) {
-          const plan = sessionRestorePlan(sess, st.robot);
-          if (plan.q) {
-            // per-joint set path (mode is "jog" right after a load) → one
-            // rAF-coalesced FK refresh, ikOk/ikResidual reset ride along
-            plan.q.forEach((v, i) => get().setJoint(i, v));
-          }
-          if (plan.mode && plan.mode !== get().mode) get().setMode(plan.mode);
-          return;
-        }
-      }
-    }
-    // no / stale / failed session → the original first-fixture startup load
-    const f = get().fixtures;
-    if (f.length && !get().robot && !get().loading) await get().loadRobot(f[0][1]);
   },
 
   async loadRobot(path) {
@@ -2432,6 +2439,7 @@ let lastSessionJson: string | null = null;
 export function flushSession(): void {
   clearTimeout(sessionTimer);
   writeSession();
+  flushDraft();
 }
 
 function writeSession(): void {
@@ -2467,6 +2475,164 @@ useStore.subscribe((s, prev) => {
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", writeSession);
   window.addEventListener("beforeunload", writeSession);
+}
+
+// ---- draft persistence (localStorage) ----
+// Props and graphs are only saved when the user saves them; without this, an
+// unsaved scene or graph was lost on quit or relaunch. The draft mirrors the
+// current workspace and is restored only onto the same robot (and task).
+const DRAFT_KEY = "caliper.draft";
+
+/** Unsaved workspace edits: the sim props and the graph, tied to the robot
+ *  (and task file) they were made on. */
+export interface Draft {
+  urdfPath: string;
+  taskPath?: string;
+  props: SimProp[];
+  /** `serializeGraph` output; absent when the canvas is empty */
+  graphJson?: string;
+  graphName: string;
+}
+
+const PROP_KINDS: readonly PropKind[] = ["box", "sphere", "cylinder"];
+
+function finiteTuple(v: unknown, n: number): boolean {
+  return (
+    Array.isArray(v) &&
+    v.length === n &&
+    v.every((x) => typeof x === "number" && Number.isFinite(x))
+  );
+}
+
+function finiteOrAbsent(v: unknown): boolean {
+  return v == null || (typeof v === "number" && Number.isFinite(v));
+}
+
+function validProp(p: unknown): p is SimProp {
+  if (typeof p !== "object" || p === null || Array.isArray(p)) return false;
+  const o = p as Record<string, unknown>;
+  return (
+    typeof o.name === "string" &&
+    o.name.length > 0 &&
+    typeof o.kind === "string" &&
+    (PROP_KINDS as readonly string[]).includes(o.kind) &&
+    finiteTuple(o.pos, 3) &&
+    (o.halfExtents == null || finiteTuple(o.halfExtents, 3)) &&
+    finiteOrAbsent(o.radius) &&
+    finiteOrAbsent(o.length) &&
+    finiteOrAbsent(o.mass) &&
+    (o.quat == null || finiteTuple(o.quat, 4)) &&
+    (o.rgba == null || finiteTuple(o.rgba, 4)) &&
+    (o.material === undefined || (typeof o.material === "object" && o.material !== null))
+  );
+}
+
+/// Pure shape-check of a stored draft; anything malformed → null (nothing is
+/// restored). Exported for unit testing.
+export function validateDraft(raw: unknown): Draft | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.urdfPath !== "string" || o.urdfPath.length === 0) return null;
+  if (!Array.isArray(o.props) || !o.props.every(validProp)) return null;
+  if (typeof o.graphName !== "string") return null;
+  if (o.graphJson !== undefined && typeof o.graphJson !== "string") return null;
+  if (o.taskPath !== undefined && (typeof o.taskPath !== "string" || o.taskPath.length === 0)) {
+    return null;
+  }
+  const d: Draft = { urdfPath: o.urdfPath, props: o.props as SimProp[], graphName: o.graphName };
+  if (o.taskPath !== undefined) d.taskPath = o.taskPath as string;
+  if (o.graphJson !== undefined) d.graphJson = o.graphJson as string;
+  return d;
+}
+
+/// The draft worth saving right now, or null with no robot loaded.
+export function draftSnapshot(s: StudioState): Draft | null {
+  if (!s.robot || !s.urdfPath) return null;
+  const d: Draft = { urdfPath: s.urdfPath, props: s.simProps, graphName: s.graphName };
+  if (s.task) d.taskPath = s.task.path;
+  if (s.graphNodes.length) {
+    d.graphJson = serializeGraph(s.graphNodes, s.graphEdges, s.graphName, s.robot.name);
+  }
+  return d;
+}
+
+function readDraft(): Draft | null {
+  try {
+    return validateDraft(JSON.parse(localStorage.getItem(DRAFT_KEY) ?? "null"));
+  } catch {
+    return null;
+  }
+}
+
+/// Put a stored draft back, when it was made on the workspace that is open
+/// now: same URDF, same task file (or none). A graph that no longer parses for
+/// this robot is dropped, not half-applied.
+function restoreDraft(get: () => StudioState, set: (p: Partial<StudioState>) => void): void {
+  const d = readDraft();
+  const st = get();
+  if (!d || !st.robot || st.error || st.urdfPath !== d.urdfPath) return;
+  if ((d.taskPath ?? null) !== (st.task?.path ?? null)) return;
+  set({ simProps: d.props });
+  if (d.graphJson) {
+    try {
+      adoptGraphJson(d.graphJson, d.graphName, get, set);
+    } catch {
+      // stale/broken draft graph: keep the empty canvas
+    }
+  }
+}
+
+// Off until the startup restore has run: the robot load that precedes it
+// resets props and graph, and saving that would overwrite the draft.
+let draftArmed = false;
+let draftTimer: ReturnType<typeof setTimeout> | undefined;
+let lastDraftJson: string | null = null;
+
+function writeDraft(): void {
+  if (!draftArmed) return;
+  const d = draftSnapshot(useStore.getState());
+  if (!d) return;
+  const json = JSON.stringify(d);
+  if (json === lastDraftJson) return;
+  lastDraftJson = json;
+  try {
+    localStorage.setItem(DRAFT_KEY, json);
+  } catch {
+    // storage unavailable — drafts degrade to "not kept", as before
+  }
+}
+
+/** Write the draft now (cancelling a pending debounced write). */
+export function flushDraft(): void {
+  clearTimeout(draftTimer);
+  writeDraft();
+}
+
+useStore.subscribe((s, prev) => {
+  if (
+    s.simProps === prev.simProps &&
+    s.graphNodes === prev.graphNodes &&
+    s.graphEdges === prev.graphEdges &&
+    s.graphName === prev.graphName &&
+    s.task === prev.task &&
+    s.urdfPath === prev.urdfPath
+  ) {
+    return;
+  }
+  if (!draftArmed) return;
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(writeDraft, 800);
+});
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", writeDraft);
+  window.addEventListener("beforeunload", writeDraft);
+}
+
+/** Test helper: arm or disarm draft saving and forget the last write. */
+export function _setDraftArmed(on: boolean): void {
+  draftArmed = on;
+  lastDraftJson = null;
 }
 
 // ---- test-only exports (no runtime behaviour change) ----

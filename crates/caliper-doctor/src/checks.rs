@@ -1,4 +1,4 @@
-//! The doctor's checks (codes A001–A016) over the lenient URDF DOM.
+//! The doctor's checks (codes A001–A017) over the lenient URDF DOM.
 //!
 //! Every check emits [`Finding`]s with a stable code, a plain-English message
 //! that names the offending field and value AND states the consequence, and —
@@ -227,9 +227,40 @@ fn check_duplicate_names(v: &View, out: &mut Vec<Finding>) {
     }
 }
 
+/// True when a link welded (by fixed joints only, any depth) below `link`
+/// carries a real `<inertial>`: the compiled body of a moving `link` then has
+/// mass even though `link` itself has none.
+fn welded_mass_below(v: &View, link: &str) -> bool {
+    let mut stack = vec![link.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(l) = stack.pop() {
+        if !seen.insert(l.clone()) {
+            continue; // a cycle is A015/parse territory, not ours
+        }
+        for (_, j) in &v.joints {
+            if j.attr("type") != Some("fixed")
+                || j.child("parent").and_then(|p| p.attr("link")) != Some(l.as_str())
+            {
+                continue;
+            }
+            let Some(c) = j.child("child").and_then(|c| c.attr("link")) else {
+                continue;
+            };
+            let has = v.links.iter().any(|(n, e)| {
+                n == c && matches!(inertial_status(e), InertialStatus::Present { .. })
+            });
+            if has {
+                return true;
+            }
+            stack.push(c.to_string());
+        }
+    }
+    false
+}
+
 /// A001 (missing/zero inertial), A002 (implausible tensor), A010 (zero-mass root).
 /// True when `link` is the `<child>` of a `type="fixed"` joint.
-fn welded_by_fixed_joint(v: &View, link: &str) -> bool {
+pub(crate) fn welded_by_fixed_joint(v: &View, link: &str) -> bool {
     v.joints.iter().any(|(_, j)| {
         j.attr("type") == Some("fixed")
             && j.child("child").and_then(|c| c.attr("link")) == Some(link)
@@ -302,7 +333,7 @@ fn check_inertials(v: &View, out: &mut Vec<Finding>) {
                     if has_repair_geometry(link) {
                         out.push(
                             Finding::warn(
-                                codes::MISSING_INERTIAL,
+                                codes::FIXED_LINK_NO_INERTIAL,
                                 format!(
                                     "link `{name}` (fixed joint) has {what} but carries \
                                      geometry: caliper treats it as massless, so gravity, \
@@ -317,6 +348,25 @@ fn check_inertials(v: &View, out: &mut Vec<Finding>) {
                             .auto(),
                         );
                     }
+                } else if welded_mass_below(v, name) {
+                    // the compiled body (this link + what is welded to it) has
+                    // mass: dynamics work; only this link's own weight is lost
+                    let mut f = Finding::warn(
+                        codes::MISSING_INERTIAL,
+                        format!(
+                            "moving link `{name}` has {what}; the bodies welded to it carry \
+                             mass, so caliper's dynamics and MJCF export still work, but \
+                             `{name}`'s own weight is ignored"
+                        ),
+                    )
+                    .hint(
+                        "give it a measured <inertial>, or repair with compute_inertials \
+                         (mass from its geometry at a given density)",
+                    );
+                    if has_repair_geometry(link) {
+                        f = f.auto();
+                    }
+                    out.push(f);
                 } else {
                     let mut f = Finding::error(
                         codes::MISSING_INERTIAL,
@@ -968,7 +1018,8 @@ mod tests {
             "body",
             "<collision><geometry><box size=\"0.04 0.04 0.04\"/></geometry></collision>",
         );
-        let f = with_code(&r, codes::MISSING_INERTIAL);
+        assert!(with_code(&r, codes::MISSING_INERTIAL).is_empty());
+        let f = with_code(&r, codes::FIXED_LINK_NO_INERTIAL);
         assert_eq!(f.len(), 1, "{}", r.render_text());
         assert_eq!(f[0].severity, Severity::Warn);
         assert!(f[0].auto_fixable);

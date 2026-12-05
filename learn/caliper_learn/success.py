@@ -510,7 +510,7 @@ def state_from_mujoco(model, data, *, tip_pos: Optional[Sequence[float]] = None)
     pos: dict[str, tuple[float, float, float]] = {}
     vel: dict[str, tuple[float, float, float]] = {}
     for jid in range(model.njnt):
-        if model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE:
+        if int(model.jnt_type[jid]) != int(mujoco.mjtJoint.mjJNT_FREE):
             continue
         bid = int(model.jnt_bodyid[jid])
         body = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, bid)

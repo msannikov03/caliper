@@ -17,7 +17,7 @@ Design notes (read before touching):
   exist (`nu == 0`). The honest path is therefore an internal PD on the qpos
   target, applied per physics substep through `data.qfrc_applied` as a
   COMPUTED-TORQUE law: `tau = M(q) @ (kp*(target - qpos) - kd*qvel) + qfrc_bias`
-  with `M` from `mj_fullM(qM)` and `qfrc_bias` MuJoCo's gravity+Coriolis force.
+  with `M` from `mj_fullM` (the dense inertia) and `qfrc_bias` MuJoCo's gravity+Coriolis force.
   The mass-matrix scaling is load-bearing, not a nicety: a fixed-gain PD
   (tau = kp*e - kd*qd + bias) diverges on low-inertia links — kp=100 against a
   ~1e-3 kg·m² link is an ω≈300 rad/s error dynamic that a 1 ms integrator
@@ -136,6 +136,17 @@ def _selection(addresses: list[int]):
     return a
 
 
+def _dense_inertia(mujoco, m, d, out) -> None:
+    """The dense joint-space inertia matrix into `out`. MuJoCo changed this
+    call: older releases take the sparse `d.qM` (`mj_fullM(m, out, d.qM)`);
+    current ones (3.17 and 4.x) take the data itself (`mj_fullM(m, d, out)`)
+    and have no `qM`."""
+    if hasattr(d, "qM"):
+        mujoco.mj_fullM(m, out, d.qM)
+    else:
+        mujoco.mj_fullM(m, d, out)
+
+
 def _robot_selectors(mujoco, model, robot):
     """Locate the robot's qpos/qvel entries in the compiled model, by joint
     NAME rather than by position.
@@ -160,7 +171,9 @@ def _robot_selectors(mujoco, model, robot):
                 "caliper.model_to_mjcf"
             )
         kind = model.jnt_type[jid]
-        if kind not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE):
+        # compare as ints: current MuJoCo enums are not equal to the numpy ints
+        # in `jnt_type` when the enum is on the left (`in` compares that way)
+        if int(kind) not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
             raise ValueError(
                 f"robot joint {name!r} compiled as MuJoCo joint type {int(kind)}, "
                 "expected hinge or slide (one qpos/qvel entry each)"
@@ -445,7 +458,7 @@ class VecSimEnv:
                     self._kp[i] * (target - d.qpos[self._q_sel])
                     - self._kd[i] * d.qvel[self._v_sel]
                 )
-                mujoco.mj_fullM(m, m_dense, d.qM)
+                _dense_inertia(mujoco, m, d, m_dense)
                 d.qfrc_applied[self._v_sel] = (
                     m_dense[self._v_ix] @ a_des + d.qfrc_bias[self._v_sel]
                 )

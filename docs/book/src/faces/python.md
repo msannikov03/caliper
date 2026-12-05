@@ -20,6 +20,20 @@ maturin develop -m crates/caliper-py/Cargo.toml
 
 ## Use
 
+<!-- snippet-setup
+import caliper
+_r = caliper.Robot.from_urdf("robot.urdf")
+seed = [0.1] * _r.ndof
+target = [list(col) for col in zip(*_r.fk([0.2] * _r.ndof))]  # column-major
+_rec = caliper.RecorderV3(_r, "data/pick_place", fps=30)
+for _e in range(2):
+    _rec.start_episode("reach")
+    for _i in range(30):
+        _q = [0.01 * _i + 0.1 * _e] * _r.ndof
+        _rec.append(_q, _q, _i / 30)
+    _rec.finalize_episode()
+_rec.close()
+-->
 ```python
 import caliper
 
@@ -48,7 +62,7 @@ findings never raise; only an uninspectable input does:
 ```python
 import caliper
 
-# Asset doctor: A001–A016 over a URDF/xacro. Findings are dicts with
+# Asset doctor: A001–A017 over a URDF/xacro. Findings are dicts with
 # {code, severity ("error"|"warning"|"info"), message, fix_hint, auto_fixable}.
 rep = caliper.doctor("robot.urdf")
 assert rep["clean"] or rep["errors"] == 0
@@ -56,12 +70,13 @@ assert rep["clean"] or rep["errors"] == 0
 # repair=True writes a repaired COPY (default <input>.repaired.urdf; the
 # input is never modified) and reports {out, applied, skipped, mesh_copies}.
 rep = caliper.doctor("robot.urdf", repair=True, density=2700.0)
-fixed = rep["repair"]["out"]
-assert caliper.doctor(fixed)["clean"]          # findings describe the ORIGINAL
+fixed = rep["repair"]["out"]                   # rep's findings describe the ORIGINAL;
+left = caliper.doctor(fixed)["findings"]       # re-run for what repair cannot fix
+assert not any(f["auto_fixable"] for f in left)  # (e.g. A005 stays: not auto-fixable)
 
 # Dataset doctor: D001–D016 over a LeRobotDataset v3.0 root. Also returns the
 # recomputed per-feature stats {dim, mean, std, min, max, bin_occupancy}.
-dr = caliper.data_doctor("~/datasets/pick_place")
+dr = caliper.data_doctor("data/pick_place")   # paths are taken literally (no ~)
 for f in dr["findings"]:
     print(f["severity"], f["code"], f["message"])
 

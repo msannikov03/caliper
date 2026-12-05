@@ -103,9 +103,10 @@ pub const REGISTRY: &[ZooEntry] = &[
         license: "BSD-3-Clause",
         source: "https://github.com/Kinovarobotics/ros2_kortex \
                  (kortex_description/robots/gen3_lite.urdf)",
-        known_doctor_errors: &["A001", "A003"],
-        doctor_note: "A001: end_effector_link is a massless MOVING link \
-                      upstream (joint_6); A003: collision meshes not embedded",
+        known_doctor_errors: &["A003"],
+        doctor_note: "A003: collision meshes not embedded. (end_effector_link is \
+                      massless upstream, but the gripper welded to it has mass: an \
+                      A001 Warn, dynamics work)",
     },
 ];
 

@@ -3747,8 +3747,20 @@ pub fn run() {
             policy::live_policy_stop,
             policy::live_policy_status
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Quitting (Cmd+Q, or closing the last window) must end a live
+            // session the way Stop does: the policy child is stopped and the
+            // session thread joined, which closes an open recording
+            // (`close_recorder`) instead of the process dying mid-write.
+            if let tauri::RunEvent::Exit = event {
+                let state = app.state::<AppState>();
+                if let Err(e) = live::live_stop_impl(&state) {
+                    log::error!(target: "studio::live", "stopping the session on exit: {e}");
+                }
+            }
+        });
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use caliper::motion::{
 };
 use caliper::planning::reach::{ReachChecker as EngineReach, ReachConfig, ReachStatus};
 use caliper::planning::{PlanError, Planner as EnginePlanner, PlannerConfig};
-use caliper::spatial::{Se3, Twist};
+use caliper::spatial::{Se3, Twist, rotation_from_matrix};
 use caliper_collision::{CollisionError, CollisionModel as EngineCollision, WorldScene};
 use caliper_dataset::{
     DatasetReader as EngineReaderV3, DatasetSpec as DatasetSpecV3, DatasetWriter as EngineWriterV3,
@@ -24,7 +24,7 @@ use caliper_sim_mujoco::mjcf::{
     Actuation, ContactMaterial, MjcfOptions, PropSpec, mjcf_from_model,
 };
 use caliper_sim_mujoco::task::TaskProp;
-use nalgebra::{DMatrix, Matrix3, UnitQuaternion, Vector3};
+use nalgebra::{DMatrix, Matrix3, Vector3};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use std::sync::{Arc, Mutex};
@@ -829,6 +829,15 @@ fn motion_limits(
     limits: Option<MotionLimits>,
 ) -> PyResult<EngineLimits> {
     match limits {
+        // Caller-built limits must match THIS robot: the engine indexes them
+        // per joint, so a short array used to panic across PyO3.
+        Some(l) if l.inner.vmax.len() != model.ndof => {
+            Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "limits have {} joint(s) but the robot has ndof={}",
+                l.inner.vmax.len(),
+                model.ndof
+            )))
+        }
         Some(l) => Ok(l.inner),
         None => EngineLimits::from_model(model, &MotionLimitsConfig::default())
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string())),
@@ -925,9 +934,12 @@ enum PoseInput {
 }
 
 /// The ONE pose extractor behind every pose-accepting method: [`PoseInput`]
-/// → `Se3`. The rotation block is projected onto SO(3) by `from_matrix` (the
-/// caller-supplied basis may be slightly non-orthonormal), matching the
-/// historical ik()/Studio se3_from_col_major path.
+/// → `Se3`. The rotation block is projected onto SO(3) by
+/// [`rotation_from_matrix`] (closed form; slightly non-orthonormal bases are
+/// projected, exact half-turns stay exact). The homogeneous part must read
+/// `[0, 0, 0, 1]` in the column-major layout: a ROW-major matrix (e.g. the
+/// output of `fk()`) is rejected with a hint instead of being silently
+/// transposed into a different target.
 fn se3_from_pose(label: &str, pose: &PoseInput) -> PyResult<Se3> {
     let shape_err = || {
         pyo3::exceptions::PyValueError::new_err(format!(
@@ -964,7 +976,27 @@ fn se3_from_pose(label: &str, pose: &PoseInput) -> PyResult<Se3> {
         at(2, 2),
     );
     let trans = Vector3::new(at(3, 0), at(3, 1), at(3, 2));
-    Ok(Se3::from_parts(trans, UnitQuaternion::from_matrix(&rot)))
+    let bottom = [at(0, 3), at(1, 3), at(2, 3), at(3, 3)];
+    let tol = 1e-6;
+    if bottom[..3].iter().any(|v| v.abs() > tol) || (bottom[3] - 1.0).abs() > tol {
+        let looks_row_major = at(3, 0).abs() <= tol
+            && at(3, 1).abs() <= tol
+            && at(3, 2).abs() <= tol
+            && (at(3, 3) - 1.0).abs() <= tol;
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{label}: the homogeneous row must be [0, 0, 0, 1] in the COLUMN-major layout \
+             (pose[3] = [tx, ty, tz, 1]); got bottom row {bottom:?}{}",
+            if looks_row_major {
+                ". This looks like a ROW-major matrix (fk() returns row-major): pass its \
+                 transpose, e.g. numpy `pose.T` or `[list(c) for c in zip(*pose)]`"
+            } else {
+                ""
+            }
+        )));
+    }
+    let q = rotation_from_matrix(&rot)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{label}: {e}")))?;
+    Ok(Se3::from_parts(trans, q))
 }
 
 /// `Planner.plan_to_pose`'s pose extractor: the unified forms of
@@ -992,10 +1024,9 @@ fn se3_from_12(t: &[f64]) -> PyResult<Se3> {
         )));
     }
     let rot = Matrix3::new(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
-    Ok(Se3::from_parts(
-        Vector3::new(t[9], t[10], t[11]),
-        UnitQuaternion::from_matrix(&rot),
-    ))
+    let q = rotation_from_matrix(&rot)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("target: {e}")))?;
+    Ok(Se3::from_parts(Vector3::new(t[9], t[10], t[11]), q))
 }
 
 /// A torque-driven gravity simulator (fixed-base, no contact).
@@ -1021,17 +1052,24 @@ impl Simulator {
                 "damping must be finite and >= 0 (negative damping injects energy), got {damping}"
             )));
         }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "dt must be finite and > 0, got {dt}"
+            )));
+        }
+        let substeps = substeps.max(1);
         let model = std::sync::Arc::new(robot.inner.model.clone());
         let mut inner = dynamics::Simulator::new(model).map_err(dyn_err)?;
         inner.set_gravity(grav(gravity));
         inner
             .set_damping(&vec![damping; robot.inner.model.ndof])
             .map_err(dyn_err)?;
-        inner.h_max = (dt / substeps.max(1) as f64).max(1e-6);
-        Ok(Simulator {
-            inner,
-            dt: if dt.is_finite() && dt > 0.0 { dt } else { 1e-3 },
-        })
+        inner.h_max = (dt / substeps as f64).max(1e-6);
+        // One `step()` of `dt` needs `substeps` micro-steps: the engine's
+        // substep budget must allow that, or every step is refused (it used to
+        // be a fixed 64, so substeps=65 could never step).
+        inner.max_substeps = inner.max_substeps.max(substeps);
+        Ok(Simulator { inner, dt })
     }
     fn step(&mut self) -> PyResult<()> {
         self.inner.step(self.dt).map_err(dyn_err)
@@ -1109,12 +1147,20 @@ impl Simulator {
         }
         let sdt = sample_dt.unwrap_or(self.dt).max(1e-4);
         let n = ((horizon / sdt).ceil() as usize).max(1);
+        // Advance each sample interval in pieces of at most `dt`, so a coarse
+        // sample_dt integrates exactly like stepping at `dt` (same micro-step
+        // size, same substep budget) instead of asking the engine for one huge
+        // step it must refuse ("diverged" at sample_dt = 0.02 with dt = 1e-3).
+        let pieces = ((sdt / self.dt).ceil() as usize).max(1);
+        let piece = sdt / pieces as f64;
         let (mut ts, mut qs, mut qds) = (vec![], vec![], vec![]);
         ts.push(self.inner.time());
         qs.push(self.inner.q().to_vec());
         qds.push(self.inner.qd().to_vec());
         for _ in 0..n {
-            self.inner.step(sdt).map_err(dyn_err)?;
+            for _ in 0..pieces {
+                self.inner.step(piece).map_err(dyn_err)?;
+            }
             ts.push(self.inner.time());
             qs.push(self.inner.q().to_vec());
             qds.push(self.inner.qd().to_vec());
@@ -1357,7 +1403,8 @@ impl ControlLoop {
     }
 }
 
-/// Writes a LeRobotDataset v2.1 episode to disk.
+/// Writes a LeRobotDataset v2.1 episode to disk. Deprecated: current lerobot
+/// (codebase v3.0) refuses v2.1 datasets without a conversion; use `RecorderV3`.
 #[pyclass]
 struct Recorder {
     inner: Option<EngineRecorder>,
@@ -1367,7 +1414,14 @@ struct Recorder {
 impl Recorder {
     #[new]
     #[pyo3(signature = (robot, out, fps=30))]
-    fn new(robot: &Robot, out: &str, fps: u32) -> PyResult<Self> {
+    fn new(py: Python<'_>, robot: &Robot, out: &str, fps: u32) -> PyResult<Self> {
+        PyErr::warn(
+            py,
+            &py.get_type::<pyo3::exceptions::PyDeprecationWarning>(),
+            c"caliper.Recorder writes the legacy LeRobot v2.1 layout, which current lerobot \
+              (codebase v3.0) refuses to load without a conversion; use caliper.RecorderV3",
+            1,
+        )?;
         let spec = DatasetSpec::from_model(&robot.inner.model, fps);
         let inner = EngineRecorder::create(out, spec).map_err(hal_err)?;
         Ok(Recorder { inner: Some(inner) })
@@ -1487,13 +1541,14 @@ impl RecorderV3 {
     /// `register_episode_video()` per episode plus `set_video_stats()` before
     /// `close()`.
     #[new]
-    #[pyo3(signature = (robot, out, fps=30, image_features=None, video_features=None))]
+    #[pyo3(signature = (robot, out, fps=30, image_features=None, video_features=None, commit_every_episode=true))]
     fn new(
         robot: &Robot,
         out: &str,
         fps: u32,
         image_features: Option<Vec<(String, usize, usize, usize)>>,
         video_features: Option<Vec<VideoFeatureArg>>,
+        commit_every_episode: bool,
     ) -> PyResult<Self> {
         let mut spec = dataset_spec_v3(&robot.inner.model, fps);
         for (name, height, width, channels) in image_features.unwrap_or_default() {
@@ -1505,7 +1560,11 @@ impl RecorderV3 {
                 name, height, width, channels, codec, pix_fmt,
             ));
         }
-        let inner = EngineWriterV3::create(out, spec).map_err(ds_err)?;
+        let mut inner = EngineWriterV3::create(out, spec).map_err(ds_err)?;
+        // Live recording: every finalize_episode lands on disk (data file
+        // sealed + meta rewritten), so a crash loses only the open take. Bulk
+        // generators opt out (one file per episode, meta rewritten each time).
+        inner.set_commit_every_episode(commit_every_episode);
         Ok(RecorderV3 {
             inner: Mutex::new(Some(inner)),
             task: None,
@@ -1618,9 +1677,14 @@ impl RecorderV3 {
         // (unregistered video, no frames) leaves the buffered frames in the
         // writer, so the episode must stay open for the caller to fix and
         // retry — dropping the task here would strand them.
-        self.with_writer(|w| w.save_episode(&task))?;
-        self.task = None;
-        Ok(())
+        let before = self.with_writer(|w| Ok(w.total_episodes()))?;
+        let saved = self.with_writer(|w| w.save_episode(&task));
+        // A per-episode disk commit can fail AFTER the episode was accepted
+        // (e.g. disk full while rewriting meta/): it is saved, so close it.
+        if saved.is_ok() || self.with_writer(|w| Ok(w.total_episodes()))? > before {
+            self.task = None;
+        }
+        saved
     }
     /// Finalize the dataset (writes meta/) and return its path. Consumes the recorder.
     fn close(&mut self) -> PyResult<String> {
@@ -2259,9 +2323,9 @@ fn log6(m: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
         m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2],
     );
     let trans = Vector3::new(m[0][3], m[1][3], m[2][3]);
-    // from_matrix projects onto SO(3) (the caller-supplied basis may be slightly
-    // non-orthonormal), matching the ik()/Studio path.
-    let quat = UnitQuaternion::from_matrix(&rot);
+    // Closed-form projection onto SO(3) (exact on half-turns), same as ik().
+    let quat = rotation_from_matrix(&rot)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("m: {e}")))?;
     let se3 = Se3::from_parts(trans, quat);
     Ok(se3.log().0.as_slice().to_vec())
 }
@@ -2349,7 +2413,7 @@ fn dataset_write_tags(
 /// the measured frame name (default = tip frame). Returns a dict
 /// `{offsets, rms_residual, iters, converged}`.
 #[pyfunction]
-#[pyo3(signature = (robot, observations, frame=None, max_iters=50, lambda=1e-9, tol_step=1e-12, tol_residual=1e-12))]
+#[pyo3(signature = (robot, observations, frame=None, max_iters=50, lambda_=1e-9, tol_step=1e-12, tol_residual=1e-12, **kwargs))]
 #[allow(clippy::too_many_arguments)]
 fn calibrate_joint_offsets(
     py: Python<'_>,
@@ -2357,10 +2421,27 @@ fn calibrate_joint_offsets(
     observations: Vec<(Vec<f64>, PoseInput)>,
     frame: Option<&str>,
     max_iters: usize,
-    lambda: f64,
+    lambda_: f64,
     tol_step: f64,
     tol_residual: f64,
+    kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyDict>> {
+    // `lambda` is a Python keyword, so the regularizer is named `lambda_`
+    // (same positional slot). The old spelling still works via
+    // `**{"lambda": x}`; anything else unknown is a TypeError as before.
+    let mut lambda = lambda_;
+    if let Some(kw) = kwargs {
+        for (k, v) in kw.iter() {
+            let key: String = k.extract()?;
+            if key == "lambda" {
+                lambda = v.extract()?;
+            } else {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "calibrate_joint_offsets() got an unexpected keyword argument '{key}'"
+                )));
+            }
+        }
+    }
     let model = &robot.inner.model;
     let f = resolve_frame(model, frame)?;
     let mut obs: Vec<(Vec<f64>, Se3)> = Vec::with_capacity(observations.len());

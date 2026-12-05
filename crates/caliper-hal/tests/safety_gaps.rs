@@ -1,0 +1,326 @@
+//! Audit 3e: safety gaps of the control path, each pinned by a sim test
+//! against a recording mock backend (no hardware exists yet).
+
+use caliper_hal::{
+    Clock, ControlLoop, ControlMode, Error, HoldSetpoint, JointState, PacedOpts, RobotBackend,
+    SafetyBackend, SafetyCheck, SafetyConfig, SafetyMonitor, Setpoint, Target, WatchdogAction,
+};
+use caliper_model::Model;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+fn pendulum() -> Arc<Model> {
+    Arc::new(
+        Model::from_urdf(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../oracle/fixtures/robots/dyn_pendulum2.urdf"
+        )))
+        .unwrap(),
+    )
+}
+
+/// What a mock backend was asked to do, in order.
+#[derive(Clone, Debug, PartialEq)]
+enum Cmd {
+    Pos(Vec<f64>),
+    Vel(Vec<f64>),
+    Tau(Vec<f64>),
+    EStop,
+}
+
+/// A backend that reports a fixed state and records every command. `fail_from`
+/// makes every command from that (0-based) index on fail.
+struct Mock {
+    mode: ControlMode,
+    q: Vec<f64>,
+    log: Arc<Mutex<Vec<Cmd>>>,
+    fail_from: Option<usize>,
+    estopped: bool,
+}
+
+impl Mock {
+    fn new(mode: ControlMode, q: Vec<f64>) -> (Self, Arc<Mutex<Vec<Cmd>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let m = Mock {
+            mode,
+            q,
+            log: log.clone(),
+            fail_from: None,
+            estopped: false,
+        };
+        (m, log)
+    }
+    fn record(&mut self, c: Cmd) -> Result<(), Error> {
+        let mut log = self.log.lock().unwrap();
+        let idx = log.iter().filter(|c| !matches!(c, Cmd::EStop)).count();
+        log.push(c);
+        match self.fail_from {
+            Some(k) if idx >= k => Err(Error::Backend("bus write failed".into())),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl RobotBackend for Mock {
+    fn dof(&self) -> usize {
+        self.q.len()
+    }
+    fn mode(&self) -> ControlMode {
+        self.mode
+    }
+    fn set_mode(&mut self, mode: ControlMode) -> Result<(), Error> {
+        self.mode = mode;
+        Ok(())
+    }
+    fn estop(&mut self) -> Result<(), Error> {
+        self.estopped = true;
+        self.log.lock().unwrap().push(Cmd::EStop);
+        Ok(())
+    }
+    fn clear_estop(&mut self) -> Result<(), Error> {
+        self.estopped = false;
+        Ok(())
+    }
+    fn is_estopped(&self) -> bool {
+        self.estopped
+    }
+    fn command_joint_positions(&mut self, q: &[f64]) -> Result<(), Error> {
+        self.record(Cmd::Pos(q.to_vec()))
+    }
+    fn command_joint_velocities(&mut self, qd: &[f64]) -> Result<(), Error> {
+        self.record(Cmd::Vel(qd.to_vec()))
+    }
+    fn command_joint_torques(&mut self, tau: &[f64]) -> Result<(), Error> {
+        self.record(Cmd::Tau(tau.to_vec()))
+    }
+    fn read_state(&mut self) -> Result<JointState, Error> {
+        Ok(JointState {
+            tick: 0,
+            t: 0.0,
+            q: self.q.clone(),
+            qd: Some(vec![0.0; self.q.len()]),
+            tau: None,
+        })
+    }
+    fn joint_positions(&self) -> Vec<f64> {
+        self.q.clone()
+    }
+}
+
+/// A setpoint that always asks for the same target with feed-forward.
+struct Fixed(Target);
+impl Setpoint for Fixed {
+    fn target(&mut self, _tick: u64, _t: f64) -> Option<Target> {
+        Some(self.0.clone())
+    }
+    fn dof(&self) -> usize {
+        self.0.q.len()
+    }
+}
+
+fn last(log: &Arc<Mutex<Vec<Cmd>>>) -> Cmd {
+    log.lock().unwrap().last().cloned().expect("a command")
+}
+
+// ---- 3e-6: a clamped target must not keep pushing outward via feed-forward ----
+
+#[test]
+fn feed_forward_never_pushes_past_a_position_limit() {
+    let m = pendulum();
+    let hi = m.limits[0].unwrap().1;
+    // velocity mode, the arm already AT the upper limit, the setpoint asking for
+    // beyond it while still moving outward
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![hi, 0.0]);
+    let mut lp = ControlLoop::new(b, m, 1e-3).unwrap();
+    let mut sp = Fixed(Target {
+        q: vec![hi + 0.5, 0.0],
+        qd: vec![1.0, 0.0],
+        qdd: vec![0.0, 0.0],
+    });
+    lp.step(&mut sp, None).unwrap();
+    let Cmd::Vel(v) = last(&log) else {
+        panic!("expected a velocity command")
+    };
+    assert!(v[0] <= 1e-12, "commands {} rad/s past the limit", v[0]);
+}
+
+#[test]
+fn a_target_resting_on_the_limit_does_not_creep_past_it() {
+    let m = pendulum();
+    let lo = m.limits[0].unwrap().0;
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![lo, 0.0]);
+    let mut lp = ControlLoop::new(b, m, 1e-3).unwrap();
+    let mut sp = Fixed(Target {
+        q: vec![lo, 0.0],
+        qd: vec![-1.0, 0.0],
+        qdd: vec![0.0, 0.0],
+    });
+    lp.step(&mut sp, None).unwrap();
+    let Cmd::Vel(v) = last(&log) else {
+        panic!("expected a velocity command")
+    };
+    assert!(v[0] >= -1e-12, "commands {} rad/s past the limit", v[0]);
+}
+
+// ---- 3e-4: refuse to arm on an invalid state; never invent the anchor ----
+
+#[test]
+fn a_non_finite_initial_state_refuses_to_arm() {
+    let (b, _) = Mock::new(ControlMode::Position, vec![f64::NAN, 0.0]);
+    assert!(ControlLoop::new(b, pendulum(), 1e-3).is_err());
+}
+
+#[test]
+fn a_non_finite_reading_mid_run_stops_the_step() {
+    let (b, log) = Mock::new(ControlMode::Position, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    lp.backend_mut().q = vec![f64::NAN, 0.0];
+    let mut sp = HoldSetpoint::new(vec![0.1, 0.0]);
+    assert!(lp.step(&mut sp, None).is_err());
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .all(|c| !matches!(c, Cmd::Pos(_)))
+    );
+}
+
+#[test]
+fn an_out_of_limit_start_walks_back_at_vmax() {
+    let m = pendulum();
+    let hi = m.limits[0].unwrap().1;
+    let vmax = m.vel_limit[0].unwrap();
+    let dt = 1e-3;
+    let start = hi + 0.3;
+    let (b, log) = Mock::new(ControlMode::Position, vec![start, 0.0]);
+    let mut lp = ControlLoop::new(b, m, dt).unwrap();
+    let mut sp = HoldSetpoint::new(vec![0.0, 0.0]);
+    lp.step(&mut sp, None).unwrap();
+    let Cmd::Pos(q) = last(&log) else {
+        panic!("expected a position command")
+    };
+    assert!(
+        (q[0] - start).abs() <= vmax * dt + 1e-12,
+        "first command jumps {} rad from the measured pose",
+        (q[0] - start).abs()
+    );
+}
+
+// ---- 3e-3: the rate-limit anchor only moves when a command is actually sent ----
+
+struct RejectAll;
+impl SafetyCheck for RejectAll {
+    fn check(&self, _q: &[f64]) -> Result<(), String> {
+        Err("in collision".into())
+    }
+}
+
+fn cfg() -> SafetyConfig {
+    SafetyConfig {
+        pos: vec![Some((-1.0, 1.0)), Some((-1.0, 1.0))],
+        vmax: vec![Some(1.0), Some(1.0)],
+        effort: vec![Some(5.0), Some(5.0)],
+        watchdog_timeout: None,
+        watchdog_action: WatchdogAction::Hold,
+    }
+}
+
+#[test]
+fn rejected_commands_do_not_advance_the_rate_limit_anchor() {
+    let (b, log) = Mock::new(ControlMode::Position, vec![0.0, 0.0]);
+    let dt = 0.01; // vmax·dt = 0.01 rad per command
+    let mut sb = SafetyBackend::new(b, SafetyMonitor::new(cfg(), &[0.0, 0.0]), dt);
+    sb.add_check(Box::new(RejectAll));
+    for _ in 0..10 {
+        assert!(sb.command_joint_positions(&[0.5, 0.0]).is_err());
+    }
+    assert_eq!(
+        sb.monitor().last(),
+        &[0.0, 0.0],
+        "anchor moved on rejections"
+    );
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_write_does_not_advance_the_rate_limit_anchor() {
+    let (mut b, _) = Mock::new(ControlMode::Position, vec![0.0, 0.0]);
+    b.fail_from = Some(0);
+    let mut sb = SafetyBackend::new(b, SafetyMonitor::new(cfg(), &[0.0, 0.0]), 0.01);
+    for _ in 0..5 {
+        assert!(sb.command_joint_positions(&[0.5, 0.0]).is_err());
+    }
+    assert_eq!(
+        sb.monitor().last(),
+        &[0.0, 0.0],
+        "anchor moved on failed writes"
+    );
+}
+
+// ---- 3e-2: torque commands are effort-capped by the safety decorator ----
+
+#[test]
+fn the_safety_decorator_caps_torques_at_the_effort_limit() {
+    let (b, log) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    let mut sb = SafetyBackend::new(b, SafetyMonitor::new(cfg(), &[0.0, 0.0]), 0.01);
+    sb.command_joint_torques(&[100.0, -100.0]).unwrap();
+    assert_eq!(last(&log), Cmd::Tau(vec![5.0, -5.0]));
+}
+
+// ---- 3e-5: a backend error stops the arm (mode hold), never just returns ----
+
+#[test]
+fn an_error_mid_run_sends_the_mode_hold() {
+    let (mut b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    b.fail_from = Some(3); // the 4th velocity write fails ...
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    lp.backend_mut().fail_from = Some(3);
+    let mut sp = HoldSetpoint::new(vec![0.2, 0.0]);
+    let err = lp.run_to(&mut sp, 50).unwrap_err();
+    assert!(err.to_string().contains("bus write failed"), "{err}");
+    // ... and the next thing the loop does is a zero-velocity hold (which also
+    // fails on this bus, so the e-stop latches)
+    let log = log.lock().unwrap();
+    assert_eq!(log[4], Cmd::Vel(vec![0.0, 0.0]), "{log:?}");
+    assert_eq!(log.last(), Some(&Cmd::EStop), "{log:?}");
+    assert!(lp.monitor().is_estopped());
+}
+
+// ---- 3e-1/3e-5: a paced run that completes leaves the arm stopped ----
+
+struct FakeClock(f64);
+impl Clock for FakeClock {
+    fn now(&mut self) -> f64 {
+        self.0
+    }
+    fn sleep_until(&mut self, t: f64) {
+        self.0 = self.0.max(t);
+    }
+}
+
+#[test]
+fn a_completed_paced_run_ends_with_the_mode_hold() {
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    let mut sp = HoldSetpoint::new(vec![0.2, 0.0]);
+    let mut clock = FakeClock(0.0);
+    lp.run_paced(&mut sp, 10, &mut clock, &PacedOpts::default(), &mut |_| {
+        true
+    })
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 11, "{log:?}"); // 10 ticks + the hold
+    assert!(matches!(&log[9], Cmd::Vel(v) if v[0] > 0.0), "{log:?}");
+    assert_eq!(log[10], Cmd::Vel(vec![0.0, 0.0]));
+    // opting out (to chain runs) leaves the last command in force
+    drop(log);
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    let opts = PacedOpts {
+        hold_at_end: false,
+        ..PacedOpts::default()
+    };
+    lp.run_paced(&mut sp, 10, &mut clock, &opts, &mut |_| true)
+        .unwrap();
+    assert_eq!(log.lock().unwrap().len(), 10);
+}

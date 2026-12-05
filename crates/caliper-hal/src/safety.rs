@@ -128,6 +128,23 @@ impl SafetyMonitor {
             warn_count: 0,
         }
     }
+    /// Anchor the rate limiter at the MEASURED pose `q0`, refusing to arm on a
+    /// reading it cannot trust: `q0` must have exactly `cfg.dof()` finite
+    /// values. Unlike [`new`](Self::new) nothing is clamped or invented: an
+    /// arm that starts outside a position limit is walked back into it at
+    /// `vmax` (the first target is clamped, then rate-limited from where the
+    /// arm really is), instead of being commanded to jump to the limit.
+    pub fn anchored(cfg: SafetyConfig, q0: &[f64]) -> Result<Self, Error> {
+        crate::check_len(q0.len(), cfg.dof())?;
+        crate::check_finite("initial joint state", q0)?;
+        Ok(Self {
+            q_prev: q0.to_vec(),
+            cfg,
+            estopped: false,
+            idle: 0.0,
+            warn_count: 0,
+        })
+    }
     pub fn dof(&self) -> usize {
         self.cfg.dof()
     }
@@ -151,12 +168,28 @@ impl SafetyMonitor {
     /// Sanitize a desired target: clamp to position limits, then rate-limit the
     /// step to `vmax·dt` from the last sanitized command. Returns the safe target
     /// and a [`Verdict`]. While e-stopped, returns the held pose with no motion.
+    ///
+    /// `gate` = [`propose`](Self::propose) + [`commit`](Self::commit): the
+    /// anchor moves at once. A caller that may still reject the target (a
+    /// collision check) or fail to send it should propose, and commit only
+    /// once the command was actually written.
     pub fn gate(&mut self, desired: &[f64], dt: f64) -> (Vec<f64>, Verdict) {
+        let (safe, v) = self.propose(desired, dt);
+        if v.estopped {
+            self.warn_count += 1;
+        } else {
+            self.commit(&safe, &v);
+        }
+        (safe, v)
+    }
+
+    /// The safe target for `desired` (see [`gate`](Self::gate)) WITHOUT moving
+    /// the rate-limit anchor or the watchdog.
+    pub fn propose(&self, desired: &[f64], dt: f64) -> (Vec<f64>, Verdict) {
         let n = self.cfg.dof();
         let mut v = Verdict::default();
         if self.estopped {
             v.estopped = true;
-            self.warn_count += 1;
             return (self.q_prev.clone(), v);
         }
         let mut out = vec![0.0; n];
@@ -184,12 +217,19 @@ impl SafetyMonitor {
             }
             *slot = target;
         }
-        if v.clamped_position || v.limited_velocity {
+        (out, v)
+    }
+
+    /// Record `safe` (from [`propose`](Self::propose)) as sent: it becomes the
+    /// rate-limit anchor and resets the watchdog.
+    pub fn commit(&mut self, safe: &[f64], verdict: &Verdict) {
+        if verdict.clamped_position || verdict.limited_velocity {
             self.warn_count += 1;
         }
-        self.q_prev.copy_from_slice(&out);
+        for (slot, &x) in self.q_prev.iter_mut().zip(safe) {
+            *slot = x;
+        }
         self.idle = 0.0;
-        (out, v)
     }
 
     /// Advance the watchdog when a tick issues NO command. Returns a [`Verdict`]
@@ -314,14 +354,19 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
         self.inner.set_mode(mode)
     }
     fn command_joint_positions(&mut self, q: &[f64]) -> Result<(), Error> {
-        let (safe, verdict) = self.monitor.gate(q, self.dt);
+        // The anchor moves only once the command was actually written: a
+        // rejected or failed command must not let the NEXT one jump several
+        // vmax·dt steps at once.
+        let (safe, verdict) = self.monitor.propose(q, self.dt);
         if verdict.estopped {
             return Err(Error::EStopActive);
         }
         for c in &self.checks {
             c.check(&safe).map_err(Error::Collision)?;
         }
-        self.inner.command_joint_positions(&safe)
+        self.inner.command_joint_positions(&safe)?;
+        self.monitor.commit(&safe, &verdict);
+        Ok(())
     }
     fn command_joint_velocities(&mut self, qd: &[f64]) -> Result<(), Error> {
         // Mirror the position path: never let a non-position command bypass the
@@ -343,11 +388,22 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
         self.inner.command_joint_velocities(&safe)
     }
     fn command_joint_torques(&mut self, tau: &[f64]) -> Result<(), Error> {
+        // Mirror the velocity path: clamp each joint to its effort cap where the
+        // model defines one (a joint without a cap passes through).
         if self.monitor.is_estopped() {
             return Err(Error::EStopActive);
         }
         check_finite("joint torques", tau)?;
-        self.inner.command_joint_torques(tau)
+        let cfg = self.monitor.config();
+        let safe: Vec<f64> = tau
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| match cfg.effort.get(i).copied().flatten() {
+                Some(c) => t.clamp(-c.abs(), c.abs()),
+                None => t,
+            })
+            .collect();
+        self.inner.command_joint_torques(&safe)
     }
     fn read_state(&mut self) -> Result<JointState, Error> {
         self.inner.read_state()
@@ -357,6 +413,9 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
     }
     fn step(&mut self, dt: f64) -> Result<(), Error> {
         self.inner.step(dt)
+    }
+    fn real_time(&self) -> bool {
+        self.inner.real_time()
     }
 }
 

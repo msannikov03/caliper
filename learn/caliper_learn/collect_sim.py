@@ -98,11 +98,13 @@ def collect_camera_dataset(
         )
         rec = caliper.RecorderV3(
             robot, str(out_dir), fps=fps, video_features=[vrec.feature_spec()],
+            commit_every_episode=False,  # bulk + regenerable: packed layout
         )
     else:
         rec = caliper.RecorderV3(
             robot, str(out_dir), fps=fps,
             image_features=[(image_key, scene.height, scene.width, 3)],
+            commit_every_episode=False,  # bulk + regenerable: packed layout
         )
         vrec = None
     cm = caliper.CollisionModel(robot, ground=ground, boxes=boxes, margin=0.0)

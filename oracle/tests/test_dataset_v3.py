@@ -97,6 +97,8 @@ def test_native_layout_is_v30_on_disk(native):
     assert info["total_frames"] == total
     assert info["total_tasks"] == 2
     assert (ds_root / "data/chunk-000/file-000.parquet").exists()
+    # RecorderV3 commits every finalized episode to disk: one data file each.
+    assert (ds_root / "data/chunk-000/file-001.parquet").exists()
     assert (ds_root / "meta/episodes/chunk-000/file-000.parquet").exists()
     assert (ds_root / "meta/tasks.parquet").exists()
     assert (ds_root / "meta/stats.json").exists()
@@ -159,6 +161,58 @@ def test_one_optimizer_step_on_native_batch(native):
     loss_after = torch.nn.functional.mse_loss(model(obs), act)
     assert torch.isfinite(loss_before) and torch.isfinite(loss_after)
     assert loss_after.item() < loss_before.item()
+
+
+def test_lerobot_loads_a_crashed_recording(tmp_path):
+    """A RecorderV3 killed mid-take (no close) leaves a dataset lerobot loads,
+    holding every finalized episode."""
+    from test_dataset_durability import LENGTHS, _crash
+
+    root = tmp_path / "caliper" / "crashed"
+    _crash("v3", root)
+    ds = LeRobotDataset("caliper/crashed", root=str(root))
+    assert ds.num_episodes == len(LENGTHS)
+    assert len(ds) == sum(LENGTHS)
+    last = ds[len(ds) - 1]
+    assert int(last["episode_index"]) == len(LENGTHS) - 1
+    # child writes state[0] = episode + 0.01 * k; last frame of episode 1
+    assert float(last["observation.state"][0]) == pytest.approx(1.06, abs=1e-6)
+
+
+# meta files in the order a commit renames them into place (data file first)
+_COMMIT_ORDER = ["tasks.parquet", "episodes/chunk-000/file-000.parquet", "stats.json", "info.json"]
+
+
+@pytest.mark.parametrize("renamed", [0, 1, 2, 3])
+def test_lerobot_loads_every_kill_point_inside_a_commit(tmp_path, renamed):
+    """A kill between two renames of episode 3's commit: its data file is
+    already sealed (lerobot globs data/*/*.parquet, so it SEES it) and the
+    first `renamed` meta files are new, the rest still from episode 2's
+    commit. lerobot must load the dataset as the 2 committed episodes."""
+    import shutil
+
+    r = caliper.Robot.from_urdf(str(ROBOTS / "showcase6.urdf"))
+    root = tmp_path / "full"
+    rec = caliper.RecorderV3(r, str(root), fps=30)
+    for ep, n in enumerate([5, 7, 4]):
+        if ep == 2:
+            shutil.copytree(root / "meta", tmp_path / "meta_e2")
+        rec.start_episode(f"task {ep}")  # episode 3 adds a NEW task
+        for k in range(n):
+            rec.append([ep + 0.01 * k] * 6, [0.0] * 6, k / 30)
+        rec.finalize_episode()
+    state = tmp_path / "caliper" / f"kill{renamed}"
+    shutil.copytree(root, state)
+    for f in _COMMIT_ORDER[renamed:]:
+        shutil.copyfile(tmp_path / "meta_e2" / f, state / "meta" / f)
+    assert (state / "data/chunk-000/file-002.parquet").exists()  # the orphan
+
+    ds = LeRobotDataset(f"caliper/kill{renamed}", root=str(state))
+    assert ds.num_episodes == 2
+    assert len(ds) == 5 + 7
+    last = ds[len(ds) - 1]
+    assert int(last["episode_index"]) == 1
+    assert float(last["observation.state"][0]) == pytest.approx(1.06, abs=1e-6)
 
 
 def test_readerv3_reads_back_writer_output(native):

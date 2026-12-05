@@ -8,7 +8,7 @@
 //! `dropped_collider_frames`, and the kinematics stay exact.
 //!
 //! Honesty over polish: the files are vendored VERBATIM, so the upstream
-//! defects (massless attachment frames) and the non-embedded meshes surface in
+//! defects (a massless moving link) and the non-embedded meshes surface in
 //! `caliper doctor` as Error findings. Each entry documents exactly which
 //! codes to expect ([`ZooEntry::known_doctor_errors`]) instead of papering
 //! over them, and the unit tests pin that set.
@@ -66,9 +66,9 @@ pub const REGISTRY: &[ZooEntry] = &[
         license: "BSD-2-Clause",
         source: "https://github.com/Gepetto/example-robot-data \
                  (robots/panda_description/urdf/panda.urdf)",
-        known_doctor_errors: &["A001", "A003"],
-        doctor_note: "A001: panda_link8/panda_hand_tcp are massless attachment \
-                      frames upstream; A003: collision meshes not embedded",
+        known_doctor_errors: &["A003"],
+        doctor_note: "A003: collision meshes not embedded (the massless \
+                      panda_link8/panda_hand_tcp are fixed frames: no finding)",
     },
     ZooEntry {
         name: "so101_new_calib",
@@ -104,9 +104,8 @@ pub const REGISTRY: &[ZooEntry] = &[
         source: "https://github.com/Kinovarobotics/ros2_kortex \
                  (kortex_description/robots/gen3_lite.urdf)",
         known_doctor_errors: &["A001", "A003"],
-        doctor_note: "A001: end_effector_link/dummy_link/tool_frame are \
-                      massless tool frames upstream; A003: collision meshes \
-                      not embedded",
+        doctor_note: "A001: end_effector_link is a massless MOVING link \
+                      upstream (joint_6); A003: collision meshes not embedded",
     },
 ];
 

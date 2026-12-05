@@ -16,9 +16,8 @@ mode this engine exists to close.
 
 **Studio (macOS, Apple Silicon):** grab the `.dmg` from
 [Releases](https://github.com/msannikov03/caliper/releases). The app is signed
-with a Development certificate but **not yet notarized**, so on first open:
-right-click the app → **Open** → Open (or allow it under *System Settings →
-Privacy & Security*). That's it — one file, no ROS, no GPU, no cloud.
+with a Developer ID and notarized, so it opens normally. That's it — one file,
+no ROS, no GPU, no cloud.
 
 **CLI + Python face (from source — also where the sample robots live):**
 
@@ -92,8 +91,9 @@ through the five modes and ⌘K (replay it any time: ⌘K → *Show tour*).
 > the samples dropdown, or File → Open a complete
 > [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100) checkout.
 
-Studio remembers your session — robot, pose, mode — and restores it on the
-next launch.
+Studio remembers your session (robot, pose, mode, and the open task file) and
+restores it on the next launch. Saved poses are kept per robot file and survive
+Reload and restarts.
 
 ## 3 · Run the doctor on it
 

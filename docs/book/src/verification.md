@@ -62,9 +62,10 @@ This tests logic, **not** rendering.
 
 These are stated plainly because pretending otherwise would be the real defect:
 
-1. **The GUI has never been run.** The entire Studio (all its modes plus the node
-   editor) is build-checked and statically reviewed only. Its rendering and
-   interactions are unverified. The first `tauri dev` is the real test.
+1. **No automated GUI test.** Studio (all its modes plus the node editor) is
+   build-checked, its Tauri backend has Rust unit tests and its frontend logic
+   has vitest tests, but nothing drives the running app: rendering and
+   interactions are outside what CI verifies.
 2. **Self-consistent-only clusters.** Several components are re-derived-correct
    but validated only against Caliper itself, not an independent reference:
    SE(3) `log6`/`V⁻¹` and its small-angle branch; the adjoint and 6×6 spatial

@@ -14,7 +14,8 @@
 //!   |q̈ᵢ| = |Δqᵢ|·s̈  ≤ amaxᵢ   ⟺  s̈ ≤ s̈_max = minᵢ amaxᵢ/|Δqᵢ|
 //! and a rest-to-rest **bang-bang** (trapezoid/triangle) profile in `s` over
 //! `[0,1]` is time-optimal subject to those two scalar bounds. Segments are
-//! concatenated (rest between them) and resampled onto a uniform `dt` grid via
+//! concatenated (rest between them) and resampled onto a uniform knot grid
+//! (no coarser than `dt`, ≥ 32 knots per segment, see `path_knot_grid`) via
 //! the crate-private `Trajectory::from_knots`.
 //!
 //! Scope. This is the honest, provably-bounded subset: corner *stops*. Blended
@@ -24,7 +25,7 @@
 
 use crate::MotionError;
 use crate::limits::MotionLimits;
-use crate::trajectory::{TrajKind, Trajectory};
+use crate::trajectory::{TrajKind, Trajectory, path_knot_grid};
 
 const EPS_DQ: f64 = 1e-9;
 
@@ -112,7 +113,7 @@ struct Seg {
 }
 
 /// Time-optimal (acceleration-limited, corner-stopping) retiming of `waypoints`
-/// (≥1 rows, each length = ndof) onto a uniform `dt` grid.
+/// (≥1 rows, each length = ndof) onto a uniform knot grid no coarser than `dt`.
 ///
 /// Velocity and acceleration are bounded by `limits.vmax`/`limits.amax` on every
 /// joint everywhere along the path (jerk is *not* limited — bang-bang has step
@@ -180,13 +181,20 @@ pub fn retime_time_optimal(
         ));
     }
 
-    // Resample on a uniform global grid (last sample lands exactly on `total`).
-    let nsteps = (total / dt).ceil() as usize;
+    // Resample on a uniform global grid: spacing <= dt, fine enough that every
+    // segment gets MIN_KNOTS_PER_SEGMENT intervals (so corners are not cut
+    // between knots), last knot exactly on `total` (no stretched last interval).
+    let min_seg = segs.iter().map(|s| s.dur).fold(f64::INFINITY, f64::min);
+    let (nsteps, h) = path_knot_grid(total, min_seg, dt);
     let mut qs = Vec::with_capacity(nsteps + 1);
     let mut qds = Vec::with_capacity(nsteps + 1);
     let mut qdds = Vec::with_capacity(nsteps + 1);
     for k in 0..=nsteps {
-        let t = (k as f64 * dt).min(total);
+        let t = if k == nsteps {
+            total
+        } else {
+            (k as f64 * h).min(total)
+        };
         let (q, v, a) = sample_at(&segs, t);
         qs.push(q);
         qds.push(v);
@@ -195,7 +203,7 @@ pub fn retime_time_optimal(
 
     Ok(Trajectory::from_knots(
         TrajKind::Plan,
-        dt,
+        h,
         qs,
         qds,
         qdds,

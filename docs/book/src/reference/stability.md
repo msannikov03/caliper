@@ -95,7 +95,9 @@ runs in CI:
   everything on GPU-less runners, and structurally by
   `scripts/assert-lean.sh`, which fails the build if the core facade crate
   ever pulls a GPU/sim/transport dependency.
-- **Offline-capable.** Nothing in the engine or faces phones home. The oracle
+- **Offline-capable.** The engine, the CLI and the Python face never touch the
+  network. Studio makes one update check against the signed release manifest
+  (`latest.json`) about 4 s after launch; a failed check is silent. The oracle
   sets `HF_HUB_OFFLINE=1` so an accidental network dependency fails loudly;
   the policy runner loads checkpoints from local directories only.
 - **Deterministic seeded simulation.** The engine is clock-free — state

@@ -20,12 +20,16 @@ collect  →  data  →  policy  →  train  →  checkpoint  →  deploy
   **v3.0 native** layout — see [Control & safety](control-safety.md); the
   sidecar's own collector still emits v2.1.)
 - **data** — a goal-conditioned torch `Dataset` with **train-only** normalization
-  statistics.
+  statistics. `load_episodes` reads both layouts: v3.0 (`RecorderV3`,
+  `collect_sim`, `caliper record`, Studio teleop) via `DatasetReaderV3` and
+  v2.1 via `DatasetReader`, chosen from `meta/info.json`'s `codebase_version`.
 - **policy** — `build_policy` for `bc_mlp`, `act_lite`, or the diffusion head;
   normalization stats are stored as model buffers so they round-trip with the
   weights.
-- **train** — `fit` on CPU.
-- **checkpoint** — save/restore round-trip.
+- **train** — `fit` on CPU (or `device="mps"` / `"cuda"`; the trained policy's
+  `predict` runs on whatever device its weights are on and returns NumPy).
+- **checkpoint** — save/restore round-trip; `load_checkpoint` uses
+  `torch.load(weights_only=True)`, so loading never unpickles arbitrary objects.
 - **deploy** — closed-loop in sim via `ControlLoop.step_with_target`.
 
 ## Hard-won lessons (baked into the code)

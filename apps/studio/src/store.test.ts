@@ -26,6 +26,7 @@
 
 // vi.mock calls are hoisted before imports by Vitest.
 import { vi, describe, it, expect, beforeEach } from "vitest";
+import type { TaskInfo } from "./sim/task";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -67,6 +68,7 @@ import {
   validateSession,
   clampQ,
   sessionRestorePlan,
+  sessionSnapshot,
   _resetNodeSeq,
   _flushLive,
   _resetLive,
@@ -309,6 +311,93 @@ describe("validateSession — stored-session shape check", () => {
       expect(validateSession({ ...GOOD, mode })).not.toBeNull();
     }
     expect(validateSession({ ...GOOD, q: [] })).toEqual({ ...GOOD, q: [] });
+  });
+});
+
+describe("session — the open task is part of it (audit 3g-3)", () => {
+  const GOOD = { urdfPath: "/robots/arm.urdf", mode: "simulate", q: [0.1, -0.2] };
+  const TASK = "/tasks/pick.caliper-task.json";
+  const asTask = (path: string) => ({ path }) as unknown as TaskInfo;
+
+  it("validateSession keeps a taskPath; a malformed one drops only the task", () => {
+    expect(validateSession({ ...GOOD, taskPath: TASK })).toEqual({ ...GOOD, taskPath: TASK });
+    expect(validateSession({ ...GOOD, taskPath: 7 })).toEqual(GOOD);
+    expect(validateSession({ ...GOOD, taskPath: "" })).toEqual(GOOD);
+  });
+
+  it("sessionSnapshot records the open task's file, and nothing without one", () => {
+    useStore.setState({ robot: MOCK_ROBOT, urdfPath: "/r.urdf", q: [0, 0], task: asTask(TASK) });
+    expect(sessionSnapshot(useStore.getState())?.taskPath).toBe(TASK);
+    useStore.setState({ task: null });
+    expect(sessionSnapshot(useStore.getState())).not.toHaveProperty("taskPath");
+  });
+
+  /** restoreSession with the file-opening actions stubbed (they need the
+   *  backend) and the REAL setJoint/setMode, so the resulting pose and mode are
+   *  what is checked. The task's own start pose is [0, 0], in Simulate. */
+  async function restoreWith(stored: object, taskExists: boolean) {
+    // this jsdom setup has no Web Storage: a one-key in-memory stand-in
+    const mem = new Map<string, string>([["caliper.session", JSON.stringify(stored)]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => void mem.set(k, v),
+      removeItem: (k: string) => void mem.delete(k),
+    });
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) =>
+      cmd === "path_exists" ? (args as { path: string }).path !== TASK || taskExists : undefined,
+    );
+    const orig = useStore.getState();
+    const openTask = vi.fn(async (path?: string) => {
+      useStore.setState({
+        robot: MOCK_ROBOT,
+        urdfPath: GOOD.urdfPath,
+        task: asTask(path!),
+        error: null,
+        mode: "simulate",
+        q: [0, 0],
+      });
+    });
+    const load = vi.fn(async (path: string) => {
+      useStore.setState({ robot: MOCK_ROBOT, urdfPath: path, error: null, mode: "jog", q: [0, 0] });
+    });
+    useStore.setState({ openTask, refreshFrames: vi.fn(async () => {}) });
+    try {
+      await useStore.getState().restoreSession(load);
+      // setJoint schedules its FK refresh on the next animation frame: let it
+      // fire HERE (into the stub), not in some later test
+      await new Promise((r) => requestAnimationFrame(() => r(null)));
+    } finally {
+      useStore.setState({ openTask: orig.openTask, refreshFrames: orig.refreshFrames });
+      mockInvoke.mockReset();
+      vi.unstubAllGlobals();
+    }
+    const st = useStore.getState();
+    return { openTask, load, mode: st.mode, q: st.q, task: st.task?.path ?? null };
+  }
+
+  it("a task session saved in Jog reopens the task, then gets its pose back", async () => {
+    const r = await restoreWith({ ...GOOD, mode: "jog", taskPath: TASK }, true);
+    expect(r.openTask).toHaveBeenCalledWith(TASK);
+    expect(r.load).not.toHaveBeenCalled();
+    expect(r.task).toBe(TASK);
+    expect(r.mode).toBe("jog");
+    expect(r.q).toEqual([0.1, -0.2]);
+  });
+
+  it("a task session saved in Simulate starts from the task's own pose", async () => {
+    const r = await restoreWith({ ...GOOD, mode: "simulate", taskPath: TASK }, true);
+    expect(r.task).toBe(TASK);
+    expect(r.mode).toBe("simulate");
+    expect(r.q).toEqual([0, 0]);
+  });
+
+  it("a task file that vanished falls back to the robot-only restore", async () => {
+    const r = await restoreWith({ ...GOOD, mode: "motion", taskPath: TASK }, false);
+    expect(r.openTask).not.toHaveBeenCalled();
+    expect(r.load).toHaveBeenCalledWith(GOOD.urdfPath, false);
+    expect(r.task).toBeNull();
+    expect(r.mode).toBe("motion");
+    expect(r.q).toEqual([0.1, -0.2]);
   });
 });
 

@@ -58,11 +58,14 @@ input is expanded first via `caliper_model::xacro`.
 
 ### Check catalog
 
-**A001 — missing/zero `<inertial>` on a non-root link** *(Error,
-auto-fixable)*. Any movable link (or fixed link folded onto one) without a
-real `<inertial>` flips the whole model to `has_inertia = false`, which gates
-off every dynamics entry point (simulation, computed-torque control, gravity
-compensation). Repair: `compute_inertials` fills mass/COM/tensor from the
+**A001 — missing/zero `<inertial>` on a non-root link** *(Error or Warn,
+auto-fixable)*. A **moving** link without a real `<inertial>` flips the whole
+model to `has_inertia = false`, which gates off every dynamics entry point
+(simulation, computed-torque control, gravity compensation) and MJCF export —
+an Error. A **fixed** link without one is compiled as massless and folded in
+as zero mass: a geometry-less frame such as `tool0` is correct URDF and not a
+finding; a fixed link that carries geometry is a Warn (its weight is
+ignored). Repair: `compute_inertials` fills mass/COM/tensor from the
 link's collision (else visual) geometry at a uniform density — analytic
 formulas for primitives, divergence-theorem integrals for meshes. It never
 overwrites an explicit inertial with positive mass, and never touches the

@@ -4,7 +4,9 @@
 //! (linear part first, angular last), matching Pinocchio's `Motion` / `log6` / `exp6`
 //! so cross-validation is an element-wise comparison. (Modern Robotics uses `[ω; v]`;
 //! swap blocks when porting those formulas.)
-use nalgebra::{Isometry3, Matrix3, Matrix6, Translation3, UnitQuaternion, Vector3, Vector6};
+use nalgebra::{
+    Isometry3, Matrix3, Matrix6, Rotation3, Translation3, UnitQuaternion, Vector3, Vector6,
+};
 
 /// Small-angle threshold on θ = ‖ω‖. Chosen so the (θ²-corrected) Taylor branch
 /// and the closed forms are *both* accurate across the crossover — the closed
@@ -205,6 +207,176 @@ impl SpatialInertia {
     #[inline]
     pub fn mass(&self) -> f64 {
         self.0[(0, 0)]
+    }
+}
+
+/// Why a 3×3 matrix could not be turned into a rotation by [`rotation_from_matrix`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotationError {
+    /// An entry is NaN or infinite.
+    NonFinite,
+    /// The matrix is (numerically) rank-deficient, so no nearest rotation is defined.
+    Degenerate,
+    /// The determinant is negative: the matrix is a reflection, not a rotation.
+    Reflection,
+}
+
+impl std::fmt::Display for RotationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RotationError::NonFinite => "rotation block has a non-finite entry",
+            RotationError::Degenerate => "rotation block is rank-deficient (not a rotation)",
+            RotationError::Reflection => {
+                "rotation block has a negative determinant (a reflection, not a rotation)"
+            }
+        })
+    }
+}
+
+impl std::error::Error for RotationError {}
+
+/// Nearest rotation to `m` (projection onto SO(3) by SVD), as a unit quaternion.
+///
+/// This is the one conversion every pose entry point should use. It is closed
+/// form: the SVD projection `U·Vᵀ` followed by the trace-branching quaternion
+/// extraction of [`UnitQuaternion::from_rotation_matrix`]. nalgebra's
+/// `UnitQuaternion::from_matrix` is an *iterative* projection started at the
+/// identity and can stall there on an exact half-turn (e.g. `diag(-1, 1, -1)`,
+/// a tool-down target), silently returning the identity rotation.
+///
+/// Slightly non-orthonormal input (rounded or hand-typed bases) is projected,
+/// as before. Non-finite, rank-deficient and reflecting matrices are rejected.
+pub fn rotation_from_matrix(m: &Matrix3<f64>) -> Result<UnitQuaternion<f64>, RotationError> {
+    if m.iter().any(|v| !v.is_finite()) {
+        return Err(RotationError::NonFinite);
+    }
+    let svd = m.svd(true, true);
+    let (u, v_t) = match (svd.u, svd.v_t) {
+        (Some(u), Some(v_t)) => (u, v_t),
+        _ => return Err(RotationError::Degenerate),
+    };
+    let s_max = svd.singular_values.max();
+    let s_min = svd.singular_values.min();
+    if s_max <= 0.0 || s_min <= s_max * 1e-9 {
+        return Err(RotationError::Degenerate);
+    }
+    if m.determinant() < 0.0 {
+        return Err(RotationError::Reflection);
+    }
+    let r = u * v_t;
+    Ok(UnitQuaternion::from_rotation_matrix(
+        &Rotation3::from_matrix_unchecked(r),
+    ))
+}
+
+impl Se3 {
+    /// `Se3` from a translation and a (near-)rotation matrix, via
+    /// [`rotation_from_matrix`].
+    pub fn try_from_rotation_matrix(
+        t: Vector3<f64>,
+        r: &Matrix3<f64>,
+    ) -> Result<Self, RotationError> {
+        Ok(Se3::from_parts(t, rotation_from_matrix(r)?))
+    }
+}
+
+#[cfg(test)]
+mod rotation_from_matrix_tests {
+    use super::*;
+
+    fn half_turn(axis: Vector3<f64>) -> Matrix3<f64> {
+        let a = axis.normalize();
+        2.0 * a * a.transpose() - Matrix3::identity()
+    }
+
+    fn angle_between(a: &Matrix3<f64>, b: &Matrix3<f64>) -> f64 {
+        let e = a.transpose() * b;
+        let s = Vector3::new(
+            e[(2, 1)] - e[(1, 2)],
+            e[(0, 2)] - e[(2, 0)],
+            e[(1, 0)] - e[(0, 1)],
+        )
+        .norm()
+            / 2.0;
+        let c = (e.trace() - 1.0) / 2.0;
+        s.atan2(c)
+    }
+
+    #[test]
+    fn exact_half_turns_are_not_collapsed_to_identity() {
+        let mut axes = vec![
+            Vector3::x(),
+            Vector3::y(),
+            Vector3::z(),
+            -Vector3::y(),
+            Vector3::new(1.0, 1.0, 0.0),
+            Vector3::new(1.0, 0.0, 1.0),
+            Vector3::new(0.0, 1.0, 1.0),
+            Vector3::new(1.0, 1.0, 1.0),
+        ];
+        // deterministic pseudo-random axes (no rand dev-dependency needed)
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..500 {
+            let mut c = [0.0; 3];
+            for v in c.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *v = (x as f64 / u64::MAX as f64) * 2.0 - 1.0;
+            }
+            axes.push(Vector3::new(c[0], c[1], c[2]));
+        }
+        for a in axes {
+            let r = half_turn(a);
+            let q = rotation_from_matrix(&r).unwrap();
+            let got = q.to_rotation_matrix().into_inner();
+            assert!(
+                angle_between(&got, &r) < 1e-12,
+                "half-turn about {a:?} came back {} rad off",
+                angle_between(&got, &r)
+            );
+        }
+    }
+
+    #[test]
+    fn tool_down_is_exact() {
+        let r = Matrix3::from_diagonal(&Vector3::new(-1.0, 1.0, -1.0));
+        let got = rotation_from_matrix(&r)
+            .unwrap()
+            .to_rotation_matrix()
+            .into_inner();
+        assert!((got - r).abs().max() < 1e-15);
+    }
+
+    #[test]
+    fn near_orthonormal_input_is_projected() {
+        let r = UnitQuaternion::from_euler_angles(0.3, -0.2, 1.1)
+            .to_rotation_matrix()
+            .into_inner();
+        let noisy = r * 1.0001 + Matrix3::new(1e-5, 0.0, 0.0, 0.0, -2e-5, 0.0, 3e-6, 0.0, 0.0);
+        let got = rotation_from_matrix(&noisy)
+            .unwrap()
+            .to_rotation_matrix()
+            .into_inner();
+        assert!(angle_between(&got, &r) < 1e-4);
+    }
+
+    #[test]
+    fn invalid_matrices_are_rejected() {
+        let mut nan = Matrix3::identity();
+        nan[(1, 2)] = f64::NAN;
+        assert_eq!(rotation_from_matrix(&nan), Err(RotationError::NonFinite));
+        assert_eq!(
+            rotation_from_matrix(&Matrix3::zeros()),
+            Err(RotationError::Degenerate)
+        );
+        let flat = Matrix3::new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(rotation_from_matrix(&flat), Err(RotationError::Degenerate));
+        let mirror = Matrix3::from_diagonal(&Vector3::new(1.0, 1.0, -1.0));
+        assert_eq!(
+            rotation_from_matrix(&mirror),
+            Err(RotationError::Reflection)
+        );
     }
 }
 

@@ -10,7 +10,10 @@ Conventions carried over from the Rust side:
     `move_c()` / `Planner.plan_to_pose()` / `ReachChecker.status()` /
     `reachable()` / `calibrate_joint_offsets()`) takes the SAME `_Pose`:
     a 4x4 COLUMN-MAJOR nested matrix (`pose[col][row]`) or its flat
-    16-element column-major equivalent.
+    16-element column-major equivalent. Raises `ValueError` if the
+    homogeneous row is not [0, 0, 0, 1] in that layout (e.g. row-major
+    `fk()` output passed back in) or the rotation block is non-finite,
+    rank-deficient or a reflection.
   * `Planner.plan_to_pose()` additionally grandfathers the LEGACY flat
     12-element row-major form (9 row-major R, then tx, ty, tz).
   * Frame arguments take a frame NAME; `Planner.plan_to_pose()` and
@@ -67,7 +70,7 @@ def calibrate_joint_offsets(
     observations: Sequence[tuple[_Vec, _Pose]],
     frame: Optional[str] = ...,
     max_iters: int = ...,
-    lambda_: float = ...,  # exposed to Python as the positional arg `lambda`
+    lambda_: float = ...,  # Tikhonov regularizer; `**{"lambda": x}` also accepted
     tol_step: float = ...,
     tol_residual: float = ...,
 ) -> dict[str, Any]:
@@ -280,7 +283,8 @@ class Robot:
         ...
     @property
     def has_inertia(self) -> bool:
-        """True iff every link carried `<inertial>` (dynamics available)."""
+        """True iff every MOVING link carried `<inertial>` (dynamics available);
+        fixed links without one are massless frames (tool0) and do not count."""
         ...
 
     def tip_frame(self) -> str:
@@ -600,7 +604,18 @@ class ControlLoop:
     def __repr__(self) -> str: ...
 
 class Recorder:
-    """Writes a LeRobotDataset v2.1 episode to disk."""
+    """Writes a LeRobotDataset v2.1 episode to disk.
+
+    ``finalize_episode()`` writes the episode's parquet, then commits
+    ``meta/``, so a process killed later still leaves a readable dataset. If
+    the write fails (disk full, …) the episode stays open for a retry.
+    ``append()`` raises ``ValueError`` on non-finite values or a timestamp that
+    does not increase within the episode.
+
+    Deprecated: constructing it emits a ``DeprecationWarning``. Current lerobot
+    (codebase v3.0) refuses v2.1 datasets without a conversion; use
+    :class:`RecorderV3`.
+    """
 
     def __init__(self, robot: "Robot", out: str, fps: int = ...) -> None: ...
 
@@ -647,7 +662,17 @@ class RecorderV3:
     never reach ``append()`` — the caller writes the mp4s (see
     ``caliper_learn.video.VideoRecorder``) and calls
     ``register_episode_video()`` per episode plus ``set_video_stats()`` before
-    ``close()``."""
+    ``close()``.
+
+    Crash-safe by default: every ``finalize_episode()`` commits that episode to
+    disk (one data file per episode, ``meta/`` rewritten atomically), so a
+    killed process loses only the open take. Each commit rewrites the episode
+    table, so its cost grows with the episode count (fine for live takes,
+    slow for thousands of generated ones): bulk generators pass
+    ``commit_every_episode=False`` to get the packed layout, written at
+    ``close()``. A folder whose ``meta/`` or ``data/``
+    already holds files is refused (``ValueError``), and timestamps must
+    strictly increase within an episode."""
 
     def __init__(
         self,
@@ -656,6 +681,7 @@ class RecorderV3:
         fps: int = ...,
         image_features: Optional[Sequence[tuple[str, int, int, int]]] = ...,
         video_features: Optional[Sequence[tuple[str, int, int, int, str, str]]] = ...,
+        commit_every_episode: bool = ...,
     ) -> None: ...
 
     def start_episode(self, task: str) -> None: ...

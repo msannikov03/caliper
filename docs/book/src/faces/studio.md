@@ -124,10 +124,9 @@ GUI:
   store, graph serialize/deserialize) — see the [verification
   chapter](../verification.md).
 
-But it **has never been launched at runtime.** No human has watched it render.
-Its 3D rendering, its interactions, and its live behavior are *unverified by
-deliberate choice* (build-fast-now, human-review-later). Treat the first
-`tauri dev` as the real test.
+What is **not** covered: there is no automated GUI or end-to-end test, so its
+3D rendering, its interactions and its live behavior are outside what CI
+verifies.
 
 The Tauri backend has been hardened defensively (lock/path/NaN guards, safe
 lock-release), and the frontend logic that *can* be unit-tested off-screen is

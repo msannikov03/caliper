@@ -29,7 +29,8 @@ pose  = robot.fk(res["q"])       # ik returns {success, q, residual, iters, …}
 ```
 
 Beyond `Robot`, the bindings expose `Planner`, `ControlLoop` (with
-`step_with_target` and `last_warn`), `Recorder`, `DatasetReader`, and a
+`step_with_target` and `last_warn`), `Recorder` (legacy v2.1, deprecated:
+it warns, use `RecorderV3`), `DatasetReader`, and a
 `run_graph` entry point for the dataflow graph — this is the surface the
 [learning sidecar](../capabilities/learning.md) builds on. The full surface
 is typed in `crates/caliper-py/python/caliper/__init__.pyi`; the [capability
@@ -90,7 +91,9 @@ accepts its original flat 12-element row-major pose (9 rotation entries then
 > **⚠ `fk` output is NOT `ik` input.** `Robot.fk` (and `exp6`) return 4×4
 > **ROW-major** nested lists, while every pose *input* above is
 > **COLUMN-major** — so `robot.ik(robot.fk(q), seed)` does not round-trip: the
-> bytes silently parse as the **transpose** (rotation inverted, translation
-> read as `[0, 0, 0]`) and IK "solves" a wrong target with no error raised.
+> bytes parse as the **transpose** (rotation inverted, translation read as
+> `[0, 0, 0]`). Up to 0.2.1 IK then silently "solved" that wrong target; it now
+> raises `ValueError` with a transpose hint (except when the translation is
+> exactly zero, which looks valid either way).
 > Transpose at the boundary: `robot.ik(np.array(robot.fk(q)).T.tolist(),
 > seed)`. Full table + details: [Pose forms](../reference/pose-forms.md).

@@ -374,11 +374,27 @@ pub fn se3_to_pose(t: &Se3) -> [f64; 16] {
     m
 }
 
-/// 16-element **column-major** homogeneous matrix → `Se3` (rotation re-projected
-/// onto SO(3); the supplied basis may be slightly non-orthonormal).
-pub fn pose_to_se3(m: &[f64; 16]) -> Se3 {
+/// 16-element **column-major** homogeneous matrix → `Se3`. The rotation block
+/// is projected onto SO(3) in closed form ([`caliper_spatial::rotation_from_matrix`]),
+/// so exact half-turns (tool-down targets) stay exact. Errors on a non-finite,
+/// rank-deficient or reflecting rotation block.
+pub fn try_pose_to_se3(m: &[f64; 16]) -> Result<Se3, String> {
     let h = Matrix4::from_column_slice(m);
     let rot = h.fixed_view::<3, 3>(0, 0).into_owned();
     let trans = Vector3::new(h[(0, 3)], h[(1, 3)], h[(2, 3)]);
-    Se3::from_parts(trans, UnitQuaternion::from_matrix(&rot))
+    caliper_spatial::rotation_from_matrix(&rot)
+        .map(|q| Se3::from_parts(trans, q))
+        .map_err(|e| format!("pose: {e}"))
+}
+
+/// Infallible form of [`try_pose_to_se3`], kept for API compatibility. A valid
+/// rotation block converts exactly as in `try_pose_to_se3`; an invalid one falls
+/// back to the previous iterative projection. Prefer `try_pose_to_se3`.
+pub fn pose_to_se3(m: &[f64; 16]) -> Se3 {
+    try_pose_to_se3(m).unwrap_or_else(|_| {
+        let h = Matrix4::from_column_slice(m);
+        let rot = h.fixed_view::<3, 3>(0, 0).into_owned();
+        let trans = Vector3::new(h[(0, 3)], h[(1, 3)], h[(2, 3)]);
+        Se3::from_parts(trans, UnitQuaternion::from_matrix(&rot))
+    })
 }

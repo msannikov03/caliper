@@ -11,7 +11,155 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+- `caliper_spatial::rotation_from_matrix`, `RotationError`,
+  `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
+  (`pose_to_se3` is kept, unchanged in signature).
+- `ControlLoop::run_paced` with an injectable `Clock` (`WallClock`): wall-clock
+  pacing at `dt`, overrun detection (late ticks re-anchor, no catch-up burst;
+  beyond `max_late` the run stops with a hold), cancel = settle + hold, and a
+  completed run ends with the mode's hold (`PacedOpts::hold_at_end`).
+- `RobotBackend::real_time()` (default `false`; the CAN, Dynamixel and remote
+  backends return `true`). `run_to`/`run_record`/`run_stream` refuse such a
+  backend: they step back to back, with no pacing.
+- `SafetyMonitor::propose`/`commit` (`gate` = both) and
+  `SafetyMonitor::anchored` (validated, unclamped anchor).
+- `ControlLoop::hold` and `ControlLoop::stop_after_error`.
+
+### Deprecated
+- Python `caliper.Recorder` (LeRobot v2.1) now emits a `DeprecationWarning` on
+  construction: current lerobot (codebase v3.0) refuses v2.1 datasets without a
+  conversion. Behaviour is unchanged; use `caliper.RecorderV3`. The learn
+  sidecar's `collect`/`deploy` still write v2.1.
+
+### Fixed
+- **Half-turn target rotations** (e.g. a tool-down grasp, `diag(-1, 1, -1)`)
+  were converted with nalgebra's iterative `UnitQuaternion::from_matrix`,
+  which can stall at the identity. Numeric `ik` could then report
+  `success=True` with the wrong orientation, and `analytic_ik` could return
+  `[]` for reachable poses or tool-up branches (180° off, position exact).
+  Every pose entry point (Python, CLI, graph, Studio) now uses the new
+  closed-form `caliper_spatial::rotation_from_matrix` (SVD projection onto
+  SO(3)); slightly non-orthonormal bases are still projected.
+- Pose inputs with a non-finite, rank-deficient or reflecting rotation block
+  are rejected with an error instead of being silently projected.
+- Python pose inputs whose homogeneous row is not `[0, 0, 0, 1]` (typically
+  row-major `fk()` output passed back in) raise `ValueError` with a transpose
+  hint instead of solving for a different target.
+- `analytic_ik` at a wrist gimbal (q5 = 0 or π) now picks a q4/q6 split that
+  keeps both joints inside their limits, instead of dropping the branch when
+  the default split pushed q6 past a stop.
+- `analytic_ik` with the wrist centre on the base axis (zero shoulder offset)
+  returns verified branches (seeded q1 first) instead of `[]`.
+- `caliper_learn.data.load_episodes` (and so `make_datasets`, the Quickstart's
+  record → train step) opened every dataset with the v2.1 `DatasetReader`, so
+  the v3.0 datasets written by `RecorderV3`, `collect_sim`, `caliper record`
+  and Studio teleop failed with `backend error: No such file or directory`.
+  It now picks `DatasetReaderV3` or `DatasetReader` from
+  `meta/info.json`'s `codebase_version` (new helper `open_reader`), and an
+  unknown version is a clear `ValueError`.
+- Policies trained with `device="mps"`/`"cuda"` crashed in `predict`
+  (CPU inputs against device weights). `predict` of BC-MLP, ACT-lite and the
+  diffusion head now runs on the policy's device (new `Policy.device`); the
+  diffusion head keeps its CPU generator, so samples match across devices.
+- `load_checkpoint` now uses `torch.load(weights_only=True)`; checkpoints
+  store `torch_version` as a plain string, and older ones (TorchVersion
+  object) still load.
+- **Massless fixed frames no longer disable dynamics.** A fixed link without
+  `<inertial>` (a ROS-Industrial `tool0`, a sensor mount) is massless per
+  URDF and now folds in as zero mass; only a massless *moving* link still
+  sets `has_inertia = false`. Asset doctor `A001` follows: no finding for a
+  geometry-less fixed frame, `Warn` for a fixed link that has geometry,
+  `Error` for a moving link (unchanged). The zoo's `panda` (massless
+  `panda_link8` / `panda_hand_tcp` frames) now has dynamics and reports only
+  `A003`.
+- Python `Simulator`: `rollout(sample_dt > dt)` (e.g. 50 Hz sampling) and
+  `substeps > 64` failed with a false "simulation diverged". Sample intervals
+  are now integrated in pieces of at most `dt` (identical to fine sampling),
+  the step budget grows with `substeps`, and the engine's substep count
+  tolerates the few-ulp rounding of `dt / (dt / n)` (which demanded n + 1
+  substeps for e.g. n = 114). A non-finite or non-positive
+  `dt` is a `ValueError` instead of a silent fallback to 1 ms.
+- `lint_path` (and every call taking `MotionLimits`) with limits of the wrong
+  length raised a Rust panic across PyO3; it is a `ValueError` now.
+- `calibrate_joint_offsets` takes the regularizer as `lambda_=` (the name the
+  type stub already used); `**{"lambda": x}` still works.
+- `retime_time_optimal` / `Planner.plan_trajectory` with a coarse `dt` cut
+  corners off the planned path (0.5 rad at `dt = 3`), stretched the duration
+  (3.2 s for a 3 s move at `dt = 0.4`) and could report `qd = 0` mid-move.
+  The knot grid is now no coarser than `dt`, has at least 32 knots per
+  segment (never finer than 1 ms unless `dt` is), and ends exactly on the
+  true duration.
+- Capsule–capsule distance used an absolute "parallel" threshold on a
+  length⁴ quantity, so segments around 1 mm were all treated as parallel
+  (0.51 mm reported for a 0.1 mm gap); the test is now relative.
+- Dataset crash safety. A `RecorderV3` (or Studio teleop) session that was
+  killed lost every episode: `meta/` was written only at `close()`. Each
+  finished episode is now committed to disk (data file sealed, `meta/` rewritten
+  atomically), so a kill loses only the open take. Not fsynced: covers crashes
+  and kills, not power loss. Rust: opt-in via
+  `DatasetWriter::set_commit_every_episode(true)`. Each commit rewrites the
+  episode table, so bulk generators pass `RecorderV3(...,
+  commit_every_episode=False)` (the learn sidecar's `collect_sim` and
+  `coverage_gen` do) to keep the packed layout written at `close()`.
+- A new v3.0 writer no longer writes into a crashed recording: a folder whose
+  `meta/` or `data/` already holds files is refused, not only one with
+  `meta/info.json`.
+- Repeated or backwards timestamps within an episode are rejected (v3.0 and
+  v2.1). Offline edit ops still replay old datasets verbatim.
+- Legacy v2.1 `Recorder`: rejects NaN/Inf timestamps and values, keeps the
+  buffered episode when its parquet write fails (the call can be retried), and
+  commits `meta/` after every `finalize_episode` (new rows appended, so the
+  cost per episode stays constant).
+- A rejected (collision) or failed position command no longer advances the rate
+  limiter's anchor, so the next command can no longer jump several `vmax·dt`
+  steps. Same in `ControlLoop::step`: the anchor moves after the write.
+- `SafetyBackend` now caps torque commands at the effort limits.
+- `ControlLoop::new` refuses a non-finite initial state; an arm starting
+  outside a position limit is walked back at `vmax` instead of being commanded
+  straight to the limit. Measured state and computed commands are checked for
+  NaN/Inf every tick.
+- A target clamped at a position limit no longer keeps pushing past it through
+  its velocity/acceleration feed-forward.
+- An error inside `run_to`/`run_record`/`run_stream` now sends the mode's hold
+  (and latches the e-stop if that fails too) instead of leaving the last command
+  in force.
+- Studio: the sample robots now ship inside the app bundle (`bundle.resources`)
+  and are found there at runtime. Installed apps used to look for them at the
+  build machine's repo path, so the samples dropdown and the tour's "start
+  from a sample" step failed for everyone who downloaded the app.
+- Studio: saved poses survive Reload, switching robots and restarts. They are
+  kept per robot file in `<app data>/poses.json`; an unreadable file is never
+  overwritten.
+- Studio: the session now includes the open task file. A restart or an update
+  relaunch reopens the task (robot, props, zones, success predicate as saved
+  in the file), then restores pose and mode. Before an update relaunch the
+  session is written immediately, and Studio asks first when a live session
+  is running.
+- Studio: graph saves (`save_graph`, Export…) and the pose book write to a
+  `.partial` file and rename it into place, so a failed write (disk full)
+  leaves the previous file intact instead of truncated.
+- Studio: the robot file picker no longer offers `.xml`. The backend loads only
+  `.urdf`/`.xacro`, and an `.xml` pick was refused only after the current robot
+  and live session had been dropped.
+- Studio: stopping a policy no longer hangs when the policy process stopped
+  reading its input. The driver blocked writing to the full pipe, so Stop (and
+  every live command waiting on the session) hung. Stop now kills the child
+  after the grace period plus a second.
+
+### Documentation
+- Corrected docs that disagreed with the code:
+  - `move --time-optimal` (not `--topp`);
+  - `ik` needs `--seed`;
+  - `graph run`;
+  - the real `RandomizationSpec` field names;
+  - `autopsy` takes a dataset root;
+  - Studio is a workspace member;
+  - MJCF hull meshes are opt-in via `--hull-meshes`;
+  - the release dmg is notarized;
+  - Studio's launch-time update check;
+  - which oracle gates skip in CI;
+  - what is (not) verified for the Studio GUI.
 
 ## [0.2.1] — 2026-07-30
 

@@ -14,6 +14,7 @@
 //! crate (rapier pulls the banned `parry`); it plugs in here via [`SafetyCheck`].
 pub mod backends;
 mod control;
+mod paced;
 mod physics;
 mod safety;
 mod setpoint;
@@ -25,6 +26,7 @@ mod teleop;
 mod recorder;
 
 pub use control::{ControlLoop, Frame, FrameSink, Gains, VecSink};
+pub use paced::{Clock, PacedOpts, PacedReport, WallClock};
 pub use physics::PhysicsSimBackend;
 pub use safety::{
     SafetyBackend, SafetyCheck, SafetyConfig, SafetyError, SafetyMonitor, Verdict, WatchdogAction,
@@ -185,6 +187,14 @@ pub trait RobotBackend: Send {
 
     /// Last-known positions (kept from the original trait; cheap `&self` access).
     fn joint_positions(&self) -> Vec<f64>;
+
+    /// True when this backend drives hardware that moves in wall-clock time.
+    /// The unpaced runners (`run_to`, `run_record`, `run_stream`) step back to
+    /// back, which on hardware means a ramp as fast as the bus answers, so they
+    /// refuse such a backend: run it with [`ControlLoop::run_paced`].
+    fn real_time(&self) -> bool {
+        false
+    }
 
     /// Advance the backend's own dynamics by `dt`. Sim backends integrate; real
     /// backends are a no-op (hardware advances itself). Tick-driven.

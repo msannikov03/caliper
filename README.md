@@ -147,9 +147,9 @@ Caliper is built "verify as you go". The trust story, in short:
 
 - **External cross-validation** — FK, geometric Jacobians, RNEA, CRBA, forward
   dynamics, centroidal quantities, and singularity metrics are checked against
-  **Pinocchio** and **NumPy SVD** in a Python oracle (`oracle/`, 100+ tests; zero
-  skips with every optional reference installed, while CI installs a subset and
-  the rest skip there), with residuals ~1e-9…1e-15 — including on **real vendored robot URDFs**
+  **Pinocchio** and **NumPy SVD** in a Python oracle (`oracle/`, 100+ tests; a
+  gate whose reference library is not installed skips, and CI installs only a
+  subset of them), with residuals ~1e-9…1e-15 — including on **real vendored robot URDFs**
   (Franka Panda, SO-100/SO-101, Kinova Gen3 lite), not just hand-authored
   fixtures. The oracle runs *through the PyO3 bindings*, so it validates the
   shipped Python face too. Motion profiles are cross-checked against **Ruckig** (locally: CI does not

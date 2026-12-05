@@ -124,9 +124,9 @@ GUI:
   store, graph serialize/deserialize) — see the [verification
   chapter](../verification.md).
 
-What is **not** covered: there is no automated GUI or end-to-end test, so its
-3D rendering, its interactions and its live behavior are outside what CI
-verifies.
+What is **not** covered: Studio has been used by hand since July 2026, but
+there is no automated GUI or end-to-end test, so its 3D rendering, its
+interactions and its live behavior are outside what CI verifies.
 
 The Tauri backend has been hardened defensively (lock/path/NaN guards, safe
 lock-release), and the frontend logic that *can* be unit-tested off-screen is

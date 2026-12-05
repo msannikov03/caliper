@@ -69,7 +69,10 @@ actual start time, never by a catch-up burst. One later than `opts.max_late`
 (default two periods) stops the run with a hold and an "overran" error. Cancel
 (the sink returns `false`) is a **stop**: the arm is held at its measured pose
 with zero target velocity for `opts.settle` seconds (default 0.5), then given the
-mode's hold. In `run_stream` a cancel stays a pause, so a stream can be resumed.
+mode's hold. A run that completes also ends with the mode's hold
+(`opts.hold_at_end`, default on), so a velocity-mode arm does not keep moving
+after the runner returns; turn it off only to chain runs back to back. In
+`run_stream` a cancel stays a pause, so a stream can be resumed.
 
 ## Setpoint sources and teleop
 

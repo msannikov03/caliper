@@ -68,6 +68,10 @@ pub struct PacedOpts {
     pub max_late: Option<f64>,
     /// How long (seconds) a cancel settles the arm before the final hold.
     pub settle: f64,
+    /// Send the mode's hold when all `ticks` ran (default `true`): otherwise
+    /// the last command stays in force after the runner returns — in velocity
+    /// mode the arm keeps moving. Turn off only to chain runs back to back.
+    pub hold_at_end: bool,
 }
 
 impl Default for PacedOpts {
@@ -75,6 +79,7 @@ impl Default for PacedOpts {
         Self {
             max_late: None,
             settle: 0.5,
+            hold_at_end: true,
         }
     }
 }
@@ -121,6 +126,9 @@ impl<B: RobotBackend> ControlLoop<B> {
                 return Ok(report);
             }
         }
+        if opts.hold_at_end {
+            self.hold().map_err(|e| self.stop_after_error(e))?;
+        }
         Ok(report)
     }
 
@@ -160,7 +168,10 @@ impl<B: RobotBackend> ControlLoop<B> {
         report: &mut PacedReport,
     ) -> Result<(), Error> {
         let dt = self.dt();
-        let q_here = self.backend_mut().read_state()?.q;
+        let q_here = match self.backend_mut().read_state() {
+            Ok(st) => st.q,
+            Err(e) => return Err(self.stop_after_error(e)), // still stop the arm
+        };
         let mut hold = HoldSetpoint::new(q_here);
         let n = (opts.settle.max(0.0) / dt).ceil() as usize;
         for _ in 0..n {
@@ -302,6 +313,10 @@ mod tests {
             .unwrap();
         assert_eq!(rep.ticks, 200);
         let log = log.lock().unwrap();
+        // 200 tick commands, then the end-of-run hold (a stop, sent at once)
+        assert_eq!(log.len(), 201);
+        assert_eq!(log[200].1, log[199].1, "the hold re-sends the last target");
+        let log = &log[..200];
         for w in log.windows(2) {
             assert!(
                 w[1].0 - w[0].0 >= 1e-3 - 1e-12,

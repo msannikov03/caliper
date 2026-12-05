@@ -14,7 +14,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ### Added
 - `ControlLoop::run_paced` with an injectable `Clock` (`WallClock`): wall-clock
   pacing at `dt`, overrun detection (late ticks re-anchor, no catch-up burst;
-  beyond `max_late` the run stops with a hold), and cancel = settle + hold.
+  beyond `max_late` the run stops with a hold), cancel = settle + hold, and a
+  completed run ends with the mode's hold (`PacedOpts::hold_at_end`).
 - `RobotBackend::real_time()` (default `false`; the CAN, Dynamixel and remote
   backends return `true`). `run_to`/`run_record`/`run_stream` refuse such a
   backend: they step back to back, with no pacing.

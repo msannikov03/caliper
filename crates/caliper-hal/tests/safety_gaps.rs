@@ -2,8 +2,8 @@
 //! against a recording mock backend (no hardware exists yet).
 
 use caliper_hal::{
-    ControlLoop, ControlMode, Error, HoldSetpoint, JointState, RobotBackend, SafetyBackend,
-    SafetyCheck, SafetyConfig, SafetyMonitor, Setpoint, Target, WatchdogAction,
+    Clock, ControlLoop, ControlMode, Error, HoldSetpoint, JointState, PacedOpts, RobotBackend,
+    SafetyBackend, SafetyCheck, SafetyConfig, SafetyMonitor, Setpoint, Target, WatchdogAction,
 };
 use caliper_model::Model;
 use std::path::Path;
@@ -284,4 +284,43 @@ fn an_error_mid_run_sends_the_mode_hold() {
     assert_eq!(log[4], Cmd::Vel(vec![0.0, 0.0]), "{log:?}");
     assert_eq!(log.last(), Some(&Cmd::EStop), "{log:?}");
     assert!(lp.monitor().is_estopped());
+}
+
+// ---- 3e-1/3e-5: a paced run that completes leaves the arm stopped ----
+
+struct FakeClock(f64);
+impl Clock for FakeClock {
+    fn now(&mut self) -> f64 {
+        self.0
+    }
+    fn sleep_until(&mut self, t: f64) {
+        self.0 = self.0.max(t);
+    }
+}
+
+#[test]
+fn a_completed_paced_run_ends_with_the_mode_hold() {
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    let mut sp = HoldSetpoint::new(vec![0.2, 0.0]);
+    let mut clock = FakeClock(0.0);
+    lp.run_paced(&mut sp, 10, &mut clock, &PacedOpts::default(), &mut |_| {
+        true
+    })
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 11, "{log:?}"); // 10 ticks + the hold
+    assert!(matches!(&log[9], Cmd::Vel(v) if v[0] > 0.0), "{log:?}");
+    assert_eq!(log[10], Cmd::Vel(vec![0.0, 0.0]));
+    // opting out (to chain runs) leaves the last command in force
+    drop(log);
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    let opts = PacedOpts {
+        hold_at_end: false,
+        ..PacedOpts::default()
+    };
+    lp.run_paced(&mut sp, 10, &mut clock, &opts, &mut |_| true)
+        .unwrap();
+    assert_eq!(log.lock().unwrap().len(), 10);
 }

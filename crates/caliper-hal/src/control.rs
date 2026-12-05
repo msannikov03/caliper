@@ -89,6 +89,9 @@ pub struct ControlLoop<B: RobotBackend> {
     monitor: SafetyMonitor,
     dt: f64,
     tick: u64,
+    /// The last thing sent was the mode's hold (cleared by the next command),
+    /// so `Drop` does not send it again.
+    held: bool,
 }
 
 impl<B: RobotBackend> ControlLoop<B> {
@@ -116,7 +119,7 @@ impl<B: RobotBackend> ControlLoop<B> {
         // the gravity hold itself) would pass uncapped.
         if backend.real_time()
             && backend.mode() == ControlMode::Torque
-            && let Some(i) = uncapped_joint(&monitor.config().effort)
+            && let Some(i) = uncapped_joint(&monitor.config().effort, model.ndof)
         {
             let _ = backend.disable();
             return Err(no_effort_limit(&model, i));
@@ -129,6 +132,7 @@ impl<B: RobotBackend> ControlLoop<B> {
             monitor,
             dt,
             tick: 0,
+            held: false,
         })
     }
 
@@ -286,11 +290,12 @@ impl<B: RobotBackend> ControlLoop<B> {
         let mode = be!(self).mode();
         if mode == ControlMode::Torque
             && be!(self).real_time()
-            && let Some(i) = uncapped_joint(&self.monitor.config().effort)
+            && let Some(i) = uncapped_joint(&self.monitor.config().effort, self.model.ndof)
         {
-            // switched to torque after arming (or a monitor without caps)
-            let e = no_effort_limit(&self.model, i);
-            return Err(self.stop_after_error(e));
+            // switched to torque after arming (or a monitor without caps).
+            // Like every step error this only refuses the tick; the runners
+            // (step_or_stop) send the stop, exactly once.
+            return Err(no_effort_limit(&self.model, i));
         }
         let mut cmd =
             self.compute_command(mode, &target_q, &target_qd, &target_qdd, &q_now, &qd_now)?;
@@ -313,6 +318,7 @@ impl<B: RobotBackend> ControlLoop<B> {
             ControlMode::Position => be!(self).command_joint_positions(&cmd)?,
             ControlMode::Velocity => be!(self).command_joint_velocities(&cmd)?,
         }
+        self.held = false;
         // The command is out: only now does the target become the anchor.
         if let Some(safe) = &proposed {
             self.monitor.commit(safe, &verdict);
@@ -387,6 +393,12 @@ impl<B: RobotBackend> ControlLoop<B> {
     /// has none). A torque hold cancels gravity, not momentum: a moving arm is
     /// brought to rest by [`run_paced`](Self::run_paced)'s settle on cancel.
     pub fn hold(&mut self) -> Result<(), Error> {
+        let r = self.send_hold();
+        self.held = r.is_ok();
+        r
+    }
+
+    fn send_hold(&mut self) -> Result<(), Error> {
         let n = self.model.ndof;
         match be!(self).mode() {
             ControlMode::Position => {
@@ -406,9 +418,9 @@ impl<B: RobotBackend> ControlLoop<B> {
                 let cfg = self.monitor.config();
                 let tau = (0..n)
                     .map(|i| match cfg.effort.get(i).copied().flatten() {
-                        Some(c) => Ok(g[i].clamp(-c.abs(), c.abs())),
-                        None => Err(Error::Backend(format!(
-                            "no effort limit for joint {i}; refusing an unbounded hold torque"
+                        Some(c) if !c.is_nan() => Ok(g[i].clamp(-c.abs(), c.abs())),
+                        _ => Err(Error::Backend(format!(
+                            "no usable effort limit for joint {i}; refusing an unbounded hold torque"
                         ))),
                     })
                     .collect::<Result<Vec<f64>, Error>>()?;
@@ -451,9 +463,9 @@ impl<B: RobotBackend> ControlLoop<B> {
         // not a force/rate, so it stays an unconditional passthrough.)
         let cap = |x: f64, lim: Option<f64>, what: &'static str, i: usize| -> Result<f64, Error> {
             match lim {
-                Some(c) => Ok(x.clamp(-c.abs(), c.abs())),
-                None => Err(Error::Backend(format!(
-                    "no {what} limit for joint {i}; refusing unbounded command"
+                Some(c) if !c.is_nan() => Ok(x.clamp(-c.abs(), c.abs())),
+                _ => Err(Error::Backend(format!(
+                    "no usable {what} limit for joint {i}; refusing unbounded command"
                 ))),
             }
         };
@@ -491,9 +503,11 @@ impl<B: RobotBackend> ControlLoop<B> {
     }
 }
 
-/// The first joint without a usable (finite, positive) effort cap.
-fn uncapped_joint(effort: &[Option<f64>]) -> Option<usize> {
-    (0..effort.len()).find(|&i| !matches!(effort[i], Some(c) if c.is_finite() && c > 0.0))
+/// The first of the model's `ndof` joints without a usable (finite, positive)
+/// effort cap; a cap vector shorter than the model counts as missing ones.
+fn uncapped_joint(effort: &[Option<f64>], ndof: usize) -> Option<usize> {
+    (0..ndof)
+        .find(|&i| !matches!(effort.get(i).copied().flatten(), Some(c) if c.is_finite() && c > 0.0))
 }
 
 fn no_effort_limit(model: &Model, i: usize) -> Error {
@@ -512,10 +526,11 @@ fn no_effort_limit(model: &Model, i: usize) -> Error {
 /// already disabled or e-stopped (a stop that ran first has nothing to hold).
 impl<B: RobotBackend> Drop for ControlLoop<B> {
     fn drop(&mut self) {
-        let live = self
-            .backend
-            .as_ref()
-            .is_some_and(|b| b.real_time() && b.is_enabled() && !b.is_estopped());
+        let live = !self.held
+            && self
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.real_time() && b.is_enabled() && !b.is_estopped());
         if live && self.hold().is_err() {
             let _ = be!(self).estop();
         }

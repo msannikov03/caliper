@@ -33,12 +33,18 @@ These changes break the API, so the next release is 0.3.0.
 ### Fixed
 - Dropping a `ControlLoop` that owns a `real_time()` backend sends the mode's
   hold (an e-stop if the hold fails); before, the last command stayed in force.
-  `into_backend()` hands the backend back without one; simulations, and a
-  backend already disabled or e-stopped, are left alone.
+  `into_backend()` hands the backend back without one; simulations, a
+  backend already disabled or e-stopped, and one whose last command was
+  already the hold are left alone.
 - A `real_time()` backend in torque mode refuses to arm (and is disabled)
   unless every joint has a finite, positive effort limit; uncapped joints used
   to pass torques through unclamped. A switch to torque mode after arming
-  stops the loop at the next step.
+  fails the next step (a runner then stops the arm, once). An effort vector
+  shorter than the model counts as missing caps.
+- `SafetyMonitor::anchored` (so `ControlLoop::new`) refuses a `SafetyConfig`
+  whose position limits are not a finite `lo <= hi` range or whose velocity
+  or effort cap is NaN (`SafetyConfig::validate`); a NaN cap reaching a
+  clamp anyway is refused instead of panicking.
 
 ## [0.2.2] — 2026-12-05
 

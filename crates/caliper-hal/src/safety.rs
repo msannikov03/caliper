@@ -44,6 +44,28 @@ impl SafetyConfig {
             watchdog_action: WatchdogAction::Hold,
         }
     }
+    /// Every limit must be usable before a monitor arms on it: position
+    /// limits finite with `lo <= hi`, velocity and effort caps not NaN (an
+    /// infinite cap means "no cap"). A NaN would otherwise make the clamps
+    /// panic mid-control.
+    pub fn validate(&self) -> Result<(), Error> {
+        for (i, p) in self.pos.iter().enumerate() {
+            if let Some((lo, hi)) = *p
+                && !(lo.is_finite() && hi.is_finite() && lo <= hi)
+            {
+                return Err(Error::Backend(format!(
+                    "joint {i}: position limits [{lo}, {hi}] are not a finite range"
+                )));
+            }
+        }
+        for (what, caps) in [("velocity", &self.vmax), ("effort", &self.effort)] {
+            if let Some(i) = caps.iter().position(|c| c.is_some_and(f64::is_nan)) {
+                return Err(nan_cap(what, i));
+            }
+        }
+        Ok(())
+    }
+
     pub fn dof(&self) -> usize {
         self.pos.len()
     }
@@ -135,6 +157,7 @@ impl SafetyMonitor {
     /// `vmax` (the first target is clamped, then rate-limited from where the
     /// arm really is), instead of being commanded to jump to the limit.
     pub fn anchored(cfg: SafetyConfig, q0: &[f64]) -> Result<Self, Error> {
+        cfg.validate()?;
         crate::check_len(q0.len(), cfg.dof())?;
         crate::check_finite("initial joint state", q0)?;
         Ok(Self {
@@ -412,10 +435,11 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
             .iter()
             .enumerate()
             .map(|(i, &v)| match cfg.vmax.get(i).copied().flatten() {
-                Some(c) => v.clamp(-c.abs(), c.abs()),
-                None => v,
+                Some(c) if c.is_nan() => Err(nan_cap("velocity", i)),
+                Some(c) => Ok(v.clamp(-c.abs(), c.abs())),
+                None => Ok(v),
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         self.inner.command_joint_velocities(&safe)
     }
     fn command_joint_torques(&mut self, tau: &[f64]) -> Result<(), Error> {
@@ -430,10 +454,11 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
             .iter()
             .enumerate()
             .map(|(i, &t)| match cfg.effort.get(i).copied().flatten() {
-                Some(c) => t.clamp(-c.abs(), c.abs()),
-                None => t,
+                Some(c) if c.is_nan() => Err(nan_cap("effort", i)),
+                Some(c) => Ok(t.clamp(-c.abs(), c.abs())),
+                None => Ok(t),
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         self.inner.command_joint_torques(&safe)
     }
     fn read_state(&mut self) -> Result<JointState, Error> {
@@ -448,6 +473,12 @@ impl<B: RobotBackend> RobotBackend for SafetyBackend<B> {
     fn real_time(&self) -> bool {
         self.inner.real_time()
     }
+}
+
+fn nan_cap(what: &str, i: usize) -> Error {
+    Error::Backend(format!(
+        "joint {i}: the {what} cap is NaN; refusing the command"
+    ))
 }
 
 #[cfg(test)]

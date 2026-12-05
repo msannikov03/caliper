@@ -480,3 +480,89 @@ fn torque_on_hardware_needs_an_effort_limit_on_every_joint() {
     let (b, _) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
     assert!(ControlLoop::new(b, m, 1e-3).is_ok());
 }
+
+// ---- review of decisions 8/9 (Codex, 5 Dec) ----
+
+fn count(log: &Arc<Mutex<Vec<Cmd>>>, pred: impl Fn(&Cmd) -> bool) -> usize {
+    log.lock().unwrap().iter().filter(|c| pred(c)).count()
+}
+
+#[test]
+fn a_switch_to_uncapped_torque_stops_exactly_once() {
+    let mut m = (*pendulum()).clone();
+    m.effort_limit[1] = None;
+    let (mut b, log) = Mock::new(ControlMode::Position, vec![0.0, 0.0]);
+    b.rt = true;
+    let mut lp = ControlLoop::new(b, Arc::new(m), 1e-3).unwrap();
+    lp.backend_mut().set_mode(ControlMode::Torque).unwrap();
+    let err = lp
+        .run_paced(
+            &mut HoldSetpoint::new(vec![0.1, 0.0]),
+            5,
+            &mut FakeClock(0.0),
+            &PacedOpts::default(),
+            &mut |_| true,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("effort limit"), "{err}");
+    // the torque hold is refused too (joint 1 has no cap), so: one e-stop,
+    // and no torque ever sent
+    assert_eq!(count(&log, |c| *c == Cmd::EStop), 1);
+    assert_eq!(count(&log, |c| matches!(c, Cmd::Tau(_))), 0);
+}
+
+#[test]
+fn a_nan_effort_cap_is_refused_not_a_panic() {
+    let m = pendulum();
+    let mut cfg = SafetyConfig::from_model(&m);
+    cfg.effort[0] = Some(f64::NAN);
+    assert!(cfg.validate().is_err());
+    assert!(SafetyMonitor::anchored(cfg.clone(), &[0.0, 0.0]).is_err());
+    // a monitor built without validation still cannot make the loop panic
+    let (b, log) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, m, 1e-3)
+        .unwrap()
+        .with_monitor(SafetyMonitor::new(cfg, &[0.0, 0.0]));
+    assert!(
+        lp.step(&mut HoldSetpoint::new(vec![0.1, 0.0]), None)
+            .is_err()
+    );
+    assert!(lp.hold().is_err());
+    drop(lp);
+    assert_eq!(count(&log, |c| matches!(c, Cmd::Tau(_))), 0);
+}
+
+#[test]
+fn an_effort_vector_shorter_than_the_model_counts_as_missing_caps() {
+    let mut m = (*pendulum()).clone();
+    m.effort_limit.truncate(1);
+    let (mut b, _log) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    b.rt = true;
+    let err = ControlLoop::new(b, Arc::new(m), 1e-3)
+        .err()
+        .expect("refused");
+    assert!(err.to_string().contains("joint 1"), "{err}");
+}
+
+#[test]
+fn dropping_right_after_a_completed_paced_run_sends_no_second_hold() {
+    let (mut b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    b.rt = true;
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    let opts = PacedOpts {
+        settle: 0.0,
+        ..PacedOpts::default()
+    };
+    lp.run_paced(
+        &mut HoldSetpoint::new(vec![0.2, 0.0]),
+        10,
+        &mut FakeClock(0.0),
+        &opts,
+        &mut |_| true,
+    )
+    .unwrap();
+    let n = log.lock().unwrap().len();
+    assert_eq!(last(&log), Cmd::Vel(vec![0.0, 0.0]));
+    drop(lp);
+    assert_eq!(log.lock().unwrap().len(), n, "the hold already went out");
+}

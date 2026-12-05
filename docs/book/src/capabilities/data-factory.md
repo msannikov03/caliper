@@ -17,8 +17,7 @@ scenes, seeded so a run is reproducible and its draw is a diffable JSON record
 (you can commit the exact randomization a dataset was collected under).
 
 ```python
-from caliper_learn import RandomizationSpec, sample
-from caliper_learn.randomize import apply_to_mjcf, apply_to_env
+from caliper_learn.randomize import RandomizationSpec, sample, apply_to_mjcf, apply_to_env
 
 spec = RandomizationSpec(
     mass_scale=(0.8, 1.2),            # per-body multiplier (mass and inertia)

@@ -245,12 +245,18 @@ fn seal(data: OpenDataFile) -> Result<(), Error> {
     Ok(())
 }
 
-/// Write `bytes` to `<path>.partial`, then rename onto `path` (replace is
+/// Write `bytes` to `<path>.partial`; [`publish`] renames it onto `path`.
+fn write_partial(path: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {
+    fs::write(partial_path(path), bytes)?;
+    Ok(path.to_path_buf())
+}
+
+/// Rename staged `.partial` files onto their real names, in order (replace is
 /// atomic on one filesystem: a reader sees the old or the new file, never half).
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let tmp = partial_path(path);
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+fn publish(staged: &[PathBuf]) -> Result<(), Error> {
+    for path in staged {
+        fs::rename(partial_path(path), path)?;
+    }
     Ok(())
 }
 
@@ -996,10 +1002,15 @@ impl DatasetWriter {
         }
         self.buf_times.clear();
         if self.commit_every_episode {
-            // The episode is saved in memory either way; meta is rewritten
-            // whole at the next save and at finalize, so a failed commit here
-            // is reported, not undone.
+            // A failed META write leaves the episode saved in memory (meta is
+            // rewritten whole at the next save and at finalize), so it is
+            // reported, not undone. A failed SEAL loses the episode
+            // (`lose_open_file`), and that error passes through as is.
+            let saved = self.episodes.len();
             self.commit().map_err(|e| {
+                if self.episodes.len() < saved {
+                    return e;
+                }
                 Error::State(format!(
                     "episode {} was saved, but committing it to disk failed ({e}); \
                      it is written again at the next save and at finalize",
@@ -1063,36 +1074,88 @@ impl DatasetWriter {
         self.finalized = true;
         // Close the data file BEFORE the video gate below: whatever else is
         // wrong, the recorded frames must land with a valid parquet footer.
+        let mut lost = None;
         if let Some(data) = self.data.take() {
-            seal(data)?;
+            let (ci, fi) = (data.chunk_index, data.file_index);
+            if let Err(e) = seal(data) {
+                // still write the meta of the episodes that ARE on disk
+                lost = Some(self.lose_open_file(ci, fi, e));
+            }
         }
         self.check_videos_complete()?;
-        self.write_meta()
+        self.write_meta()?;
+        lost.map_or(Ok(()), Err)
     }
 
     /// Seal the open data file and rewrite `meta/` — the per-episode commit of
     /// [`set_commit_every_episode`](Self::set_commit_every_episode). Unlike
     /// finalize it skips the video-stats gate (callers set those stats only
     /// before close) and leaves the writer open.
+    ///
+    /// Everything slow (the data footer, every meta file) is written to
+    /// `.partial` files FIRST; only then are they renamed into place, back to
+    /// back, data first and `info.json` last. A kill can still land between
+    /// two renames, but that window is a few renames long, not the time it
+    /// takes to write the meta files.
     fn commit(&mut self) -> Result<(), Error> {
+        let mut sealed = None;
         if let Some(data) = self.data.take() {
             // Advance first: even if sealing fails, the next episode must not
             // reopen (and truncate) this file's path.
-            let (nc, nf) =
-                next_chunk_file(data.chunk_index, data.file_index, self.spec.chunks_size);
+            let (ci, fi) = (data.chunk_index, data.file_index);
+            let (nc, nf) = next_chunk_file(ci, fi, self.spec.chunks_size);
             self.next_chunk = nc;
             self.next_file = nf;
-            seal(data)?;
+            let path = data.path.clone();
+            if let Err(e) = data.writer.close() {
+                return Err(self.lose_open_file(ci, fi, e.into()));
+            }
+            sealed = Some((path, ci, fi));
         }
-        self.write_meta()
+        let staged = self.stage_meta();
+        // The data rename does not wait for the meta: if staging failed, the
+        // sealed file still lands, and the next commit publishes its episode.
+        if let Some((path, ci, fi)) = sealed {
+            if let Err(e) = fs::rename(partial_path(&path), &path) {
+                return Err(self.lose_open_file(ci, fi, e.into()));
+            }
+        }
+        publish(&staged?)
     }
 
-    /// Every `meta/` file, each atomically, in dependency order: tasks before
-    /// the episodes that name them, `info.json` last. A kill between two
-    /// renames leaves each file either at the previous or the new commit.
+    /// A data file could not be sealed: the episodes in it are not on disk
+    /// and never will be, so they leave the in-memory list too — otherwise a
+    /// later commit, finalize or `Drop` would publish meta naming a file that
+    /// does not exist. They are always the newest episodes (only the open file
+    /// can fail), so the indices of the rest stay contiguous. The `.partial`
+    /// file is left where it is.
+    fn lose_open_file(&mut self, chunk: u64, file: u64, cause: Error) -> Error {
+        let keep = self
+            .episodes
+            .iter()
+            .rposition(|e| (e.chunk_index, e.file_index) != (chunk, file))
+            .map_or(0, |i| i + 1);
+        let lost = self.episodes.len() - keep;
+        self.episodes.truncate(keep);
+        self.global_index = self.episodes.last().map_or(0, |e| e.to_index);
+        Error::State(format!(
+            "{lost} episode(s) from {keep} on were lost: their data file could not be sealed \
+             ({cause}); the dataset keeps the {keep} episode(s) before them"
+        ))
+    }
+
     fn write_meta(&self) -> Result<(), Error> {
-        self.write_tasks_parquet()?;
-        self.write_episodes_parquet()?;
+        publish(&self.stage_meta()?)
+    }
+
+    /// Every `meta/` file written to its `.partial`, returned in dependency
+    /// order for [`publish`]: tasks before the episodes that name them,
+    /// `info.json` last. A kill between two renames leaves each file either at
+    /// the previous or the new commit.
+    fn stage_meta(&self) -> Result<Vec<PathBuf>, Error> {
+        let mut staged = Vec::new();
+        staged.push(self.write_tasks_parquet()?);
+        staged.extend(self.write_episodes_parquet()?);
         let stats_maps: Vec<BTreeMap<String, FeatureStats>> =
             self.episodes.iter().map(|e| e.stats.clone()).collect();
         let aggregated = aggregate_stats(&stats_maps);
@@ -1117,15 +1180,15 @@ impl DatasetWriter {
         for (name, s) in &self.video_stats {
             entries.insert(name, StatsJson::Image(NestedFeatureStats::from(s)));
         }
-        write_atomic(
+        staged.push(write_partial(
             &self.root.join("meta/stats.json"),
             serde_json::to_string_pretty(&entries)?.as_bytes(),
-        )?;
-        write_atomic(
+        )?);
+        staged.push(write_partial(
             &self.root.join("meta/info.json"),
             serde_json::to_string_pretty(&self.build_info())?.as_bytes(),
-        )?;
-        Ok(())
+        )?);
+        Ok(staged)
     }
 
     // ---- internals ----
@@ -1300,10 +1363,14 @@ impl DatasetWriter {
         if size_mb + avg * incoming as f64 >= self.spec.data_files_size_in_mb {
             let data = self.data.take().expect("checked above");
             let (chunk_index, file_index) = (data.chunk_index, data.file_index);
-            seal(data)?;
+            // Advance before sealing, as in `commit`: a retry must never reopen
+            // (truncate) this file's path.
             let (c, f) = next_chunk_file(chunk_index, file_index, self.spec.chunks_size);
             self.next_chunk = c;
             self.next_file = f;
+            if let Err(e) = seal(data) {
+                return Err(self.lose_open_file(chunk_index, file_index, e));
+            }
         }
         Ok(())
     }
@@ -1400,9 +1467,9 @@ impl DatasetWriter {
     /// matching lerobot's converter output: offsets, `tasks`, flattened
     /// `stats/<feature>/<stat>` lists, then the metadata file indices.
     /// Like the converter's `write_episodes`, all rows go to one file.
-    fn write_episodes_parquet(&self) -> Result<(), Error> {
+    fn write_episodes_parquet(&self) -> Result<Option<PathBuf>, Error> {
         if self.episodes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let mut fields: Vec<Field> = Vec::new();
         let mut columns: Vec<ArrayRef> = Vec::new();
@@ -1593,14 +1660,13 @@ impl DatasetWriter {
         let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
         writer.write(&batch)?;
         writer.close()?;
-        fs::rename(partial_path(&path), &path)?;
-        Ok(())
+        Ok(Some(path))
     }
 
     /// `meta/tasks.parquet`: `task_index` + the task string as a pandas index
     /// column (`__index_level_0__`), with the `pandas` schema metadata lerobot
     /// needs to restore `DataFrame.index` on `pd.read_parquet`.
-    fn write_tasks_parquet(&self) -> Result<(), Error> {
+    fn write_tasks_parquet(&self) -> Result<PathBuf, Error> {
         let task_index = Int64Array::from((0..self.tasks.len() as i64).collect::<Vec<_>>());
         let names = LargeStringArray::from(self.tasks.clone());
         let pandas_meta = serde_json::json!({
@@ -1650,8 +1716,7 @@ impl DatasetWriter {
         let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
         writer.write(&batch)?;
         writer.close()?;
-        fs::rename(partial_path(&tasks_path), &tasks_path)?;
-        Ok(())
+        Ok(tasks_path)
     }
 
     fn build_info(&self) -> Info {

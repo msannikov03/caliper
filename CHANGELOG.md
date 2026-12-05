@@ -28,6 +28,16 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   Kinova gen3_lite (massless `end_effector_link`, gripper welded on) now
   simulates and exports to MJCF. The doctor reports such a link as an A001
   Warn (its own weight is ignored) instead of an Error.
+- `caliper_learn` closed-loop eval (`VecSimEnv`, `evaluate`) works with
+  current MuJoCo Python bindings (3.17 and 4.x). It failed on every robot
+  ("compiled as MuJoCo joint type 3, expected hinge or slide": the enum no
+  longer equals a numpy int when compared enum-first), and then on
+  `MjData.qM`, which those releases removed (`mj_fullM` now takes the data).
+  Found by running the Quickstart end to end; its step 9 failed with a plain
+  `pip install mujoco`.
+- Quickstart: the deploy and eval snippets say to append them to
+  `train_tiny.py` (they use its `policy`), and no longer promise the residual
+  shrinks (on a 0.2.2 run it grew from 0.50 to 0.88 rad).
 - Studio: quitting (Cmd+Q, or closing the last window) during a live session
   now stops it the way Stop does, so an open recording is closed by the app
   instead of the process exiting mid-write. Not covered by an automated GUI

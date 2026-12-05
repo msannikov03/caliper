@@ -62,21 +62,22 @@ class DiffusionHead(Policy):
     def predict(self, obs):
         if self._gen is None:
             self.reset()
-        g = self._gen
-        t1 = torch.as_tensor(np.asarray(obs, dtype=np.float32))
+        g = self._gen  # CPU generator: the same noise on every device
+        dev = self.device
+        t1 = torch.as_tensor(np.asarray(obs, dtype=np.float32), device=dev)
         was_1d = t1.dim() == 1
         if was_1d:
             t1 = t1.unsqueeze(0)
         obs_n = self._norm_in(t1)
         b = obs_n.shape[0]
-        a = torch.randn(b, self.action_dim, generator=g)
+        a = torch.randn(b, self.action_dim, generator=g).to(dev)
         for i in reversed(range(self.steps)):
-            t = torch.full((b,), i, dtype=torch.long)
+            t = torch.full((b,), i, dtype=torch.long, device=dev)
             eps = self._eps(obs_n, a, t)
             beta = self.betas[i]
             alpha = self.alphas[i]
             ab = self.abar[i]
             mean = (a - beta / (1.0 - ab).sqrt() * eps) / alpha.sqrt()
-            a = mean + (beta.sqrt() * torch.randn(a.shape, generator=g) if i > 0 else 0.0)
+            a = mean + (beta.sqrt() * torch.randn(a.shape, generator=g).to(dev) if i > 0 else 0.0)
         y = self._denorm_out(a).cpu().numpy().astype(np.float32)
         return y[0] if was_1d else y

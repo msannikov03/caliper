@@ -11,6 +11,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+### Added
+- `caliper_spatial::rotation_from_matrix`, `RotationError`,
+  `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
+  (`pose_to_se3` is kept, unchanged in signature).
+
 ### Fixed
 - **Half-turn target rotations** (e.g. a tool-down grasp, `diag(-1, 1, -1)`)
   were converted with nalgebra's iterative `UnitQuaternion::from_matrix`,
@@ -30,11 +35,20 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   the default split pushed q6 past a stop.
 - `analytic_ik` with the wrist centre on the base axis (zero shoulder offset)
   returns verified branches (seeded q1 first) instead of `[]`.
-
-### Added
-- `caliper_spatial::rotation_from_matrix`, `RotationError`,
-  `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
-  (`pose_to_se3` is kept, unchanged in signature).
+- `caliper_learn.data.load_episodes` (and so `make_datasets`, the Quickstart's
+  record → train step) opened every dataset with the v2.1 `DatasetReader`, so
+  the v3.0 datasets written by `RecorderV3`, `collect_sim`, `caliper record`
+  and Studio teleop failed with `backend error: No such file or directory`.
+  It now picks `DatasetReaderV3` or `DatasetReader` from
+  `meta/info.json`'s `codebase_version` (new helper `open_reader`), and an
+  unknown version is a clear `ValueError`.
+- Policies trained with `device="mps"`/`"cuda"` crashed in `predict`
+  (CPU inputs against device weights). `predict` of BC-MLP, ACT-lite and the
+  diffusion head now runs on the policy's device (new `Policy.device`); the
+  diffusion head keeps its CPU generator, so samples match across devices.
+- `load_checkpoint` now uses `torch.load(weights_only=True)`; checkpoints
+  store `torch_version` as a plain string, and older ones (TorchVersion
+  object) still load.
 
 ## [0.2.1] — 2026-07-30
 

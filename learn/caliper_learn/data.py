@@ -1,4 +1,5 @@
-"""Dataset IO for the BC sidecar: read a LeRobotDataset (via caliper.DatasetReader),
+"""Dataset IO for the BC sidecar: read a LeRobotDataset v3.0 or v2.1 (via
+caliper.DatasetReaderV3 / caliper.DatasetReader),
 reconstruct the episode goal (final measured q), split at the EPISODE level (no
 frame leakage), compute train-only normalization stats, and expose frame (BC) and
 window (ACT) torch Datasets.
@@ -45,10 +46,38 @@ class DataConfig:
     split_seed: int = 0
 
 
-def load_episodes(root: str) -> tuple[list[Episode], dict]:
+def open_reader(root: str):
+    """Open a LeRobotDataset with the caliper reader that matches its layout:
+    `DatasetReaderV3` for v3.0 (RecorderV3, collect_sim, `caliper record`,
+    Studio teleop) and the legacy `DatasetReader` for v2.1 (`caliper.Recorder`).
+    The version comes from `meta/info.json` (`codebase_version`)."""
+    import json
+    from pathlib import Path
+
     import caliper
 
-    rd = caliper.DatasetReader.open(str(root))
+    info = Path(root) / "meta" / "info.json"
+    try:
+        version = str(json.loads(info.read_text())["codebase_version"])
+    except FileNotFoundError:
+        raise ValueError(
+            f"{str(root)!r} is not a finished LeRobotDataset: {info} is missing "
+            "(was the recorder closed?)"
+        ) from None
+    except (KeyError, ValueError) as e:
+        raise ValueError(f"{info}: cannot read codebase_version ({e})") from None
+    if version.startswith("v3."):
+        return caliper.DatasetReaderV3.open(str(root))
+    if version.startswith("v2."):
+        return caliper.DatasetReader.open(str(root))
+    raise ValueError(
+        f"{str(root)!r}: unsupported LeRobotDataset codebase_version {version!r} "
+        "(caliper_learn reads v2.1 and v3.0)"
+    )
+
+
+def load_episodes(root: str) -> tuple[list[Episode], dict]:
+    rd = open_reader(root)
     eps: list[Episode] = []
     for i in range(rd.total_episodes):
         s, a, t = rd.read_episode(i)

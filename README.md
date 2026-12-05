@@ -226,7 +226,7 @@ typed in your editor.
 
 **Install (macOS, Apple Silicon):** grab the `.dmg` from the
 [Releases](https://github.com/msannikov03/caliper/releases) page. The app is
-signed with a Developer ID and notarized (the 0.2.1 dmg is stapled), so it
+signed with a Developer ID and notarized (the 0.2.2 dmg is stapled), so it
 opens normally.
 
 **Or run from source:**

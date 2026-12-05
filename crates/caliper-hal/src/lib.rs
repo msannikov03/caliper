@@ -72,8 +72,8 @@ pub struct JointState {
 }
 
 impl JointState {
-    /// Measured velocity or zeros (the control loop's PD treats unmeasured
-    /// velocity as zero rather than refusing to run).
+    /// Measured velocity or zeros. The control loop uses this in position and
+    /// velocity mode; torque mode refuses a state without a measured velocity.
     pub fn qd_or_zero(&self) -> Vec<f64> {
         self.qd.clone().unwrap_or_else(|| vec![0.0; self.q.len()])
     }

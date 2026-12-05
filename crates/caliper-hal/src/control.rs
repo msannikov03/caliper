@@ -22,7 +22,14 @@ use caliper_model::Model;
 use nalgebra::{DVector, Vector3};
 use std::sync::Arc;
 
-/// PD gains for the velocity/torque command laws.
+/// Gains for the velocity and torque command laws (position mode ignores them).
+/// The same numbers mean different things per mode:
+/// - velocity: `q̇_cmd = q̇* + kp·e`, so `kp` is in 1/s (`kd` unused). The default
+///   100 is a 10 ms time constant: stiff, bounded only by the velocity cap.
+/// - torque (computed torque): `a_des = q̈* + kp·e + kd·ė`, so `kp` is in 1/s² and
+///   `kd` in 1/s (the comment on `default` below).
+///
+/// Set them per mode with `with_gains`.
 #[derive(Clone, Copy, Debug)]
 pub struct Gains {
     pub kp: f64,
@@ -200,6 +207,15 @@ impl<B: RobotBackend> ControlLoop<B> {
         let n = self.model.ndof;
         let t = self.tick as f64 * self.dt;
         let measured = be!(self).read_state()?;
+        // Computed torque damps with the MEASURED velocity (kd·ė, and the
+        // Coriolis bias): taking an unmeasured one as zero would silently drop
+        // the damping, so a moving arm is not slowed. Refuse instead.
+        if measured.qd.is_none() && be!(self).mode() == ControlMode::Torque {
+            return Err(Error::Backend(
+                "torque mode needs the measured joint velocity, and the backend reported none"
+                    .into(),
+            ));
+        }
         let q_now = measured.q.clone();
         let qd_now = measured.qd_or_zero();
         // A malformed backend state must not propagate into the dynamics / gate.

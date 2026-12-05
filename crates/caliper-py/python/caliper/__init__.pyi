@@ -302,6 +302,15 @@ class Robot:
         """Forward kinematics → 4x4 ROW-MAJOR homogeneous matrix."""
         ...
 
+    def center_of_mass(self, q: _Vec) -> list[float]:
+        """Mass-weighted world center of mass `[x, y, z]` at `q` (m); fixed base excluded."""
+        ...
+
+    @property
+    def total_mass(self) -> float:
+        """Total mass of the movable mechanism (kg); fixed base excluded."""
+        ...
+
     def jacobian(
         self,
         q: _Vec,

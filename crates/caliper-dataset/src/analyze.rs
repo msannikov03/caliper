@@ -512,8 +512,12 @@ impl<'a> Analyzer<'a> {
                 if s.len() == a.len() {
                     for (&sv, &av) in s.iter().zip(a) {
                         let d = f64::from(av) - f64::from(sv);
-                        self.echo_sumsq += d * d;
-                        self.echo_n += 1;
+                        // one non-finite pair would make the sum NaN and hide
+                        // the echo finding (NaN compares false); D016 reports it
+                        if d.is_finite() {
+                            self.echo_sumsq += d * d;
+                            self.echo_n += 1;
+                        }
                     }
                 }
             }

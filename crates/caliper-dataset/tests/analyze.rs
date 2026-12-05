@@ -862,3 +862,23 @@ fn report_serializes_and_renders() {
     sorted.sort_unstable();
     assert_eq!(ranks, sorted);
 }
+
+#[test]
+fn one_nan_frame_does_not_hide_the_echo_finding() {
+    // a NaN made the echo sum NaN, and `NaN < threshold` is false: D004 vanished
+    let dir = tmpdir("d004_nan");
+    let mut w = DatasetWriter::create(&dir, spec_sa()).unwrap();
+    let mut seed = 9;
+    for _ in 0..2 {
+        for _ in 0..30 {
+            let s = [noise(&mut seed), noise(&mut seed)];
+            add(&mut w, s, s);
+        }
+        w.save_episode("t").unwrap();
+    }
+    let root = w.finalize().unwrap();
+    poison_f32(&root, "observation.state", 7, 1, f32::NAN);
+    let r = run(&root);
+    assert!(has_code(&r, "D016"), "{}", r.render_text());
+    assert!(has_code(&r, "D004"), "{}", r.render_text());
+}

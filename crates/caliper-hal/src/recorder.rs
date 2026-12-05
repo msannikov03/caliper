@@ -709,6 +709,45 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_append_is_rewritten_whole_at_the_next_commit() {
+        let dir = std::env::temp_dir().join(format!("caliper_rec_rewind_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("episodes.jsonl");
+        let rows: Vec<serde_json::Value> = (0..3)
+            .map(|i| serde_json::json!({ "episode_index": i, "length": 10 + i }))
+            .collect();
+        let mut on_disk = 0;
+        sync_jsonl(&path, &rows[..1], &mut on_disk).unwrap();
+        assert_eq!(on_disk, 1);
+        // the next append fails (the file cannot be opened for writing) ...
+        let mut perm = fs::metadata(&path).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&path, perm.clone()).unwrap();
+        assert!(sync_jsonl(&path, &rows[..2], &mut on_disk).is_err());
+        assert_eq!(on_disk, 0, "the file is no longer trusted");
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(&path, perm).unwrap();
+        // ... leaving half a row behind, as a write cut short whose rollback
+        // also failed would
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"episode_ind").unwrap();
+        }
+        sync_jsonl(&path, &rows, &mut on_disk).unwrap();
+        let got: Vec<serde_json::Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(got, rows, "rewritten whole: no half row, nothing lost");
+        assert_eq!(on_disk, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn chunk_layout_helpers() {
         assert_eq!(chunk_rel_path(0), PathBuf::from("data/chunk-000"));
         assert_eq!(

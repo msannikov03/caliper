@@ -12,6 +12,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ## [Unreleased]
 
 ### Added
+- Doctor finding **A017** (Warn, auto-fixable with `compute_inertials`): a
+  fixed link that carries geometry but has no `<inertial>`, so its weight is
+  silently ignored. It used to share code A001 with the moving-link error.
+- Python `model_to_mjcf(..., hull_meshes=True)` exports convex-hull (mesh)
+  colliders, as the CLI's `mjcf --hull-meshes` does.
 - `caliper_spatial::rotation_from_matrix`, `RotationError`,
   `Se3::try_from_rotation_matrix`; `caliper_graph::try_pose_to_se3`
   (`pose_to_se3` is kept, unchanged in signature).

@@ -6,7 +6,7 @@ pay for them:
 
 | Doctor | Input | Codes | Catches |
 |---|---|---|---|
-| **Asset doctor** (`caliper-doctor`) | a `.urdf` / `.xacro` file | `A001`–`A016` | CAD-export defects that break loading, physics, or collision coverage |
+| **Asset doctor** (`caliper-doctor`) | a `.urdf` / `.xacro` file | `A001`–`A017` | CAD-export defects that break loading, physics, or collision coverage |
 | **Dataset doctor** (`caliper-dataset::analyze`) | a LeRobotDataset v3.0 root | `D001`–`D016` | data defects that are invisible at record time and fatal to a trained policy |
 | **Trajectory lint** (`caliper-kinematics::lint_path` + face-side collision lint) | a sampled trajectory | `T001`–`T009` | limit violations and path-quality hazards before a trajectory runs |
 
@@ -43,7 +43,7 @@ Where to run them:
 
 ---
 
-## Asset doctor (`A001`–`A016`)
+## Asset doctor (`A001`–`A017`)
 
 Real-world URDFs — CAD exports above all — routinely carry defects that the
 rest of the stack surfaces late, one at a time, or not at all: a silently
@@ -58,14 +58,13 @@ input is expanded first via `caliper_model::xacro`.
 
 ### Check catalog
 
-**A001 — missing/zero `<inertial>` on a non-root link** *(Error or Warn,
+**A001 — missing/zero `<inertial>` on a moving non-root link** *(Error,
 auto-fixable)*. A **moving** link without a real `<inertial>` flips the whole
 model to `has_inertia = false`, which gates off every dynamics entry point
-(simulation, computed-torque control, gravity compensation) and MJCF export —
-an Error. A **fixed** link without one is compiled as massless and folded in
-as zero mass: a geometry-less frame such as `tool0` is correct URDF and not a
-finding; a fixed link that carries geometry is a Warn (its weight is
-ignored). Repair: `compute_inertials` fills mass/COM/tensor from the
+(simulation, computed-torque control, gravity compensation) and MJCF export.
+A **fixed** link without one is compiled as massless and folded in as zero
+mass: a geometry-less frame such as `tool0` is correct URDF and not a
+finding; a fixed link that carries geometry is A017. Repair: `compute_inertials` fills mass/COM/tensor from the
 link's collision (else visual) geometry at a uniform density — analytic
 formulas for primitives, divergence-theorem integrals for meshes. It never
 overwrites an explicit inertial with positive mass, and never touches the
@@ -193,6 +192,14 @@ ranges)*. A `<limit>` float or `<origin>` `xyz`/`rpy` value that does not
 parse as a number. Parsers that default these to `0.0` silently change the
 robot; the doctor reports the raw text instead, and repair replaces an
 unparseable revolute range with conservative injected limits.
+
+**A017 — fixed link with geometry but no `<inertial>`** *(Warn,
+auto-fixable)*. The link is welded on (a gripper body, a camera mount) and
+has collision or visual geometry, so it is a real body, but with no mass it
+is folded in as weightless: gravity torques, dynamics and MJCF export all
+ignore it, silently. Nothing is invented: repair with `compute_inertials`
+(as for A001) derives its mass from the geometry at a density you choose, or
+give it a measured `<inertial>`.
 
 
 ## Dataset doctor (`D001`–`D016`)

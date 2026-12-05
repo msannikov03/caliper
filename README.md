@@ -49,7 +49,7 @@ The prevailing workflow in robot learning is: export a URDF from CAD, record
 some demos, and — as one practitioner put it — *everybody just starts training
 and hopes for the best*. Caliper replaces hope with reports:
 
-- **Asset doctor** (`caliper doctor`, `A001`–`A016`) — inertia a converter
+- **Asset doctor** (`caliper doctor`, `A001`–`A017`) — inertia a converter
   dropped, meshes that don't resolve, limits that can't move: diagnosed in one
   pass, mechanically repaired into a *copy* on request. Runs automatically on
   every Studio load.

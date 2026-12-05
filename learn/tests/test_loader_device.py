@@ -2,7 +2,7 @@
 
 6-1  `load_episodes` must read the v3.0 datasets every current writer produces
      (`RecorderV3`, `collect_sim`, `caliper record`, Studio teleop), not only
-     the legacy v2.1 `Recorder` layout.
+     the legacy v2.1 `RecorderV21` layout.
 6-2  A policy trained on MPS/CUDA must still `predict` (it used to build CPU
      tensors against device weights: "Expected all tensors to be on the same
      device").

@@ -11,7 +11,34 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
-Nothing yet.
+These changes break the API, so the next release is 0.3.0.
+
+### Changed (breaking)
+- `caliper.Recorder` is now the LeRobot **v3.0** writer (the same class as
+  `RecorderV3`). The v2.1 writer is renamed `caliper.RecorderV21`; it still
+  warns, and goes after the 0.3 series. `caliper_learn` `collect_demos` and
+  `rollout_policy(record_to=...)` write v3.0, so `collect_demos` now refuses a
+  folder that already holds a dataset.
+- `caliper_hal::Error` and `caliper_dynamics::DynError` are
+  `#[non_exhaustive]`. New variants: `Error::Overrun` (a paced run fell
+  behind; it was `Error::Backend("control loop overran: …")`) and
+  `DynError::StepBudget { needed, max }` (it was `DynError::Diverged`).
+- `caliper_kinematics::path_report` and `lint_path` return
+  `Result<_, PathInputError>`: rows or limit arrays that do not fit the model,
+  or a frame index it does not have, are errors. They were `debug_assert`s,
+  unchecked in release builds.
+- `RobotBackend::real_time()` has no default: every backend must say whether
+  it drives hardware in wall-clock time.
+
+### Fixed
+- Dropping a `ControlLoop` that owns a `real_time()` backend sends the mode's
+  hold (an e-stop if the hold fails); before, the last command stayed in force.
+  `into_backend()` hands the backend back without one; simulations, and a
+  backend already disabled or e-stopped, are left alone.
+- A `real_time()` backend in torque mode refuses to arm (and is disabled)
+  unless every joint has a finite, positive effort limit; uncapped joints used
+  to pass torques through unclamped. A switch to torque mode after arming
+  stops the loop at the next step.
 
 ## [0.2.2] — 2026-12-05
 

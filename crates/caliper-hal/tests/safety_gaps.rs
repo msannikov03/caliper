@@ -39,6 +39,7 @@ struct Mock {
     estopped: bool,
     /// plays a hardware backend (`real_time()`)
     rt: bool,
+    enabled: bool,
 }
 
 impl Mock {
@@ -51,6 +52,7 @@ impl Mock {
             fail_from: None,
             estopped: false,
             rt: false,
+            enabled: true,
         };
         (m, log)
     }
@@ -83,8 +85,12 @@ impl RobotBackend for Mock {
         Ok(())
     }
     fn disable(&mut self) -> Result<(), Error> {
+        self.enabled = false;
         self.log.lock().unwrap().push(Cmd::Disable);
         Ok(())
+    }
+    fn is_enabled(&self) -> bool {
+        self.enabled
     }
     fn estop(&mut self) -> Result<(), Error> {
         self.estopped = true;
@@ -443,6 +449,16 @@ fn dropping_a_loop_on_hardware_sends_the_hold() {
         log.lock().unwrap().len(),
         n,
         "a handed-back backend is the caller's"
+    );
+
+    let (mut lp, log) = drive(true);
+    lp.backend_mut().disable().unwrap();
+    let n = log.lock().unwrap().len();
+    drop(lp);
+    assert_eq!(
+        log.lock().unwrap().len(),
+        n,
+        "a disabled arm gets no hold and no e-stop"
     );
 }
 

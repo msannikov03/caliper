@@ -123,7 +123,7 @@ def test_reader_roundtrip(tmp_path):
 def test_lerobot_parses_if_available(tmp_path):
     """Real lerobot cross-check. SKIPS cleanly when lerobot is not importable.
 
-    Caliper's Recorder writes the LeRobotDataset **v2.1** layout by design.
+    Caliper's RecorderV21 writes the LeRobotDataset **v2.1** layout by design.
     lerobot >= 0.4 dropped v2.x READ support (its loader only accepts the v3.0
     layout and raises ``BackwardCompatibilityError`` for anything older), and
     the last v2.1-reading release (0.3.3) pins torch<2.8, which this venv

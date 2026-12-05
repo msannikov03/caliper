@@ -24,7 +24,7 @@ CHILD = textwrap.dedent(
     import caliper
     kind, root, urdf = sys.argv[1:4]
     r = caliper.Robot.from_urdf(urdf)
-    rec = (caliper.RecorderV3 if kind == "v3" else caliper.Recorder)(r, root, fps=30)
+    rec = (caliper.RecorderV3 if kind == "v3" else caliper.RecorderV21)(r, root, fps=30)
     for ep, n in enumerate([5, 7, 3]):
         rec.start_episode(f"task {ep}")
         for k in range(n):

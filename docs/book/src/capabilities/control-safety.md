@@ -108,9 +108,9 @@ used for imitation-learning data — in two versions:
   is never overwritten. Within an episode, timestamps must strictly increase
   (as stored, in float32).
 - **legacy v2.1** (`caliper-hal`, feature `dataset`): kept for older toolchains
-  (`--format v21`, `Recorder` / `DatasetReader`); lerobot >= 0.4 needs its
-  official v2.1→v3.0 converter to load these. The Phase-7 learning sidecar's
-  collector still emits this layout. It also commits `meta/` after every
+  (`--format v21`, `RecorderV21` / `DatasetReader`); lerobot >= 0.4 needs its
+  official v2.1→v3.0 converter to load these. (Until 0.3.0 the learning
+  sidecar's collector emitted this layout; it writes v3.0 now.) It also commits `meta/` after every
   `finalize_episode` (appending the new rows), rejects non-finite or non-increasing timestamps, and keeps
   the buffered episode when its parquet write fails, so the call can be
   retried.

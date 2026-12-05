@@ -508,10 +508,15 @@ fn no_effort_limit(model: &Model, i: usize) -> Error {
 /// backend sends the mode's hold, best effort (an e-stop if the hold fails):
 /// otherwise the last command — a velocity, a torque — stays in force on the
 /// hardware after its owner is gone. Simulated backends are left as they are,
-/// and so is a backend handed back by [`ControlLoop::into_backend`].
+/// and so is a backend handed back by [`ControlLoop::into_backend`] or one
+/// already disabled or e-stopped (a stop that ran first has nothing to hold).
 impl<B: RobotBackend> Drop for ControlLoop<B> {
     fn drop(&mut self) {
-        if self.backend.as_ref().is_some_and(|b| b.real_time()) && self.hold().is_err() {
+        let live = self
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.real_time() && b.is_enabled() && !b.is_estopped());
+        if live && self.hold().is_err() {
             let _ = be!(self).estop();
         }
     }

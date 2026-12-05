@@ -3,7 +3,7 @@
 test_lerobot_dataset.py proves the on-disk v2.1 layout byte-by-byte; this file
 proves a Caliper-recorded dataset SURVIVES the actual lerobot toolchain:
 
-  Caliper Recorder (v2.1)
+  Caliper RecorderV21 (v2.1)
     -> official lerobot v2.1->v3.0 converter (offline, local root)
     -> real LeRobotDataset with delta_timestamps on observation.state
     -> per-frame values equal what we recorded (windowing + edge padding)

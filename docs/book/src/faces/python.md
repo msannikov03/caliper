@@ -29,8 +29,10 @@ pose  = robot.fk(res["q"])       # ik returns {success, q, residual, iters, …}
 ```
 
 Beyond `Robot`, the bindings expose `Planner`, `ControlLoop` (with
-`step_with_target` and `last_warn`), `Recorder` (legacy v2.1, deprecated:
-it warns, use `RecorderV3`), `DatasetReader`, and a
+`step_with_target` and `last_warn`), `Recorder` (the LeRobot v3.0 writer,
+also named `RecorderV3`; until 0.3.0 this name was the v2.1 writer, now
+`RecorderV21`, which warns and goes after the 0.3 series), `DatasetReaderV3`
+and the legacy `DatasetReader`, and a
 `run_graph` entry point for the dataflow graph — this is the surface the
 [learning sidecar](../capabilities/learning.md) builds on. The full surface
 is typed in `crates/caliper-py/python/caliper/__init__.pyi`; the [capability

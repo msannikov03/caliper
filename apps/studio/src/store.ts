@@ -702,6 +702,27 @@ export const useStore = create<StudioState>((set, get) => ({
 
   async restoreSession(load) {
     const sess = readSession();
+    if (sess?.taskPath) {
+      // the task file brings its own robot + scene; restore pose/mode on top
+      const taskPath = sess.taskPath;
+      const exists = await invoke<boolean>("path_exists", { path: taskPath }).catch(() => false);
+      if (exists) {
+        await get().openTask(taskPath);
+        const st = get();
+        if (st.robot && !st.error && st.task?.path === taskPath) {
+          if (st.urdfPath === sess.urdfPath) {
+            const plan = sessionRestorePlan(sess, st.robot);
+            // mode FIRST: a task lands in Simulate, where the sim owns the pose
+            // and setJoint is a no-op. A session saved in Jog/Motion gets its
+            // pose back; one saved in Simulate starts from the task's q0.
+            if (plan.mode && plan.mode !== get().mode) get().setMode(plan.mode);
+            if (plan.q) plan.q.forEach((v, i) => get().setJoint(i, v));
+          }
+          return;
+        }
+      }
+      // task gone or failed to open → fall through to the robot-only restore
+    }
     if (sess) {
       // sample fixtures are trusted without a probe; anything else must still
       // exist on disk (path_exists errors count as missing — fall back).
@@ -2329,11 +2350,14 @@ function persistPolicyForm(python: string, ckpt: string, device: string): void {
 // ---- session persistence (localStorage) ----
 const SESSION_KEY = "caliper.session";
 
-/** The restorable slice of a working session: which robot, which mode, what pose. */
+/** The restorable slice of a working session: which robot, which mode, what
+ *  pose — and the task file, when one was open (reopening it restores its
+ *  robot, scene and success predicate as saved in that file). */
 export interface Session {
   urdfPath: string;
   mode: StudioMode;
   q: number[];
+  taskPath?: string;
 }
 
 /** Runtime mirror of the StudioMode union (validateSession checks against it). */
@@ -2341,7 +2365,8 @@ const STUDIO_MODES: readonly StudioMode[] = ["jog", "motion", "simulate", "graph
 
 /// Pure shape-check of a stored session: urdfPath a non-empty string, mode a
 /// real StudioMode, q an array of finite numbers. Anything else → null and the
-/// caller falls back to the default startup load. Exported for unit testing.
+/// caller falls back to the default startup load. A malformed taskPath only
+/// drops the task (an older session never had one). Exported for unit testing.
 export function validateSession(raw: unknown): Session | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
@@ -2352,7 +2377,9 @@ export function validateSession(raw: unknown): Session | null {
   if (!Array.isArray(o.q) || !o.q.every((v) => typeof v === "number" && Number.isFinite(v))) {
     return null;
   }
-  return { urdfPath: o.urdfPath, mode: o.mode as StudioMode, q: o.q as number[] };
+  const sess: Session = { urdfPath: o.urdfPath, mode: o.mode as StudioMode, q: o.q as number[] };
+  if (typeof o.taskPath === "string" && o.taskPath.length > 0) sess.taskPath = o.taskPath;
+  return sess;
 }
 
 /// Clamp each joint value into its `[lo, hi]` limit (null = unbounded joint).
@@ -2390,13 +2417,22 @@ function readSession(): Session | null {
 /// The state worth saving right now, or null when there is nothing durable:
 /// no robot loaded, or playback owns q (a mid-clip pose is transient — the
 /// last settled pose stays persisted instead).
-function sessionSnapshot(s: StudioState): Session | null {
+export function sessionSnapshot(s: StudioState): Session | null {
   if (!s.robot || !s.urdfPath || s.playing) return null;
-  return { urdfPath: s.urdfPath, mode: s.mode, q: s.q };
+  const snap: Session = { urdfPath: s.urdfPath, mode: s.mode, q: s.q };
+  if (s.task) snap.taskPath = s.task.path;
+  return snap;
 }
 
 let sessionTimer: ReturnType<typeof setTimeout> | undefined;
 let lastSessionJson: string | null = null;
+
+/** Write the session now (cancelling a pending debounced write) — called
+ *  before an update relaunch, which can end the process before "pagehide". */
+export function flushSession(): void {
+  clearTimeout(sessionTimer);
+  writeSession();
+}
 
 function writeSession(): void {
   const snap = sessionSnapshot(useStore.getState());
@@ -2414,7 +2450,14 @@ function writeSession(): void {
 // Debounced writer: any change to the restorable slice schedules one write
 // ~500 ms after the burst settles (a slider drag collapses to a single write).
 useStore.subscribe((s, prev) => {
-  if (s.urdfPath === prev.urdfPath && s.mode === prev.mode && s.q === prev.q) return;
+  if (
+    s.urdfPath === prev.urdfPath &&
+    s.mode === prev.mode &&
+    s.q === prev.q &&
+    s.task === prev.task
+  ) {
+    return;
+  }
   if (!sessionSnapshot(s)) return;
   clearTimeout(sessionTimer);
   sessionTimer = setTimeout(writeSession, 500);

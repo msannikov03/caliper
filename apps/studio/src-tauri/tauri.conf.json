@@ -31,6 +31,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": {
+      "../../../oracle/fixtures/robots/showcase6.urdf": "fixtures/robots/showcase6.urdf",
+      "../../../oracle/fixtures/robots/visual_arm.urdf": "fixtures/robots/visual_arm.urdf",
+      "../../../oracle/fixtures/robots/dyn_pendulum2.urdf": "fixtures/robots/dyn_pendulum2.urdf",
+      "../../../oracle/fixtures/robots/toy.urdf": "fixtures/robots/toy.urdf",
+      "../../../oracle/fixtures/robots/prismatic.urdf": "fixtures/robots/prismatic.urdf",
+      "../../../oracle/fixtures/robots/branched.urdf": "fixtures/robots/branched.urdf",
+      "../../../oracle/fixtures/robots/redundant7.urdf": "fixtures/robots/redundant7.urdf",
+      "../../../oracle/fixtures/robots/visual_hand.stl": "fixtures/robots/visual_hand.stl"
+    },
     "createUpdaterArtifacts": true
   },
   "mainBinaryName": "caliper-studio",

@@ -47,6 +47,9 @@ struct AppState {
     /// (see [`policy`]) loads the same URDF in its own process.
     robot_path: Mutex<Option<String>>,
     poses: Mutex<PoseLibrary>,
+    /// `<app_data_dir>/poses.json`: saved poses per robot file, so they survive
+    /// a reload and a restart. `None` (tests, no data dir) keeps them in memory.
+    pose_file: Mutex<Option<PathBuf>>,
     /// Canonicalized absolute paths of the loaded robot's resolved visual
     /// meshes. `read_mesh` serves ONLY these — the webview can never read an
     /// arbitrary file. Rebuilt on every `robot_info` load.
@@ -452,29 +455,48 @@ fn engine_version() -> String {
     caliper::VERSION.to_string()
 }
 
-/// Absolute paths to the bundled oracle fixtures, as `[name, path]` pairs.
-///
-/// Resolved from `CARGO_MANIFEST_DIR` at compile time so the dropdown works in
-/// both `tauri dev` and a release build without a file dialog. (`src-tauri` is
-/// `<repo>/apps/studio/src-tauri`, so fixtures live three levels up.)
+/// Sample robots offered in the dropdown: file stems under
+/// `oracle/fixtures/robots`, each shipped in the app bundle as
+/// `fixtures/robots/<stem>.urdf` (`bundle.resources` in tauri.conf.json).
+const FIXTURES: &[&str] = &[
+    "showcase6",
+    "visual_arm",
+    "dyn_pendulum2",
+    "toy",
+    "prismatic",
+    "branched",
+    "redundant7",
+];
+
+/// The repo checkout this binary was compiled from (`tauri dev`, tests).
+const DEV_FIXTURE_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../oracle/fixtures/robots"
+);
+
+/// `[name, path]` of every sample robot that is actually on disk: from the
+/// bundle's resources when they are there (an installed app), else from the
+/// dev checkout. A compile-time path alone pointed every installed app at the
+/// build machine's repo, so the samples failed for everyone who downloaded it.
+fn fixture_paths(resource_dir: Option<&Path>) -> Vec<(String, String)> {
+    let bundled = resource_dir
+        .map(|d| d.join("fixtures/robots"))
+        .filter(|d| d.join(format!("{}.urdf", FIXTURES[0])).is_file());
+    let dir = bundled.unwrap_or_else(|| PathBuf::from(DEV_FIXTURE_DIR));
+    FIXTURES
+        .iter()
+        .filter_map(|n| {
+            let p = dir.join(format!("{n}.urdf"));
+            p.is_file()
+                .then(|| (n.to_string(), p.display().to_string()))
+        })
+        .collect()
+}
+
+/// Sample robots for the dropdown and the tour, as `[name, path]` pairs.
 #[tauri::command]
-fn fixtures() -> Vec<(String, String)> {
-    let root = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../oracle/fixtures/robots"
-    );
-    [
-        "showcase6",
-        "visual_arm",
-        "dyn_pendulum2",
-        "toy",
-        "prismatic",
-        "branched",
-        "redundant7",
-    ]
-    .iter()
-    .map(|n| (n.to_string(), format!("{root}/{n}.urdf")))
-    .collect()
+fn fixtures(app: tauri::AppHandle) -> Vec<(String, String)> {
+    fixture_paths(app.path().resource_dir().ok().as_deref())
 }
 
 /// True iff `path` points at an existing regular file. Used by the frontend to
@@ -541,8 +563,23 @@ fn load_robot_into_state(path: &str, state: &AppState) -> Result<RobotInfo, Stri
         "failed to load robot from the given URDF"
     })?;
     let info = robot_info_from_model(&model);
-    if let Ok(mut p) = state.poses.lock() {
-        p.clear();
+    // Absolute where possible: whatever we hand another process must not depend
+    // on ITS working directory (and the pose book is keyed by it).
+    let abs = std::fs::canonicalize(p)
+        .map(|c| c.display().to_string())
+        .unwrap_or_else(|_| path.to_string());
+    let stored = state
+        .pose_file
+        .lock()
+        .ok()
+        .and_then(|f| f.clone())
+        .map(|f| stored_poses(&f, &abs, model.ndof))
+        .unwrap_or_default();
+    if let Ok(mut lib) = state.poses.lock() {
+        lib.clear();
+        for pose in stored {
+            lib.upsert(pose.name, pose.q);
+        }
     }
     // Record the resolved visual-mesh paths BEFORE publishing the model, so a
     // `read_mesh` racing this load can never see the new model with a stale list.
@@ -569,11 +606,6 @@ fn load_robot_into_state(path: &str, state: &AppState) -> Result<RobotInfo, Stri
         .mesh_allowlist
         .lock()
         .map_err(|_| "state lock poisoned")? = allowlist;
-    // Absolute where possible: whatever we hand another process must not depend
-    // on ITS working directory.
-    let abs = std::fs::canonicalize(p)
-        .map(|c| c.display().to_string())
-        .unwrap_or_else(|_| path.to_string());
     *state.robot_path.lock().map_err(|_| "state lock poisoned")? = Some(abs);
     *state.model.lock().map_err(|_| "state lock poisoned")? = Some(model);
     Ok(info)
@@ -1048,19 +1080,26 @@ fn plan_move_l(
 
 #[tauri::command]
 fn save_pose(name: String, q: Vec<f64>, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let guard = state.model.lock().map_err(|_| "state lock poisoned")?;
-    let model = guard.as_ref().ok_or("no robot loaded")?;
-    if q.len() != model.ndof {
-        return Err(format!("expected {} joint values", model.ndof));
-    }
-    if q.iter().any(|x| !x.is_finite()) {
-        return Err("pose contains a non-finite value (NaN/Inf)".into());
+    save_pose_impl(name, q, &state)
+}
+
+fn save_pose_impl(name: String, q: Vec<f64>, state: &AppState) -> Result<(), String> {
+    {
+        let guard = state.model.lock().map_err(|_| "state lock poisoned")?;
+        let model = guard.as_ref().ok_or("no robot loaded")?;
+        if q.len() != model.ndof {
+            return Err(format!("expected {} joint values", model.ndof));
+        }
+        if q.iter().any(|x| !x.is_finite()) {
+            return Err("pose contains a non-finite value (NaN/Inf)".into());
+        }
     }
     state
         .poses
         .lock()
         .map_err(|_| "pose lock poisoned")?
         .upsert(name, q);
+    persist_poses(state);
     Ok(())
 }
 
@@ -1081,12 +1120,78 @@ fn list_poses(state: tauri::State<'_, AppState>) -> Result<Vec<NamedPoseDto>, St
 
 #[tauri::command]
 fn delete_pose(name: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    delete_pose_impl(&name, &state)
+}
+
+fn delete_pose_impl(name: &str, state: &AppState) -> Result<(), String> {
     state
         .poses
         .lock()
         .map_err(|_| "pose lock poisoned")?
-        .remove(&name);
+        .remove(name);
+    persist_poses(state);
     Ok(())
+}
+
+/// Saved poses of every robot, keyed by the robot file's canonical path.
+type PoseBook = std::collections::BTreeMap<String, Vec<caliper::motion::NamedPose>>;
+
+/// Read the pose book; a missing file is an empty book. A file that does not
+/// parse is an error, so a write never replaces poses it could not read.
+fn read_pose_book(file: &Path) -> Result<PoseBook, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("{} does not parse: {e}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PoseBook::new()),
+        Err(e) => Err(format!("cannot read {}: {e}", file.display())),
+    }
+}
+
+/// One robot's stored poses that still fit it (`ndof` values, all finite).
+fn stored_poses(file: &Path, robot: &str, ndof: usize) -> Vec<caliper::motion::NamedPose> {
+    match read_pose_book(file) {
+        Ok(mut book) => book
+            .remove(robot)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.q.len() == ndof && p.q.iter().all(|x| x.is_finite()))
+            .collect(),
+        Err(e) => {
+            log::warn!(target: "studio::cmd", "saved poses not restored: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Write the loaded robot's poses into the book (temp file + rename, so a
+/// failed write leaves the previous book intact). Best-effort: the poses stay
+/// in memory either way, a failure is logged.
+fn persist_poses(state: &AppState) {
+    let Some(file) = state.pose_file.lock().ok().and_then(|f| f.clone()) else {
+        return;
+    };
+    let Some(robot) = state.robot_path.lock().ok().and_then(|r| r.clone()) else {
+        return;
+    };
+    let poses = match state.poses.lock() {
+        Ok(lib) => lib.list().to_vec(),
+        Err(_) => return,
+    };
+    let result = read_pose_book(&file).and_then(|mut book| {
+        if poses.is_empty() {
+            book.remove(&robot);
+        } else {
+            book.insert(robot, poses);
+        }
+        let json = serde_json::to_string_pretty(&book).map_err(|e| e.to_string())?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        write_replacing(&file, json.as_bytes()).map_err(|e| e.to_string())
+    });
+    if let Err(e) = result {
+        log::warn!(target: "studio::cmd", "saved poses not written to disk: {e}");
+    }
 }
 
 #[tauri::command]
@@ -2583,6 +2688,20 @@ fn graphs_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Replace `path` with `bytes` without ever truncating the old file first: the
+/// bytes go to `<name>.partial` in the same folder, then a rename swaps it in.
+/// A failed write (disk full, permissions) leaves the previous file intact.
+fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".partial");
+    let tmp = path.with_file_name(name);
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp); // our own temp, never the target
+    }
+    written
+}
+
 #[tauri::command]
 fn save_graph(app: tauri::AppHandle, name: String, graph_json: String) -> Result<(), String> {
     // Reject garbage before persisting so list/load always round-trips a GraphDoc.
@@ -2591,7 +2710,7 @@ fn save_graph(app: tauri::AppHandle, name: String, graph_json: String) -> Result
     let dir = graphs_dir(&app)?;
     let safe = sanitize_name(&name)?;
     let path = dir.join(format!("{safe}.caliper-graph.json"));
-    std::fs::write(&path, graph_json).map_err(|e| e.to_string())?;
+    write_replacing(&path, graph_json.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2640,7 +2759,8 @@ fn delete_graph(app: tauri::AppHandle, name: String) -> Result<(), String> {
 fn save_graph_file(path: String, graph_json: String) -> Result<(), String> {
     let _doc: caliper::graph::GraphDoc =
         serde_json::from_str(&graph_json).map_err(|e| format!("invalid graph JSON: {e}"))?;
-    std::fs::write(&path, graph_json).map_err(|e| format!("could not write `{path}`: {e}"))
+    write_replacing(std::path::Path::new(&path), graph_json.as_bytes())
+        .map_err(|e| format!("could not write `{path}`: {e}"))
 }
 
 /// Read a graph file picked in the native open dialog, validating that it
@@ -3400,8 +3520,28 @@ fn urdf_doctor_impl(path: &str, repair: bool) -> Result<UrdfDoctorDto, String> {
 /// asset doctor (stable codes A001–A014). Findings are DATA — the command only
 /// errors when the file cannot even be inspected (or a repair write fails).
 #[tauri::command]
-fn urdf_doctor(path: String, repair: bool) -> Result<UrdfDoctorDto, String> {
+fn urdf_doctor(app: tauri::AppHandle, path: String, repair: bool) -> Result<UrdfDoctorDto, String> {
+    if repair && inside_bundle(Path::new(&path), app.path().resource_dir().ok().as_deref()) {
+        return logged(
+            "urdf_doctor",
+            Err(
+                "this sample ships inside the app, and a repair writes next to the file: \
+                 copy it to a folder of yours (File → Open) and repair that copy"
+                    .into(),
+            ),
+        );
+    }
     logged("urdf_doctor", urdf_doctor_impl(&path, repair))
+}
+
+/// True when `path` lies under the app's resource dir (a bundled sample):
+/// nothing may be written there, it is part of the signed app.
+fn inside_bundle(path: &Path, resource_dir: Option<&Path>) -> bool {
+    let Some(res) = resource_dir else {
+        return false;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(path).starts_with(canon(res))
 }
 
 /// One dataset-doctor finding. `episode`/`dof`/`frame` are the machine-readable
@@ -3506,6 +3646,16 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState::default())
+        .setup(|app| {
+            // Saved poses persist next to the saved graphs.
+            if let Ok(dir) = app.path().app_data_dir() {
+                let state = app.state::<AppState>();
+                if let Ok(mut f) = state.pose_file.lock() {
+                    *f = Some(dir.join("poses.json"));
+                };
+            }
+            Ok(())
+        })
         .plugin(
             // Stdout (dev terminal) + rotating file in the OS log dir.
             // macOS resolves LogDir to ~/Library/Logs/com.sannikov.studio/
@@ -3615,6 +3765,159 @@ mod tests {
     }
     fn load(name: &str) -> Model {
         Model::from_urdf(&fixture(name)).expect("fixture loads")
+    }
+
+    // -- sample robots ship with the app (audit 3g-1) --
+
+    /// Every sample robot, and every mesh file it names by relative path, is
+    /// listed in `bundle.resources` under the path `fixture_paths` reads.
+    #[test]
+    fn every_sample_robot_is_bundled() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let res = conf["bundle"]["resources"]
+            .as_object()
+            .expect("bundle.resources is a {source: target} map");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bundled = |target: &str| {
+            res.iter()
+                .any(|(src, dst)| dst.as_str() == Some(target) && manifest.join(src).is_file())
+        };
+        for n in FIXTURES {
+            assert!(
+                bundled(&format!("fixtures/robots/{n}.urdf")),
+                "{n}.urdf not bundled"
+            );
+            let text = std::fs::read_to_string(fixture(&format!("{n}.urdf"))).unwrap();
+            for mesh in text.split("filename=\"").skip(1) {
+                let mesh = &mesh[..mesh.find('"').unwrap()];
+                if !mesh.contains("://") && fixture(mesh).is_file() {
+                    assert!(
+                        bundled(&format!("fixtures/robots/{mesh}")),
+                        "{n} uses {mesh}, which is not bundled"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_robots_resolve_from_the_bundle_first() {
+        let dir = std::env::temp_dir().join(format!("studio_res_{}", std::process::id()));
+        let robots = dir.join("fixtures/robots");
+        std::fs::create_dir_all(&robots).unwrap();
+        for n in FIXTURES {
+            std::fs::copy(
+                fixture(&format!("{n}.urdf")),
+                robots.join(format!("{n}.urdf")),
+            )
+            .unwrap();
+        }
+        let got = fixture_paths(Some(dir.as_path()));
+        assert_eq!(got.len(), FIXTURES.len());
+        assert!(
+            got.iter().all(|(_, p)| Path::new(p).starts_with(&robots)),
+            "{got:?}"
+        );
+        // no bundle (dev, tests): the checkout's copies, all of them present
+        let dev = fixture_paths(None);
+        assert_eq!(dev.len(), FIXTURES.len());
+        assert!(dev.iter().all(|(_, p)| Path::new(p).is_file()));
+        // a resource dir without the samples falls back to the checkout too
+        assert_eq!(fixture_paths(Some(dir.join("nothing-here").as_path())), dev);
+    }
+
+    #[test]
+    fn a_failed_graph_save_keeps_the_previous_file() {
+        let root = std::env::temp_dir().join(format!("studio_graph_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("g.caliper-graph.json");
+        let doc = |name: &str| {
+            let mut d = caliper::graph::GraphDoc::default();
+            d.metadata.name = Some(name.into());
+            serde_json::to_string(&d).unwrap()
+        };
+        let p = path.to_string_lossy().to_string();
+        save_graph_file(p.clone(), doc("first")).unwrap();
+        // make the write fail: the temp name is taken by a directory
+        std::fs::create_dir(root.join("g.caliper-graph.json.partial")).unwrap();
+        assert!(save_graph_file(p.clone(), doc("second")).is_err());
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("first"), "previous file lost: {kept}");
+        // and a normal save still replaces it
+        std::fs::remove_dir(root.join("g.caliper-graph.json.partial")).unwrap();
+        save_graph_file(p, doc("third")).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("third"));
+        assert!(!root.join("g.caliper-graph.json.partial").exists());
+    }
+
+    #[test]
+    fn repairs_never_write_inside_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("studio_res_guard_{}", std::process::id()));
+        let robots = dir.join("fixtures/robots");
+        std::fs::create_dir_all(&robots).unwrap();
+        let sample = robots.join("showcase6.urdf");
+        std::fs::copy(fixture("showcase6.urdf"), &sample).unwrap();
+        assert!(inside_bundle(&sample, Some(dir.as_path())));
+        assert!(!inside_bundle(
+            &fixture("showcase6.urdf"),
+            Some(dir.as_path())
+        ));
+        assert!(!inside_bundle(&sample, None));
+    }
+
+    // -- saved poses survive a reload and a restart (audit 3g-2) --
+
+    #[test]
+    fn saved_poses_survive_reload_and_restart() {
+        let dir = std::env::temp_dir().join(format!("studio_poses_{}", std::process::id()));
+        let file = dir.join("poses.json");
+        let state = AppState::default();
+        *state.pose_file.lock().unwrap() = Some(file.clone());
+        let arm = fixture("showcase6.urdf").display().to_string();
+        let names = |st: &AppState| -> Vec<String> {
+            st.poses
+                .lock()
+                .unwrap()
+                .list()
+                .iter()
+                .map(|p| p.name.clone())
+                .collect()
+        };
+
+        load_robot_into_state(&arm, &state).unwrap();
+        save_pose_impl("home".into(), vec![0.1; 6], &state).unwrap();
+        save_pose_impl("tuck".into(), vec![0.2; 6], &state).unwrap();
+        delete_pose_impl("tuck", &state).unwrap();
+        // Reload: used to clear the library
+        load_robot_into_state(&arm, &state).unwrap();
+        assert_eq!(names(&state), vec!["home"]);
+        // another robot has its own (empty) set, and loading it loses nothing
+        let other = fixture("dyn_pendulum2.urdf").display().to_string();
+        load_robot_into_state(&other, &state).unwrap();
+        assert!(names(&state).is_empty());
+        // restart: a fresh state reading the same file
+        let fresh = AppState::default();
+        *fresh.pose_file.lock().unwrap() = Some(file.clone());
+        load_robot_into_state(&arm, &fresh).unwrap();
+        assert_eq!(names(&fresh), vec!["home"]);
+        assert_eq!(
+            fresh.poses.lock().unwrap().get("home").unwrap().q,
+            vec![0.1; 6]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_pose_file_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("studio_poses_bad_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("poses.json");
+        std::fs::write(&file, "{ not json").unwrap();
+        let state = AppState::default();
+        *state.pose_file.lock().unwrap() = Some(file.clone());
+        load_robot_into_state(&fixture("showcase6.urdf").display().to_string(), &state).unwrap();
+        save_pose_impl("home".into(), vec![0.0; 6], &state).unwrap(); // kept in memory
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
     }
 
     /// The #1 trap: column-major encode/decode must round-trip exactly.

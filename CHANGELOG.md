@@ -124,6 +124,28 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - An error inside `run_to`/`run_record`/`run_stream` now sends the mode's hold
   (and latches the e-stop if that fails too) instead of leaving the last command
   in force.
+- Studio: the sample robots now ship inside the app bundle (`bundle.resources`)
+  and are found there at runtime. Installed apps used to look for them at the
+  build machine's repo path, so the samples dropdown and the tour's "start
+  from a sample" step failed for everyone who downloaded the app.
+- Studio: saved poses survive Reload, switching robots and restarts. They are
+  kept per robot file in `<app data>/poses.json`; an unreadable file is never
+  overwritten.
+- Studio: the session now includes the open task file. A restart or an update
+  relaunch reopens the task (robot, props, zones, success predicate as saved
+  in the file), then restores pose and mode. Before an update relaunch the
+  session is written immediately, and Studio asks first when a live session
+  is running.
+- Studio: graph saves (`save_graph`, Export…) and the pose book write to a
+  `.partial` file and rename it into place, so a failed write (disk full)
+  leaves the previous file intact instead of truncated.
+- Studio: the robot file picker no longer offers `.xml`. The backend loads only
+  `.urdf`/`.xacro`, and an `.xml` pick was refused only after the current robot
+  and live session had been dropped.
+- Studio: stopping a policy no longer hangs when the policy process stopped
+  reading its input. The driver blocked writing to the full pipe, so Stop (and
+  every live command waiting on the session) hung. Stop now kills the child
+  after the grace period plus a second.
 
 ## [0.2.1] — 2026-07-30
 

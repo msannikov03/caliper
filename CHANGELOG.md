@@ -41,6 +41,19 @@ The entries under "Changed (breaking)" break the API, so the next release is 0.3
   it drives hardware in wall-clock time.
 
 ### Fixed
+- Torque mode refuses a backend that reports no joint velocity. Before, the
+  missing velocity was taken as zero, which silently dropped the damping term.
+- Dataset reader: a `tasks.parquet` whose `task_index` values are not exactly
+  `0..n` is refused. Before, a gap shifted later tasks onto the wrong frames
+  (`edit` relabelled them). Null cells in the timestamp, index, task and image
+  columns are refused instead of being read as fabricated values (the float
+  feature columns already were).
+- Dataset doctor: one NaN state or action no longer hides the D004 echo
+  finding (D016 still reports the NaN).
+- Python: `Planner.plan`, `plan_optimal` and `verify` release the GIL, so other
+  Python threads keep running during a long search or check.
+- Python stub: `Robot.center_of_mass` and `Robot.total_mass` were missing; a new
+  test fails if the stub and the binding drift apart again.
 - **A massless moving link with a massive body welded to it no longer
   disables dynamics.** The body that moves is the link plus everything
   welded below it, so `has_inertia` now asks whether that composite has mass:

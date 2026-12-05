@@ -353,6 +353,10 @@ fn extract_image_rows(arr: &dyn Array, name: &str, out: &mut Vec<Vec<u8>>) -> Re
             "column '{name}': image struct has no 'bytes' field"
         ))
     })?;
+    refuse_nulls(arr, name)?;
+    // bytes null with only a `path` set = an image stored as a file, which this
+    // reader does not resolve; reading it would give an empty image
+    refuse_nulls(bytes_col.as_ref(), &format!("{name}.bytes"))?;
     if let Some(b) = bytes_col.as_any().downcast_ref::<BinaryArray>() {
         for i in 0..b.len() {
             out.push(b.value(i).to_vec());
@@ -371,6 +375,7 @@ fn extract_image_rows(arr: &dyn Array, name: &str, out: &mut Vec<Vec<u8>>) -> Re
 }
 
 fn extract_f64_scalars(arr: &dyn Array, out: &mut Vec<f64>) -> Result<(), Error> {
+    refuse_nulls(arr, "timestamp")?;
     if let Some(a) = arr.as_any().downcast_ref::<Float32Array>() {
         out.extend((0..a.len()).map(|i| f64::from(a.value(i))));
     } else if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
@@ -391,12 +396,17 @@ fn extract_i64_scalars(arr: &dyn Array, name: &str, out: &mut Vec<i64>) -> Resul
             arr.data_type()
         ))
     })?;
+    refuse_nulls(a, name)?;
     out.extend((0..a.len()).map(|i| a.value(i)));
     Ok(())
 }
 
 fn extract_strings(arr: &dyn Array, i: usize) -> Result<Vec<String>, Error> {
+    if arr.is_null(i) {
+        return Err(Error::Format(format!("'tasks': row {i} is null")));
+    }
     let list_values = |v: arrow::array::ArrayRef| -> Result<Vec<String>, Error> {
+        refuse_nulls(v.as_ref(), "tasks")?;
         if let Some(s) = v.as_any().downcast_ref::<StringArray>() {
             Ok((0..s.len()).map(|j| s.value(j).to_string()).collect())
         } else if let Some(s) = v.as_any().downcast_ref::<LargeStringArray>() {
@@ -514,7 +524,32 @@ fn load_tasks(root: &Path) -> Result<Vec<String>, Error> {
         }
     }
     pairs.sort_by_key(|(i, _)| *i);
+    // Callers index the returned list by `task_index`, so the ids must be
+    // exactly 0..n. A gap or a repeat would shift every later task onto the
+    // wrong frames: refuse rather than mislabel.
+    for (k, (ti, _)) in pairs.iter().enumerate() {
+        if *ti != k as i64 {
+            return Err(Error::Format(format!(
+                "tasks.parquet: task_index values must be 0..{} with no gaps or repeats; \
+                 position {k} holds {ti}",
+                pairs.len()
+            )));
+        }
+    }
     Ok(pairs.into_iter().map(|(_, t)| t).collect())
+}
+
+/// A null slot has no value: `Array::value` on one returns whatever sits in
+/// the buffer (0, an empty string, an empty image), fabricating data.
+fn refuse_nulls(arr: &dyn Array, name: &str) -> Result<(), Error> {
+    if arr.null_count() > 0 {
+        return Err(Error::Format(format!(
+            "column '{name}': {} null values — a null has no value and would silently \
+             decode as a fabricated one",
+            arr.null_count()
+        )));
+    }
+    Ok(())
 }
 
 fn sorted_dir(dir: &Path) -> Result<Vec<PathBuf>, Error> {

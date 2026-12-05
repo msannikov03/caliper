@@ -40,6 +40,8 @@ struct Mock {
     /// plays a hardware backend (`real_time()`)
     rt: bool,
     enabled: bool,
+    /// reports no measured velocity
+    no_qd: bool,
 }
 
 impl Mock {
@@ -53,6 +55,7 @@ impl Mock {
             estopped: false,
             rt: false,
             enabled: true,
+            no_qd: false,
         };
         (m, log)
     }
@@ -118,7 +121,7 @@ impl RobotBackend for Mock {
             tick: 0,
             t: 0.0,
             q: self.q.clone(),
-            qd: Some(vec![0.0; self.q.len()]),
+            qd: (!self.no_qd).then(|| vec![0.0; self.q.len()]),
             tau: None,
         })
     }
@@ -620,4 +623,16 @@ fn an_unvalidated_monitor_freezes_joints_with_unusable_limits() {
     let (q, v) = mon.propose(&[0.5, 0.5], 1e-3);
     assert_eq!(q, vec![0.0, 0.0]);
     assert!(v.clamped_position && v.limited_velocity);
+}
+
+#[test]
+fn torque_mode_without_a_measured_velocity_is_refused() {
+    let (mut b, log) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    b.no_qd = true;
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    let err = lp
+        .step(&mut HoldSetpoint::new(vec![0.2, 0.0]), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("velocity"), "{err}");
+    assert_eq!(count(&log, |c| matches!(c, Cmd::Tau(_))), 0);
 }

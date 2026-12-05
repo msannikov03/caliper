@@ -158,3 +158,52 @@ def _pin_fk_target(pin, name, q, frame):
         r[2, 0], r[2, 1], r[2, 2],
         float(t[0]), float(t[1]), float(t[2]),
     ]
+
+
+def test_verify_releases_the_gil():
+    # A long native verify used to hold the GIL: no other Python thread ran
+    # until it returned. Count what a second thread gets done meanwhile.
+    import threading
+    import time
+
+    p = caliper.Planner(_arm(), ground=-0.1, boxes=_scene_box(), seed=0xCA11)
+    path = p.plan([0.0, 0.0, 0.0], [0.4, -0.4, 0.4])
+    # same segments over and over (still a valid path), grown until one
+    # verify takes long enough to measure, in a debug or a release build
+    reps = 50
+    while True:
+        t0 = time.perf_counter()
+        p.verify(path * reps)
+        if time.perf_counter() - t0 >= 0.3 or reps > 10**6:
+            break
+        reps *= 4
+    long_path = path * reps
+    ticks = 0
+    done = threading.Event()
+
+    def spin():
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+
+    t = threading.Thread(target=spin)
+    t.start()
+    try:
+        time.sleep(0.01)
+        b0 = ticks
+        time.sleep(0.05)  # sleeping releases the GIL: the spinner's full rate
+        rate = (ticks - b0) / 0.05
+        before = ticks
+        t0 = time.perf_counter()
+        p.verify(long_path)
+        took = time.perf_counter() - t0
+        share = (ticks - before) / (rate * took)
+    finally:
+        done.set()
+        t.join()
+    if took < 0.2:
+        pytest.skip(f"verify took only {took * 1000:.0f} ms: too short to tell")
+    # Held, the spinner only gets the 5 ms switch intervals around a >= 0.3 s
+    # call (2% measured); released, it runs alongside (30% on a 3-core CI
+    # runner whose cores the native check also uses, ~100% on a big machine).
+    assert share > 0.12, f"the other thread ran {share:.0%} of the call: the GIL was held"

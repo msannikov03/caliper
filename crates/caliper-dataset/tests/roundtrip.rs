@@ -497,3 +497,90 @@ fn reader_refuses_null_values_instead_of_fabricating_zeros() {
     assert!(err.to_string().contains("null"), "{err}");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Rewrite one column of a single-batch parquet file with `f`.
+fn rewrite_column(
+    path: &std::path::Path,
+    column: &str,
+    f: impl Fn(&arrow::array::ArrayRef) -> arrow::array::ArrayRef,
+) {
+    let batches: Vec<arrow::record_batch::RecordBatch> = {
+        let file = fs::File::open(path).unwrap();
+        ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .map(|b| b.unwrap())
+            .collect()
+    };
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    let idx = batch.schema().index_of(column).unwrap();
+    let mut cols = batch.columns().to_vec();
+    cols[idx] = f(&cols[idx]);
+    let schema = Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        batch
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, fl)| {
+                if i == idx {
+                    Arc::new(fl.as_ref().clone().with_nullable(true))
+                } else {
+                    fl.clone()
+                }
+            })
+            .collect::<Vec<_>>(),
+        batch.schema().metadata().clone(),
+    ));
+    let rebuilt = arrow::record_batch::RecordBatch::try_new(schema.clone(), cols).unwrap();
+    let file = fs::File::create(path).unwrap();
+    let mut pw = ArrowWriter::try_new(file, schema, None).unwrap();
+    pw.write(&rebuilt).unwrap();
+    pw.close().unwrap();
+}
+
+#[test]
+fn a_task_table_with_a_gap_is_refused_not_mislabelled() {
+    // tasks {0: "a", 2: "b"}: the list used to be ["a", "b"], so a frame of
+    // task 2 was read as out of range and one of task 1 as "b".
+    let dir = tmpdir("task_gap");
+    let mut w = DatasetWriter::create(&dir, spec2()).unwrap();
+    let mut seed = 5;
+    record_episode(&mut w, 3, "a", &mut seed);
+    record_episode(&mut w, 3, "b", &mut seed);
+    let root = w.finalize().unwrap();
+    assert_eq!(DatasetReader::open(&root).unwrap().tasks(), ["a", "b"]);
+    rewrite_column(&root.join("meta/tasks.parquet"), "task_index", |_| {
+        Arc::new(arrow::array::Int64Array::from(vec![0i64, 2]))
+    });
+    let err = DatasetReader::open(&root).err().expect("refused");
+    assert!(err.to_string().contains("task_index"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_null_timestamp_is_refused_not_fabricated() {
+    let dir = tmpdir("null_ts");
+    let mut w = DatasetWriter::create(&dir, spec2()).unwrap();
+    let mut seed = 23;
+    record_episode(&mut w, 4, "t", &mut seed);
+    let root = w.finalize().unwrap();
+    rewrite_column(
+        &root.join("data/chunk-000/file-000.parquet"),
+        "timestamp",
+        |a| {
+            let a = a.as_any().downcast_ref::<Float32Array>().unwrap();
+            Arc::new(
+                (0..a.len())
+                    .map(|i| (i != 1).then(|| a.value(i)))
+                    .collect::<Float32Array>(),
+            )
+        },
+    );
+    let r = DatasetReader::open(&root).unwrap();
+    let err = r.read_episode(0).unwrap_err();
+    assert!(err.to_string().contains("null"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}

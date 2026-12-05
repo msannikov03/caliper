@@ -2043,10 +2043,12 @@ impl Planner {
         self.inner.uncovered_frames()
     }
     /// Plan a collision-free waypoint path to a joint goal.
-    fn plan(&self, start: Vec<f64>, goal: Vec<f64>) -> PyResult<Vec<Vec<f64>>> {
+    fn plan(&self, py: Python<'_>, start: Vec<f64>, goal: Vec<f64>) -> PyResult<Vec<Vec<f64>>> {
         finite_or_err("start", &start)?;
         finite_or_err("goal", &goal)?;
-        self.inner.plan(&start, &goal).map_err(plan_err)
+        // native search: release the GIL so other Python threads run meanwhile
+        py.detach(|| self.inner.plan(&start, &goal))
+            .map_err(plan_err)
     }
     /// Plan an asymptotically-optimal (RRT*) collision-free, shortcut-smoothed
     /// joint-space waypoint path from `start` to `goal` within `iters` samples.
@@ -2054,14 +2056,14 @@ impl Planner {
     /// deterministic for a given seed/iters.
     fn plan_optimal(
         &self,
+        py: Python<'_>,
         start: Vec<f64>,
         goal: Vec<f64>,
         iters: usize,
     ) -> PyResult<Vec<Vec<f64>>> {
         finite_or_err("start", &start)?;
         finite_or_err("goal", &goal)?;
-        self.inner
-            .plan_optimal(&start, &goal, iters)
+        py.detach(|| self.inner.plan_optimal(&start, &goal, iters))
             .map_err(plan_err)
     }
     /// Plan a collision-free, smoothed path with a PRM (Probabilistic RoadMap):
@@ -2143,8 +2145,8 @@ impl Planner {
         Ok((ts, qs, qds))
     }
     /// Independently re-verify a path is collision-free (finer resolution).
-    fn verify(&self, path: Vec<Vec<f64>>) -> bool {
-        self.inner.verify_path(&path)
+    fn verify(&self, py: Python<'_>, path: Vec<Vec<f64>>) -> bool {
+        py.detach(|| self.inner.verify_path(&path))
     }
 }
 

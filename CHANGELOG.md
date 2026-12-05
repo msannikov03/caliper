@@ -33,6 +33,29 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sidecar's `collect`/`deploy` still write v2.1.
 
 ### Fixed
+- **Control loop, second pass** (found by an independent review of the merged
+  fixes): `ControlLoop::new` disables the backend again when it refuses to arm
+  on an untrusted first reading; an arm measured AT a position limit gets no
+  outward feed-forward even when its target sits just inside the limit; a
+  non-finite velocity/acceleration feed-forward counts as zero instead of
+  being clamped to full speed; `run_paced` spaces writes from the END of each
+  step, so a slow read followed by a fast one can no longer put two writes
+  ~1 ms apart; a completed `run_paced` settles (as on a cancel) before its end
+  hold, so a torque-mode arm does not coast.
+- **Dataset writer, failed seals**: if a data file cannot be sealed (disk
+  full, I/O error) its episodes are dropped from the writer and the error
+  says so, instead of a later commit, `finalize` or `Drop` publishing
+  metadata that names a missing file; a failed roll never reopens (truncates)
+  that file's path. Each per-episode commit now writes every meta file first
+  and renames them back to back, so a kill mid-commit has a window of a few
+  renames instead of the time it takes to write the metadata.
+- **v2.1 `Recorder`**: a metadata append that fails part-way is cut back to
+  the old length, so the retry does not append after half a row; a metadata
+  failure after the episode's data was written says that the next
+  `finalize_episode()`/`close()` writes it.
+- **Studio**: a policy that fails mid-drive while the driver is stuck writing
+  to it (the child stopped reading) is now killed after the grace period, and
+  the drive ends with its `error` event without anyone pressing Stop.
 - **Half-turn target rotations** (e.g. a tool-down grasp, `diag(-1, 1, -1)`)
   were converted with nalgebra's iterative `UnitQuaternion::from_matrix`,
   which can stall at the identity. Numeric `ik` could then report

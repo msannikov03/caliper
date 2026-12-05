@@ -670,6 +670,47 @@ fn run_reader(
     ps: Arc<PolicyShared>,
     ndof: usize,
     limits: Arc<Vec<Option<(f64, f64)>>>,
+    child: Arc<Mutex<Option<Child>>>,
+) {
+    read_policy(stdout, &live, &ps, ndof, &limits);
+    if ps.fail_detail().is_some() {
+        unwedge_driver(&ps, &child);
+    }
+}
+
+/// A failure the reader records reaches the driver only between its writes.
+/// A driver stuck writing to a child that stopped reading its stdin never sees
+/// it: no `error` event, no teardown, the child left running until someone
+/// presses Stop. Same remedy as [`PolicyHandle::shutdown`]: give the driver the
+/// grace period plus a margin to leave its loop, then kill the child — the
+/// blocked write fails and the driver runs its normal teardown (the child stays
+/// in the slot for it to reap).
+fn unwedge_driver(ps: &PolicyShared, child: &Mutex<Option<Child>>) {
+    let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(1);
+    while ps.driving.load(Ordering::Relaxed) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !ps.driving.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut slot) = child.lock() {
+        if let Some(c) = slot.as_mut() {
+            log::warn!(
+                target: "studio::policy",
+                "the policy failed while the driver was stuck writing to pid {} — killing it",
+                c.id()
+            );
+            let _ = c.kill();
+        }
+    }
+}
+
+fn read_policy(
+    stdout: ChildStdout,
+    live: &LiveShared,
+    ps: &PolicyShared,
+    ndof: usize,
+    limits: &[Option<(f64, f64)>],
 ) {
     let mut lines = BufReader::new(stdout).lines();
 
@@ -979,11 +1020,14 @@ pub(crate) fn live_policy_start_on<E: PolicyEmitter>(
         Ok(t) => t,
         Err(e) => return Err(kill(&mut child, e)),
     };
+    // The child enters this slot once the start checks pass (below); until then
+    // the reader's unwedge watchdog finds it empty and does nothing.
+    let slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let reader = {
-        let (live, ps, limits) = (live.clone(), ps.clone(), limits.clone());
+        let (live, ps, limits, slot) = (live.clone(), ps.clone(), limits.clone(), slot.clone());
         match std::thread::Builder::new()
             .name(format!("live-policy-rx-{session_id}"))
-            .spawn(move || run_reader(stdout, live, ps, ndof, limits))
+            .spawn(move || run_reader(stdout, live, ps, ndof, limits, slot))
         {
             Ok(t) => t,
             Err(e) => {
@@ -1022,7 +1066,18 @@ pub(crate) fn live_policy_start_on<E: PolicyEmitter>(
     // point is already published for it. The child moves into a shared slot
     // rather than into the closure directly: a thread that fails to spawn drops
     // its closure, and a dropped `Child` is NOT a killed one.
-    let child = Arc::new(Mutex::new(Some(child)));
+    let child = {
+        if let Ok(mut s) = slot.lock() {
+            *s = Some(child);
+        } else {
+            let mut child = child;
+            let e = kill(&mut child, "the policy child slot was poisoned".into());
+            let _ = reader.join();
+            let _ = err_thread.join();
+            return Err(e);
+        }
+        slot
+    };
     live.policy_bus.set_active(true);
     ps.driving.store(true, Ordering::Relaxed);
     let spawned = {
@@ -1317,6 +1372,10 @@ mod tests {
         /// Ready, then never reads stdin again (a wedged policy): the obs pipe
         /// fills and the driver blocks writing to it.
         const STALLS: &str = r#"BEGIN { printf "{\"type\":\"ready\",\"ndof\":2,\"chunk\":1,\"policyType\":\"act\",\"device\":\"cpu\"}\n"; fflush(); while (1) { } }"#;
+        /// Ready, then stops reading its stdin (the driver's pipe fills and
+        /// its write blocks), THEN sends garbage and spins: the reader fails
+        /// while the driver is stuck.
+        const STALLS_THEN_GARBAGE: &str = r#"BEGIN { printf "{\"type\":\"ready\",\"ndof\":2,\"chunk\":1,\"policyType\":\"act\",\"device\":\"cpu\"}\n"; fflush(); system("sleep 12"); printf "not json\n"; fflush(); while (1) { } }"#;
 
         /// Ready, then dies on the first obs with something on stderr.
         const DIES: &str = concat!(
@@ -1631,6 +1690,30 @@ mod tests {
                 "Stop took {took:?} with a wedged policy"
             );
             assert!(!alive(pid), "the wedged policy {pid} outlived Stop");
+            crate::live::live_stop_impl(&state).unwrap();
+        }
+
+        #[test]
+        fn a_failure_while_the_driver_is_stuck_still_ends_the_drive() {
+            let state = pendulum_state();
+            let em = start_session(&state);
+            let py = fake_python("stalls_garbage", STALLS_THEN_GARBAGE);
+            live_policy_start_on(&state, req(&py, None), em.clone()).expect("start");
+            let pid = child_pid(&state).expect("a policy is attached");
+            // nobody presses Stop: the reader's failure alone must end it
+            assert!(
+                until(25_000, || em.policy_events().len() > 1),
+                "no terminal event without Stop"
+            );
+            let ev = em.terminal();
+            assert_eq!(ev.state, "error");
+            let d = ev.detail.unwrap_or_default();
+            assert!(d.contains("protocol error"), "{d}");
+            assert!(
+                until(STOP_GRACE.as_millis() as u64 + 2_000, || !alive(pid)),
+                "the failed policy {pid} is still running"
+            );
+            live_policy_stop_impl(&state).unwrap();
             crate::live::live_stop_impl(&state).unwrap();
         }
 

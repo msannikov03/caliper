@@ -16,9 +16,8 @@ mode this engine exists to close.
 
 **Studio (macOS, Apple Silicon):** grab the `.dmg` from
 [Releases](https://github.com/msannikov03/caliper/releases). The app is signed
-with a Development certificate but **not yet notarized**, so on first open:
-right-click the app → **Open** → Open (or allow it under *System Settings →
-Privacy & Security*). That's it — one file, no ROS, no GPU, no cloud.
+with a Developer ID and notarized, so it opens normally. That's it — one file,
+no ROS, no GPU, no cloud.
 
 **CLI + Python face (from source — also where the sample robots live):**
 

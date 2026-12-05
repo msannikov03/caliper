@@ -147,11 +147,13 @@ Caliper is built "verify as you go". The trust story, in short:
 
 - **External cross-validation** — FK, geometric Jacobians, RNEA, CRBA, forward
   dynamics, centroidal quantities, and singularity metrics are checked against
-  **Pinocchio** and **NumPy SVD** in a Python oracle (`oracle/`, 100+ tests, zero
-  skips), with residuals ~1e-9…1e-15 — including on **real vendored robot URDFs**
+  **Pinocchio** and **NumPy SVD** in a Python oracle (`oracle/`, 100+ tests; a
+  gate whose reference library is not installed skips, and CI installs only a
+  subset of them), with residuals ~1e-9…1e-15 — including on **real vendored robot URDFs**
   (Franka Panda, SO-100/SO-101, Kinova Gen3 lite), not just hand-authored
   fixtures. The oracle runs *through the PyO3 bindings*, so it validates the
-  shipped Python face too. Motion profiles are cross-checked against **Ruckig**;
+  shipped Python face too. Motion profiles are cross-checked against **Ruckig** (locally: CI does not
+  install it, so that gate skips there);
   `log6` against **SciPy** `logm`; learning/eval data against the LeRobot schema.
 - **Property tests** — proptest-style invariants on the math (round-trips,
   monotonicity, endpoint-exactness).
@@ -179,10 +181,10 @@ Requires a recent stable Rust (edition 2024; MSRV 1.89). The optional
 ```sh
 cargo run -p caliper-cli -- info
 cargo run -p caliper-cli -- fk    robot.urdf --joints 0.1,0.2,0.0,0.0,0.0,0.0
-cargo run -p caliper-cli -- ik    robot.urdf --target 1,0,0,0,1,0,0,0,1,0.3,0.0,0.2
+cargo run -p caliper-cli -- ik    robot.urdf --target 1,0,0,0,1,0,0,0,1,0.3,0.0,0.2 --seed 0,0,0,0,0,0
 cargo run -p caliper-cli -- move  robot.urdf --target 1,0,0,0,1,0,0,0,1,0.3,0.0,0.2
 cargo run -p caliper-cli -- plan  robot.urdf --goal 0.5,0.2,-0.3,0,0,0 --ground 0.0
-cargo run -p caliper-cli -- graph robot.urdf my.caliper-graph.json
+cargo run -p caliper-cli -- graph run robot.urdf my.caliper-graph.json
 ```
 
 ### Python (via maturin)
@@ -224,9 +226,8 @@ typed in your editor.
 
 **Install (macOS, Apple Silicon):** grab the `.dmg` from the
 [Releases](https://github.com/msannikov03/caliper/releases) page. The app is
-signed with an Apple **Development** certificate (not yet notarized for
-distribution), so on first open Gatekeeper will object — right-click the app →
-**Open** → Open, or allow it under *System Settings → Privacy & Security*.
+signed with a Developer ID and notarized (the 0.2.1 dmg is stapled), so it
+opens normally.
 
 **Or run from source:**
 
@@ -265,8 +266,9 @@ re-exports the engine; the three faces build on it.
 | `apps/studio` | Tauri desktop app — *Caliper Studio* |
 | `learn/` | Phase-7 pure-PyTorch behavior-cloning sidecar (`caliper_learn`) |
 
-`apps/studio` is excluded from the default workspace build (it needs a built
-frontend); use `just app` / `npm run tauri dev`.
+`apps/studio/src-tauri` is a workspace member, but `just test` and CI pass
+`--exclude studio` because it needs a built frontend; use `just app` /
+`npm run tauri dev`.
 
 ---
 

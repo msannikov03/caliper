@@ -15,7 +15,7 @@ The full verb set (from the clap `Cmd` enum in `crates/caliper-cli/src/main.rs`)
 | `fk` | Forward kinematics for a joint vector. |
 | `ik` | Inverse kinematics to a target pose (`--analytic` for the closed-form 6R solver). |
 | `analyze` | Singularity / manipulability analysis at a configuration (`--json`). |
-| `move` | Jerk-limited MOVE_J / MOVE_L / MOVE_C (`--via`); `--topp` for time-optimal retiming. |
+| `move` | Jerk-limited MOVE_J / MOVE_L / MOVE_C (`--via`); `--time-optimal` for time-optimal (TOPP) retiming (joint-space `--goal` only). |
 | `dyn` | Dynamics at a configuration (RNEA / CRBA / forward). |
 | `sim` | Time-step the passive/forced dynamics (q + energy trace). |
 | `run` | Deterministic control-loop rollout on a physical sim to a goal. |
@@ -105,7 +105,7 @@ cargo run -p caliper-cli -- report robot.urdf \
 ```sh
 cargo run -p caliper-cli -- info
 cargo run -p caliper-cli -- fk    robot.urdf --joints 0.1,0.2,0.0,0.0,0.0,0.0
-cargo run -p caliper-cli -- ik    robot.urdf --target 1,0,0,0,1,0,0,0,1,0.3,0.0,0.2
+cargo run -p caliper-cli -- ik    robot.urdf --target 1,0,0,0,1,0,0,0,1,0.3,0.0,0.2 --seed 0,0,0,0,0,0
 cargo run -p caliper-cli -- move  robot.urdf --target 1,0,0,0,1,0,0,0,1,0.3,0.0,0.2
 cargo run -p caliper-cli -- plan  robot.urdf --goal 0.5,0.2,-0.3,0,0,0 --ground 0.0
 cargo run -p caliper-cli -- graph run robot.urdf my.caliper-graph.json

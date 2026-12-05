@@ -14,7 +14,10 @@ pub const GRAVITY_EARTH: Vector3<f64> = Vector3::new(0.0, 0.0, -9.81);
 
 #[derive(thiserror::Error, Debug)]
 pub enum DynError {
-    #[error("model has no inertial data; dynamics needs <inertial> blocks on every link")]
+    #[error(
+        "model has no usable inertial data; dynamics needs an <inertial> with positive mass \
+         on every moving link (massless fixed frames such as tool0 are fine)"
+    )]
     NoInertia,
     #[error("expected {expected} dofs, got {got}")]
     Dim { expected: usize, got: usize },
@@ -427,7 +430,11 @@ impl Simulator {
         if !valid {
             return Err(DynError::Diverged);
         }
-        let n_ideal = (dt / self.h_max).ceil();
+        // `dt / h_max` is a floating-point quotient: when the caller derived
+        // `h_max = dt / n`, it can land a few ulps ABOVE n and a plain ceil()
+        // demands n + 1 substeps — refusing the step when the budget is n
+        // (e.g. dt = 1e-3, n = 114). Shave 4 ulps before the ceil.
+        let n_ideal = ((dt / self.h_max) * (1.0 - 4.0 * f64::EPSILON)).ceil();
         if n_ideal > self.max_substeps as f64 {
             // Would require h > h_max to fit the substep budget; refuse instead
             // of silently coarsening the integration step.
@@ -514,6 +521,22 @@ mod tests {
             name
         )))
         .unwrap()
+    }
+
+    /// `h_max = dt / n` must always mean exactly n substeps: the quotient
+    /// dt / (dt / n) can round a few ulps above n (dt = 1e-3, n = 114 did),
+    /// which used to need n + 1 substeps and fail a budget of n.
+    #[test]
+    fn derived_h_max_never_needs_an_extra_substep() {
+        let m = Arc::new(load("dyn_pendulum2.urdf"));
+        let mut sim = Simulator::new(m).unwrap();
+        for &dt in &[1e-3, 2e-3, 1.0 / 240.0, 0.02, 7e-4] {
+            for n in [3usize, 64, 65, 114, 125, 126, 191, 500, 999] {
+                sim.h_max = dt / n as f64;
+                sim.max_substeps = n;
+                assert!(sim.step(dt).is_ok(), "dt={dt} n={n} refused");
+            }
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@
 //!
 //! | code | severity | check | auto-fix ([`RepairOpts`]) |
 //! |---|---|---|---|
-//! | A001 | Error | missing/zero `<inertial>` on a non-root link | `compute_inertials` (divergence-theorem mesh integrals / analytic primitives × density) |
+//! | A001 | Error/Warn | missing/zero `<inertial>` on a non-root link — Error on a moving link (disables dynamics), Warn on a fixed link that has geometry; a geometry-less fixed frame (tool0) is not a finding | `compute_inertials` (divergence-theorem mesh integrals / analytic primitives × density) |
 //! | A002 | Error | implausible inertia: non-finite, zero tensor with mass, negative principal moment, or triangle-inequality violation (checked on EIGENVALUES, so converter-dropped off-diagonals are caught) | — |
 //! | A003 | Error/Warn | mesh unresolvable (says which paths were tried), unloadable, or degenerate under the model's own hull test (collider silently dropped) — Error on `<collision>`, Warn on `<visual>` | — |
 //! | A004 | Warn | duplicate mesh basenames pointing at DIFFERENT files | `dedupe_mesh_basenames` (rename + copy plan) |

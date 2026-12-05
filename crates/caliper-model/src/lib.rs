@@ -192,11 +192,13 @@ pub struct Model {
     pub frames: Vec<LinkFrame>,
     pub frame_index: HashMap<String, usize>,
     /// Per-movable-link spatial inertia (len == ndof), expressed in that joint's
-    /// OWN frame at q=0, with all fixed-welded descendant links folded in. Zero
-    /// for any movable link whose `<inertial>` (or a folded descendant's) was absent.
+    /// OWN frame at q=0, with all fixed-welded descendant links folded in (a
+    /// fixed link without `<inertial>` folds in as massless). Zero for a movable
+    /// link whose own `<inertial>` was absent and that carries no welded mass.
     pub inertia: Vec<SpatialInertia>,
-    /// True iff every movable link AND every fixed link folded onto a movable
-    /// parent carried a real `<inertial>` (mass>0). Dynamics entry points gate on this.
+    /// True iff every movable link carried a real `<inertial>` (mass>0) of its
+    /// own. Fixed links without one are massless frames and do not affect this.
+    /// Dynamics entry points (and MJCF export) gate on this.
     pub has_inertia: bool,
     /// Parsed `<collision>` geometry — box/sphere/cylinder/capsule primitives plus
     /// mesh colliders loaded as a [`CollisionShape::ConvexHull`] — each attached to
@@ -909,7 +911,7 @@ fn compile(t: &RobotTree) -> Result<Model, CompileError> {
     // per-MOVABLE-joint composite spatial inertia in that joint's frame, summed over
     // the movable link itself + every fixed-welded descendant (folded). Grows with ndof.
     let mut inertia_accum: Vec<SpatialInertia> = Vec::new();
-    let mut full_inertia = true; // false if any contributing link lacked <inertial>
+    let mut full_inertia = true; // false if any MOVABLE link lacked its own <inertial>
     register_frame(&mut m, &t.links[root], None, Se3::identity());
 
     let mut stack = vec![root];
@@ -924,13 +926,12 @@ fn compile(t: &RobotTree) -> Result<Model, CompileError> {
                     register_frame(&mut m, &t.links[j.child], anc, placement);
                     // fold this fixed link's inertia onto its movable anchor (if any);
                     // anc == None means a fixed chain off the world → dropped (fixed-base).
-                    if let Some(ai) = anc {
-                        match t.link_inertia[j.child] {
-                            Some(g) => {
-                                inertia_accum[ai] = inertia_accum[ai].add(&g.transform(&placement))
-                            }
-                            None => full_inertia = false,
-                        }
+                    // A fixed link without <inertial> is massless (URDF semantics: a
+                    // tool0 / sensor frame) and folds in as zero — it does NOT gate
+                    // dynamics; only a massless MOVING link does (singular M, and
+                    // MuJoCo rejects massless moving bodies).
+                    if let (Some(ai), Some(g)) = (anc, t.link_inertia[j.child]) {
+                        inertia_accum[ai] = inertia_accum[ai].add(&g.transform(&placement))
                     }
                 }
                 RawKind::Revolute | RawKind::Prismatic => {

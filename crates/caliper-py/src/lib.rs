@@ -829,6 +829,15 @@ fn motion_limits(
     limits: Option<MotionLimits>,
 ) -> PyResult<EngineLimits> {
     match limits {
+        // Caller-built limits must match THIS robot: the engine indexes them
+        // per joint, so a short array used to panic across PyO3.
+        Some(l) if l.inner.vmax.len() != model.ndof => {
+            Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "limits have {} joint(s) but the robot has ndof={}",
+                l.inner.vmax.len(),
+                model.ndof
+            )))
+        }
         Some(l) => Ok(l.inner),
         None => EngineLimits::from_model(model, &MotionLimitsConfig::default())
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string())),
@@ -1043,17 +1052,24 @@ impl Simulator {
                 "damping must be finite and >= 0 (negative damping injects energy), got {damping}"
             )));
         }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "dt must be finite and > 0, got {dt}"
+            )));
+        }
+        let substeps = substeps.max(1);
         let model = std::sync::Arc::new(robot.inner.model.clone());
         let mut inner = dynamics::Simulator::new(model).map_err(dyn_err)?;
         inner.set_gravity(grav(gravity));
         inner
             .set_damping(&vec![damping; robot.inner.model.ndof])
             .map_err(dyn_err)?;
-        inner.h_max = (dt / substeps.max(1) as f64).max(1e-6);
-        Ok(Simulator {
-            inner,
-            dt: if dt.is_finite() && dt > 0.0 { dt } else { 1e-3 },
-        })
+        inner.h_max = (dt / substeps as f64).max(1e-6);
+        // One `step()` of `dt` needs `substeps` micro-steps: the engine's
+        // substep budget must allow that, or every step is refused (it used to
+        // be a fixed 64, so substeps=65 could never step).
+        inner.max_substeps = inner.max_substeps.max(substeps);
+        Ok(Simulator { inner, dt })
     }
     fn step(&mut self) -> PyResult<()> {
         self.inner.step(self.dt).map_err(dyn_err)
@@ -1131,12 +1147,20 @@ impl Simulator {
         }
         let sdt = sample_dt.unwrap_or(self.dt).max(1e-4);
         let n = ((horizon / sdt).ceil() as usize).max(1);
+        // Advance each sample interval in pieces of at most `dt`, so a coarse
+        // sample_dt integrates exactly like stepping at `dt` (same micro-step
+        // size, same substep budget) instead of asking the engine for one huge
+        // step it must refuse ("diverged" at sample_dt = 0.02 with dt = 1e-3).
+        let pieces = ((sdt / self.dt).ceil() as usize).max(1);
+        let piece = sdt / pieces as f64;
         let (mut ts, mut qs, mut qds) = (vec![], vec![], vec![]);
         ts.push(self.inner.time());
         qs.push(self.inner.q().to_vec());
         qds.push(self.inner.qd().to_vec());
         for _ in 0..n {
-            self.inner.step(sdt).map_err(dyn_err)?;
+            for _ in 0..pieces {
+                self.inner.step(piece).map_err(dyn_err)?;
+            }
             ts.push(self.inner.time());
             qs.push(self.inner.q().to_vec());
             qds.push(self.inner.qd().to_vec());
@@ -2371,7 +2395,7 @@ fn dataset_write_tags(
 /// the measured frame name (default = tip frame). Returns a dict
 /// `{offsets, rms_residual, iters, converged}`.
 #[pyfunction]
-#[pyo3(signature = (robot, observations, frame=None, max_iters=50, lambda=1e-9, tol_step=1e-12, tol_residual=1e-12))]
+#[pyo3(signature = (robot, observations, frame=None, max_iters=50, lambda_=1e-9, tol_step=1e-12, tol_residual=1e-12, **kwargs))]
 #[allow(clippy::too_many_arguments)]
 fn calibrate_joint_offsets(
     py: Python<'_>,
@@ -2379,10 +2403,27 @@ fn calibrate_joint_offsets(
     observations: Vec<(Vec<f64>, PoseInput)>,
     frame: Option<&str>,
     max_iters: usize,
-    lambda: f64,
+    lambda_: f64,
     tol_step: f64,
     tol_residual: f64,
+    kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyDict>> {
+    // `lambda` is a Python keyword, so the regularizer is named `lambda_`
+    // (same positional slot). The old spelling still works via
+    // `**{"lambda": x}`; anything else unknown is a TypeError as before.
+    let mut lambda = lambda_;
+    if let Some(kw) = kwargs {
+        for (k, v) in kw.iter() {
+            let key: String = k.extract()?;
+            if key == "lambda" {
+                lambda = v.extract()?;
+            } else {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "calibrate_joint_offsets() got an unexpected keyword argument '{key}'"
+                )));
+            }
+        }
+    }
     let model = &robot.inner.model;
     let f = resolve_frame(model, frame)?;
     let mut obs: Vec<(Vec<f64>, Se3)> = Vec::with_capacity(observations.len());

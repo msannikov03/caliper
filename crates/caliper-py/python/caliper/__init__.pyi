@@ -70,7 +70,7 @@ def calibrate_joint_offsets(
     observations: Sequence[tuple[_Vec, _Pose]],
     frame: Optional[str] = ...,
     max_iters: int = ...,
-    lambda_: float = ...,  # exposed to Python as the positional arg `lambda`
+    lambda_: float = ...,  # Tikhonov regularizer; `**{"lambda": x}` also accepted
     tol_step: float = ...,
     tol_residual: float = ...,
 ) -> dict[str, Any]:
@@ -283,7 +283,8 @@ class Robot:
         ...
     @property
     def has_inertia(self) -> bool:
-        """True iff every link carried `<inertial>` (dynamics available)."""
+        """True iff every MOVING link carried `<inertial>` (dynamics available);
+        fixed links without one are massless frames (tool0) and do not count."""
         ...
 
     def tip_frame(self) -> str:

@@ -1,0 +1,73 @@
+name: wheels-probe
+# Build-only: wheels/sdist for platforms the release does not ship yet. Nothing
+# is uploaded to PyPI or a release; artifacts stay on the run.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/wheels-probe.yml"
+      - ".github/workflows/release.yml"
+
+jobs:
+  manylinux-aarch64:
+    # Jetson / Raspberry Pi class machines. Native arm runner, no emulation.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: aarch64
+          manylinux: auto
+          args: --release --manifest-path crates/caliper-py/Cargo.toml --out dist
+      - name: Install the wheel in a clean venv and smoke-test it
+        run: |
+          python -m venv /tmp/v && /tmp/v/bin/pip install -q dist/*.whl numpy
+          cd /tmp && /tmp/v/bin/python - <<'EOF'
+          import caliper, numpy as np
+          r = caliper.Robot.from_urdf("${{ github.workspace }}/oracle/fixtures/robots/showcase6.urdf")
+          T = np.asarray(r.fk([0.1] * r.ndof))
+          assert T.shape == (4, 4) and np.isfinite(T).all(), T
+          print("ok", caliper.__version__, r.ndof)
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-manylinux-aarch64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    # release.yml ships no sdist ("a workspace-member sdist drags in the whole
+    # workspace"). This job measures whether one builds AND installs from
+    # source in a clean environment.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --manifest-path crates/caliper-py/Cargo.toml --out dist
+      - name: List what the sdist carries
+        run: |
+          ls -la dist
+          tar -tzf dist/*.tar.gz | awk -F/ '{print $2"/"$3}' | sort -u | head -60
+          echo "files: $(tar -tzf dist/*.tar.gz | wc -l)"
+      - name: Build and install from the sdist (from source) in a clean venv
+        run: |
+          python -m venv /tmp/v && /tmp/v/bin/pip install -q -U pip
+          /tmp/v/bin/pip install -v dist/*.tar.gz numpy 2>&1 | tail -20
+          cd /tmp && /tmp/v/bin/python -c "import caliper; r = caliper.Robot.from_urdf('${{ github.workspace }}/oracle/fixtures/robots/showcase6.urdf'); print('ok', r.ndof)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error

@@ -3,7 +3,7 @@
 //! to an EXISTING engine fn. No new math lives here.
 
 use crate::ir::{
-    ClipData, GraphDoc, Node, NodeKind, PortValue, ReportData, pose_to_se3, se3_to_pose,
+    ClipData, GraphDoc, Node, NodeKind, PortValue, ReportData, se3_to_pose, try_pose_to_se3,
 };
 use crate::validate::{Diagnostics, Signal, parse_signal, validate};
 
@@ -183,7 +183,7 @@ fn eval_node(
 
         NodeKind::Ik { frame, seed } => {
             let pose = req_pose(node, "pose", feeder, cache)?;
-            let target = pose_to_se3(&pose);
+            let target = try_pose_to_se3(&pose)?;
             let f = resolve_frame(m, frame);
             let seed_q = match opt_config(node, "seed", feeder, cache) {
                 Some(s) => s,
@@ -222,7 +222,7 @@ fn eval_node(
             let f = resolve_frame(m, frame);
             let limits = limits_of(m)?;
             let opts = CartesianMoveOpts::defaults(limits);
-            let goal_se3 = pose_to_se3(&goal);
+            let goal_se3 = try_pose_to_se3(&goal)?;
             let traj = move_l(m, f, &start, &goal_se3, &opts).map_err(|e| e.to_string())?;
             Ok(Outcome::Outputs(vec![PortValue::Clip(bake_trajectory(
                 &traj, CLIP_DT,
@@ -247,7 +247,7 @@ fn eval_node(
                     planner.plan(&start, &goal_q).map_err(|e| e.to_string())?
                 }
                 PortValue::Pose(pm) => {
-                    let goal_se3 = pose_to_se3(&pm);
+                    let goal_se3 = try_pose_to_se3(&pm)?;
                     planner
                         .plan_to_pose(&start, &goal_se3, m.tip_frame(), &start)
                         .map_err(|e| e.to_string())?

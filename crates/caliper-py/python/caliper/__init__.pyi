@@ -10,7 +10,10 @@ Conventions carried over from the Rust side:
     `move_c()` / `Planner.plan_to_pose()` / `ReachChecker.status()` /
     `reachable()` / `calibrate_joint_offsets()`) takes the SAME `_Pose`:
     a 4x4 COLUMN-MAJOR nested matrix (`pose[col][row]`) or its flat
-    16-element column-major equivalent.
+    16-element column-major equivalent. Raises `ValueError` if the
+    homogeneous row is not [0, 0, 0, 1] in that layout (e.g. row-major
+    `fk()` output passed back in) or the rotation block is non-finite,
+    rank-deficient or a reflection.
   * `Planner.plan_to_pose()` additionally grandfathers the LEGACY flat
     12-element row-major form (9 row-major R, then tx, ty, tz).
   * Frame arguments take a frame NAME; `Planner.plan_to_pose()` and

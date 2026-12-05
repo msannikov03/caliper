@@ -26,11 +26,9 @@ use caliper::motion::{
 };
 use caliper::planning::reach::{ReachChecker, ReachConfig, ReachStatus};
 use caliper::planning::{Planner, PlannerConfig};
-use caliper::spatial::Se3;
+use caliper::spatial::{rotation_from_matrix, Se3};
 use caliper_collision::{CollisionModel, WorldScene};
-use nalgebra::{
-    Cholesky, DVector, Isometry3, Matrix3, SymmetricEigen, Translation3, UnitQuaternion, Vector3,
-};
+use nalgebra::{Cholesky, DVector, Isometry3, Matrix3, SymmetricEigen, Translation3, Vector3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -227,7 +225,7 @@ struct SingularityReportDto {
 /// rotation `R` (top-left 3×3) and translation `t` (last column, rows 0..3),
 /// renormalise `R` to the nearest proper rotation (the gizmo may hand us a
 /// matrix with floating drift / non-unit scale), and pack into an `Se3`.
-fn se3_from_col_major(m: &[f64; 16]) -> Se3 {
+fn se3_from_col_major(m: &[f64; 16]) -> Result<Se3, String> {
     // column c, row r  ->  m[c*4 + r]
     let r = Matrix3::new(
         m[0], m[4], m[8], // row 0: (0,0) (0,1) (0,2)
@@ -236,11 +234,12 @@ fn se3_from_col_major(m: &[f64; 16]) -> Se3 {
     );
     // last column, rows 0..3
     let t = Vector3::new(m[12], m[13], m[14]);
-    // Project onto SO(3) so the quaternion is well-posed even if the incoming
-    // basis has tiny non-orthogonality / scale. `UnitQuaternion::from_matrix` is
-    // the iterative nearest-rotation, robust near θ ≈ π.
-    let quat = UnitQuaternion::from_matrix(&r);
-    Se3(Isometry3::from_parts(Translation3::from(t), quat))
+    // Closed-form projection onto SO(3): tolerates a slightly non-orthonormal
+    // basis and stays exact on half-turns. (nalgebra's iterative quaternion
+    // extraction can stall at identity on an exact θ = π, e.g. a tool-down
+    // target, which made IK silently solve the wrong orientation.)
+    let quat = rotation_from_matrix(&r).map_err(|e| format!("target pose: {e}"))?;
+    Ok(Se3(Isometry3::from_parts(Translation3::from(t), quat)))
 }
 
 /// `Se3` → column-major `[f64;16]` for THREE.Matrix4. We index the homogeneous
@@ -637,7 +636,7 @@ fn solve_ik(req: IkRequest, state: tauri::State<'_, AppState>) -> Result<IkSolut
     if req.target.iter().any(|x| !x.is_finite()) {
         return Err("target contains a non-finite value (NaN/Inf)".into());
     }
-    let target = se3_from_col_major(&req.target);
+    let target = se3_from_col_major(&req.target)?;
 
     // Clone the model into an Arc and release the state lock BEFORE the IK loop,
     // so other commands aren't frozen.
@@ -767,7 +766,7 @@ fn solve_ik_governed(
     {
         return Err("seed/target contains a non-finite value (NaN/Inf)".into());
     }
-    let target = se3_from_col_major(&req.target);
+    let target = se3_from_col_major(&req.target)?;
     let gov = SingularityGovernor::new(SingularityParams::default());
     let n = model.ndof;
     let mut q = req.seed.clone();
@@ -1033,7 +1032,7 @@ fn plan_move_l(
             .ok_or_else(|| format!("unknown frame `{name}`"))?,
         None => model.tip_frame(),
     };
-    let goal = se3_from_col_major(&req.target);
+    let goal = se3_from_col_major(&req.target)?;
     let limits = default_limits(model)?;
     let opts = CartesianMoveOpts::defaults(limits);
     // best-effort: a truncated prefix returns Ok with ok:false; only hard errors Err.
@@ -2007,9 +2006,10 @@ fn se3_from_12(t: &[f64; 12]) -> Result<Se3, String> {
         return Err("target contains a non-finite value".into());
     }
     let rot = Matrix3::new(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
+    let quat = rotation_from_matrix(&rot).map_err(|e| format!("target pose: {e}"))?;
     Ok(Se3(Isometry3::from_parts(
         Translation3::new(t[9], t[10], t[11]),
-        UnitQuaternion::from_matrix(&rot),
+        quat,
     )))
 }
 
@@ -3622,16 +3622,37 @@ mod tests {
     fn mat_roundtrip() {
         let t = Se3::from_parts(
             Vector3::new(0.3, -0.5, 0.7),
-            UnitQuaternion::from_euler_angles(0.4, -0.9, 1.3),
+            nalgebra::UnitQuaternion::from_euler_angles(0.4, -0.9, 1.3),
         );
         let m = col_major_from_se3(&t);
         // translation lands in slots 12/13/14
         assert!((m[12] - 0.3).abs() < 1e-12);
         assert!((m[13] - (-0.5)).abs() < 1e-12);
         assert!((m[14] - 0.7).abs() < 1e-12);
-        let back = se3_from_col_major(&m);
+        let back = se3_from_col_major(&m).unwrap();
         let d = (t.0.to_homogeneous() - back.0.to_homogeneous()).norm();
         assert!(d < 1e-12, "round-trip error {d:e}");
+    }
+
+    /// A tool-down target (exact half-turn about y) must survive conversion;
+    /// the old iterative projection could stall at the identity here.
+    /// A mirror is refused instead of being silently "projected".
+    #[test]
+    fn half_turn_target_is_exact_and_reflection_is_refused() {
+        let mut m = [0.0_f64; 16];
+        m[0] = -1.0; // col 0 = (-1, 0, 0)
+        m[5] = 1.0; // col 1 = (0, 1, 0)
+        m[10] = -1.0; // col 2 = (0, 0, -1)
+        m[12] = 0.3;
+        m[13] = 0.1;
+        m[14] = 0.3;
+        m[15] = 1.0;
+        let back = se3_from_col_major(&m).unwrap();
+        assert!(
+            (col_major_from_se3(&back).iter().zip(m.iter())).all(|(a, b)| (a - b).abs() < 1e-12)
+        );
+        m[10] = 1.0; // diag(-1, 1, 1): det = -1
+        assert!(se3_from_col_major(&m).unwrap_err().contains("reflection"));
     }
 
     /// Engine-is-source-of-truth: the command path equals the proven engine FK.
@@ -3672,7 +3693,7 @@ mod tests {
             seed: vec![0.0; m.ndof],
             frame: None,
         };
-        let goal = se3_from_col_major(&req.target);
+        let goal = se3_from_col_major(&req.target).unwrap();
         let res = ik(&m, tip, &goal, &req.seed, &IkOpts::default());
         assert!(res.success, "ik converged");
         let reached = fk_frame(&m, &res.q, tip);

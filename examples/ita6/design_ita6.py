@@ -597,22 +597,17 @@ def solve_pose(robot, p, seed=None) -> list:
     THE ONE IK ENTRY POINT for this file, so the sweep, the collision check,
     the payload check and the figures all ask the same question the same way.
 
-    The retry works around a genuine caliper bug: `analytic_ik` returns an
-    empty branch list for a class of reachable, in-limits poses -- always at
-    y = 0 (where the tool-down target rotation is symmetric) and erratically
-    elsewhere, about 5 % of a dense slice through the working envelope. It is
-    a knife-edge, not a region: the y = 0 pose that fails solves fine at
-    y = 1e-12, and `fk` of the hand-derived q lands on the target to 1e-16.
-    Reproducible on the shipped showcase6 fixture; see README, "Known engine
-    bug".
+    The retry works around a caliper <= 0.2.1 bug, fixed since: exact
+    half-turn targets (every tool-down pose here) were converted with an
+    iterative projection that can stall at the identity, so `analytic_ik`
+    returned [] for some reachable poses and TOOL-UP branches (180 deg off,
+    position exact) for others. On the fixed engine a nudged target never
+    solves where the exact one failed (0 of 5,658 poses of a dense slice,
+    raw analytic_ik output); the retry stays so the 0.2.1 figures
+    reproduce. See README, "Engine bug found by building this".
 
     Displacing the target by a micrometre cannot change what this machine can
-    reach by anything that matters (the sample spacing is millimetres), so the
-    retry recovers the solver's misses without inventing reachability -- every
-    branch it returns is still verified against the target by caliper itself.
-    The retries do NOT fully cover the folded-elbow region above z ~ 0.34 m,
-    where the miss rate is far higher; the figures plot the working envelope
-    below it, and the README says so.
+    reach by anything that matters (the sample spacing is millimetres).
     """
     seed = seed or [math.atan2(p[1], p[0]), *SEED_REST]
     branches = _working_branches(robot.analytic_ik(down_target(p), seed=seed))

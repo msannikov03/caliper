@@ -406,7 +406,7 @@ def test_final_success_follows_the_final_observation_convention(robot):
         assert env.success_state(0).prop_pos["cube"][2] == pytest.approx(0.5)
 
 
-def test_image_observations_show_the_prop(robot):
+def test_image_observations_show_the_prop(robot, offscreen_gl):
     """A prop the policy must grasp has to be IN the images it is trained on:
     the render scene is built from the same extra_xml as the physics scene."""
     cube = CUBE_AT.format(x=0.25, y=0.0, z=0.25)

@@ -249,7 +249,7 @@ def test_env_model_rebuild_is_per_env(robot):
     assert m0 != m1 != env.model.body_mass.sum()
 
 
-def test_camera_jitter_moves_the_scene_camera(robot):
+def test_camera_jitter_moves_the_scene_camera(robot, offscreen_gl):
     spec = RandomizationSpec(camera_pos_jitter=(0.02, 0.08), camera_euler_jitter=(-0.1, 0.1))
     with VecSimEnv(
         robot, 2, fps=50, seed=0, obs_images=True, image_size=(32, 32),

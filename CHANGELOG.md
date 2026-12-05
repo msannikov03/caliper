@@ -31,6 +31,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio: the robot file picker no longer offers `.xml`. The backend loads only
   `.urdf`/`.xacro`, and an `.xml` pick was refused only after the current robot
   and live session had been dropped.
+- Studio: stopping a policy no longer hangs when the policy process stopped
+  reading its input. The driver blocked writing to the full pipe, so Stop (and
+  every live command waiting on the session) hung. Stop now kills the child
+  after the grace period plus a second.
 
 ## [0.2.1] — 2026-07-30
 

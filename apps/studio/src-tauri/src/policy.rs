@@ -423,6 +423,9 @@ pub(crate) struct PolicyHandle {
     /// OS pid of the policy process, for logs (and for proving in tests that
     /// nothing is orphaned).
     pid: u32,
+    /// The same slot the driver reaps from: `shutdown` kills through it when
+    /// the driver is stuck in a blocking write (see there).
+    child: Arc<Mutex<Option<Child>>>,
     driver: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
     stderr: Option<JoinHandle<()>>,
@@ -458,6 +461,31 @@ impl PolicyHandle {
     pub(crate) fn shutdown(&mut self) {
         let running = self.driver.is_some();
         self.ps.stop.store(true, Ordering::Release);
+        // The driver owns the teardown (stop line, grace, kill, reap), but it
+        // only sees `stop` between writes. A child that stopped reading its
+        // stdin fills the pipe, and the driver then blocks in `write_all`
+        // forever, so joining it would hang Stop (and every live command
+        // waiting on the session lock). Give it the grace period plus a margin,
+        // then kill the child: the blocked write fails and the driver runs its
+        // normal teardown.
+        if let Some(d) = &self.driver {
+            let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(1);
+            while !d.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !d.is_finished() {
+                log::warn!(
+                    target: "studio::policy",
+                    "the policy driver is stuck writing to pid {} — killing the child",
+                    self.pid
+                );
+                if let Ok(mut slot) = self.child.lock() {
+                    if let Some(c) = slot.as_mut() {
+                        let _ = c.kill();
+                    }
+                }
+            }
+        }
         for j in [self.driver.take(), self.reader.take(), self.stderr.take()]
             .into_iter()
             .flatten()
@@ -633,8 +661,9 @@ fn spawn_stderr_pump(err: ChildStderr, ps: Arc<PolicyShared>) -> Result<JoinHand
 ///
 /// The one place draining stops early is a protocol failure, where the reader
 /// returns instead of consuming what follows. That cannot wedge anything: the
-/// same failure raises `stop`, and the driver kills the child within
-/// [`STOP_GRACE`] whether or not it is blocked on a write.
+/// same failure raises `stop`, and the child is killed within [`STOP_GRACE`]
+/// (plus a second, by [`PolicyHandle::shutdown`], if the driver is stuck in a
+/// write to a child that stopped reading).
 fn run_reader(
     stdout: ChildStdout,
     live: Arc<LiveShared>,
@@ -1023,6 +1052,7 @@ pub(crate) fn live_policy_start_on<E: PolicyEmitter>(
         ps,
         live: live.clone(),
         pid,
+        child,
         driver: Some(driver),
         reader: Some(reader),
         stderr: Some(err_thread),
@@ -1283,6 +1313,10 @@ mod tests {
             "\n",
             r#"{ printf "{\"type\":\"action\",\"tick\":0,\"q\":[0.1,0.2,0.3]}\n"; fflush() }"#,
         );
+
+        /// Ready, then never reads stdin again (a wedged policy): the obs pipe
+        /// fills and the driver blocks writing to it.
+        const STALLS: &str = r#"BEGIN { printf "{\"type\":\"ready\",\"ndof\":2,\"chunk\":1,\"policyType\":\"act\",\"device\":\"cpu\"}\n"; fflush(); while (1) { } }"#;
 
         /// Ready, then dies on the first obs with something on stderr.
         const DIES: &str = concat!(
@@ -1577,6 +1611,26 @@ mod tests {
             assert!(d.contains("policy blew up"), "stderr tail missing: {d}");
             assert!(crate::live::live_status_impl(&state).unwrap().is_some());
             live_policy_stop_impl(&state).unwrap();
+            crate::live::live_stop_impl(&state).unwrap();
+        }
+
+        #[test]
+        fn stop_returns_even_when_the_policy_stopped_reading() {
+            let state = pendulum_state();
+            let em = start_session(&state);
+            let py = fake_python("stalls", STALLS);
+            live_policy_start_on(&state, req(&py, None), em.clone()).expect("start");
+            let pid = child_pid(&state).expect("a policy is attached");
+            // ~130 B per obs at the session's emit rate: well past a 64 KiB pipe
+            std::thread::sleep(Duration::from_secs(12));
+            let t0 = Instant::now();
+            live_policy_stop_impl(&state).unwrap();
+            let took = t0.elapsed();
+            assert!(
+                took < STOP_GRACE + Duration::from_secs(3),
+                "Stop took {took:?} with a wedged policy"
+            );
+            assert!(!alive(pid), "the wedged policy {pid} outlived Stop");
             crate::live::live_stop_impl(&state).unwrap();
         }
 

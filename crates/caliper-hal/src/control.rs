@@ -112,6 +112,15 @@ impl<B: RobotBackend> ControlLoop<B> {
                 return Err(e);
             }
         };
+        // Torque on hardware: every joint needs a cap, or a bad command (and
+        // the gravity hold itself) would pass uncapped.
+        if backend.real_time()
+            && backend.mode() == ControlMode::Torque
+            && let Some(i) = uncapped_joint(&monitor.config().effort)
+        {
+            let _ = backend.disable();
+            return Err(no_effort_limit(&model, i));
+        }
         Ok(Self {
             backend: Some(backend),
             model,
@@ -275,6 +284,14 @@ impl<B: RobotBackend> ControlLoop<B> {
         }
 
         let mode = be!(self).mode();
+        if mode == ControlMode::Torque
+            && be!(self).real_time()
+            && let Some(i) = uncapped_joint(&self.monitor.config().effort)
+        {
+            // switched to torque after arming (or a monitor without caps)
+            let e = no_effort_limit(&self.model, i);
+            return Err(self.stop_after_error(e));
+        }
         let mut cmd =
             self.compute_command(mode, &target_q, &target_qd, &target_qdd, &q_now, &qd_now)?;
         crate::check_finite("computed joint command", &cmd)?;
@@ -472,6 +489,19 @@ impl<B: RobotBackend> ControlLoop<B> {
             }
         }
     }
+}
+
+/// The first joint without a usable (finite, positive) effort cap.
+fn uncapped_joint(effort: &[Option<f64>]) -> Option<usize> {
+    (0..effort.len()).find(|&i| !matches!(effort[i], Some(c) if c.is_finite() && c > 0.0))
+}
+
+fn no_effort_limit(model: &Model, i: usize) -> Error {
+    let name = model.joint_names.get(i).map_or("?", String::as_str);
+    Error::Backend(format!(
+        "torque mode on a real-time backend needs an effort limit on every joint; \
+         joint {i} (`{name}`) has none (or 0) — add <limit effort=...> to the URDF"
+    ))
 }
 
 /// Dropping a loop that still owns a [`real_time`](RobotBackend::real_time)

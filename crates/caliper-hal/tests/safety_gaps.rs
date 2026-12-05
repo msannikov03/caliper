@@ -445,3 +445,22 @@ fn dropping_a_loop_on_hardware_sends_the_hold() {
         "a handed-back backend is the caller's"
     );
 }
+
+// ---- decision 9: torque on hardware needs every joint capped ----
+
+#[test]
+fn torque_on_hardware_needs_an_effort_limit_on_every_joint() {
+    let mut m = (*pendulum()).clone();
+    m.effort_limit[1] = None;
+    let m = Arc::new(m);
+    let (mut b, log) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    b.rt = true;
+    let err = ControlLoop::new(b, m.clone(), 1e-3)
+        .err()
+        .expect("refused to arm");
+    assert!(err.to_string().contains("effort limit"), "{err}");
+    assert_eq!(log.lock().unwrap().last(), Some(&Cmd::Disable));
+    // a simulation may still drive an uncapped joint
+    let (b, _) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    assert!(ControlLoop::new(b, m, 1e-3).is_ok());
+}

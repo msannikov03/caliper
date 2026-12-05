@@ -124,7 +124,7 @@ def test_calibration_rejects_bad_input():
 # ---------------------------------------------------------------------------
 
 needs_recorder = pytest.mark.skipif(
-    not all(hasattr(caliper, c) for c in ("ControlLoop", "Recorder")),
+    not all(hasattr(caliper, c) for c in ("ControlLoop", "RecorderV21")),
     reason="caliper lacks Phase-5 dataset bindings — rebuild (maturin develop)",
 )
 
@@ -135,7 +135,7 @@ def _record(out: pathlib.Path, fps=50, ticks=60):
     cl = caliper.ControlLoop(r, dt=1.0 / fps)
     goal = [0.2, -0.1, 0.3, 0.0, 0.1, 0.0]
     times, states, actions = cl.rollout_to(goal, ticks)
-    rec = caliper.Recorder(r, str(out), fps)
+    rec = caliper.RecorderV21(r, str(out), fps)
     rec.start_episode("reach a pose")
     for s, a, t in zip(states, actions, times):
         rec.append(s, a, t)
@@ -178,7 +178,7 @@ def test_robomimic_export_multi_episode(tmp_path):
     out_ds = tmp_path / "ds"
     r = caliper.Robot.from_urdf(str(ROBOTS / "showcase6.urdf"))
     cl = caliper.ControlLoop(r, dt=0.02)
-    rec = caliper.Recorder(r, str(out_ds), 50)
+    rec = caliper.RecorderV21(r, str(out_ds), 50)
     lengths = (40, 25)
     for k, ticks in enumerate(lengths):
         times, states, actions = cl.rollout_to([0.1 * (k + 1)] * 6, ticks)

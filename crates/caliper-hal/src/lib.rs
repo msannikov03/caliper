@@ -79,7 +79,10 @@ impl JointState {
     }
 }
 
+/// Non-exhaustive: new failure kinds arrive in minor releases, so a `match`
+/// outside this crate needs a `_` arm.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     #[error("expected {expected} joints, got {got}")]
     DofMismatch { expected: usize, got: usize },
@@ -113,6 +116,10 @@ pub enum Error {
     Timeout,
     #[error(transparent)]
     Dyn(#[from] DynError),
+    /// A paced runner fell behind its schedule (a wake-up or a step later than
+    /// `PacedOpts::max_late` allows); the mode's hold was sent.
+    #[error("control loop overran: {0}")]
+    Overrun(String),
     /// Escape hatch for backend-specific messages.
     #[error("backend error: {0}")]
     Backend(String),
@@ -192,9 +199,11 @@ pub trait RobotBackend: Send {
     /// The unpaced runners (`run_to`, `run_record`, `run_stream`) step back to
     /// back, which on hardware means a ramp as fast as the bus answers, so they
     /// refuse such a backend: run it with [`ControlLoop::run_paced`].
-    fn real_time(&self) -> bool {
-        false
-    }
+    ///
+    /// Required (no default): a new hardware backend must not be driven
+    /// unpaced just because it forgot to say what it is. Simulations return
+    /// `false`.
+    fn real_time(&self) -> bool;
 
     /// Advance the backend's own dynamics by `dt`. Sim backends integrate; real
     /// backends are a no-op (hardware advances itself). Tick-driven.

@@ -1715,7 +1715,7 @@ fn main() -> anyhow::Result<()> {
                 from = g;
             }
             let seg_durations: Vec<f64> = segments.iter().map(|t| t.duration()).collect();
-            let rep = report::report_segments(m, f, &segments, samples, &limits);
+            let rep = report::report_segments(m, f, &segments, samples, &limits)?;
             // LINT: engine linter (T001–T007) + collision lint (T008/T009)
             // over the same sampled rows the metrics fold.
             anyhow::ensure!(
@@ -1725,7 +1725,7 @@ fn main() -> anyhow::Result<()> {
             let scene = world_scene(ground, &obstacle)?;
             let model = Arc::new(m.clone());
             let rows = report::sample_segments(&segments, samples);
-            let lint = report::lint_rows(&model, f, &rows, &limits, &scene, clearance);
+            let lint = report::lint_rows(&model, f, &rows, &limits, &scene, clearance)?;
             if json {
                 let mut v = report::to_json(m, &rep, &seg_durations);
                 v["robot"] = serde_json::json!(robot.name);

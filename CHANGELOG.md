@@ -11,6 +11,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+The entries under "Changed (breaking)" break the API, so the next release is 0.3.0.
+
 ### Added
 - Doctor finding **A017** (Warn, auto-fixable with `compute_inertials`): a
   fixed link that carries geometry but has no `<inertial>`, so its weight is
@@ -20,6 +22,23 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio keeps unsaved sim props and the graph canvas across a quit or
   relaunch: they are saved as a draft as you edit, and restored when the same
   robot (and task file) is reopened at startup.
+
+### Changed (breaking)
+- `caliper.Recorder` is now the LeRobot **v3.0** writer (the same class as
+  `RecorderV3`). The v2.1 writer is renamed `caliper.RecorderV21`; it still
+  warns, and goes after the 0.3 series. `caliper_learn` `collect_demos` and
+  `rollout_policy(record_to=...)` write v3.0, so `collect_demos` now refuses a
+  folder that already holds a dataset.
+- `caliper_hal::Error` and `caliper_dynamics::DynError` are
+  `#[non_exhaustive]`. New variants: `Error::Overrun` (a paced run fell
+  behind; it was `Error::Backend("control loop overran: …")`) and
+  `DynError::StepBudget { needed, max }` (it was `DynError::Diverged`).
+- `caliper_kinematics::path_report` and `lint_path` return
+  `Result<_, PathInputError>`: rows or limit arrays that do not fit the model,
+  or a frame index it does not have, are errors. They were `debug_assert`s,
+  unchecked in release builds.
+- `RobotBackend::real_time()` has no default: every backend must say whether
+  it drives hardware in wall-clock time.
 
 ### Fixed
 - **A massless moving link with a massive body welded to it no longer
@@ -42,6 +61,20 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   now stops it the way Stop does, so an open recording is closed by the app
   instead of the process exiting mid-write. Not covered by an automated GUI
   test.
+- Dropping a `ControlLoop` that owns a `real_time()` backend sends the mode's
+  hold (an e-stop if the hold fails); before, the last command stayed in force.
+  `into_backend()` hands the backend back without one; simulations, a
+  backend already disabled or e-stopped, and one whose last command was
+  already the hold are left alone.
+- A `real_time()` backend in torque mode refuses to arm (and is disabled)
+  unless every joint has a finite, positive effort limit; uncapped joints used
+  to pass torques through unclamped. A switch to torque mode after arming
+  fails the next step (a runner then stops the arm, once). An effort vector
+  shorter than the model counts as missing caps.
+- `SafetyMonitor::anchored` (so `ControlLoop::new`) refuses a `SafetyConfig`
+  whose position limits are not a finite `lo <= hi` range or whose velocity
+  or effort cap is NaN (`SafetyConfig::validate`); a NaN cap reaching a
+  clamp anyway is refused instead of panicking.
 
 ### Documentation
 - ITA-6 example: `analysis.json` and the figures regenerated on 0.2.2. The
@@ -52,6 +85,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   repaired-URDF example asserted "clean" (repair leaves non-auto-fixable
   findings such as A005), and the dataset-doctor example passed `~/…`, which
   is not expanded. Both corrected.
+
 
 ## [0.2.2] — 2026-12-05
 

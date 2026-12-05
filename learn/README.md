@@ -4,9 +4,9 @@ A minimal, **pure-torch** behavior-cloning sidecar for Caliper. No lerobot / hyd
 diffusers in the core — the BC-MLP, ACT-lite transformer, and optional DDPM head are
 hand-written stdlib torch (only the Hub-deploy loader in `hub.py` lazily imports
 lerobot, when actually loading a Hub checkpoint). It builds on the Caliper PyO3 bindings (`caliper.{Robot, Planner,
-ControlLoop, Recorder, DatasetReader}`).
+ControlLoop, Recorder, DatasetReaderV3}`).
 
-Pipeline: **collect** (sim demos → LeRobotDataset v2.1) → **data** (torch Dataset,
+Pipeline: **collect** (sim demos → LeRobotDataset v3.0) → **data** (torch Dataset,
 goal-conditioned, train-only norm stats) → **policy** (BC-MLP / ACT-lite / diffusion)
 → **train** (`fit`) → **checkpoint** → **deploy** (closed-loop in sim via
 `ControlLoop.step_with_target`).

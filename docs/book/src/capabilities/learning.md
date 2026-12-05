@@ -3,7 +3,7 @@
 `learn/caliper_learn` is the Phase-7 **behavior-cloning sidecar**: a minimal,
 **pure-torch** imitation-learning package. It is a Python package *outside* the
 Cargo workspace, built on the Caliper PyO3 bindings
-(`caliper.{Robot, Planner, ControlLoop, Recorder, DatasetReader}`).
+(`caliper.{Robot, Planner, ControlLoop, Recorder, DatasetReaderV3}`).
 
 "Pure-torch" is a deliberate constraint: **no `lerobot`, no `hydra`, no
 `diffusers`** at runtime. The BC-MLP, an ACT-lite transformer, and an optional
@@ -15,10 +15,10 @@ DDPM (diffusion) head are hand-written stdlib PyTorch.
 collect  →  data  →  policy  →  train  →  checkpoint  →  deploy
 ```
 
-- **collect** — generate sim demonstrations into a LeRobotDataset v2.1 (one-step
-  lookahead + a terminal frame). (The engine's dataset faces also write the
-  **v3.0 native** layout — see [Control & safety](control-safety.md); the
-  sidecar's own collector still emits v2.1.)
+- **collect** — generate sim demonstrations into a LeRobotDataset v3.0 (one-step
+  lookahead + a terminal frame), the native layout lerobot >= 0.4 loads
+  directly — see [Control & safety](control-safety.md). (Before 0.3.0 the
+  collector wrote v2.1; the loader below still reads both.)
 - **data** — a goal-conditioned torch `Dataset` with **train-only** normalization
   statistics. `load_episodes` reads both layouts: v3.0 (`RecorderV3`,
   `collect_sim`, `caliper record`, Studio teleop) via `DatasetReaderV3` and

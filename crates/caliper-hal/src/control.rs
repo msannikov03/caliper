@@ -68,15 +68,30 @@ impl FrameSink for VecSink {
     }
 }
 
+const PRESENT: &str = "the backend is only taken by into_backend";
+
+/// The loop's backend, borrowing only that field (so other fields stay usable
+/// in the same expression).
+macro_rules! be {
+    ($s:expr) => {
+        $s.backend.as_mut().expect(PRESENT)
+    };
+}
+
 /// The deterministic control loop driving a single backend.
 pub struct ControlLoop<B: RobotBackend> {
-    backend: B,
+    /// `Some` for the loop's whole life; only [`into_backend`](Self::into_backend)
+    /// takes it (so `Drop` knows not to send a hold on a handed-back backend).
+    backend: Option<B>,
     model: Arc<Model>,
     gravity: Vector3<f64>,
     gains: Gains,
     monitor: SafetyMonitor,
     dt: f64,
     tick: u64,
+    /// The last thing sent was the mode's hold (cleared by the next command),
+    /// so `Drop` does not send it again.
+    held: bool,
 }
 
 impl<B: RobotBackend> ControlLoop<B> {
@@ -100,14 +115,24 @@ impl<B: RobotBackend> ControlLoop<B> {
                 return Err(e);
             }
         };
+        // Torque on hardware: every joint needs a cap, or a bad command (and
+        // the gravity hold itself) would pass uncapped.
+        if backend.real_time()
+            && backend.mode() == ControlMode::Torque
+            && let Some(i) = uncapped_joint(&monitor.config().effort, model.ndof)
+        {
+            let _ = backend.disable();
+            return Err(no_effort_limit(&model, i));
+        }
         Ok(Self {
-            backend,
+            backend: Some(backend),
             model,
             gravity: GRAVITY_EARTH,
             gains: Gains::default(),
             monitor,
             dt,
             tick: 0,
+            held: false,
         })
     }
 
@@ -134,17 +159,17 @@ impl<B: RobotBackend> ControlLoop<B> {
         self.tick
     }
     pub fn backend(&self) -> &B {
-        &self.backend
+        self.backend.as_ref().expect(PRESENT)
     }
     pub fn backend_mut(&mut self) -> &mut B {
-        &mut self.backend
+        self.backend.as_mut().expect(PRESENT)
     }
     /// Tear the loop down and hand the backend back. Lets a caller reseed the
     /// backend state and build a FRESH loop around the same backend (fresh
     /// tick/time and a safety monitor re-anchored at the new pose) — the clean
     /// reset path for a long-lived interactive session.
-    pub fn into_backend(self) -> B {
-        self.backend
+    pub fn into_backend(mut self) -> B {
+        self.backend.take().expect(PRESENT) // no hold on drop: the caller has it
     }
     pub fn monitor(&self) -> &SafetyMonitor {
         &self.monitor
@@ -156,7 +181,7 @@ impl<B: RobotBackend> ControlLoop<B> {
     /// Latch an e-stop in both the monitor and the backend.
     pub fn estop(&mut self) -> Result<(), Error> {
         self.monitor.estop();
-        self.backend.estop()
+        be!(self).estop()
     }
 
     /// Advance one tick. Returns the recorded [`Frame`] and pushes it to `sink`.
@@ -167,7 +192,7 @@ impl<B: RobotBackend> ControlLoop<B> {
     ) -> Result<Frame, Error> {
         let n = self.model.ndof;
         let t = self.tick as f64 * self.dt;
-        let measured = self.backend.read_state()?;
+        let measured = be!(self).read_state()?;
         let q_now = measured.q.clone();
         let qd_now = measured.qd_or_zero();
         // A malformed backend state must not propagate into the dynamics / gate.
@@ -246,7 +271,7 @@ impl<B: RobotBackend> ControlLoop<B> {
         // the monitor stays latched until `clear_estop`. Otherwise the loop would
         // keep driving a backend it believes is stopped.
         if self.monitor.is_estopped() {
-            self.backend.estop()?;
+            be!(self).estop()?;
             let frame = Frame {
                 tick: self.tick,
                 t,
@@ -262,7 +287,16 @@ impl<B: RobotBackend> ControlLoop<B> {
             return Ok(frame);
         }
 
-        let mode = self.backend.mode();
+        let mode = be!(self).mode();
+        if mode == ControlMode::Torque
+            && be!(self).real_time()
+            && let Some(i) = uncapped_joint(&self.monitor.config().effort, self.model.ndof)
+        {
+            // switched to torque after arming (or a monitor without caps).
+            // Like every step error this only refuses the tick; the runners
+            // (step_or_stop) send the stop, exactly once.
+            return Err(no_effort_limit(&self.model, i));
+        }
         let mut cmd =
             self.compute_command(mode, &target_q, &target_qd, &target_qdd, &q_now, &qd_now)?;
         crate::check_finite("computed joint command", &cmd)?;
@@ -280,16 +314,17 @@ impl<B: RobotBackend> ControlLoop<B> {
             }
         }
         match mode {
-            ControlMode::Torque => self.backend.command_joint_torques(&cmd)?,
-            ControlMode::Position => self.backend.command_joint_positions(&cmd)?,
-            ControlMode::Velocity => self.backend.command_joint_velocities(&cmd)?,
+            ControlMode::Torque => be!(self).command_joint_torques(&cmd)?,
+            ControlMode::Position => be!(self).command_joint_positions(&cmd)?,
+            ControlMode::Velocity => be!(self).command_joint_velocities(&cmd)?,
         }
+        self.held = false;
         // The command is out: only now does the target become the anchor.
         if let Some(safe) = &proposed {
             self.monitor.commit(safe, &verdict);
         }
         if mode == ControlMode::Torque {
-            self.backend.step(self.dt)?; // integrate AFTER setting torque
+            be!(self).step(self.dt)?; // integrate AFTER setting torque
         }
 
         let frame = Frame {
@@ -320,7 +355,7 @@ impl<B: RobotBackend> ControlLoop<B> {
     }
 
     pub(crate) fn refuse_unpaced(&self) -> Result<(), Error> {
-        if self.backend.real_time() {
+        if self.backend().real_time() {
             return Err(Error::Backend(
                 "this backend drives real hardware: run_to/run_record/run_stream step back to \
                  back with no wall-clock pacing (a ramp as fast as the bus answers) — use \
@@ -347,7 +382,7 @@ impl<B: RobotBackend> ControlLoop<B> {
     pub fn stop_after_error(&mut self, e: Error) -> Error {
         if self.hold().is_err() {
             self.monitor.estop();
-            let _ = self.backend.estop();
+            let _ = be!(self).estop();
         }
         e
     }
@@ -358,16 +393,21 @@ impl<B: RobotBackend> ControlLoop<B> {
     /// has none). A torque hold cancels gravity, not momentum: a moving arm is
     /// brought to rest by [`run_paced`](Self::run_paced)'s settle on cancel.
     pub fn hold(&mut self) -> Result<(), Error> {
+        let r = self.send_hold();
+        self.held = r.is_ok();
+        r
+    }
+
+    fn send_hold(&mut self) -> Result<(), Error> {
         let n = self.model.ndof;
-        match self.backend.mode() {
+        match be!(self).mode() {
             ControlMode::Position => {
                 let q = self.monitor.last().to_vec();
-                self.backend.command_joint_positions(&q)
+                be!(self).command_joint_positions(&q)
             }
-            ControlMode::Velocity => self.backend.command_joint_velocities(&vec![0.0; n]),
+            ControlMode::Velocity => be!(self).command_joint_velocities(&vec![0.0; n]),
             ControlMode::Torque => {
-                let q = self
-                    .backend
+                let q = be!(self)
                     .read_state()
                     .ok()
                     .map(|s| s.q)
@@ -378,13 +418,13 @@ impl<B: RobotBackend> ControlLoop<B> {
                 let cfg = self.monitor.config();
                 let tau = (0..n)
                     .map(|i| match cfg.effort.get(i).copied().flatten() {
-                        Some(c) => Ok(g[i].clamp(-c.abs(), c.abs())),
-                        None => Err(Error::Backend(format!(
-                            "no effort limit for joint {i}; refusing an unbounded hold torque"
+                        Some(c) if !c.is_nan() => Ok(g[i].clamp(-c.abs(), c.abs())),
+                        _ => Err(Error::Backend(format!(
+                            "no usable effort limit for joint {i}; refusing an unbounded hold torque"
                         ))),
                     })
                     .collect::<Result<Vec<f64>, Error>>()?;
-                self.backend.command_joint_torques(&tau)
+                be!(self).command_joint_torques(&tau)
             }
         }
     }
@@ -423,9 +463,9 @@ impl<B: RobotBackend> ControlLoop<B> {
         // not a force/rate, so it stays an unconditional passthrough.)
         let cap = |x: f64, lim: Option<f64>, what: &'static str, i: usize| -> Result<f64, Error> {
             match lim {
-                Some(c) => Ok(x.clamp(-c.abs(), c.abs())),
-                None => Err(Error::Backend(format!(
-                    "no {what} limit for joint {i}; refusing unbounded command"
+                Some(c) if !c.is_nan() => Ok(x.clamp(-c.abs(), c.abs())),
+                _ => Err(Error::Backend(format!(
+                    "no usable {what} limit for joint {i}; refusing unbounded command"
                 ))),
             }
         };
@@ -459,6 +499,40 @@ impl<B: RobotBackend> ControlLoop<B> {
                     .map(|i| cap(tau[i], cfg.effort.get(i).copied().flatten(), "effort", i))
                     .collect()
             }
+        }
+    }
+}
+
+/// The first of the model's `ndof` joints without a usable (finite, positive)
+/// effort cap; a cap vector shorter than the model counts as missing ones.
+fn uncapped_joint(effort: &[Option<f64>], ndof: usize) -> Option<usize> {
+    (0..ndof)
+        .find(|&i| !matches!(effort.get(i).copied().flatten(), Some(c) if c.is_finite() && c > 0.0))
+}
+
+fn no_effort_limit(model: &Model, i: usize) -> Error {
+    let name = model.joint_names.get(i).map_or("?", String::as_str);
+    Error::Backend(format!(
+        "torque mode on a real-time backend needs an effort limit on every joint; \
+         joint {i} (`{name}`) has none (or 0) — add <limit effort=...> to the URDF"
+    ))
+}
+
+/// Dropping a loop that still owns a [`real_time`](RobotBackend::real_time)
+/// backend sends the mode's hold, best effort (an e-stop if the hold fails):
+/// otherwise the last command — a velocity, a torque — stays in force on the
+/// hardware after its owner is gone. Simulated backends are left as they are,
+/// and so is a backend handed back by [`ControlLoop::into_backend`] or one
+/// already disabled or e-stopped (a stop that ran first has nothing to hold).
+impl<B: RobotBackend> Drop for ControlLoop<B> {
+    fn drop(&mut self) {
+        let live = !self.held
+            && self
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.real_time() && b.is_enabled() && !b.is_estopped());
+        if live && self.hold().is_err() {
+            let _ = be!(self).estop();
         }
     }
 }

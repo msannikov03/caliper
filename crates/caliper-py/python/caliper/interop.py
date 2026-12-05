@@ -134,7 +134,7 @@ def export_robomimic_hdf5(
 ) -> dict[str, Any]:
     """Convert a Caliper-recorded LeRobotDataset v2.1 root into robomimic HDF5.
 
-    Input is the layout `caliper.Recorder` writes (see
+    Input is the layout `caliper.RecorderV21` writes (see
     `crates/caliper-hal/src/recorder.rs`): `meta/info.json` advertising a
     `data_path` template (`data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet`),
     one parquet per episode with `observation.state` / `action` /

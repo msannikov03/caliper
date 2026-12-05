@@ -66,6 +66,9 @@ impl PhysicsSimBackend {
 }
 
 impl RobotBackend for PhysicsSimBackend {
+    fn real_time(&self) -> bool {
+        false // simulated time: a tick is `dt` of model time, not wall time
+    }
     fn dof(&self) -> usize {
         self.dof
     }

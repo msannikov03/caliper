@@ -49,7 +49,7 @@ class DataConfig:
 def open_reader(root: str):
     """Open a LeRobotDataset with the caliper reader that matches its layout:
     `DatasetReaderV3` for v3.0 (RecorderV3, collect_sim, `caliper record`,
-    Studio teleop) and the legacy `DatasetReader` for v2.1 (`caliper.Recorder`).
+    Studio teleop) and the legacy `DatasetReader` for v2.1 (`caliper.RecorderV21`).
     The version comes from `meta/info.json` (`codebase_version`)."""
     import json
     from pathlib import Path

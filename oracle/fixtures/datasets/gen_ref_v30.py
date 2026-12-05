@@ -24,7 +24,7 @@ ds_root = out / REPO_ID
 
 robot = caliper.Robot.from_urdf(str(ROBOTS / "showcase6.urdf"))
 loop = caliper.ControlLoop(robot, dt=1.0 / FPS)
-rec = caliper.Recorder(robot, str(ds_root), FPS)
+rec = caliper.RecorderV21(robot, str(ds_root), FPS)
 
 # 3 short episodes, 2 distinct tasks (order matters: fixed task_index mapping).
 for goal, task, ticks in [

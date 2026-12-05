@@ -43,8 +43,8 @@ end, so every cell of this matrix is pinned by an oracle test that runs the
 
 | Format | Write | Read | Proof |
 |---|---|---|---|
-| **v3.0** (native) | ✓ default — `caliper record`, `RecorderV3` | ✓ `DatasetReaderV3`, `replay` auto-detects | our recording loads **directly** in lerobot **0.4.4 AND 0.6.0** — proven against both: 0.4.4 (windowing + padding asserted, one verified-decreasing SGD step) and 0.6.0 (py3.12 / torch 2.11 / datasets 4.8.5 pairing, 2026-07-28: `delta_timestamps` windowing, edge padding, task strings and a `DataLoader` batch all exactly match the recording, zero warnings); cross-direction: our reader reads a lerobot-written dataset; edits stay loadable — `oracle/tests/test_dataset_v3.py` |
-| **v2.1** (legacy) | ✓ `caliper record --format v21`, `Recorder` | ✓ `DatasetReader`, `replay` auto-detects | schema + stats validated via pyarrow (`oracle/tests/test_lerobot_dataset.py`); full round-trip through lerobot's own v2.1→v3.0 converter and back into a real `LeRobotDataset` load — `oracle/tests/test_lerobot_roundtrip.py` |
+| **v3.0** (native) | ✓ default — `caliper record`, `Recorder` (= `RecorderV3`) | ✓ `DatasetReaderV3`, `replay` auto-detects | our recording loads **directly** in lerobot **0.4.4 AND 0.6.0** — proven against both: 0.4.4 (windowing + padding asserted, one verified-decreasing SGD step) and 0.6.0 (py3.12 / torch 2.11 / datasets 4.8.5 pairing, 2026-07-28: `delta_timestamps` windowing, edge padding, task strings and a `DataLoader` batch all exactly match the recording, zero warnings); cross-direction: our reader reads a lerobot-written dataset; edits stay loadable — `oracle/tests/test_dataset_v3.py` |
+| **v2.1** (legacy) | ✓ `caliper record --format v21`, `RecorderV21` | ✓ `DatasetReader`, `replay` auto-detects | schema + stats validated via pyarrow (`oracle/tests/test_lerobot_dataset.py`); full round-trip through lerobot's own v2.1→v3.0 converter and back into a real `LeRobotDataset` load — `oracle/tests/test_lerobot_roundtrip.py` |
 
 The lerobot-version fine print, pinned by test rather than hoped
 (`oracle/tests/test_lerobot_roundtrip.py`): lerobot **< 0.4** loads our v2.1

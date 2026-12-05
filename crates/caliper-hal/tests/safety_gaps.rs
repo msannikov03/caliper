@@ -37,6 +37,9 @@ struct Mock {
     log: Arc<Mutex<Vec<Cmd>>>,
     fail_from: Option<usize>,
     estopped: bool,
+    /// plays a hardware backend (`real_time()`)
+    rt: bool,
+    enabled: bool,
 }
 
 impl Mock {
@@ -48,6 +51,8 @@ impl Mock {
             log: log.clone(),
             fail_from: None,
             estopped: false,
+            rt: false,
+            enabled: true,
         };
         (m, log)
     }
@@ -66,6 +71,9 @@ impl Mock {
 }
 
 impl RobotBackend for Mock {
+    fn real_time(&self) -> bool {
+        self.rt
+    }
     fn dof(&self) -> usize {
         self.q.len()
     }
@@ -77,8 +85,12 @@ impl RobotBackend for Mock {
         Ok(())
     }
     fn disable(&mut self) -> Result<(), Error> {
+        self.enabled = false;
         self.log.lock().unwrap().push(Cmd::Disable);
         Ok(())
+    }
+    fn is_enabled(&self) -> bool {
+        self.enabled
     }
     fn estop(&mut self) -> Result<(), Error> {
         self.estopped = true;
@@ -402,4 +414,155 @@ fn a_completed_paced_run_ends_with_the_mode_hold() {
     lp.run_paced(&mut sp, 10, &mut clock, &opts, &mut |_| true)
         .unwrap();
     assert_eq!(log.lock().unwrap().len(), 10);
+}
+
+// ---- decision 8: dropping a loop on hardware leaves no command in force ----
+
+#[test]
+fn dropping_a_loop_on_hardware_sends_the_hold() {
+    let drive = |rt: bool| {
+        let (mut b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+        b.rt = rt;
+        let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+        lp.step(&mut HoldSetpoint::new(vec![0.2, 0.0]), None)
+            .unwrap();
+        assert!(matches!(last(&log), Cmd::Vel(v) if v[0] > 0.0));
+        (lp, log)
+    };
+    let (lp, log) = drive(true);
+    drop(lp);
+    assert_eq!(
+        last(&log),
+        Cmd::Vel(vec![0.0, 0.0]),
+        "hardware: hold on drop"
+    );
+
+    let (lp, log) = drive(false);
+    let n = log.lock().unwrap().len();
+    drop(lp);
+    assert_eq!(log.lock().unwrap().len(), n, "a sim is left as it is");
+
+    let (lp, log) = drive(true);
+    let n = log.lock().unwrap().len();
+    let _backend = lp.into_backend();
+    assert_eq!(
+        log.lock().unwrap().len(),
+        n,
+        "a handed-back backend is the caller's"
+    );
+
+    let (mut lp, log) = drive(true);
+    lp.backend_mut().disable().unwrap();
+    let n = log.lock().unwrap().len();
+    drop(lp);
+    assert_eq!(
+        log.lock().unwrap().len(),
+        n,
+        "a disabled arm gets no hold and no e-stop"
+    );
+}
+
+// ---- decision 9: torque on hardware needs every joint capped ----
+
+#[test]
+fn torque_on_hardware_needs_an_effort_limit_on_every_joint() {
+    let mut m = (*pendulum()).clone();
+    m.effort_limit[1] = None;
+    let m = Arc::new(m);
+    let (mut b, log) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    b.rt = true;
+    let err = ControlLoop::new(b, m.clone(), 1e-3)
+        .err()
+        .expect("refused to arm");
+    assert!(err.to_string().contains("effort limit"), "{err}");
+    assert_eq!(log.lock().unwrap().last(), Some(&Cmd::Disable));
+    // a simulation may still drive an uncapped joint
+    let (b, _) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    assert!(ControlLoop::new(b, m, 1e-3).is_ok());
+}
+
+// ---- review of decisions 8/9 (Codex, 5 Dec) ----
+
+fn count(log: &Arc<Mutex<Vec<Cmd>>>, pred: impl Fn(&Cmd) -> bool) -> usize {
+    log.lock().unwrap().iter().filter(|c| pred(c)).count()
+}
+
+#[test]
+fn a_switch_to_uncapped_torque_stops_exactly_once() {
+    let mut m = (*pendulum()).clone();
+    m.effort_limit[1] = None;
+    let (mut b, log) = Mock::new(ControlMode::Position, vec![0.0, 0.0]);
+    b.rt = true;
+    let mut lp = ControlLoop::new(b, Arc::new(m), 1e-3).unwrap();
+    lp.backend_mut().set_mode(ControlMode::Torque).unwrap();
+    let err = lp
+        .run_paced(
+            &mut HoldSetpoint::new(vec![0.1, 0.0]),
+            5,
+            &mut FakeClock(0.0),
+            &PacedOpts::default(),
+            &mut |_| true,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("effort limit"), "{err}");
+    // the torque hold is refused too (joint 1 has no cap), so: one e-stop,
+    // and no torque ever sent
+    assert_eq!(count(&log, |c| *c == Cmd::EStop), 1);
+    assert_eq!(count(&log, |c| matches!(c, Cmd::Tau(_))), 0);
+}
+
+#[test]
+fn a_nan_effort_cap_is_refused_not_a_panic() {
+    let m = pendulum();
+    let mut cfg = SafetyConfig::from_model(&m);
+    cfg.effort[0] = Some(f64::NAN);
+    assert!(cfg.validate().is_err());
+    assert!(SafetyMonitor::anchored(cfg.clone(), &[0.0, 0.0]).is_err());
+    // a monitor built without validation still cannot make the loop panic
+    let (b, log) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, m, 1e-3)
+        .unwrap()
+        .with_monitor(SafetyMonitor::new(cfg, &[0.0, 0.0]));
+    assert!(
+        lp.step(&mut HoldSetpoint::new(vec![0.1, 0.0]), None)
+            .is_err()
+    );
+    assert!(lp.hold().is_err());
+    drop(lp);
+    assert_eq!(count(&log, |c| matches!(c, Cmd::Tau(_))), 0);
+}
+
+#[test]
+fn an_effort_vector_shorter_than_the_model_counts_as_missing_caps() {
+    let mut m = (*pendulum()).clone();
+    m.effort_limit.truncate(1);
+    let (mut b, _log) = Mock::new(ControlMode::Torque, vec![0.0, 0.0]);
+    b.rt = true;
+    let err = ControlLoop::new(b, Arc::new(m), 1e-3)
+        .err()
+        .expect("refused");
+    assert!(err.to_string().contains("joint 1"), "{err}");
+}
+
+#[test]
+fn dropping_right_after_a_completed_paced_run_sends_no_second_hold() {
+    let (mut b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    b.rt = true;
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    let opts = PacedOpts {
+        settle: 0.0,
+        ..PacedOpts::default()
+    };
+    lp.run_paced(
+        &mut HoldSetpoint::new(vec![0.2, 0.0]),
+        10,
+        &mut FakeClock(0.0),
+        &opts,
+        &mut |_| true,
+    )
+    .unwrap();
+    let n = log.lock().unwrap().len();
+    assert_eq!(last(&log), Cmd::Vel(vec![0.0, 0.0]));
+    drop(lp);
+    assert_eq!(log.lock().unwrap().len(), n, "the hold already went out");
 }

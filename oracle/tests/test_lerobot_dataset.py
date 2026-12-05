@@ -26,7 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 ROBOTS = ROOT / "oracle" / "fixtures" / "robots"
 
 pytestmark = pytest.mark.skipif(
-    not all(hasattr(caliper, c) for c in ("ControlLoop", "Recorder", "DatasetReader")),
+    not all(hasattr(caliper, c) for c in ("ControlLoop", "RecorderV21", "DatasetReader")),
     reason="caliper lacks Phase-5 dataset bindings — rebuild (maturin develop)",
 )
 
@@ -36,7 +36,7 @@ def _record(out: pathlib.Path, fps=50, ticks=200):
     cl = caliper.ControlLoop(r, dt=1.0 / fps)
     goal = [0.2, -0.1, 0.3, 0.0, 0.1, 0.0]
     times, states, actions = cl.rollout_to(goal, ticks)
-    rec = caliper.Recorder(r, str(out), fps)
+    rec = caliper.RecorderV21(r, str(out), fps)
     rec.start_episode("reach a pose")
     for s, a, t in zip(states, actions, times):
         rec.append(s, a, t)
@@ -123,7 +123,7 @@ def test_reader_roundtrip(tmp_path):
 def test_lerobot_parses_if_available(tmp_path):
     """Real lerobot cross-check. SKIPS cleanly when lerobot is not importable.
 
-    Caliper's Recorder writes the LeRobotDataset **v2.1** layout by design.
+    Caliper's RecorderV21 writes the LeRobotDataset **v2.1** layout by design.
     lerobot >= 0.4 dropped v2.x READ support (its loader only accepts the v3.0
     layout and raises ``BackwardCompatibilityError`` for anything older), and
     the last v2.1-reading release (0.3.3) pins torch<2.8, which this venv

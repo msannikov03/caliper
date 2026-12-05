@@ -926,7 +926,7 @@ fn sample_to_dto(
     dt: f64,
     tip: usize,
     kind: &str,
-) -> TrajectoryDto {
+) -> Result<TrajectoryDto, String> {
     // clamp the sample period: dt<=0/NaN would make n overflow / allocate unbounded.
     let dt = if dt.is_finite() && dt > 1e-4 {
         dt.min(10.0)
@@ -972,7 +972,8 @@ fn sample_to_dto(
         },
         &lim.vmax,
         &lim.amax,
-    );
+    )
+    .map_err(|e| format!("path report: {e}"))?;
     let (vel_util_joint, vel_util) = rep.worst_vel_utilization().map_or((-1, 0.0), pair_i64);
     let (acc_util_joint, acc_util) = rep.worst_acc_utilization().map_or((-1, 0.0), pair_i64);
     let (limit_margin_joint, limit_margin) = match rep.min_limit_margin() {
@@ -990,7 +991,7 @@ fn sample_to_dto(
         limit_margin,
         limit_margin_joint,
     };
-    TrajectoryDto {
+    Ok(TrajectoryDto {
         kind: kind.into(),
         duration: dur,
         ndof: traj.ndof(),
@@ -1004,7 +1005,7 @@ fn sample_to_dto(
         reached: traj.reached,
         max_jerk_ratio,
         report: Some(report),
-    }
+    })
 }
 
 /// `(joint, value)` → `(joint as i64, value)` for the DTO's -1 sentinel scheme.
@@ -1036,13 +1037,13 @@ fn plan_move_j(
     }
     let limits = default_limits(model)?;
     let traj = move_j(model, &req.q_start, &req.q_goal, &limits).map_err(|e| e.to_string())?;
-    Ok(sample_to_dto(
+    sample_to_dto(
         model,
         &traj,
         req.dt.unwrap_or(0.02),
         model.tip_frame(),
         "moveJ",
-    ))
+    )
 }
 
 #[tauri::command]
@@ -1069,13 +1070,13 @@ fn plan_move_l(
     let opts = CartesianMoveOpts::defaults(limits);
     // best-effort: a truncated prefix returns Ok with ok:false; only hard errors Err.
     let traj = move_l(model, frame, &req.q_start, &goal, &opts).map_err(|e| e.to_string())?;
-    Ok(sample_to_dto(
+    sample_to_dto(
         model,
         &traj,
         req.dt.unwrap_or(0.02),
         model.tip_frame(),
         "moveL",
-    ))
+    )
 }
 
 #[tauri::command]
@@ -1222,13 +1223,13 @@ fn plan_move_to_pose(
     }
     let limits = default_limits(model)?;
     let traj = move_j(model, &req.q_start, &q_goal, &limits).map_err(|e| e.to_string())?;
-    Ok(sample_to_dto(
+    sample_to_dto(
         model,
         &traj,
         req.dt.unwrap_or(0.02),
         model.tip_frame(),
         "moveJ",
-    ))
+    )
 }
 
 // ===== Phase 4: dynamics + gravity simulation =====
@@ -4492,7 +4493,7 @@ mod tests {
         let start = vec![0.1, -0.3, 0.4, 0.2, -0.5, 0.1];
         let goal = vec![0.4, -0.6, 0.5, 0.3, -0.4, 0.2];
         let traj = move_j(&m, &start, &goal, &limits).unwrap();
-        let dto = sample_to_dto(&m, &traj, 0.02, m.tip_frame(), "moveJ");
+        let dto = sample_to_dto(&m, &traj, 0.02, m.tip_frame(), "moveJ").unwrap();
         let rep = dto.report.expect("planned moves carry a report");
         assert!((rep.cycle_time - dto.duration).abs() < 1e-9);
         assert!(rep.min_sigma_min > 0.0 && rep.min_sigma_min.is_finite());

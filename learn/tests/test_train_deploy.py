@@ -115,7 +115,7 @@ def test_e2e_collect_train_deploy(tmp_path):
     fit(p, train, cfg=TrainConfig(steps=2000, batch_size=64, lr=1e-3, seed=0))
 
     # in-distribution goal/start: episode 0's recorded endpoints
-    rd = caliper.DatasetReader.open(root)
+    rd = caliper.DatasetReaderV3.open(root)
     s, _a, _t = rd.read_episode(0)
     start, goal = list(s[0]), list(s[-1])
     # deploy at the COLLECTION cadence (dt = 1/fps) so the action's one-step lookahead

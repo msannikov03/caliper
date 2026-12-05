@@ -3,15 +3,16 @@
 //! Every other runner steps back to back: fine for a simulation, where a tick
 //! IS `dt` of simulated time, but on hardware the rate limiter's `vmax·dt` per
 //! tick then becomes `vmax·dt` per bus round-trip — a ramp as fast as the bus
-//! answers. [`ControlLoop::run_paced`] issues tick `k+1` no earlier than `dt`
-//! after tick `k` was issued, by an injected [`Clock`]. `step` itself stays
-//! clock-free, so everything else (and every test) remains deterministic.
+//! answers. [`ControlLoop::run_paced`] starts tick `k+1` no earlier than `dt`
+//! after tick `k`'s step ENDED (so its write), by an injected [`Clock`].
+//! `step` itself stays clock-free, so everything else (and every test)
+//! remains deterministic.
 //!
-//! Overruns: a tick that starts more than `max_late` after its slot means the
-//! loop cannot keep up. Below that the next deadline is re-anchored on the
-//! actual issue time — never a catch-up burst, which would be the same
-//! over-speed bug. Above it the run stops (mode hold) with an "overran"
-//! [`Error::Backend`].
+//! Overruns: a tick that starts more than `max_late` after its slot, or a step
+//! that takes longer than `dt + max_late`, means the loop cannot keep up.
+//! Below that the next deadline follows the actual end of the step — never a
+//! catch-up burst, which would be the same over-speed bug. Above it the run
+//! stops (mode hold) with [`Error::Overrun`].
 //!
 //! Cancel (the sink returns `false`) is a STOP here, unlike `run_stream`'s
 //! pause: the arm is settled through the normal control law at its measured
@@ -64,7 +65,7 @@ impl Clock for WallClock {
 #[derive(Clone, Copy, Debug)]
 pub struct PacedOpts {
     /// A tick starting later than this after its slot (seconds) stops the run
-    /// with an "overran" [`Error::Backend`]. `None` = two control periods.
+    /// with [`Error::Overrun`]. `None` = two control periods.
     pub max_late: Option<f64>,
     /// How long (seconds) a cancel settles the arm before the final hold.
     pub settle: f64,
@@ -152,8 +153,8 @@ impl<B: RobotBackend> ControlLoop<B> {
         let start = clock.now();
         let late = start - *next;
         if late > max_late {
-            return Err(self.stop_after_error(Error::Backend(format!(
-                "control loop overran: tick started {late:.4} s after its slot (limit {max_late:.4} s)"
+            return Err(self.stop_after_error(Error::Overrun(format!(
+                "tick started {late:.4} s after its slot (limit {max_late:.4} s)"
             ))));
         }
         let frame = self.step_or_stop(sp, None)?;
@@ -163,8 +164,8 @@ impl<B: RobotBackend> ControlLoop<B> {
         // own `dt` plus `max_late` (a longer one used to make the NEXT wake-up
         // later than `max_late`)
         if took > self.dt() + max_late {
-            return Err(self.stop_after_error(Error::Backend(format!(
-                "control loop overran: a tick took {took:.4} s (limit dt + {max_late:.4} s)"
+            return Err(self.stop_after_error(Error::Overrun(format!(
+                "a tick took {took:.4} s (limit dt + {max_late:.4} s)"
             ))));
         }
         let over = late.max(took - self.dt());

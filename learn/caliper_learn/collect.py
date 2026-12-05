@@ -1,12 +1,12 @@
 """Generate varied, deterministic sim demonstrations and record them as a
-LeRobotDataset v2.1 — the training data for the BC sidecar.
+LeRobotDataset v3.0 — the training data for the BC sidecar.
 
 KEY framing (the BC-learnability fix): the action label is a ONE-STEP LOOKAHEAD
 along a smooth planned path (state = measured q_k, action = next setpoint q_{k+1}),
 NOT a constant per-episode goal. A constant goal would make the map one-to-many
 (many states share one label) → unlearnable; the lookahead delta is a small,
 state-dependent target with a true zero-loss regression solution. The episode goal
-(final pose) is reconstructed at dataloader time, not stored (the v2.1 schema fixes
+(final pose) is reconstructed at dataloader time, not stored (the schema fixes
 observation.state/action width = ndof).
 
 torch-free: needs only `caliper` + numpy, so this runs before torch is installed.
@@ -73,7 +73,7 @@ def collect_demos(
     max_goal_tries: int = 200,
     task_template: str = "reach pose {ep}",
 ) -> str:
-    """Record `n_episodes` demonstrations into a LeRobotDataset v2.1 at `out_dir`.
+    """Record `n_episodes` demonstrations into a LeRobotDataset v3.0 at `out_dir`.
 
     `backend="planner"` (default, collide_arm): per episode, rejection-sample a
     free start+goal, plan a collision-free retimed trajectory, and store one-step
@@ -92,7 +92,8 @@ def collect_demos(
     boxes = _DEFAULT_BOXES if boxes is None else boxes
     robot = caliper.Robot.from_urdf(_resolve_urdf(backend, urdf))
     n = robot.ndof
-    rec = caliper.Recorder(robot, str(out_dir), fps=fps)
+    # v3.0 (lerobot >= 0.4 loads it directly); bulk + regenerable: packed layout
+    rec = caliper.RecorderV3(robot, str(out_dir), fps=fps, commit_every_episode=False)
 
     if backend == "planner":
         cm = caliper.CollisionModel(robot, ground=ground, boxes=boxes, margin=0.0)
@@ -135,7 +136,7 @@ def collect_demos(
 def main(argv=None) -> None:
     import argparse
 
-    p = argparse.ArgumentParser(description="Collect Caliper sim demos -> LeRobotDataset v2.1")
+    p = argparse.ArgumentParser(description="Collect Caliper sim demos -> LeRobotDataset v3.0")
     p.add_argument("out", help="output dataset directory")
     p.add_argument("-n", "--episodes", type=int, default=8)
     p.add_argument("--backend", default="planner", choices=["planner", "control"])

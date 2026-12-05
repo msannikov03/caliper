@@ -103,6 +103,9 @@ fn check_finite(what: &'static str, xs: &[f64]) -> Result<(), Error> {
 }
 
 impl RobotBackend for MujocoBackend {
+    fn real_time(&self) -> bool {
+        false // simulated time: a tick is `dt` of model time, not wall time
+    }
     fn dof(&self) -> usize {
         self.dof
     }

@@ -62,7 +62,7 @@ pub fn report_segments(
     segments: &[Trajectory],
     n: usize,
     limits: &MotionLimits,
-) -> PathReport {
+) -> Result<PathReport, caliper::kinematics::PathInputError> {
     let rows = sample_segments(segments, n);
     path_report(model, frame, &rows.rows(), &limits.vmax, &limits.amax)
 }
@@ -190,7 +190,7 @@ pub fn lint_rows(
     limits: &MotionLimits,
     scene: &WorldScene,
     clearance: f64,
-) -> Vec<Finding> {
+) -> Result<Vec<Finding>, caliper::kinematics::PathInputError> {
     let mut out = lint_path(
         model,
         frame,
@@ -201,7 +201,7 @@ pub fn lint_rows(
             jmax: &limits.jmax,
         },
         &LintOptions::default(),
-    );
+    )?;
     out.extend(lint_collision(model, scene, rows, clearance));
     out.sort_by(|a, b| {
         b.severity
@@ -213,7 +213,7 @@ pub fn lint_rows(
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     });
-    out
+    Ok(out)
 }
 
 /// Print the LINT section of the human report: findings errors-first (the
@@ -408,7 +408,8 @@ mod tests {
             &limits,
         )
         .unwrap();
-        let rep = report_segments(&m, m.tip_frame(), std::slice::from_ref(&t1), 60, &limits);
+        let rep =
+            report_segments(&m, m.tip_frame(), std::slice::from_ref(&t1), 60, &limits).unwrap();
         assert!(
             rep.min_sigma_min < 1e-6,
             "home wrist singularity not flagged: σ_min = {}",
@@ -437,7 +438,7 @@ mod tests {
     #[test]
     fn report_covers_full_cycle_and_respects_limits() {
         let (m, segs, limits) = fixture();
-        let rep = report_segments(&m, m.tip_frame(), &segs, 60, &limits);
+        let rep = report_segments(&m, m.tip_frame(), &segs, 60, &limits).unwrap();
         let total = segs.iter().map(|t| t.duration()).sum::<f64>();
         assert!((rep.cycle_time - total).abs() < 1e-9);
         assert_eq!(rep.samples, 120);
@@ -454,7 +455,7 @@ mod tests {
         assert!(rep.min_sigma_min > 0.0);
         assert!(rep.min_manipulability <= rep.mean_manipulability);
         // determinism: a second identical run reproduces the report exactly
-        let rep2 = report_segments(&m, m.tip_frame(), &segs, 60, &limits);
+        let rep2 = report_segments(&m, m.tip_frame(), &segs, 60, &limits).unwrap();
         assert_eq!(rep.min_sigma_min, rep2.min_sigma_min);
         assert_eq!(rep.vel_utilization, rep2.vel_utilization);
     }
@@ -543,7 +544,7 @@ mod tests {
         let scene = WorldScene::new();
         let folded = vec![0.0, std::f64::consts::PI, std::f64::consts::PI];
         let rows = rows_at(vec![vec![0.0; 3], folded, vec![0.0; 3]]);
-        let f = lint_rows(&m, m.tip_frame(), &rows, &limits, &scene, 0.0);
+        let f = lint_rows(&m, m.tip_frame(), &rows, &limits, &scene, 0.0).unwrap();
         let codes: Vec<&str> = f.iter().map(|x| x.code).collect();
         assert!(codes.contains(&"T008"), "{codes:?}");
         assert!(codes.contains(&"T005"), "{codes:?}");
@@ -572,7 +573,7 @@ mod tests {
         let limits = MotionLimits::from_model(&m, &MotionLimitsConfig::default()).unwrap();
         let traj = move_j(&m, &[0.0, 0.0], &[0.5, -0.5], &limits).unwrap();
         let rows = sample_segments(std::slice::from_ref(&traj), 40);
-        let f = lint_rows(&m, m.tip_frame(), &rows, &limits, &WorldScene::new(), 0.0);
+        let f = lint_rows(&m, m.tip_frame(), &rows, &limits, &WorldScene::new(), 0.0).unwrap();
         assert!(f.is_empty(), "{f:?}");
     }
 
@@ -603,7 +604,8 @@ mod tests {
         let m = load("toy.urdf");
         let limits = MotionLimits::from_model(&m, &MotionLimitsConfig::default()).unwrap();
         let traj = move_j(&m, &[0.0, 0.0], &[0.5, -0.5], &limits).unwrap();
-        let mut rep = report_segments(&m, m.tip_frame(), std::slice::from_ref(&traj), 20, &limits);
+        let mut rep =
+            report_segments(&m, m.tip_frame(), std::slice::from_ref(&traj), 20, &limits).unwrap();
         rep.limit_margin[0] = f64::INFINITY; // pretend joint 0 is unbounded
         let j = to_json(&m, &rep, &[traj.duration()]);
         assert!(j["limit_margin"][0].is_null());

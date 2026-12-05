@@ -760,7 +760,7 @@ fn read_policy(
             continue;
         }
         match serde_json::from_str::<FromPolicy>(&line) {
-            Ok(FromPolicy::Action { tick, q }) => match sanitize_action(&q, ndof, &limits) {
+            Ok(FromPolicy::Action { tick, q }) => match sanitize_action(&q, ndof, limits) {
                 Ok(q) => {
                     live.write_target(q);
                     ps.ticks.fetch_add(1, Ordering::Relaxed);

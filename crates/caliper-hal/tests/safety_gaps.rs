@@ -26,6 +26,7 @@ enum Cmd {
     Vel(Vec<f64>),
     Tau(Vec<f64>),
     EStop,
+    Disable,
 }
 
 /// A backend that reports a fixed state and records every command. `fail_from`
@@ -52,7 +53,10 @@ impl Mock {
     }
     fn record(&mut self, c: Cmd) -> Result<(), Error> {
         let mut log = self.log.lock().unwrap();
-        let idx = log.iter().filter(|c| !matches!(c, Cmd::EStop)).count();
+        let idx = log
+            .iter()
+            .filter(|c| !matches!(c, Cmd::EStop | Cmd::Disable))
+            .count();
         log.push(c);
         match self.fail_from {
             Some(k) if idx >= k => Err(Error::Backend("bus write failed".into())),
@@ -70,6 +74,10 @@ impl RobotBackend for Mock {
     }
     fn set_mode(&mut self, mode: ControlMode) -> Result<(), Error> {
         self.mode = mode;
+        Ok(())
+    }
+    fn disable(&mut self) -> Result<(), Error> {
+        self.log.lock().unwrap().push(Cmd::Disable);
         Ok(())
     }
     fn estop(&mut self) -> Result<(), Error> {
@@ -166,8 +174,45 @@ fn a_target_resting_on_the_limit_does_not_creep_past_it() {
 
 #[test]
 fn a_non_finite_initial_state_refuses_to_arm() {
-    let (b, _) = Mock::new(ControlMode::Position, vec![f64::NAN, 0.0]);
+    let (b, log) = Mock::new(ControlMode::Position, vec![f64::NAN, 0.0]);
     assert!(ControlLoop::new(b, pendulum(), 1e-3).is_err());
+    // it was enabled before the reading: the refusal disables it again
+    assert_eq!(log.lock().unwrap().last(), Some(&Cmd::Disable));
+}
+
+#[test]
+fn an_arm_already_at_the_limit_is_not_pushed_further() {
+    let m = pendulum();
+    let hi = m.limits[0].unwrap().1;
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![hi, 0.0]);
+    let mut lp = ControlLoop::new(b, m, 1e-3).unwrap();
+    // target just INSIDE the limit, outward velocity feed-forward
+    let mut sp = Fixed(Target {
+        q: vec![hi - 0.001, 0.0],
+        qd: vec![1.0, 0.0],
+        qdd: vec![0.0, 0.0],
+    });
+    lp.step(&mut sp, None).unwrap();
+    let Cmd::Vel(v) = last(&log) else {
+        panic!("expected a velocity command")
+    };
+    assert!(v[0] <= 1e-12, "commands {} rad/s past the limit", v[0]);
+}
+
+#[test]
+fn an_infinite_feed_forward_is_not_turned_into_full_speed() {
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
+    let mut sp = Fixed(Target {
+        q: vec![0.0, 0.0],
+        qd: vec![f64::INFINITY, 0.0],
+        qdd: vec![0.0, 0.0],
+    });
+    lp.step(&mut sp, None).unwrap();
+    let Cmd::Vel(v) = last(&log) else {
+        panic!("expected a velocity command")
+    };
+    assert!(v[0].abs() <= 1e-12, "commands {} rad/s", v[0]);
 }
 
 #[test]
@@ -304,14 +349,30 @@ fn a_completed_paced_run_ends_with_the_mode_hold() {
     let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
     let mut sp = HoldSetpoint::new(vec![0.2, 0.0]);
     let mut clock = FakeClock(0.0);
+    let no_settle = PacedOpts {
+        settle: 0.0,
+        ..PacedOpts::default()
+    };
+    lp.run_paced(&mut sp, 10, &mut clock, &no_settle, &mut |_| true)
+        .unwrap();
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 11, "{log:?}"); // 10 ticks + the hold
+        assert!(matches!(&log[9], Cmd::Vel(v) if v[0] > 0.0), "{log:?}");
+        assert_eq!(log[10], Cmd::Vel(vec![0.0, 0.0]));
+    }
+    // by default the run settles first (0.5 s of ticks), then holds
+    let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);
+    let mut lp = ControlLoop::new(b, pendulum(), 1e-3).unwrap();
     lp.run_paced(&mut sp, 10, &mut clock, &PacedOpts::default(), &mut |_| {
         true
     })
     .unwrap();
-    let log = log.lock().unwrap();
-    assert_eq!(log.len(), 11, "{log:?}"); // 10 ticks + the hold
-    assert!(matches!(&log[9], Cmd::Vel(v) if v[0] > 0.0), "{log:?}");
-    assert_eq!(log[10], Cmd::Vel(vec![0.0, 0.0]));
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 10 + 500 + 1, "settle ticks + hold");
+        assert_eq!(log.last(), Some(&Cmd::Vel(vec![0.0, 0.0])));
+    }
     // opting out (to chain runs) leaves the last command in force
     drop(log);
     let (b, log) = Mock::new(ControlMode::Velocity, vec![0.0, 0.0]);

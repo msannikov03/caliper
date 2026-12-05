@@ -588,15 +588,98 @@ impl PathReport {
     }
 }
 
+/// Why [`path_report`] / [`lint_path`] refused their input.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum PathInputError {
+    /// `what` has `got` entries where `expected` were needed.
+    Len {
+        what: &'static str,
+        got: usize,
+        expected: usize,
+    },
+    /// `frame` is not a frame index of the model.
+    Frame(usize),
+}
+
+impl std::fmt::Display for PathInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Len {
+                what,
+                got,
+                expected,
+            } => write!(f, "{what} has {got} entries, expected {expected}"),
+            Self::Frame(i) => write!(f, "frame index {i} is not a frame of this model"),
+        }
+    }
+}
+
+impl std::error::Error for PathInputError {}
+
+/// Every row and every per-joint array must fit the model (these used to be
+/// `debug_assert`s: a release build read past or short of them silently).
+fn check_path_inputs(
+    model: &Model,
+    frame: usize,
+    rows: &PathRows,
+    per_joint: &[(&'static str, &[f64])],
+) -> Result<(), PathInputError> {
+    let len = |what, got, expected| {
+        if got == expected {
+            Ok(())
+        } else {
+            Err(PathInputError::Len {
+                what,
+                got,
+                expected,
+            })
+        }
+    };
+    if frame >= model.frames.len() {
+        return Err(PathInputError::Frame(frame));
+    }
+    let ns = rows.times.len();
+    len("q (rows)", rows.q.len(), ns)?;
+    len("qd (rows)", rows.qd.len(), ns)?;
+    len("qdd (rows)", rows.qdd.len(), ns)?;
+    for (what, table) in [
+        ("a q row", rows.q),
+        ("a qd row", rows.qd),
+        ("a qdd row", rows.qdd),
+    ] {
+        for r in table {
+            len(what, r.len(), model.ndof)?;
+        }
+    }
+    for &(what, xs) in per_joint {
+        len(what, xs.len(), model.ndof)?;
+    }
+    Ok(())
+}
+
 /// Compute a [`PathReport`] for `frame` over pre-sampled rows: cycle time,
 /// min/mean manipulability + min σ_min (one Jacobian SVD per sample, the same
 /// math as [`Jacobian::analyze`]), per-joint position-limit margins against
 /// `model.limits`, and per-joint velocity/acceleration utilization against
 /// `vmax`/`amax` (the caller's `MotionLimits` arrays).
 ///
-/// Pure and total: empty rows yield a zeroed report; a non-positive `vmax[i]` /
+/// Pure: empty rows yield a zeroed report; a non-positive `vmax[i]` /
 /// `amax[i]` reports `INFINITY` utilization for any motion on that joint.
+/// Errors when a row or a limit array does not fit the model, or `frame` is
+/// not one of its frames.
 pub fn path_report(
+    model: &Model,
+    frame: usize,
+    rows: &PathRows,
+    vmax: &[f64],
+    amax: &[f64],
+) -> Result<PathReport, PathInputError> {
+    check_path_inputs(model, frame, rows, &[("vmax", vmax), ("amax", amax)])?;
+    Ok(path_report_checked(model, frame, rows, vmax, amax))
+}
+
+fn path_report_checked(
     model: &Model,
     frame: usize,
     rows: &PathRows,
@@ -604,11 +687,6 @@ pub fn path_report(
     amax: &[f64],
 ) -> PathReport {
     let n = model.ndof;
-    debug_assert_eq!(rows.q.len(), rows.times.len());
-    debug_assert_eq!(rows.qd.len(), rows.times.len());
-    debug_assert_eq!(rows.qdd.len(), rows.times.len());
-    debug_assert_eq!(vmax.len(), n);
-    debug_assert_eq!(amax.len(), n);
 
     let mut report = PathReport {
         cycle_time: 0.0,
@@ -772,9 +850,30 @@ impl Default for LintOptions {
 ///   window with σ_min below `sigma_min_threshold` (same per-sample SVD as
 ///   [`path_report`] / [`Jacobian::analyze`]).
 ///
-/// Pure and total like [`path_report`]: empty rows or a 0-DOF model lint clean.
-/// Findings are emitted in code order, so Errors always precede Warnings.
+/// Pure like [`path_report`] (and with the same input errors): empty rows or
+/// a 0-DOF model lint clean. Findings are emitted in code order, so Errors
+/// always precede Warnings.
 pub fn lint_path(
+    model: &Model,
+    frame: usize,
+    rows: &PathRows,
+    limits: &LintLimits,
+    opts: &LintOptions,
+) -> Result<Vec<Finding>, PathInputError> {
+    check_path_inputs(
+        model,
+        frame,
+        rows,
+        &[
+            ("vmax", limits.vmax),
+            ("amax", limits.amax),
+            ("jmax", limits.jmax),
+        ],
+    )?;
+    Ok(lint_path_checked(model, frame, rows, limits, opts))
+}
+
+fn lint_path_checked(
     model: &Model,
     frame: usize,
     rows: &PathRows,
@@ -782,13 +881,12 @@ pub fn lint_path(
     opts: &LintOptions,
 ) -> Vec<Finding> {
     let n = model.ndof;
-    debug_assert_eq!(limits.jmax.len(), n);
     let mut out = Vec::new();
     let ns = rows.times.len();
     if ns == 0 || n == 0 {
         return out;
     }
-    let report = path_report(model, frame, rows, limits.vmax, limits.amax);
+    let report = path_report_checked(model, frame, rows, limits.vmax, limits.amax);
 
     // Unit label per joint (position / velocity / accel / jerk order).
     let unit = |i: usize, order: u32| -> &'static str {
@@ -1448,6 +1546,53 @@ mod tests {
     }
 
     #[test]
+    fn path_inputs_that_do_not_fit_the_model_are_errors() {
+        let m = toy();
+        let (times, q, qd, qdd) = toy_rows();
+        let rows = PathRows {
+            times: &times,
+            q: &q,
+            qd: &qd,
+            qdd: &qdd,
+        };
+        assert_eq!(
+            path_report(&m, m.tip_frame(), &rows, &[3.0], &[10.0, 10.0]).unwrap_err(),
+            PathInputError::Len {
+                what: "vmax",
+                got: 1,
+                expected: 2
+            }
+        );
+        assert_eq!(
+            path_report(&m, 999, &rows, &[3.0, 3.0], &[10.0, 10.0]).unwrap_err(),
+            PathInputError::Frame(999)
+        );
+        let short = [vec![0.0]];
+        let bad = PathRows {
+            times: &times[..1],
+            q: &short,
+            qd: &qd[..1],
+            qdd: &qdd[..1],
+        };
+        let limits = LintLimits {
+            vmax: &[3.0, 3.0],
+            amax: &[10.0, 10.0],
+            jmax: &[100.0],
+        };
+        let e = lint_path(&m, m.tip_frame(), &bad, &limits, &LintOptions::default()).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                PathInputError::Len {
+                    what: "a q row",
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn path_report_hand_checked_metrics() {
         let m = toy();
         let (times, q, qd, qdd) = toy_rows();
@@ -1457,7 +1602,7 @@ mod tests {
             qd: &qd,
             qdd: &qdd,
         };
-        let rep = path_report(&m, m.tip_frame(), &rows, &[3.0, 3.0], &[10.0, 10.0]);
+        let rep = path_report(&m, m.tip_frame(), &rows, &[3.0, 3.0], &[10.0, 10.0]).unwrap();
         assert_eq!(rep.samples, 3);
         assert!((rep.cycle_time - 1.25).abs() < 1e-12);
         // limit margins: joint 0 tightest at q=0.6 → min(0.6+3.14, 3.14-0.6)=2.54;
@@ -1488,7 +1633,7 @@ mod tests {
             qd: &qd,
             qdd: &qdd,
         };
-        let rep = path_report(&m, m.tip_frame(), &rows, &[3.0, 3.0], &[10.0, 10.0]);
+        let rep = path_report(&m, m.tip_frame(), &rows, &[3.0, 3.0], &[10.0, 10.0]).unwrap();
         let mut min_manip = f64::INFINITY;
         let mut sum = 0.0;
         let mut min_sigma = f64::INFINITY;
@@ -1507,7 +1652,7 @@ mod tests {
         assert!((rep.min_sigma_min - min_sigma).abs() < 1e-12);
         assert_eq!(rep.t_min_sigma, t_min);
         // determinism: same rows → identical report
-        let rep2 = path_report(&m, m.tip_frame(), &rows, &[3.0, 3.0], &[10.0, 10.0]);
+        let rep2 = path_report(&m, m.tip_frame(), &rows, &[3.0, 3.0], &[10.0, 10.0]).unwrap();
         assert_eq!(rep.min_sigma_min, rep2.min_sigma_min);
         assert_eq!(rep.mean_manipulability, rep2.mean_manipulability);
     }
@@ -1521,7 +1666,7 @@ mod tests {
             qd: &[],
             qdd: &[],
         };
-        let rep = path_report(&m, m.tip_frame(), &rows, &[3.0, 3.0], &[10.0, 10.0]);
+        let rep = path_report(&m, m.tip_frame(), &rows, &[3.0, 3.0], &[10.0, 10.0]).unwrap();
         assert_eq!(rep.samples, 0);
         assert_eq!(rep.cycle_time, 0.0);
         assert_eq!(rep.min_manipulability, 0.0);
@@ -1536,7 +1681,7 @@ mod tests {
             qd: &qd,
             qdd: &qdd,
         };
-        let rep = path_report(&m, m.tip_frame(), &rows, &[0.0, 3.0], &[10.0, 10.0]);
+        let rep = path_report(&m, m.tip_frame(), &rows, &[0.0, 3.0], &[10.0, 10.0]).unwrap();
         assert!(rep.vel_utilization[0].is_infinite());
         assert!(rep.vel_utilization[1].is_finite());
     }
@@ -1560,7 +1705,7 @@ mod tests {
             qdd: &rows.3,
         };
         let limits = LintLimits { vmax, amax, jmax };
-        lint_path(&m, m.tip_frame(), &pr, &limits, &LintOptions::default())
+        lint_path(&m, m.tip_frame(), &pr, &limits, &LintOptions::default()).unwrap()
     }
 
     /// A well-behaved path on toy.urdf (small motion, far from every limit,
@@ -1722,7 +1867,7 @@ mod tests {
             travel_min: 100.0,
             ..LintOptions::default()
         };
-        let findings = lint_path(&m, f, &rows, &limits, &opts);
+        let findings = lint_path(&m, f, &rows, &limits, &opts).unwrap();
         assert_eq!(findings.len(), 1, "{findings:?}");
         let c = &findings[0];
         assert_eq!(c.code, "T007");
@@ -1741,7 +1886,7 @@ mod tests {
             qd: &z,
             qdd: &z,
         };
-        let findings2 = lint_path(&m, f, &rows2, &limits, &opts);
+        let findings2 = lint_path(&m, f, &rows2, &limits, &opts).unwrap();
         assert_eq!(findings2.len(), 2, "{findings2:?}");
         assert!(findings2.iter().all(|x| x.code == "T007"));
         assert_eq!(findings2[0].time, Some(0.0));
@@ -1763,7 +1908,11 @@ mod tests {
             amax: &[10.0, 10.0],
             jmax: &[50.0, 50.0],
         };
-        assert!(lint_path(&m, m.tip_frame(), &empty, &limits, &LintOptions::default()).is_empty());
+        assert!(
+            lint_path(&m, m.tip_frame(), &empty, &limits, &LintOptions::default())
+                .unwrap()
+                .is_empty()
+        );
 
         let m0 = load("fixed_only.urdf");
         assert_eq!(m0.ndof, 0);
@@ -1780,7 +1929,11 @@ mod tests {
             amax: &[],
             jmax: &[],
         };
-        assert!(lint_path(&m0, m0.tip_frame(), &rows, &l0, &LintOptions::default()).is_empty());
+        assert!(
+            lint_path(&m0, m0.tip_frame(), &rows, &l0, &LintOptions::default())
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 

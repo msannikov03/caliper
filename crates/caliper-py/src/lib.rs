@@ -2990,7 +2990,8 @@ fn lint_path(
             jmax: &lim.jmax,
         },
         &caliper::kinematics::LintOptions::default(),
-    );
+    )
+    .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("lint_path: {e}")))?;
     let out = PyList::empty(py);
     for fnd in findings {
         let fd = PyDict::new(py);

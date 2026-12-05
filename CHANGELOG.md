@@ -35,12 +35,13 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ### Fixed
 - **Control loop, second pass** (found by an independent review of the merged
   fixes): `ControlLoop::new` disables the backend again when it refuses to arm
-  on an untrusted first reading; an arm measured AT a position limit gets no
-  outward feed-forward even when its target sits just inside the limit; a
+  on an untrusted first reading; in velocity mode an arm measured AT a
+  position limit gets no outward command at all (neither feed-forward nor a
+  P term toward a target the limiter has not yet walked back inside); a
   non-finite velocity/acceleration feed-forward counts as zero instead of
   being clamped to full speed; `run_paced` spaces writes from the END of each
   step, so a slow read followed by a fast one can no longer put two writes
-  ~1 ms apart; a completed `run_paced` settles (as on a cancel) before its end
+  ~1 ms apart (a step longer than `dt + max_late` is an overrun); a completed `run_paced` settles (as on a cancel) before its end
   hold, so a torque-mode arm does not coast.
 - **Resuming after an e-stop or a release no longer pulls the arm back.**
   `SafetyBackend::clear_estop` and `enable` re-anchor the rate limiter at the

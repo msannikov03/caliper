@@ -96,6 +96,16 @@ else
   [ "${SMOKE_ALLOW_NO_WEBGL:-0}" = 1 ] || fail=1
 fi
 
+# diagnostic: where is a live-but-unpainted app stuck? (SMOKE_BACKTRACE=1;
+# needs gdb, and root or passwordless sudo for ptrace)
+if [ "$fail" = 1 ] && [ "${SMOKE_BACKTRACE:-0}" = 1 ] && kill -0 "$BIN_PID" 2>/dev/null; then
+  SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+  echo "--- backtrace of pid $BIN_PID"
+  $SUDO gdb -p "$BIN_PID" -batch -ex "thread apply all bt 30" 2>&1 \
+    | grep -E "^(Thread|#)" | cut -c1-220 | head -n 200
+  ls /proc/"$BIN_PID"/task 2>/dev/null | wc -l | sed 's/^/threads: /'
+fi
+
 kill -- -"$APID" 2>/dev/null; sleep 1
 kill -9 -- -"$APID" 2>/dev/null
 kill "$XPID" 2>/dev/null

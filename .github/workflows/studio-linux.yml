@@ -120,6 +120,9 @@ jobs:
         run: |
           useradd -m tester
           chmod 755 /tmp/studio.AppImage
+          # the root runs above extracted into /tmp/appimage_extracted_*,
+          # root-owned: a second user could not extract over it
+          mkdir -p /tmp/root-runs && mv /tmp/appimage_extracted_* /tmp/root-runs/ 2>/dev/null || true
           su tester -c "cd $PWD && scripts/ci/studio_linux_smoke.sh /tmp/smoke-user /tmp/studio.AppImage"
       - name: Collect the unprivileged run
         if: always()
@@ -134,11 +137,12 @@ jobs:
             smoke-appimage-nogles/
             smoke-appimage-user/
 
-  # DIAGNOSTIC, non-blocking: the AppImage on the ubuntu-22.04 runner HOST (the
-  # first run here showed a blank window with no output at all), as the
-  # unprivileged runner user, without and with a system WebKitGTK + bubblewrap
-  # (what that first run's build job had installed), and with WebKit's sandbox
-  # off to test the bubblewrap hypothesis.
+  # DIAGNOSTIC, non-blocking: Studio on the ubuntu-22.04 runner HOST as the
+  # unprivileged runner user. Earlier runs here: the AppImage stays alive but
+  # never spawns a WebKit process or maps a window, with or without WebKit's
+  # sandbox. `deb` is the control (same host, the .deb instead of the
+  # AppImage); `appimage-dbus` gives it a private session bus; every variant
+  # dumps a gdb backtrace if the UI never comes up.
   appimage-host:
     needs: build
     runs-on: ubuntu-22.04
@@ -146,7 +150,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [plain, system-webkit, system-webkit-nosandbox]
+        variant: [appimage, appimage-dbus, deb]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -156,21 +160,26 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb imagemagick
-          if [ "${{ matrix.variant }}" != plain ]; then
-            sudo apt-get install -y libwebkit2gtk-4.1-0 bubblewrap
+          # what any desktop has: EGL/GLES from mesa
+          sudo apt-get install -y xvfb imagemagick gdb libegl1 libgles2 libgl1-mesa-dri dbus
+          if [ "${{ matrix.variant }}" = deb ]; then
+            sudo apt-get install -y ./dist/deb/*.deb
           fi
-          dpkg -l | grep -E "libwebkit2gtk-4.1-0|bubblewrap|libgles2" || true
-      - name: Smoke the AppImage on the host (diagnostic)
+      - name: Run Studio on the host (diagnostic)
+        env:
+          SMOKE_BACKTRACE: "1"
         run: |
-          [ "${{ matrix.variant }}" = system-webkit-nosandbox ] && export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
           chmod +x scripts/ci/studio_linux_smoke.sh dist/appimage/*.AppImage
           cp dist/appimage/*.AppImage /tmp/studio.AppImage
-          scripts/ci/studio_linux_smoke.sh smoke-host /tmp/studio.AppImage
+          case "${{ matrix.variant }}" in
+            appimage) scripts/ci/studio_linux_smoke.sh smoke-host /tmp/studio.AppImage ;;
+            appimage-dbus) dbus-run-session -- scripts/ci/studio_linux_smoke.sh smoke-host /tmp/studio.AppImage ;;
+            deb) scripts/ci/studio_linux_smoke.sh smoke-host /usr/bin/caliper-studio ;;
+          esac
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: studio-appimage-host-${{ matrix.variant }}
+          name: studio-host-${{ matrix.variant }}
           include-hidden-files: true
           path: smoke-host/
 

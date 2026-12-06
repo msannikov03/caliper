@@ -7,6 +7,7 @@
 import { describe, it, expect } from "vitest";
 import { buildCommands, filterCommands, baseName, MODE_TABS } from "./commands";
 import type { Command, CommandCtx } from "./commands";
+import { kbd } from "./keys";
 
 const noop = () => {};
 
@@ -146,7 +147,7 @@ describe("buildCommands", () => {
     }
     const graph = buildCommands(mkCtx({ mode: "graph" }));
     for (const id of ids) expect(byId(graph, id).enabled).toBe(true);
-    expect(byId(graph, "graph.duplicate").hint).toBe("⌘D"); // shortcut surfaces
+    expect(byId(graph, "graph.duplicate").hint).toBe(kbd("D")); // shortcut surfaces
     const bare = buildCommands(mkCtx({ mode: "graph", robotLoaded: false }));
     for (const id of ids) expect(byId(bare, id).hint).toBe("no robot loaded");
   });
@@ -205,7 +206,7 @@ describe("buildCommands", () => {
   it("hints ⌘1…⌘4 in ModeTabs order on enabled mode switches", () => {
     const cmds = buildCommands(mkCtx({ mode: "graph" }));
     MODE_TABS.forEach((t, i) => {
-      if (t.id !== "graph") expect(byId(cmds, `mode.${t.id}`).hint).toBe(`⌘${i + 1}`);
+      if (t.id !== "graph") expect(byId(cmds, `mode.${t.id}`).hint).toBe(kbd(`${i + 1}`));
     });
   });
 

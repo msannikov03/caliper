@@ -47,6 +47,21 @@ describe("probeWebgl", () => {
   });
 });
 
+describe("probeWebgl with the system flag", () => {
+  it("never asks for a context when the Rust side found no OpenGL ES", () => {
+    let asked = false;
+    const doc = fakeDoc(() => {
+      asked = true;
+      return null;
+    });
+    expect(probeWebgl(doc, "libGLESv2.so.2")).toEqual({
+      ok: false,
+      reason: "libGLESv2.so.2 cannot be loaded",
+    });
+    expect(asked).toBe(false);
+  });
+});
+
 describe("webglHint", () => {
   it("names the Linux packages on Linux only", () => {
     expect(webglHint("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15")).toMatch(/libgles2/);

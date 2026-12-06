@@ -3630,6 +3630,37 @@ fn dataset_doctor(path: String) -> Result<DataDoctorDto, String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Linux: can this process load OpenGL ES? WebKitGTK's web process aborts
+/// (taking the whole page with it) the moment a page asks for a WebGL context
+/// and libGLESv2 is missing, and no page script can catch that. The AppImage
+/// relies on the host's copy (GL libraries must match the host driver, so they
+/// are never bundled); the .deb depends on it. Checked here, before any
+/// webview exists, with the same loader search the web process will use.
+#[cfg(target_os = "linux")]
+fn missing_gles() -> Option<&'static str> {
+    const LIB: &str = "libGLESv2.so.2";
+    let name = std::ffi::CString::new(LIB).expect("no NUL in a literal");
+    // SAFETY: dlopen/dlclose with a valid C string; the handle is closed at once.
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        Some(LIB)
+    } else {
+        unsafe { libc::dlclose(handle) };
+        None
+    }
+}
+
+/// Page script run before the app's own code: tells the frontend (src/webgl.ts)
+/// not to touch WebGL at all when the system cannot provide it.
+fn gl_init_script() -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(lib) = missing_gles() {
+        // (logged by the frontend: the log plugin is not up yet at this point)
+        return format!("window.__CALIPER_GL_MISSING__ = {lib:?};");
+    }
+    String::new()
+}
+
 pub fn run() {
     // Panic hook FIRST — before the Builder ever runs — so even a panic during
     // plugin/setup init leaves a trace. Captures message + location at error
@@ -3660,6 +3691,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState::default())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("caliper-gl")
+                .js_init_script(gl_init_script())
+                .build(),
+        )
         .setup(|app| {
             // Saved poses persist next to the saved graphs.
             if let Ok(dir) = app.path().app_data_dir() {

@@ -57,3 +57,7 @@ caliper-doctor = { workspace = true }
 caliper-sim-mujoco = { workspace = true }
 nalgebra = { workspace = true }
 
+
+# Linux: dlopen check for libGLESv2 before any webview starts (lib.rs, missing_gles)
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

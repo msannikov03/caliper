@@ -132,7 +132,7 @@ export function Hud() {
       )}
       <div className={`ik ${ikOk ? "ok" : ikOk === false ? "fail" : ""}`}>
         {ikOk == null
-          ? "drag the tip gizmo to solve IK"
+          ? "Drag the tip gizmo to solve IK"
           : ikOk
             ? `IK solved · residual ${res?.toExponential(1)}`
             : `IK did not converge · residual ${res?.toExponential(1)}`}

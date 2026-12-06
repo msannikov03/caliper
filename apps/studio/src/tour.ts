@@ -152,3 +152,50 @@ export function markTourDone(store: TourFlagStore): void {
     // storage unavailable (private mode / quota) — degrade gracefully.
   }
 }
+
+export interface Box {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Where the tour card goes, in viewport px. Beside its anchor: right of a
+ *  mode-rail item (anchors on the left edge), below a toolbar control
+ *  (everything else), centred on the window with no anchor. Always kept
+ *  `margin` inside the window. */
+export function cardPlacement(
+  anchor: Box | null,
+  card: { width: number; height: number },
+  view: { width: number; height: number },
+  gap = 16,
+  margin = 12,
+): { left: number; top: number } {
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(v, Math.max(lo, hi)));
+  const maxLeft = view.width - card.width - margin;
+  const maxTop = view.height - card.height - margin;
+  if (!anchor)
+    return {
+      left: clamp((view.width - card.width) / 2, margin, maxLeft),
+      top: clamp((view.height - card.height) / 2, margin, maxTop),
+    };
+  if (anchor.left < 120)
+    return {
+      left: clamp(anchor.left + anchor.width + gap, margin, maxLeft),
+      top: clamp(anchor.top, margin, maxTop),
+    };
+  return {
+    left: clamp(anchor.left + anchor.width / 2 - card.width / 2, margin, maxLeft),
+    top: clamp(anchor.top + anchor.height + gap, margin, maxTop),
+  };
+}
+
+/** The highlight ring: the anchor padded by `pad`, kept inside the window so
+ *  an item flush with an edge (the rail) still shows all four sides. */
+export function ringBox(anchor: Box, view: { width: number; height: number }, pad = 6): Box {
+  const left = Math.max(2, anchor.left - pad);
+  const top = Math.max(2, anchor.top - pad);
+  const right = Math.min(view.width - 2, anchor.left + anchor.width + pad);
+  const bottom = Math.min(view.height - 2, anchor.top + anchor.height + pad);
+  return { left, top, width: right - left, height: bottom - top };
+}

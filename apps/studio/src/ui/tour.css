@@ -27,20 +27,16 @@
     height 180ms ease;
 }
 
-/* the instrument card, bottom-center so it never covers the toolbar/tabs */
+/* the card sits beside its anchor; left/top come from tour.ts cardPlacement */
 .tour-card {
   pointer-events: auto;
   position: fixed;
-  left: 50%;
-  bottom: 88px; /* clear of the playback transport */
-  transform: translateX(-50%);
   width: 400px;
   max-width: calc(100vw - 48px);
   padding: 14px 16px 12px;
   border: 1px solid var(--border-2);
   border-radius: var(--r-lg);
   background: var(--surface);
-  backdrop-filter: blur(16px);
   box-shadow: var(--e3);
   font-family: var(--ui);
 }
@@ -96,22 +92,25 @@
   background: var(--raised-2);
 }
 
-.tour-skip {
+/* scoped like the base rule above, or it wins on specificity */
+.tour-actions .tour-skip {
   border-color: transparent;
   background: transparent;
-  color: var(--faint);
+  color: var(--muted);
 }
 
-.tour-skip:hover {
-  color: var(--muted);
+.tour-actions .tour-skip:hover {
+  color: var(--text);
   background: transparent;
 }
 
-.tour-next {
-  border-color: var(--accent-dim);
-  background: var(--accent-dim);
+.tour-actions .tour-next {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
 }
 
-.tour-next:hover {
-  background: var(--accent);
+.tour-actions .tour-next:hover {
+  background: var(--accent-dim);
 }

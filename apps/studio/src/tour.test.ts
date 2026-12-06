@@ -8,6 +8,8 @@ import { describe, it, expect } from "vitest";
 import {
   TOUR_KEY,
   TOUR_STEPS,
+  cardPlacement,
+  ringBox,
   anchorSelector,
   clampStep,
   isLastStep,
@@ -143,5 +145,38 @@ describe("shouldShowTour / markTourDone", () => {
 
   it("markTourDone swallows storage failures", () => {
     expect(() => markTourDone(brokenStore)).not.toThrow();
+  });
+});
+
+describe("cardPlacement / ringBox", () => {
+  const card = { width: 400, height: 180 };
+  const view = { width: 1600, height: 1000 };
+  it("sits right of a rail item, top-aligned", () => {
+    expect(cardPlacement({ left: 0, top: 60, width: 72, height: 54 }, card, view)).toEqual({
+      left: 88,
+      top: 60,
+    });
+  });
+  it("sits below a toolbar control, centred on it and kept in the window", () => {
+    expect(cardPlacement({ left: 300, top: 4, width: 120, height: 36 }, card, view)).toEqual({
+      left: 160,
+      top: 56,
+    });
+    // the palette button hugs the right edge: the card is pulled back inside
+    expect(cardPlacement({ left: 1360, top: 4, width: 150, height: 36 }, card, view).left).toBe(
+      1600 - 400 - 12,
+    );
+  });
+  it("centres with no anchor, and never goes above/left of the margin", () => {
+    expect(cardPlacement(null, card, view)).toEqual({ left: 600, top: 410 });
+    expect(cardPlacement(null, card, { width: 300, height: 100 })).toEqual({ left: 12, top: 12 });
+  });
+  it("keeps the ring inside the window", () => {
+    expect(ringBox({ left: 0, top: 60, width: 72, height: 54 }, view)).toEqual({
+      left: 2,
+      top: 54,
+      width: 76,
+      height: 66,
+    });
   });
 });

@@ -10,10 +10,12 @@
 // how GraphEditor exposes fitGraphView without a React context.
 // ============================================================
 
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   TOUR_STEPS,
   anchorSelector,
+  cardPlacement,
+  ringBox,
   isLastStep,
   markTourDone,
   shouldShowTour,
@@ -26,6 +28,10 @@ import "./tour.css";
 // The live overlay's opener (registered on mount) — module-scope so the ⌘K
 // palette can replay the tour without a React context.
 let openImpl: (() => void) | null = null;
+
+/** Card size before its first measurement (tour.css width; a typical step). */
+const CARD_GUESS = { width: 400, height: 170 };
+const viewSize = () => ({ width: window.innerWidth, height: window.innerHeight });
 
 /** Open (or restart) the tour at step 1. No-op while the overlay is unmounted. */
 export function showTour(): void {
@@ -46,6 +52,10 @@ export function TourOverlay() {
     shouldShowTour(localStorage) ? 0 : null,
   );
   const [rect, setRect] = useState<DOMRect | null>(null);
+  // the card's real size, measured after it renders (its height depends on
+  // the step's text), so placement can keep it fully inside the window
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [cardSize, setCardSize] = useState<{ width: number; height: number } | null>(null);
 
   useEffect(() => {
     openImpl = () => setStep(0);
@@ -67,7 +77,11 @@ export function TourOverlay() {
   // (the mode tabs / toolbar are static chrome, so no observer is needed)
   useLayoutEffect(() => {
     if (step === null) return;
-    const measure = () => setRect(anchorRect(anchorSelector(TOUR_STEPS[step])));
+    const measure = () => {
+      setRect(anchorRect(anchorSelector(TOUR_STEPS[step])));
+      const c = cardRef.current;
+      if (c) setCardSize({ width: c.offsetWidth, height: c.offsetHeight });
+    };
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
@@ -91,18 +105,12 @@ export function TourOverlay() {
     // pointer-events: none on the root — the tour never blocks the app;
     // only the card (and its buttons) are interactive.
     <div className="tour-root" role="dialog" aria-label="First-run tour">
-      {rect && (
-        <div
-          className="tour-ring"
-          style={{
-            left: rect.left - 6,
-            top: rect.top - 6,
-            width: rect.width + 12,
-            height: rect.height + 12,
-          }}
-        />
-      )}
-      <div className="tour-card">
+      {rect && <div className="tour-ring" style={ringBox(rect, viewSize())} />}
+      <div
+        className="tour-card"
+        ref={cardRef}
+        style={cardPlacement(rect, cardSize ?? CARD_GUESS, viewSize())}
+      >
         <div className="tour-head">
           <span className="tour-progress">{stepProgress(step)}</span>
           <span className="tour-title">{s.title}</span>

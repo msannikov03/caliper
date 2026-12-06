@@ -480,8 +480,10 @@ label,
   opacity: 0.55;
 }
 
-/* plain range sliders (damping, scrubbers) */
-input[type="range"] {
+/* native sliders, checkboxes and radios take the one accent */
+input[type="range"],
+input[type="checkbox"],
+input[type="radio"] {
   accent-color: var(--accent);
   cursor: pointer;
 }
@@ -685,13 +687,16 @@ input[type="range"] {
 .kv dd .acc {
   color: var(--accent-text);
 }
+/* the gamepad legend wraps between items, never inside one */
+.pad-hint span {
+  white-space: nowrap;
+}
 .live-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--good);
 }
 .live-pill.paused {

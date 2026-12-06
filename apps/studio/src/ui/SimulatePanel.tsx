@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { REC_FPS_CHOICES, useStore } from "../store";
 import { frameIndexAt, hasContactEngine, MAX_PROPS } from "../sim/props";
@@ -201,7 +201,7 @@ export function SimSessionCard() {
         {live && (
           <span className={live.paused ? "live-pill paused" : "live-pill"}>
             <i />
-            {live.paused ? "PAUSED" : "LIVE"}
+            {live.paused ? "Paused" : "Live"}
           </span>
         )}
       </div>
@@ -248,13 +248,13 @@ export function SimSessionCard() {
       {live ? (
         <>
           <dl className="kv">
-            <dt>engine</dt>
+            <dt>Engine</dt>
             <dd className="mono">{live.engine}</dd>
-            <dt>time</dt>
+            <dt>Time</dt>
             <dd className="mono">{live.t.toFixed(1)} s</dd>
             {live.engine === "mujoco" && (
               <>
-                <dt>contacts</dt>
+                <dt>Contacts</dt>
                 <dd className={live.ncon > 0 ? "mono hot" : "mono"}>
                   {live.ncon > 0 ? `${live.ncon}` : "none"}
                 </dd>
@@ -262,7 +262,7 @@ export function SimSessionCard() {
             )}
             {(jaw || live.held) && (
               <>
-                <dt>gripper</dt>
+                <dt>Gripper</dt>
                 <dd className="mono">
                   {jaw && <span title={jawTitle}>jaw {jaw.q.toFixed(3)}</span>}
                   {live.held && (
@@ -326,8 +326,13 @@ export function SimSessionCard() {
           {/* a policy drives the SAME hold target the inputs write, so it
               belongs with the session rather than beside the rollouts */}
           <PolicyRow />
-          <p className="hint">
-            gamepad: sticks = tip, A = freeze, B = reset, X = gripper
+          <p className="hint pad-hint">
+            {["Gamepad: sticks move the tip", "A freeze", "B reset", "X gripper"].map((t, i) => (
+              <Fragment key={t}>
+                {i > 0 && " · "}
+                <span>{t}</span>
+              </Fragment>
+            ))}
           </p>
         </>
       ) : (
@@ -583,7 +588,7 @@ function BakeCard() {
               <span className={ncon > 0 ? "chip bad" : "chip ok"}>
                 {ncon > 0 ? `contact ×${ncon}` : "no contact"}
               </span>
-              {contactClip!.settled && <span className="chip ok">settled</span>}
+              {contactClip!.settled && <span className="chip ok">Settled</span>}
               {contactClip!.lint?.length === 0 && (
                 <span className="chip ok" title="contact stability lint C001–C003: no findings">
                   stable
@@ -646,10 +651,10 @@ function BakeCard() {
                 checked={simGravity}
                 onChange={(e) => useStore.setState({ simGravity: e.target.checked })}
               />
-              gravity
+              Gravity
             </label>
             <label className="range">
-              <span>damping</span>
+              <span>Damping</span>
               <input
                 type="range"
                 min={0}
@@ -666,7 +671,7 @@ function BakeCard() {
               <span className={energyOk ? "chip ok" : "chip"}>
                 energy drift {(simTraj.energyDrift * 100).toFixed(3)}%
               </span>
-              {simTraj.settled && <span className="chip ok">settled</span>}
+              {simTraj.settled && <span className="chip ok">Settled</span>}
             </div>
           )}
         </>

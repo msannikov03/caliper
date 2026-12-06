@@ -1411,3 +1411,25 @@ input[type="range"] {
   background: rgba(110, 155, 255, 0.12);
   border: 1px solid rgba(110, 155, 255, 0.26);
 }
+
+/* shown in place of the canvas when WebGL cannot start (src/webgl.ts) */
+.webgl-missing {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(440px, 80%);
+  padding: 18px 20px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.webgl-missing p {
+  margin: 8px 0 0;
+}
+.webgl-missing .faint {
+  color: var(--muted);
+}

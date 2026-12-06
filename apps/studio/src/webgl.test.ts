@@ -1,0 +1,49 @@
+import { describe, expect, it } from "vitest";
+import { probeWebgl, webglHint } from "./webgl";
+
+function fakeDoc(getContext: (kind: string) => unknown): Document {
+  return { createElement: () => ({ getContext }) } as unknown as Document;
+}
+
+describe("probeWebgl", () => {
+  it("reports no context when both webgl2 and webgl return null", () => {
+    const p = probeWebgl(fakeDoc(() => null));
+    expect(p.ok).toBe(false);
+  });
+
+  it("reports the unmasked renderer and frees the probe context", () => {
+    let lost = false;
+    const gl = {
+      RENDERER: 1,
+      getExtension: (n: string) =>
+        n === "WEBGL_debug_renderer_info"
+          ? { UNMASKED_RENDERER_WEBGL: 2 }
+          : n === "WEBGL_lose_context"
+            ? { loseContext: () => (lost = true) }
+            : null,
+      getParameter: (k: number) => (k === 2 ? "llvmpipe (LLVM 15.0.7, 256 bits)" : "WebKit WebGL"),
+    };
+    const p = probeWebgl(fakeDoc((kind) => (kind === "webgl2" ? gl : null)));
+    expect(p).toEqual({ ok: true, renderer: "llvmpipe (LLVM 15.0.7, 256 bits)" });
+    expect(lost).toBe(true);
+  });
+
+  it("falls back to webgl1 and survives a throwing getContext", () => {
+    const gl1 = { RENDERER: 1, getExtension: () => null, getParameter: () => "WebKit WebGL" };
+    expect(probeWebgl(fakeDoc((k) => (k === "webgl" ? gl1 : null)))).toEqual({
+      ok: true,
+      renderer: "WebKit WebGL",
+    });
+    const p = probeWebgl(fakeDoc(() => {
+      throw new Error("boom");
+    }));
+    expect(p.ok).toBe(false);
+  });
+});
+
+describe("webglHint", () => {
+  it("names the Linux packages on Linux only", () => {
+    expect(webglHint("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15")).toMatch(/libgles2/);
+    expect(webglHint("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")).not.toMatch(/libgles2/);
+  });
+});

@@ -88,6 +88,13 @@ if grep -q "frontend mounted" "$OUT/app.log" "$HOME"/.local/share/*/logs/*.log 2
 else
   echo "frontend mounted: NO"; fail=1
 fi
+# ...and its WebGL probe result (src/webgl.ts): the 3D view needs it
+if grep -q "webgl ok" "$OUT/app.log" "$HOME"/.local/share/*/logs/*.log 2>/dev/null; then
+  echo "webgl: $(grep -h -o "webgl ok: .*" "$OUT/app.log" | head -n1)"
+else
+  echo "webgl: NOT available ($(grep -h -o "webgl unavailable: .*" "$OUT/app.log" | head -n1))"
+  [ "${SMOKE_ALLOW_NO_WEBGL:-0}" = 1 ] || fail=1
+fi
 
 kill -- -"$APID" 2>/dev/null; sleep 1
 kill -9 -- -"$APID" 2>/dev/null

@@ -407,6 +407,23 @@ fn visual_mesh_allowlist(model: &Model) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// Distinct visual mesh files that no longer resolve (left out of the
+/// allowlist). Counted per FILE: one mesh reused by several visuals (the
+/// SO-101's motor) is one file, and never a "drop" while it exists.
+fn unresolved_mesh_files(model: &Model) -> usize {
+    model
+        .visuals
+        .iter()
+        .filter_map(|v| match &v.shape {
+            VisualShape::Mesh { path: Some(p), .. } => Some(p),
+            _ => None,
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|p| std::fs::canonicalize(p).is_err())
+        .count()
+}
+
 /// Resolve + gate a webview-supplied mesh path against the allowlist (pure
 /// w.r.t. state; shared with the tests). Canonicalizing the INCOMING path
 /// before the check defeats `..`/symlink tricks.
@@ -585,14 +602,9 @@ fn load_robot_into_state(path: &str, state: &AppState) -> Result<RobotInfo, Stri
     // Record the resolved visual-mesh paths BEFORE publishing the model, so a
     // `read_mesh` racing this load can never see the new model with a stale list.
     let allowlist = visual_mesh_allowlist(&model);
-    // Mesh visuals whose file no longer canonicalizes are silently dropped from
-    // the allowlist — surface the count so a blank-geometry report is diagnosable.
-    let mesh_visuals = model
-        .visuals
-        .iter()
-        .filter(|v| matches!(&v.shape, VisualShape::Mesh { path: Some(_), .. }))
-        .count();
-    let dropped = mesh_visuals.saturating_sub(allowlist.len());
+    // Mesh files that no longer canonicalize are silently left out of the
+    // allowlist — surface the count so a blank-geometry report is diagnosable.
+    let dropped = unresolved_mesh_files(&model);
     log::info!(
         target: "studio::cmd",
         "robot_info: loaded '{}' ndof={} visuals={} mesh_allowlist={} dropped_meshes={} in {} ms",
@@ -3830,6 +3842,33 @@ mod tests {
             .map(|f| f.code.clone())
             .collect();
         assert!(bad.is_empty(), "doctor findings above info: {bad:?}");
+    }
+
+    #[test]
+    fn reused_meshes_are_not_counted_as_dropped() {
+        // so101: 17 mesh visuals over 13 files (the motor mesh is reused)
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let mesh_visuals = m
+            .visuals
+            .iter()
+            .filter(|v| matches!(&v.shape, VisualShape::Mesh { path: Some(_), .. }))
+            .count();
+        assert!(mesh_visuals > visual_mesh_allowlist(&m).len(), "fixture must reuse a mesh");
+        assert_eq!(unresolved_mesh_files(&m), 0);
+        // negative control: a copy with one mesh file gone reports exactly one
+        let dir = std::env::temp_dir().join(format!("caliper-so101-{}", std::process::id()));
+        let meshes = dir.join("so101");
+        std::fs::create_dir_all(&meshes).unwrap();
+        std::fs::copy(fixture("so101.urdf"), dir.join("so101.urdf")).unwrap();
+        for e in std::fs::read_dir(Path::new(&fixture("so101.urdf")).parent().unwrap().join("so101")).unwrap() {
+            let e = e.unwrap();
+            std::fs::copy(e.path(), meshes.join(e.file_name())).unwrap();
+        }
+        let m2 = Model::from_urdf(&dir.join("so101.urdf")).unwrap();
+        std::fs::remove_file(meshes.join("sts3215_03a_v1.stl")).unwrap();
+        let unresolved = unresolved_mesh_files(&m2);
+        let _ = std::fs::remove_dir_all(&dir); // this test's own temp copy
+        assert_eq!(unresolved, 1);
     }
 
     #[test]

@@ -21,6 +21,8 @@ import { GraphEditor } from "./graph/GraphEditor";
 import { DataMode } from "./data/DataMode";
 import { useStore } from "./store";
 import { checkForUpdate, type UpdateOffer } from "./update";
+import { probeWebgl, webglHint } from "./webgl";
+import { info as logInfo, error as logError } from "@tauri-apps/plugin-log";
 import "./App.css";
 
 function ModeTabs() {
@@ -189,6 +191,12 @@ export default function App() {
   const isGraph = mode === "graph";
   const isData = mode === "data";
   const docked = isGraph || isData; // canvas docks right; jog/motion overlays hide
+  // Once per launch: without WebGL the canvas would just stay empty, silently.
+  const [webgl] = useState(() => probeWebgl());
+  useEffect(() => {
+    if (webgl.ok) void logInfo(`webgl ok: ${webgl.renderer}`).catch(() => {});
+    else void logError(`webgl unavailable: ${webgl.reason}`).catch(() => {});
+  }, [webgl]);
 
   return (
     <div className="app">
@@ -213,15 +221,24 @@ export default function App() {
         )}
         {/* keyed so inserting a side pane never reconciles/remounts the GL Canvas */}
         <div className="gl-stage" key="glstage">
-          <Canvas camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}>
-            <SceneChrome />
-            <RobotView />
-            {/* contact-sim free props follow the same playback clock */}
-            <PropsLayer />
-            {/* target zones of the loaded task — static, non-physical */}
-            <ZonesLayer />
-            {!docked && <IkGizmo />}
-          </Canvas>
+          {webgl.ok ? (
+            <Canvas camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}>
+              <SceneChrome />
+              <RobotView />
+              {/* contact-sim free props follow the same playback clock */}
+              <PropsLayer />
+              {/* target zones of the loaded task — static, non-physical */}
+              <ZonesLayer />
+              {!docked && <IkGizmo />}
+            </Canvas>
+          ) : (
+            <div className="webgl-missing" role="alert">
+              <div className="eyebrow">3D view unavailable</div>
+              <p>This system could not start WebGL, so the robot cannot be drawn.</p>
+              <p>{webglHint(navigator.userAgent)}</p>
+              <p className="faint">Joints, poses, planning, graphs and datasets still work.</p>
+            </div>
+          )}
           {!docked && <JointPanel />}
           {!docked && <PosePanel />}
           {!docked && <SimulatePanel />}

@@ -92,22 +92,35 @@ jobs:
         with:
           name: studio-linux-x86_64
           path: dist
-      - name: Virtual display + what a desktop already has (GL, fonts)
+      - name: Virtual display, GL and fonts (no OpenGL ES yet)
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb imagemagick procps \
             libgl1 libegl1 libgl1-mesa-dri fontconfig fonts-dejavu-core
-      - name: Smoke test the AppImage (virtual display)
-        run: |
           chmod +x scripts/ci/studio_linux_smoke.sh dist/appimage/*.AppImage
           cp dist/appimage/*.AppImage /tmp/studio.AppImage
+      # The AppImage uses the HOST's libGLESv2 (GL libraries must match the
+      # host driver, so they are never bundled). Without it WebGL cannot start:
+      # the app must say so (src/webgl.ts), not show an empty viewport.
+      - name: Negative control, no libGLESv2 → the "3D view unavailable" path
+        env:
+          SMOKE_ALLOW_NO_WEBGL: "1"
+          SMOKE_DISPLAY: ":98"
+        run: |
+          scripts/ci/studio_linux_smoke.sh smoke-appimage-nogles /tmp/studio.AppImage
+          grep -q "webgl unavailable" smoke-appimage-nogles/app.log
+      - name: Smoke test the AppImage with libGLESv2 (as on a desktop)
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y libgles2
           scripts/ci/studio_linux_smoke.sh smoke-appimage /tmp/studio.AppImage
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: studio-appimage-smoke-${{ strategy.job-index }}
           include-hidden-files: true
-          path: smoke-appimage/
+          path: |
+            smoke-appimage/
+            smoke-appimage-nogles/
 
   deb-install:
     needs: build

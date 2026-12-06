@@ -1,0 +1,108 @@
+name: studio-linux
+# Caliper Studio for Linux x86_64 with MuJoCo contact sim bundled: AppImage +
+# .deb. Built on Ubuntu 22.04 so the binaries run on 22.04+ / Debian 12+.
+# Artifacts stay on the run; a release tag's AppImage and .deb are signed for
+# the updater locally (the key never goes to CI) and attached to the release
+# by hand, see docs/RELEASING.md.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "apps/studio/**"
+      - "crates/**"
+      - "scripts/bundle_mujoco_linux.sh"
+      - "scripts/fetch_mujoco.sh"
+      - "scripts/ci/studio_linux_smoke.sh"
+      - ".github/workflows/studio-linux.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: System packages (Tauri on WebKitGTK 4.1, plus the smoke-test tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev patchelf file \
+            xvfb imagemagick
+      - name: Stage libmujoco
+        run: scripts/bundle_mujoco_linux.sh
+      - run: npm --prefix apps/studio ci
+      - name: Studio tests with contact sim
+        env:
+          MUJOCO_DYNAMIC_LINK_DIR: ${{ github.workspace }}/apps/studio/src-tauri/vendor
+          LD_LIBRARY_PATH: ${{ github.workspace }}/apps/studio/src-tauri/vendor
+        run: cargo test -p studio --features mujoco
+      - name: Build AppImage + .deb
+        working-directory: apps/studio
+        env:
+          MUJOCO_DYNAMIC_LINK_DIR: ${{ github.workspace }}/apps/studio/src-tauri/vendor
+          LD_LIBRARY_PATH: ${{ github.workspace }}/apps/studio/src-tauri/vendor
+        run: >
+          npm run tauri build -- --features mujoco --bundles appimage,deb
+          --config "$PWD/src-tauri/tauri.linux.mujoco.conf.json"
+      - name: Inspect the bundles
+        run: |
+          B=target/release/bundle
+          ls -la $B/appimage $B/deb
+          echo "--- RUNPATH / NEEDED of the release binary"
+          readelf -d target/release/caliper-studio | grep -E "RUNPATH|RPATH|NEEDED.*mujoco"
+          echo "--- .deb contents (mujoco + binary)"
+          dpkg -c $B/deb/*.deb | grep -E "mujoco|bin/caliper-studio"
+          echo "--- .deb control"
+          dpkg -I $B/deb/*.deb | sed -n '/Package:/,$p'
+          echo "--- AppImage carries the library"
+          cp $B/appimage/*.AppImage /tmp/studio.AppImage
+          (cd /tmp && ./studio.AppImage --appimage-extract >/dev/null && find squashfs-root -name "libmujoco*")
+      - name: Smoke test the AppImage (virtual display)
+        run: |
+          chmod +x scripts/ci/studio_linux_smoke.sh
+          scripts/ci/studio_linux_smoke.sh smoke-appimage /tmp/studio.AppImage
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: studio-linux-smoke
+          path: smoke-appimage/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-linux-x86_64
+          path: |
+            target/release/bundle/appimage/*.AppImage
+            target/release/bundle/deb/*.deb
+
+  deb-install:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-linux-x86_64
+          path: dist
+      - name: Install the .deb with apt (pulls its declared dependencies)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/deb/*.deb xvfb imagemagick procps
+      - name: Smoke test the installed app
+        run: |
+          chmod +x scripts/ci/studio_linux_smoke.sh
+          scripts/ci/studio_linux_smoke.sh smoke-deb /usr/bin/caliper-studio
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: studio-deb-smoke-${{ strategy.job-index }}
+          path: smoke-deb/

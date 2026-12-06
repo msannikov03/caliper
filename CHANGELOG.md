@@ -25,7 +25,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - When WebGL2 cannot start, Studio says so ("3D view unavailable", with the
   fix for the platform) instead of showing an empty viewport. On Linux it
   first checks that the system's OpenGL ES library loads: without it,
-  WebKitGTK's page process aborts on the first WebGL request.
+  WebKitGTK's page process aborts on the first WebGL request. If the 3D view
+  crashes for any other reason, the viewport shows the error and a button to
+  redraw it; the rest of the app keeps working.
 - `scripts/verify_updater_sig.py` checks every entry of an update manifest
   against the signing key the app ships with, before the manifest is uploaded.
 
@@ -38,7 +40,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio: the cyan joint markers are drawn only on links without their own
   geometry; on the SO-101 they covered the real motors.
 - Studio: shortcut labels read `Ctrl+…` on Linux (`⌘` stays on macOS); the
-  keys themselves always accepted both.
+  keys themselves always accepted both. The palette and graph-editor glyphs
+  follow suit.
 - Studio log: `dropped_meshes` no longer counts a mesh reused by several links
   as dropped.
 - `caliper_learn.profile`: `profile_rollout` takes an optional `clock` (a

@@ -1,16 +1,25 @@
-# Caliper
+<p align="center">
+  <img src="https://raw.githubusercontent.com/msannikov03/caliper/main/apps/studio/src-tauri/icons/128x128@2x.png" width="96" alt="">
+</p>
+
+<h1 align="center">Caliper</h1>
 
 **Download one file, and a robot is on your screen in under a minute — jog it,
 plan for it, simulate it, record a dataset, train a policy, and get a
 plain-English verdict on why it did or didn't work. No ROS workspace, no GPU,
 no cloud.** ¹
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/msannikov03/caliper/main/docs/book/src/images/studio/studio-dark.png">
+  <img alt="Caliper Studio: an SO-101 arm in Jog mode, the joint deck under the 3D view" src="https://raw.githubusercontent.com/msannikov03/caliper/main/docs/book/src/images/studio/studio-light.png">
+</picture>
+
 Caliper is a single deterministic Rust engine for serial-arm robotics, exposed
 through three faces that share the exact same code:
 
 - **CLI** — `caliper fetch | fk | ik | analyze | move | plan | sim | record | doctor | report | graph …`
 - **Python** — `import caliper` (built with [maturin](https://www.maturin.rs/)), scriptable like MATLAB/NumPy
-- **Studio** — *Caliper Studio*, a Tauri + React desktop app with a 3D scene and a Simulink-style dataflow graph editor
+- **Studio** — *Caliper Studio*, a Tauri + React desktop app: a 3D scene with five modes (Jog, Motion, Simulate, Graph, Data), a Simulink-style dataflow graph editor, and dark and light themes
 
 **⬇ Download**: [Caliper Studio for macOS (Apple Silicon) and Linux (x86_64)](https://github.com/msannikov03/caliper/releases/latest)
 — a signed & **notarized** dmg for macOS (opens with no Gatekeeper warning), a
@@ -133,7 +142,10 @@ where a number is still `TBD`, the page says so instead of rounding hope.
 | **Calibration** | Joint-offset calibration (damped Gauss–Newton on FK residuals) via `caliper-calib` |
 | **Redundancy** | Resolved-rate control + null-space motion for redundant (>6-DOF) arms |
 
-**Studio daily-driver features:** ⌘K command palette + keyboard shortcuts,
+**Studio daily-driver features:** a mode rail (Jog · Motion · Simulate · Graph · Data, ⌘1–⌘5) and a
+joint deck of jog bars under the 3D view (drag, hold −/+, or type a value with units: `45°`, `12 mm`),
+dark and light themes that follow the system, a guided first-run tour,
+⌘K command palette + keyboard shortcuts,
 File → Open any URDF with recents, session resume (window + robot + pose + mode),
 rotating file logs + panic capture, graph editor with delete/duplicate/fit and
 shareable `.caliper-graph.json` file export/import, live stepped sim session in
@@ -143,6 +155,10 @@ drivable by hand via sliders, IK gizmo, keyboard jog, or gamepad tip drive —
 gripper open/close with honest weld-heuristic grasping included — and
 recordable: teleop takes stream straight into a native LeRobotDataset v3.0
 at exact tick decimation (loads in real lerobot 0.6.0).
+
+| Simulate: a live MuJoCo session | Graph: IK → Move J → Scope | Data: episodes, cameras, doctor |
+|---|---|---|
+| <img src="https://raw.githubusercontent.com/msannikov03/caliper/main/docs/book/src/images/studio/simulate.png" alt="Simulate mode: a live MuJoCo session with a box prop, the session and recording panels"> | <img src="https://raw.githubusercontent.com/msannikov03/caliper/main/docs/book/src/images/studio/graph.png" alt="Graph mode: a start config and a goal pose through IK into a joint move, plotted by a scope"> | <img src="https://raw.githubusercontent.com/msannikov03/caliper/main/docs/book/src/images/studio/data.png" alt="Data mode: a LeRobot v3 dataset with camera thumbnails, action and state charts, and a clean doctor report"> |
 
 ---
 
@@ -262,8 +278,9 @@ npm run tauri dev                                     # or, from the repo root: 
 ```
 
 This launches *Caliper Studio*: a 3D scene rendering the robot's real `<visual>`
-geometry, jog/motion/simulate modes, drag-IK with a singularity HUD, and the
-dataflow Graph tab. Press **⌘K** for the command palette.
+geometry, five modes on the left rail (Jog, Motion, Simulate, Graph, Data),
+drag-IK with a singularity HUD, and dark and light themes. Press **⌘K** for the
+command palette.
 
 ---
 

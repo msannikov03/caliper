@@ -24,6 +24,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Caliper contributors",
+    "category": "DeveloperTool",
+    "license": "Apache-2.0",
+    "homepage": "https://github.com/msannikov03/caliper",
+    "shortDescription": "A desktop workbench for robot arms",
+    "longDescription": "Caliper Studio loads a URDF and lets you jog joints, solve IK, inspect singularities, run MuJoCo contact simulation, edit motion graphs and check LeRobot datasets.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

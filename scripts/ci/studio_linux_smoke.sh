@@ -44,8 +44,12 @@ fi
 MJ="$(grep -o '/[^ ]*libmujoco[^ ]*' "/proc/$BIN_PID/maps" 2>/dev/null | sort -u)"
 if [ -n "$MJ" ]; then
   echo "libmujoco loaded from: $MJ"
+  # the bundle's own copy: the .deb installs it in /usr/lib/caliper-studio/;
+  # the AppImage carries it in its usr/lib/ (extracted, or FUSE-mounted)
   case "$MJ" in
     */lib/caliper-studio/libmujoco.so.3.9.0) ;;
+    */appimage_extracted_*/usr/lib/libmujoco.so.3.9.0) ;;
+    */.mount_*/usr/lib/libmujoco.so.3.9.0) ;;
     *) echo "libmujoco did not come from the bundle"; fail=1 ;;
   esac
 else

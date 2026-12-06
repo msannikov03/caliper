@@ -6,12 +6,8 @@
       "deb": {
         "files": {
           "/usr/lib/caliper-studio/libmujoco.so.3.9.0": "vendor/libmujoco.so.3.9.0"
-        }
-      },
-      "appimage": {
-        "files": {
-          "/usr/lib/caliper-studio/libmujoco.so.3.9.0": "vendor/libmujoco.so.3.9.0"
-        }
+        },
+        "section": "science"
       }
     }
   }

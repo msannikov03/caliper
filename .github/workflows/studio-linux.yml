@@ -63,21 +63,31 @@ jobs:
           echo "--- AppImage carries the library"
           cp $B/appimage/*.AppImage /tmp/studio.AppImage
           (cd /tmp && ./studio.AppImage --appimage-extract >/dev/null && find squashfs-root -name "libmujoco*")
-      - name: Smoke test the AppImage (virtual display)
-        run: |
-          chmod +x scripts/ci/studio_linux_smoke.sh
-          scripts/ci/studio_linux_smoke.sh smoke-appimage /tmp/studio.AppImage
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: studio-linux-smoke
-          path: smoke-appimage/
+      # upload BEFORE the smoke test, so a failing smoke still leaves the bundles
       - uses: actions/upload-artifact@v4
         with:
           name: studio-linux-x86_64
           path: |
             target/release/bundle/appimage/*.AppImage
             target/release/bundle/deb/*.deb
+      - name: Smoke test the AppImage (virtual display)
+        run: |
+          chmod +x scripts/ci/studio_linux_smoke.sh
+          scripts/ci/studio_linux_smoke.sh smoke-appimage /tmp/studio.AppImage
+      - name: Smoke test again with WebKit compositing off (diagnostic)
+        if: always()
+        env:
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          SMOKE_DISPLAY: ":98"
+        run: scripts/ci/studio_linux_smoke.sh smoke-appimage-nocomp /tmp/studio.AppImage || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: studio-linux-smoke
+          include-hidden-files: true
+          path: |
+            smoke-appimage/
+            smoke-appimage-nocomp/
 
   deb-install:
     needs: build
@@ -105,4 +115,5 @@ jobs:
         if: always()
         with:
           name: studio-deb-smoke-${{ strategy.job-index }}
+          include-hidden-files: true
           path: smoke-deb/

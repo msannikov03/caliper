@@ -11,12 +11,13 @@
 #      and what the bundles must carry under that exact name
 #   4. prints the bundle-build command
 #
-# How the shipped binary finds the library at run time: build.rs adds the
-# RUNPATH $ORIGIN/../lib/caliper-studio on Linux mujoco builds, and the
-# overlay conf (tauri.linux.mujoco.conf.json) installs the library at
-# /usr/lib/caliper-studio/ in the .deb and at usr/lib/caliper-studio/ inside
-# the AppImage. The binary lives in usr/bin in both, so the one relative
-# RUNPATH works for both.
+# How the shipped binary finds the library at run time:
+#   .deb: the overlay conf (tauri.linux.mujoco.conf.json) installs it at
+#         /usr/lib/caliper-studio/, and build.rs gives Linux mujoco builds the
+#         RUNPATH $ORIGIN/../lib/caliper-studio (the binary is /usr/bin/...).
+#   AppImage: linuxdeploy copies every NEEDED library it can resolve into the
+#         AppImage's usr/lib/, which its AppRun puts on LD_LIBRARY_PATH. The
+#         build therefore runs with LD_LIBRARY_PATH=<vendor dir>.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

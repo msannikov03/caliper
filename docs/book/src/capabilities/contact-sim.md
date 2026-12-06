@@ -223,4 +223,32 @@ Honest caveats:
 - `--features mujoco` **without** the overlay config produces a binary whose
   `@rpath/libmujoco...` load command resolves nowhere — always pass both
   flags together (or neither).
-- macOS only; the default MuJoCo-free bundle is completely unaffected.
+- The default MuJoCo-free bundle is completely unaffected.
+
+## Shipping the app with contact sim (Linux x86_64)
+
+The same idea on Linux, built on Ubuntu 22.04 (the oldest glibc the bundles
+support). The `studio-linux` CI workflow runs exactly this:
+
+```bash
+scripts/bundle_mujoco_linux.sh   # fetch + stage libmujoco.so.3.9.0 in src-tauri/vendor/
+cd apps/studio
+MUJOCO_DYNAMIC_LINK_DIR="$PWD/src-tauri/vendor" LD_LIBRARY_PATH="$PWD/src-tauri/vendor" \
+  npm run tauri build -- --features mujoco --bundles appimage,deb \
+  --config "$PWD/src-tauri/tauri.linux.mujoco.conf.json"
+```
+
+- **.deb**: the overlay config installs the library at
+  `/usr/lib/caliper-studio/libmujoco.so.3.9.0`, and `build.rs` gives Linux
+  `mujoco` builds the RUNPATH `$ORIGIN/../lib/caliper-studio`, which resolves
+  it from `/usr/bin/caliper-studio`.
+- **AppImage**: linuxdeploy copies every library the binary needs and can
+  resolve (hence `LD_LIBRARY_PATH` at build time) into the AppImage's
+  `usr/lib/`, which its launcher puts on the library path.
+- CI checks both in clean Ubuntu 22.04 / 24.04 and Debian 12 containers: the
+  running app has mapped the bundled `libmujoco` (not a system copy), the
+  window paints, and WebGL starts.
+- OpenGL itself comes from the system (the GL libraries must match the host
+  driver, so they are never bundled): the .deb depends on them; the AppImage
+  expects a desktop's `libgles2`, and without it shows "3D view unavailable"
+  instead of the scene.

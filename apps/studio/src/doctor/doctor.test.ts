@@ -13,6 +13,7 @@ import {
   sevClass,
   sevLabel,
   visibleFindings,
+  groupFindings,
 } from "./doctor";
 import type { DataDoctorFinding, DoctorFinding, DoctorReport } from "./doctor";
 
@@ -174,5 +175,29 @@ describe("findingLocation", () => {
     expect(findingLocation(dataFinding({ episode: 1, frame: -1 }), rows)).toBeNull();
     expect(findingLocation(dataFinding({ episode: 1, frame: 2.5 }), rows)).toBeNull();
     expect(findingLocation(dataFinding({ episode: 9, frame: 1 }), rows)).toBeNull();
+  });
+});
+
+describe("groupFindings", () => {
+  const f = (code: string, message: string) => ({ code, message });
+  it("folds repeats of a code into one entry, keeping first-seen order", () => {
+    const g = groupFindings([
+      f("A001", "link `L1` has no <inertial>"),
+      f("A007", "mesh `base.stl` is huge"),
+      f("A001", "link `L2` has no <inertial>"),
+      f("A001", "link `L3` has no <inertial>"),
+    ]);
+    expect(g.map((x) => [x.first.code, x.count])).toEqual([
+      ["A001", 3],
+      ["A007", 1],
+    ]);
+    expect(g[0].first.message).toBe("link `L1` has no <inertial>");
+    expect(g[0].subjects).toEqual(["L1", "L2", "L3"]);
+  });
+  it("counts findings without a quoted subject too", () => {
+    const g = groupFindings([f("A002", "no root link"), f("A002", "no root link")]);
+    expect(g).toHaveLength(1);
+    expect(g[0].count).toBe(2);
+    expect(g[0].subjects).toEqual([]);
   });
 });

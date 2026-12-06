@@ -45,8 +45,13 @@ function Triad({ size = 0.04, tip = false }: { size?: number; tip?: boolean }) {
 
 /** Joint marker oriented to the frame-local joint axis (parent group already
  *  applies the frame's world rotation). Revolute → hinge knuckle; prismatic → rail. */
+/** A joint's axis marker. Neutral, except the joint selected in the Jog deck
+ *  ([ ] or a click), which is amber, so the bar being jogged and the joint
+ *  moving are visibly the same one. */
 function JointMarker({ frame }: { frame: FrameInfo }) {
-  const ACCENT = usePalette().accent;
+  const p = usePalette();
+  const selected = useStore((s) => s.mode === "jog" && s.liveJoint === frame.jointIndex);
+  const color = selected ? p.accent : p.rod;
   const quat = useMemo(() => {
     if (!frame.axis) return new THREE.Quaternion();
     const a = new THREE.Vector3(...frame.axis).normalize();
@@ -56,16 +61,16 @@ function JointMarker({ frame }: { frame: FrameInfo }) {
 
   if (frame.jointIndex < 0 || !frame.axis) return null;
   return (
-    <group quaternion={quat}>
+    <group quaternion={quat} scale={selected ? 1.2 : 1}>
       {frame.jointKind === "prismatic" ? (
         <mesh>
           <boxGeometry args={[0.012, 0.05, 0.012]} />
-          <meshStandardMaterial color={ACCENT} metalness={0.2} roughness={0.4} />
+          <meshStandardMaterial color={color} metalness={0.2} roughness={0.4} />
         </mesh>
       ) : (
         <mesh>
           <cylinderGeometry args={[0.016, 0.016, 0.03, 20]} />
-          <meshStandardMaterial color={ACCENT} metalness={0.2} roughness={0.4} />
+          <meshStandardMaterial color={color} metalness={0.2} roughness={0.4} />
         </mesh>
       )}
     </group>

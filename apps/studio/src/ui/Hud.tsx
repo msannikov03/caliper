@@ -1,7 +1,7 @@
 import { useStore } from "../store";
 import { baseName } from "../commands";
 import { rpyFromColMajor } from "../coords";
-import { canRepair, sevClass, sevLabel, visibleFindings } from "../doctor/doctor";
+import { canRepair, groupFindings, sevClass, sevLabel, visibleFindings } from "../doctor/doctor";
 import "./hud.css";
 
 /** Compact banner cap: the worst findings (engine pre-sorts) + a "+N more". */
@@ -16,17 +16,36 @@ function DoctorFindings() {
   const repairAndReload = useStore((s) => s.repairAndReload);
   if (!doctor) return null;
 
-  const { shown, hidden } = visibleFindings(doctor.findings, HUD_FINDINGS_CAP);
+  // one row per code: seven links missing <inertial> is one problem, said
+  // once, with the other links named under it
+  const groups = groupFindings(doctor.findings);
+  const { shown, hidden } = visibleFindings(groups, HUD_FINDINGS_CAP);
+  const hiddenFindings = groups
+    .slice(shown.length)
+    .reduce((n, g) => n + g.count, 0);
   return (
     <div className="doctor-findings">
-      {shown.map((f, i) => (
-        <div className="df-row" key={`${f.code}-${i}`} title={f.fixHint ?? undefined}>
+      {shown.map(({ first: f, count, subjects }) => (
+        <div className="df-row" key={f.code} title={f.fixHint ?? undefined}>
           <span className={`sev-chip ${sevClass(f.severity)}`}>{sevLabel(f.severity)}</span>
           <span className="df-code">{f.code}</span>
-          <span className="df-msg">{f.message}</span>
+          <span className="df-msg">
+            {f.message}
+            {count > 1 && (
+              <span className="df-same">
+                {subjects.length === count
+                  ? `Same for ${subjects.slice(1).join(" · ")}`
+                  : `${count - 1} more like this`}
+              </span>
+            )}
+          </span>
         </div>
       ))}
-      {hidden > 0 && <div className="df-more">+{hidden} more (see `caliper doctor`)</div>}
+      {hidden > 0 && (
+        <div className="df-more">
+          +{hiddenFindings} more (see `caliper doctor`)
+        </div>
+      )}
       {canRepair(doctor) && (
         <button
           className="btn df-repair"

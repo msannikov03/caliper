@@ -91,7 +91,12 @@
   align-self: flex-start;
   margin-top: 4px;
 }
-.hud .repaired-note {
+.hud .df-same {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+.repaired-note {
   font-size: 11px;
   color: var(--info);
 }

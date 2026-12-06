@@ -75,6 +75,32 @@ export function visibleFindings<T>(findings: T[], cap: number): { shown: T[]; hi
   return { shown: findings.slice(0, cap), hidden: findings.length - cap };
 }
 
+/** Findings that share a code, as one entry: the first (the engine sorts
+ *  worst-first, so order of first appearance is kept), how many there are,
+ *  and the backtick-quoted subject of each (`L1`, `L2`… — a link or joint
+ *  name) so the rest can be listed by name instead of repeated in full. */
+export interface FindingGroup<T> {
+  first: T;
+  count: number;
+  subjects: string[];
+}
+export function groupFindings<T extends { code: string; message: string }>(
+  findings: T[],
+): FindingGroup<T>[] {
+  const byCode = new Map<string, FindingGroup<T>>();
+  for (const f of findings) {
+    const subject = /`([^`]+)`/.exec(f.message)?.[1];
+    const g = byCode.get(f.code);
+    if (g) {
+      g.count += 1;
+      if (subject) g.subjects.push(subject);
+    } else {
+      byCode.set(f.code, { first: f, count: 1, subjects: subject ? [subject] : [] });
+    }
+  }
+  return [...byCode.values()];
+}
+
 /** True when a repair run would actually change something — gates the
  *  "Repair & reload" button. */
 export function canRepair(report: DoctorReport | null): boolean {

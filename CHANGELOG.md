@@ -11,6 +11,12 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+### Fixed
+- `caliper_learn.profile`: `profile_rollout` takes an optional `clock` (a
+  nanosecond counter, `time.perf_counter_ns` by default). Its tests now run on a
+  deterministic clock; on loaded CI runners, scheduler noise used to fake or
+  hide the latency spikes they assert, and they failed now and then.
+
 ## [0.3.0] — 2026-12-05
 
 The entries under "Changed (breaking)" break the API, hence a minor release

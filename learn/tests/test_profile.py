@@ -1,6 +1,7 @@
 """Latency profiler oracles — hermetic (fake policy + fake control loop, no
-caliper/torch on the path), timings vary so tests assert STRUCTURE exactly and
-magnitudes only where the fake's deliberate sleeps guarantee them:
+caliper/torch on the path), on a deterministic FakeClock (every read costs
+1 us; the fakes' sleeps advance it exactly), so the magnitudes are exactly what
+each fake declares and a loaded CI runner cannot fake or hide a spike:
 
 - positive: a chunky policy (sleep every 5th call) -> refill p95 >> pop p95,
   bimodal detection recovers period 5, L001 fires at an fps the sleep cannot
@@ -15,6 +16,7 @@ import json
 import time
 
 import numpy as np
+import pytest
 
 from caliper_learn.profile import (
     BUDGET_EXCEEDED,
@@ -22,6 +24,41 @@ from caliper_learn.profile import (
     INFERENCE_DOMINATES,
     profile_rollout,
 )
+
+
+class FakeClock:
+    """Deterministic stand-in for `time.perf_counter_ns`. Every read costs
+    1 us, and the fakes' deliberate sleeps advance it exactly, so the scheduler
+    and GC of a loaded CI runner cannot fake (or hide) a latency spike. The
+    profiler's magnitudes are therefore exactly what each fake declares."""
+
+    READ_NS = 1_000
+
+    def __init__(self):
+        self.now = 0
+
+    def __call__(self):
+        self.now += self.READ_NS
+        return self.now
+
+    def sleep(self, s):
+        self.now += int(round(s * 1e9))
+
+
+CLOCK = FakeClock()
+
+
+def profile(*args, **kwargs):
+    """`profile_rollout` on the deterministic clock."""
+    return profile_rollout(*args, clock=CLOCK, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def _fake_time(monkeypatch):
+    """Fresh clock per test; the fakes' `time.sleep` advances it instead of
+    sleeping (the profiler reads it through `clock=CLOCK`)."""
+    CLOCK.now = 0
+    monkeypatch.setattr(time, "sleep", CLOCK.sleep)
 
 
 class FakeLoop:
@@ -85,7 +122,7 @@ class ChunkyPolicy:
 def test_refill_spike_and_l001_at_unsustainable_fps():
     """5 ms sleep on every 5th tick vs a 1 ms budget: bimodal detection must
     find period 5, the refill p95 must dwarf the pop p95, and L001 must fire."""
-    report = profile_rollout(
+    report = profile(
         make_chunky_callable(period=5, sleep_s=0.005), FakeLoop(), ticks=25, fps=1000
     )
 
@@ -112,7 +149,7 @@ def test_refill_spike_and_l001_at_unsustainable_fps():
 def test_chunk_config_beats_bimodality():
     """A policy declaring n_action_steps=5 is split by config, not by guessing;
     also exercises the zero-arg control-loop factory path."""
-    report = profile_rollout(ChunkyPolicy(sleep_s=0.005), lambda: FakeLoop(), ticks=25, fps=1000)
+    report = profile(ChunkyPolicy(sleep_s=0.005), lambda: FakeLoop(), ticks=25, fps=1000)
     assert report.chunk is not None
     assert report.chunk.source == "config"
     assert report.chunk.period == 5
@@ -132,7 +169,7 @@ def test_l001_fires_on_refill_p95_for_long_period_chunks():
     class LongChunkPolicy(ChunkyPolicy):
         n_action_steps = 25
 
-    report = profile_rollout(LongChunkPolicy(sleep_s=0.05), FakeLoop(), ticks=50, fps=50)
+    report = profile(LongChunkPolicy(sleep_s=0.05), FakeLoop(), ticks=50, fps=50)
     assert report.chunk is not None
     assert report.chunk.source == "config"
     assert report.chunk.period == 25
@@ -162,11 +199,11 @@ def test_irregular_spikes_are_not_a_chunk_queue():
         return predict
 
     # three stalls, diffs 8 and 13 — no periodicity, no queue
-    report = profile_rollout(spiky({3, 11, 24}), FakeLoop(), ticks=30, fps=1000)
+    report = profile(spiky({3, 11, 24}), FakeLoop(), ticks=30, fps=1000)
     assert report.chunk is None
     assert "chunk queue" not in report.render_text()
     # two stalls prove nothing about periodicity either
-    report = profile_rollout(spiky({5, 17}), FakeLoop(), ticks=30, fps=1000)
+    report = profile(spiky({5, 17}), FakeLoop(), ticks=30, fps=1000)
     assert report.chunk is None
 
 
@@ -181,7 +218,7 @@ def test_l002_inference_dominates():
         time.sleep(0.003)
         return np.zeros(3, dtype=np.float32)
 
-    report = profile_rollout(slow_every_tick, FakeLoop(), ticks=40, fps=125)
+    report = profile(slow_every_tick, FakeLoop(), ticks=40, fps=125)
     codes = [f.code for f in report.findings]
     assert INFERENCE_DOMINATES in codes
     l002 = next(f for f in report.findings if f.code == INFERENCE_DOMINATES)
@@ -193,7 +230,7 @@ def test_l003_high_jitter():
     """Step latency alternating 0 / 12 ms inside a 20 ms budget: every tick fits,
     but the cadence is unstable — L003 must fire."""
     loop = FakeLoop(step_sleep=lambda k: 0.012 if k % 2 else 0.0)
-    report = profile_rollout(
+    report = profile(
         lambda obs: np.zeros(3, dtype=np.float32), loop, ticks=30, fps=50
     )
     codes = [f.code for f in report.findings]
@@ -209,7 +246,7 @@ def test_l003_high_jitter():
 def test_fast_callable_no_findings():
     """A microsecond-fast callable at 10 Hz: zero findings, zero over-budget
     ticks, and no phantom chunking from scheduler noise (absolute-floor guard)."""
-    report = profile_rollout(
+    report = profile(
         lambda obs: np.zeros(3, dtype=np.float32), FakeLoop(), ticks=50, fps=10
     )
     assert report.findings == []
@@ -223,7 +260,7 @@ def test_fast_callable_no_findings():
 
 
 def test_json_shape():
-    report = profile_rollout(
+    report = profile(
         make_chunky_callable(period=5, sleep_s=0.005), FakeLoop(), ticks=25, fps=1000
     )
     d = json.loads(report.to_json())
@@ -254,7 +291,7 @@ def test_structure_is_deterministic_across_runs():
     on everything the fakes pin down)."""
 
     def run():
-        return profile_rollout(
+        return profile(
             make_chunky_callable(period=5, sleep_s=0.005), FakeLoop(), ticks=25, fps=1000
         )
 

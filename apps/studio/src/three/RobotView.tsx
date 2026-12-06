@@ -135,10 +135,12 @@ function VisualsLayer({ visuals, robotKey }: { visuals: VisualInfo[]; robotKey: 
   return <Visuals visuals={visuals} frames={frames} robotKey={robotKey} />;
 }
 
-/** Machined base plate at the root, on the floor. */
+/** Machined base plate at the root, for robots WITHOUT their own geometry
+ *  (the rod-skeleton fallback). It floats 1 mm above the floor: a cap exactly
+ *  on z = 0 would be coplanar with the grid and z-fight. */
 function BasePlate() {
   return (
-    <mesh position={[0, 0, 0.007]} rotation={[Math.PI / 2, 0, 0]}>
+    <mesh position={[0, 0, 0.008]} rotation={[Math.PI / 2, 0, 0]}>
       <cylinderGeometry args={[0.09, 0.09, 0.014, 48]} />
       <meshStandardMaterial color="#17171c" metalness={0.9} roughness={0.35} />
     </mesh>
@@ -154,7 +156,10 @@ export function RobotView() {
   const hasVisuals = visuals.length > 0;
   return (
     <group matrixAutoUpdate={false} matrix={matrix}>
-      <BasePlate />
+      {/* A robot with URDF <visual> geometry brings its own base. Drawing the
+          plate as well put two coplanar discs in the same place (showcase6's
+          base visual IS a 0.09 x 0.014 cylinder at z 0.007), which flickered. */}
+      {!hasVisuals && <BasePlate />}
       {/* URDF <visual> geometry is the robot body when present; the plain rod
           skeleton remains the fallback. Triads + joint markers stay as a
           subtle overlay either way. */}

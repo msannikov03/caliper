@@ -63,7 +63,10 @@ function SceneChrome() {
       <directionalLight position={[5, 8, 5]} intensity={1.1} />
       <directionalLight position={[-6, 3, -4]} intensity={0.4} color="#7c82ff" />
       <directionalLight position={[3, -2, -6]} intensity={0.3} color="#6e9bff" />
+      {/* 1 mm below z = 0, so a robot base resting on the floor never shares
+          a plane with the grid (coplanar faces z-fight as the camera moves) */}
       <Grid
+        position={[0, -0.001, 0]}
         args={[24, 24]}
         cellSize={0.25}
         cellThickness={0.6}
@@ -75,7 +78,14 @@ function SceneChrome() {
         fadeStrength={1.2}
         infiniteGrid
       />
-      <OrbitControls makeDefault enableDamping dampingFactor={0.1} />
+      {/* never orbit under the floor: from below, the grid and the robot's
+          base caps are seen edge-on and back-face first */}
+      <OrbitControls
+        makeDefault
+        enableDamping
+        dampingFactor={0.1}
+        maxPolarAngle={Math.PI / 2 - 0.02}
+      />
       <GizmoHelper alignment="bottom-right" margin={[72, 72]}>
         <GizmoViewport axisColors={["#FF6470", "#56D98C", "#6E9BFF"]} labelColor="#8A9099" />
       </GizmoHelper>

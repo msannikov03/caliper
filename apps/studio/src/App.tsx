@@ -21,7 +21,8 @@ import { GraphEditor } from "./graph/GraphEditor";
 import { DataMode } from "./data/DataMode";
 import { useStore } from "./store";
 import { checkForUpdate, type UpdateOffer } from "./update";
-import { probeWebgl, webglHint } from "./webgl";
+import { probeWebgl } from "./webgl";
+import { CanvasBoundary, WebglNotice } from "./ui/WebglNotice";
 import { info as logInfo, error as logError } from "@tauri-apps/plugin-log";
 import "./App.css";
 
@@ -222,22 +223,19 @@ export default function App() {
         {/* keyed so inserting a side pane never reconciles/remounts the GL Canvas */}
         <div className="gl-stage" key="glstage">
           {webgl.ok ? (
-            <Canvas camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}>
-              <SceneChrome />
-              <RobotView />
-              {/* contact-sim free props follow the same playback clock */}
-              <PropsLayer />
-              {/* target zones of the loaded task — static, non-physical */}
-              <ZonesLayer />
-              {!docked && <IkGizmo />}
-            </Canvas>
+            <CanvasBoundary>
+              <Canvas camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}>
+                <SceneChrome />
+                <RobotView />
+                {/* contact-sim free props follow the same playback clock */}
+                <PropsLayer />
+                {/* target zones of the loaded task — static, non-physical */}
+                <ZonesLayer />
+                {!docked && <IkGizmo />}
+              </Canvas>
+            </CanvasBoundary>
           ) : (
-            <div className="webgl-missing" role="alert">
-              <div className="eyebrow">3D view unavailable</div>
-              <p>This system could not start WebGL, so the robot cannot be drawn.</p>
-              <p>{webglHint(navigator.userAgent)}</p>
-              <p className="faint">Joints, poses, planning, graphs and datasets still work.</p>
-            </div>
+            <WebglNotice />
           )}
           {!docked && <JointPanel />}
           {!docked && <PosePanel />}

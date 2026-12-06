@@ -6,6 +6,7 @@ import { DISPLAY_UP } from "../coords";
 import { Ellipsoid } from "./Ellipsoid";
 import { TipPath } from "./TipPath";
 import { Visuals } from "./Visuals";
+import { scaffoldFlags } from "./scaffold";
 
 const AX_X = "#ff5a5a";
 const AX_Y = "#5aff7a";
@@ -151,25 +152,30 @@ function BasePlate() {
 export function RobotView() {
   const robot = useStore((s) => s.robot);
   const matrix = useMemo(() => DISPLAY_UP.clone(), []);
-  if (!robot) return null;
+  const flags = useMemo(
+    () => (robot ? scaffoldFlags(robot.frames, robot.visuals ?? []) : null),
+    [robot],
+  );
+  if (!robot || !flags) return null;
   const visuals = robot.visuals ?? [];
   const hasVisuals = visuals.length > 0;
   return (
     <group matrixAutoUpdate={false} matrix={matrix}>
-      {/* A robot with URDF <visual> geometry brings its own base. Drawing the
-          plate as well put two coplanar discs in the same place (showcase6's
-          base visual IS a 0.09 x 0.014 cylinder at z 0.007), which flickered. */}
-      {!hasVisuals && <BasePlate />}
+      {/* A robot whose root link has URDF <visual> geometry brings its own
+          base. Drawing the plate as well put two coplanar discs in the same
+          place (showcase6's base visual IS a 0.09 x 0.014 cylinder at z 0.007),
+          which flickered. */}
+      {flags.plate && <BasePlate />}
       {/* URDF <visual> geometry is the robot body when present; the plain rod
           skeleton remains the fallback. Triads stay as a thin overlay either
-          way. The joint knuckles (32 mm cyan cylinders) are drawn only on the
-          rod skeleton: on a real-size arm such as the SO-101 they covered the
-          actual motors. */}
+          way. A joint knuckle (32 mm cyan cylinder) is drawn only where the
+          moving link has no geometry of its own: on a real-size arm such as
+          the SO-101 the knuckles covered the actual motors. */}
       {hasVisuals ? <VisualsLayer visuals={visuals} robotKey={robot.name} /> : <Rods />}
       <TipPath />
       <Ellipsoid />
       {robot.frames.map((_, i) => (
-        <FrameNode key={i} index={i} markers={!hasVisuals} />
+        <FrameNode key={i} index={i} markers={flags.markers[i] ?? true} />
       ))}
     </group>
   );

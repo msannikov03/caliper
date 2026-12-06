@@ -6,12 +6,18 @@
 
 export type WebglProbe = { ok: true; renderer: string } | { ok: false; reason: string };
 
-/** Try a throwaway WebGL2 (then WebGL1) context; report the renderer or why not. */
+/** Try a throwaway WebGL2 context; report the renderer or why not. WebGL2
+ *  only: three.js (r163+) refuses WebGL 1, so a WebGL 1-only system cannot
+ *  draw the scene either. */
 export function probeWebgl(doc: Document = document): WebglProbe {
   try {
     const c = doc.createElement("canvas");
-    const gl = (c.getContext("webgl2") ?? c.getContext("webgl")) as WebGLRenderingContext | null;
-    if (!gl) return { ok: false, reason: "no WebGL context (getContext returned null)" };
+    const gl = c.getContext("webgl2") as WebGL2RenderingContext | null;
+    if (!gl)
+      return {
+        ok: false,
+        reason: "no WebGL2 context (getContext returned null)",
+      };
     const dbg = gl.getExtension("WEBGL_debug_renderer_info");
     const renderer = String(gl.getParameter(dbg ? dbg.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
     gl.getExtension("WEBGL_lose_context")?.loseContext(); // free it now

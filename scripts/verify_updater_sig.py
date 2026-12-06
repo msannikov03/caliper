@@ -32,8 +32,14 @@ def load_pubkey(conf):
 def verify(sig_b64, data, key_id, key):
     """Raises on any mismatch; returns the trusted comment."""
     lines = base64.b64decode(sig_b64.strip()).decode().splitlines()
+    if len(lines) < 4:
+        raise ValueError("malformed signature file (expected 4 lines)")
     sig, trusted, gsig = base64.b64decode(lines[1]), lines[2], base64.b64decode(lines[3])
+    if len(sig) != 74 or len(gsig) != 64:
+        raise ValueError(f"malformed signature lengths ({len(sig)}, {len(gsig)})")
     alg, sid, s = sig[:2], sig[2:10], sig[10:74]
+    if alg not in (b"ED", b"Ed"):  # prehashed (BLAKE2b-512) or legacy; nothing else
+        raise ValueError(f"unsupported signature algorithm {alg!r}")
     if sid != key_id:
         raise ValueError("signed with a different key (key id mismatch)")
     msg = hashlib.blake2b(data, digest_size=64).digest() if alg == b"ED" else data
@@ -55,6 +61,8 @@ def main():
     key_id, key = load_pubkey(a.conf)
     if a.manifest:
         m = json.load(open(a.manifest))
+        if not m.get("platforms"):
+            raise SystemExit("manifest has no platforms: nothing would update")
         ok = True
         for plat, entry in sorted(m["platforms"].items()):
             name = unquote(os.path.basename(urlparse(entry["url"]).path))

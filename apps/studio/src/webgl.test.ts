@@ -24,19 +24,25 @@ describe("probeWebgl", () => {
       getParameter: (k: number) => (k === 2 ? "llvmpipe (LLVM 15.0.7, 256 bits)" : "WebKit WebGL"),
     };
     const p = probeWebgl(fakeDoc((kind) => (kind === "webgl2" ? gl : null)));
-    expect(p).toEqual({ ok: true, renderer: "llvmpipe (LLVM 15.0.7, 256 bits)" });
+    expect(p).toEqual({
+      ok: true,
+      renderer: "llvmpipe (LLVM 15.0.7, 256 bits)",
+    });
     expect(lost).toBe(true);
   });
 
-  it("falls back to webgl1 and survives a throwing getContext", () => {
-    const gl1 = { RENDERER: 1, getExtension: () => null, getParameter: () => "WebKit WebGL" };
-    expect(probeWebgl(fakeDoc((k) => (k === "webgl" ? gl1 : null)))).toEqual({
-      ok: true,
-      renderer: "WebKit WebGL",
-    });
-    const p = probeWebgl(fakeDoc(() => {
-      throw new Error("boom");
-    }));
+  it("treats WebGL 1 only as unavailable (three.js needs WebGL2) and survives a throwing getContext", () => {
+    const gl1 = {
+      RENDERER: 1,
+      getExtension: () => null,
+      getParameter: () => "WebKit WebGL",
+    };
+    expect(probeWebgl(fakeDoc((k) => (k === "webgl" ? gl1 : null))).ok).toBe(false);
+    const p = probeWebgl(
+      fakeDoc(() => {
+        throw new Error("boom");
+      }),
+    );
     expect(p.ok).toBe(false);
   });
 });

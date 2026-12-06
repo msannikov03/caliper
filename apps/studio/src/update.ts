@@ -1,7 +1,9 @@
 // ============================================================
 // update.ts — auto-update surface over the tauri updater plugin.
-// The plugin verifies latest.json's minisign signature against the
-// pubkey baked into tauri.conf.json before anything is trusted; this
+// The plugin fetches latest.json over HTTPS and verifies the downloaded
+// artifact's minisign signature against the pubkey baked into
+// tauri.conf.json before installing it. A manifest without this platform
+// is a failed check (logged below), never an error shown to the user. This
 // module only sequences it: one silent check shortly after launch
 // (result logged, so headless runs can prove the loop), then install
 // strictly on the user's click. Nothing updates without consent.

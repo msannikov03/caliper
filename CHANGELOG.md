@@ -11,7 +11,36 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+### Added
+- **Caliper Studio for Linux (x86_64)**: an AppImage and a `.deb` (Ubuntu
+  22.04+, Debian 12+), with the MuJoCo contact sim bundled. Both update
+  themselves from the release manifest: the AppImage replaces itself in place;
+  the `.deb` installs through the system password prompt. CI builds them on
+  Ubuntu 22.04 and checks them in clean Ubuntu 22.04 / 24.04 and Debian 12
+  containers (the UI mounts, WebGL starts, the bundled `libmujoco` is the one
+  loaded).
+- A real-arm sample, the **SO-101** (TheRobotStudio's SO-ARM100 model,
+  Apache-2.0; meshes decimated, attribution in `oracle/fixtures/robots/so101/`).
+  It is now the default sample; `showcase6` is still in the list.
+- When WebGL2 cannot start, Studio says so ("3D view unavailable", with the
+  fix for the platform) instead of showing an empty viewport. On Linux it
+  first checks that the system's OpenGL ES library loads: without it,
+  WebKitGTK's page process aborts on the first WebGL request.
+- `scripts/verify_updater_sig.py` checks every entry of an update manifest
+  against the signing key the app ships with, before the manifest is uploaded.
+
 ### Fixed
+- Studio: the flickering disc at the robot's base. The synthetic base plate
+  was drawn on top of the robot's own base geometry (for `showcase6` the very
+  same cylinder), and the two z-fought; the grid also shared their bottom
+  plane. The plate is now drawn only for a root link without geometry, the
+  grid sits just below the floor, and the camera can no longer orbit under it.
+- Studio: the cyan joint markers are drawn only on links without their own
+  geometry; on the SO-101 they covered the real motors.
+- Studio: shortcut labels read `Ctrl+…` on Linux (`⌘` stays on macOS); the
+  keys themselves always accepted both.
+- Studio log: `dropped_meshes` no longer counts a mesh reused by several links
+  as dropped.
 - `caliper_learn.profile`: `profile_rollout` takes an optional `clock` (a
   nanosecond counter, `time.perf_counter_ns` by default). Its tests now run on a
   deterministic clock; on loaded CI runners, scheduler noise used to fake or

@@ -209,15 +209,15 @@ class LatencyReport:
         return "\n".join(out) + "\n"
 
 
-def _instrumentation_baseline(ticks: int) -> float:
+def _instrumentation_baseline(ticks: int, clock=time.perf_counter_ns) -> float:
     """Median per-tick cost (ns) of the timing scaffold itself: the same four
     `perf_counter_ns` calls + appends a real tick pays, on an empty loop."""
     t0s, samples = [], []
     for _ in range(max(ticks, 64)):
-        t0 = time.perf_counter_ns()
-        t1 = time.perf_counter_ns()  # noqa: F841 — mirrors the real loop's shape
-        t2 = time.perf_counter_ns()  # noqa: F841
-        t3 = time.perf_counter_ns()
+        t0 = clock()
+        t1 = clock()  # noqa: F841 — mirrors the real loop's shape
+        t2 = clock()  # noqa: F841
+        t3 = clock()
         t0s.append(t0)
         samples.append(t3 - t0)
     return float(np.median(samples))
@@ -373,6 +373,7 @@ def profile_rollout(
     fps: int = 50,
     obs_builder=None,
     warmup: int = 0,
+    clock=time.perf_counter_ns,
 ) -> LatencyReport:
     """Profile `policy` driving `control_loop` for `ticks` steps at an `fps` budget.
 
@@ -385,6 +386,8 @@ def profile_rollout(
       defaults to the deploy conventions (see `_default_obs_builder`).
     - `warmup`: ticks executed before measurement starts (excluded from all
       stats; useful to keep one-time lazy init out of the refill numbers).
+    - `clock`: a zero-arg nanosecond counter, `time.perf_counter_ns` by default.
+      Tests pass a deterministic one, so scheduler noise cannot fake a spike.
 
     Timing methodology: `time.perf_counter_ns` around each stage; the median
     per-tick cost of an empty instrumented loop is measured first and subtracted
@@ -414,7 +417,7 @@ def profile_rollout(
     if hasattr(policy, "reset"):
         policy.reset()  # fresh action queue: refill phase starts at absolute tick 0
 
-    overhead_ns = _instrumentation_baseline(ticks)
+    overhead_ns = _instrumentation_baseline(ticks, clock)
 
     for _ in range(warmup):
         cl.step_with_target(np.asarray(predict(obs_builder(cl)), dtype=np.float32).tolist())
@@ -424,13 +427,13 @@ def profile_rollout(
     step_ns: list[int] = []
     t0s: list[int] = []
     for _ in range(ticks):
-        t0 = time.perf_counter_ns()
+        t0 = clock()
         obs = obs_builder(cl)
-        t1 = time.perf_counter_ns()
+        t1 = clock()
         action = predict(obs)
-        t2 = time.perf_counter_ns()
+        t2 = clock()
         cl.step_with_target(np.asarray(action, dtype=np.float32).tolist())
-        t3 = time.perf_counter_ns()
+        t3 = clock()
         t0s.append(t0)
         obs_ns.append(t1 - t0)
         inf_ns.append(t2 - t1)

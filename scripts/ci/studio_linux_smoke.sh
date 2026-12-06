@@ -114,6 +114,14 @@ else
   echo "renderer: NOT ready"
   [ "${SMOKE_ALLOW_NO_WEBGL:-0}" = 1 ] || fail=1
 fi
+# ...and once a frame has really been drawn (App.tsx, FirstFrameLog): the
+# renderer existing does not prove the scene renders without throwing
+if grep -q "first frame drawn" "$OUT/app.log" "$HOME"/.local/share/*/logs/*.log 2>/dev/null; then
+  echo "first frame: $(grep -h -o "first frame drawn.*" "$OUT/app.log" | head -n1)"
+else
+  echo "first frame: NOT drawn"
+  [ "${SMOKE_ALLOW_NO_WEBGL:-0}" = 1 ] || fail=1
+fi
 
 # diagnostic: where is a live-but-unpainted app stuck? (SMOKE_BACKTRACE=1;
 # needs gdb, and root with ptrace rights or passwordless sudo). The web

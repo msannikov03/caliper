@@ -3656,6 +3656,86 @@ fn missing_gles() -> Option<&'static str> {
     }
 }
 
+/// Linux AppImage: the AppImage runtime execs us holding descriptors it never
+/// marked close-on-exec, among them the pipe that keeps ITS mount alive. Every
+/// child we exec (the relaunch after a self-update, xdg-open, the policy child)
+/// inherited them, so after an update the OLD AppImage's runtime, its mount and
+/// the replaced 92 MB file lived on until the updated app quit. Marking what we
+/// inherited close-on-exec fixes that: this process keeps the descriptors (our
+/// own mount must live exactly as long as we do), exec'd children stop getting
+/// them. Everything opened later (std, GLib, WebKit) is close-on-exec already,
+/// and WebKit hands its helpers their descriptors explicitly. Runs first in
+/// `run()`, before any thread exists. Returns how it was done, for the log.
+#[cfg(target_os = "linux")]
+fn cloexec_inherited_fds() -> Option<String> {
+    std::env::var_os("APPIMAGE")?; // .deb and dev builds: nothing inherited to fix
+    Some(cloexec_from(3))
+}
+
+/// Set FD_CLOEXEC on every descriptor >= `first` (closes nothing).
+#[cfg(target_os = "linux")]
+fn cloexec_from(first: libc::c_uint) -> String {
+    // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only sets a flag. The raw
+    // syscall avoids requiring glibc 2.34's close_range symbol.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if rc == 0 {
+        return "close_range".into();
+    }
+    // kernel < 5.11 or a seccomp filter: walk /proc/self/fd instead
+    let why = std::io::Error::last_os_error();
+    let fds: Vec<libc::c_int> = match std::fs::read_dir("/proc/self/fd") {
+        Ok(dir) => dir
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|&fd: &libc::c_int| fd >= first as libc::c_int)
+            .collect(),
+        Err(e) => return format!("not applied (close_range: {why}; /proc/self/fd: {e})"),
+    };
+    for fd in fds {
+        // SAFETY: a number that is already closed (read_dir's own descriptor)
+        // just fails with EBADF.
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFD);
+            if fl >= 0 && fl & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    format!("/proc/self/fd walk (close_range: {why})")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cloexec_tests {
+    #[test]
+    fn an_inherited_pipe_becomes_close_on_exec() {
+        let mut fds: [libc::c_int; 2] = [0; 2];
+        // SAFETY: plain pipe(2): neither end is close-on-exec, like the
+        // AppImage runtime's keep-alive pipe
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        for fd in fds {
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+                0
+            );
+        }
+        let how = super::cloexec_from(fds[0].min(fds[1]) as libc::c_uint);
+        for fd in fds {
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(
+                fl >= 0 && fl & libc::FD_CLOEXEC != 0,
+                "not close-on-exec after {how}"
+            );
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
 /// Page script run before the app's own code: tells the frontend (src/webgl.ts)
 /// not to touch WebGL at all when the system cannot provide it.
 fn gl_init_script() -> String {
@@ -3669,6 +3749,10 @@ fn gl_init_script() -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before anything else, while this is the only thread (see the function).
+    #[cfg(target_os = "linux")]
+    let fd_hygiene = cloexec_inherited_fds();
+
     // Panic hook FIRST — before the Builder ever runs — so even a panic during
     // plugin/setup init leaves a trace. Captures message + location at error
     // level, then chains to the previous hook so the default stderr backtrace
@@ -3703,7 +3787,11 @@ pub fn run() {
                 .js_init_script(gl_init_script())
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            if let Some(how) = &fd_hygiene {
+                log::info!("AppImage: inherited descriptors set close-on-exec ({how})");
+            }
             // Saved poses persist next to the saved graphs.
             if let Ok(dir) = app.path().app_data_dir() {
                 let state = app.state::<AppState>();

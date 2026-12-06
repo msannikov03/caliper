@@ -1,9 +1,9 @@
 fn main() {
-    // Linux bundles with contact sim carry libmujoco at
-    // <prefix>/lib/caliper-studio/ next to <prefix>/bin/caliper-studio, both in
-    // the .deb (/usr) and inside the AppImage (usr/). One relative RUNPATH
-    // finds it in both. (macOS gets its @executable_path rpath from
-    // tauri-build via bundle.macOS.frameworks.)
+    // The Linux .deb with contact sim installs libmujoco at
+    // /usr/lib/caliper-studio/ beside /usr/bin/caliper-studio; this relative
+    // RUNPATH finds it. (The AppImage carries it in usr/lib/ on its own
+    // LD_LIBRARY_PATH; macOS gets its @executable_path rpath from tauri-build
+    // via bundle.macOS.frameworks.)
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_MUJOCO");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var_os("CARGO_FEATURE_MUJOCO").is_some()

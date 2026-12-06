@@ -1,8 +1,8 @@
 [package]
 name = "studio"
 version = "0.3.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Caliper Studio: a desktop workbench for robot arms (kinematics, IK, contact simulation, datasets)"
+authors = ["Caliper contributors"]
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

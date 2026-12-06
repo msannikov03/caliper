@@ -13,7 +13,9 @@ a hopeful estimate.
 
 | Claim | Target | Measured | Measured on |
 |---|---|---|---|
-| Studio install (`.dmg`) | ≤ 250 MB | **10.4 MB** (aarch64 `.dmg`, MuJoCo dylib bundled) | Apple M3 Max, 36 GB, macOS, rev `1dd648c`, 2026-07-13 |
+| Studio install (`.dmg`) | ≤ 250 MB | **15.7 MB** (aarch64 `.dmg`, MuJoCo dylib + SO-101 meshes bundled) | the signed 0.3.1 release build, rev `31ebc64`, 2026-12-05 |
+| Studio install (Linux `.deb`) | ≤ 250 MB | **15.5 MB** (x86_64, MuJoCo bundled; WebKitGTK comes from apt) | CI build (`studio-linux`), rev `0cc7378`, 2026-12-05 |
+| Studio install (Linux AppImage) | ≤ 250 MB | **92.5 MB** (x86_64, MuJoCo + its own WebKitGTK/GTK stack) | CI build (`studio-linux`), rev `0cc7378`, 2026-12-05 |
 | Python wheel | ≤ 100 MB | TBD — run `scripts/measure_lightweight.sh` | — |
 | Cold CLI → robot loaded + FK | ≤ 5 s | TBD — run `scripts/measure_lightweight.sh` ¹ | — |
 | RAM, full app + sim | ≤ 1 GB | TBD (Studio); headless plan+sim peak RSS below ¹ | — |
@@ -73,7 +75,7 @@ follow the links, they may have changed.
 | **NVIDIA Isaac Sim** | ~10 GB-class download, 50 GB disk recommended | **RTX GPU required** (min. GeForce RTX 3070-class); 32 GB RAM min, 64 GB recommended [\[req\]](https://docs.isaacsim.omniverse.nvidia.com/latest/installation/requirements.html) | first launch compiles shaders — minutes, on qualifying hardware only |
 | **MoveIt 2** | full ROS 2 desktop install (multi-GB); prebuilt binaries are Ubuntu-via-apt, everything else is a colcon source build [\[install\]](https://moveit.ai/install-moveit2/binary/) | no GPU, but a supported Ubuntu/ROS 2 pairing | a workspace build from source is commonly tens of minutes |
 | **lerobot** (pip) | `pip install "lerobot[dataset]"` (≥ 0.6 the bare install can't even load datasets) pulls PyTorch (+CUDA wheels on Linux, ~2.5 GB for torch alone [\[pypi\]](https://pypi.org/project/torch/#files)) plus the `av` FFmpeg wheel — a multi-GB environment [\[lerobot\]](https://pypi.org/project/lerobot/) | CPU works; GPU needed for serious training | minutes of dependency resolution + download |
-| **Caliper** | one 10 MB `.dmg`, one CLI binary, one abi3 wheel | **no GPU, no ROS, no CUDA** — a laptop | see the table above |
+| **Caliper** | one 16 MB `.dmg` (Linux: a 16 MB `.deb`), one CLI binary, one abi3 wheel | **no GPU, no ROS, no CUDA** — a laptop | see the table above |
 
 To be fair to the incumbents: Isaac Sim is a photorealistic GPU simulator,
 MoveIt is a full ROS 2 planning framework, and lerobot ships an entire

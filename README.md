@@ -74,8 +74,9 @@ message, and a fix hint. See
 time, RAM, record overhead — every figure (and every still-`TBD` cell) lives
 in **[Lightweight, measured](docs/book/src/reference/lightweight.md)**,
 produced by `scripts/measure_lightweight.sh` with machine + git-rev provenance
-stamped on. Current headline: the Studio `.dmg` is **11 MB** with the MuJoCo
-contact engine bundled.
+stamped on. Current headline: the Studio `.dmg` is **16 MB** with the MuJoCo
+contact engine and the SO-101 sample meshes inside; on Linux the `.deb` is
+16 MB and the AppImage 93 MB (it carries its own WebKitGTK).
 
 The engine math itself is cross-validated against
 [Pinocchio](https://github.com/stack-of-tasks/pinocchio) and NumPy (residuals

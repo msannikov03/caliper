@@ -176,15 +176,17 @@ export const KIND_ORDER: KindName[] = [
   "scope",
 ];
 
-// ---- handle colors (config=amber, pose=blue, clip=green, report=grey) ----
+// ---- handle colors (config=teal, pose=blue, clip=green, report=grey) ----
+// mid-tones that read on both themes; none of them is the amber accent,
+// which marks selection
 export const PORT_COLORS: Record<PortType, string> = {
-  config: "#f5a623",
-  pose: "#5a9bff",
-  clip: "#5aff7a",
-  report: "#9a9aa6",
+  config: "#24a89a",
+  pose: "#4a8ff0",
+  clip: "#33b273",
+  report: "#8f939b",
 };
 /** A union input port (e.g. config|pose) gets its own violet handle. */
-export const UNION_COLOR = "#b39ddb";
+export const UNION_COLOR = "#a58ad8";
 
 export function inHandleColor(p: InPortDef): string {
   return p.types.length > 1 ? UNION_COLOR : PORT_COLORS[p.types[0]];

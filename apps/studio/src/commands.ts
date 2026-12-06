@@ -15,6 +15,7 @@ export type CommandSection =
   | "Simulate"
   | "Graph"
   | "Data"
+  | "View"
   | "Help";
 
 /** Section order — build order, header order, and the ranking tiebreak. */
@@ -25,7 +26,8 @@ const SECTION_ORDER: Record<CommandSection, number> = {
   Simulate: 3,
   Graph: 4,
   Data: 5,
-  Help: 6,
+  View: 6,
+  Help: 7,
 };
 
 export interface Command {
@@ -58,6 +60,9 @@ export interface CommandCtx {
    *  commands are NOT listed at all — the palette is byte-identical to a
    *  pre-contact build. */
   contactEngine: boolean;
+  /** the theme choice (system = follow the OS) and the theme on screen */
+  themePref: "system" | "dark" | "light";
+  theme: "dark" | "light";
   actions: {
     openUrdf: () => void;
     openTask: () => void; // native open dialog → task_open (+ Simulate mode)
@@ -81,6 +86,7 @@ export interface CommandCtx {
     openDataset: () => void; // native directory dialog → dataset_open (+ Data mode)
     refreshDataset: () => void; // re-list the open dataset from disk
     showTour: () => void; // replay the first-run tour (pure FE overlay)
+    setThemePref: (p: "system" | "dark" | "light") => void; // theme.ts
   };
 }
 
@@ -116,6 +122,8 @@ export function buildCommands(ctx: CommandCtx): Command[] {
     urdfPath,
     datasetLoaded,
     contactEngine,
+    themePref,
+    theme,
     actions,
   } = ctx;
   const noRobot = robotLoaded ? null : "no robot loaded";
@@ -338,6 +346,24 @@ export function buildCommands(ctx: CommandCtx): Command[] {
     section: "Data",
     enabled: datasetLoaded,
     run: actions.refreshDataset,
+  });
+
+  // ---- View (the theme: a UI preference, valid in any state) ----
+  cmds.push({
+    id: "view.theme.toggle",
+    title: theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
+    hint: themePref === "system" ? "following the system" : undefined,
+    section: "View",
+    enabled: true,
+    run: () => actions.setThemePref(theme === "dark" ? "light" : "dark"),
+  });
+  cmds.push({
+    id: "view.theme.system",
+    title: "Theme: follow the system",
+    hint: themePref === "system" ? "active" : undefined,
+    section: "View",
+    enabled: themePref !== "system",
+    run: () => actions.setThemePref("system"),
   });
 
   // ---- Help (never gated: the tour is a pure overlay, valid in any state) ----

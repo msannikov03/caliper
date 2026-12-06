@@ -13,6 +13,7 @@ import {
   sevClass,
   sevLabel,
   visibleFindings,
+  groupFindings,
 } from "./doctor";
 import type { DataDoctorFinding, DoctorFinding, DoctorReport } from "./doctor";
 
@@ -174,5 +175,52 @@ describe("findingLocation", () => {
     expect(findingLocation(dataFinding({ episode: 1, frame: -1 }), rows)).toBeNull();
     expect(findingLocation(dataFinding({ episode: 1, frame: 2.5 }), rows)).toBeNull();
     expect(findingLocation(dataFinding({ episode: 9, frame: 1 }), rows)).toBeNull();
+  });
+});
+
+describe("groupFindings", () => {
+  const f = (code: string, message: string) => ({ code, message });
+  it("folds repeats of a code into one entry, keeping first-seen order", () => {
+    const g = groupFindings([
+      f("A001", "link `L1` has no <inertial>"),
+      f("A007", "mesh `base.stl` is huge"),
+      f("A001", "link `L2` has no <inertial>"),
+      f("A001", "link `L3` has no <inertial>"),
+    ]);
+    expect(g.map((x) => [x.first.code, x.count])).toEqual([
+      ["A001", 3],
+      ["A007", 1],
+    ]);
+    expect(g[0].first.message).toBe("link `L1` has no <inertial>");
+    expect(g[0].subjects).toEqual(["L1", "L2", "L3"]);
+  });
+  it("keeps findings apart when the same code says something different", () => {
+    const g = groupFindings([
+      f("A001", "link `L1` has no <inertial>: massless"),
+      f("A001", "moving link `L2` has no <inertial>; welded bodies carry mass"),
+      f("A006", "collision mesh `a.stl` has 90000 vertices"),
+      f("A006", "collision mesh `b.stl` has 120000 vertices"),
+      f("A003", "mesh `a.stl` on link `L1` is missing"),
+      f("A003", "mesh `b.stl` on link `L2` is missing"),
+    ]);
+    expect(g.map((x) => x.count)).toEqual([1, 1, 1, 1, 1, 1]);
+  });
+  it("keeps findings apart when the advice differs", () => {
+    const msg = (j: string) => `joint \`${j}\` <limit lower="x"> is not a number`;
+    const g = groupFindings([
+      { code: "A016", message: msg("j1"), fixHint: "repair with inject_limits", autoFixable: true },
+      { code: "A016", message: msg("j2"), fixHint: "fix the value by hand", autoFixable: false },
+      { code: "A016", message: msg("j3"), fixHint: "fix the value by hand", autoFixable: false },
+    ]);
+    expect(g.map((x) => [x.first.fixHint, x.count, x.subjects])).toEqual([
+      ["repair with inject_limits", 1, ["j1"]],
+      ["fix the value by hand", 2, ["j2", "j3"]],
+    ]);
+  });
+  it("counts findings without a quoted subject too", () => {
+    const g = groupFindings([f("A002", "no root link"), f("A002", "no root link")]);
+    expect(g).toHaveLength(1);
+    expect(g[0].count).toBe(2);
+    expect(g[0].subjects).toEqual([]);
   });
 });

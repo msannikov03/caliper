@@ -1,6 +1,7 @@
 import { useStore } from "../store";
 import { baseName } from "../commands";
-import { canRepair, sevClass, sevLabel, visibleFindings } from "../doctor/doctor";
+import { rpyFromColMajor } from "../coords";
+import { canRepair, groupFindings, sevClass, sevLabel, visibleFindings } from "../doctor/doctor";
 import "./hud.css";
 
 /** Compact banner cap: the worst findings (engine pre-sorts) + a "+N more". */
@@ -15,17 +16,36 @@ function DoctorFindings() {
   const repairAndReload = useStore((s) => s.repairAndReload);
   if (!doctor) return null;
 
-  const { shown, hidden } = visibleFindings(doctor.findings, HUD_FINDINGS_CAP);
+  // one row per code: seven links missing <inertial> is one problem, said
+  // once, with the other links named under it
+  const groups = groupFindings(doctor.findings);
+  const { shown, hidden } = visibleFindings(groups, HUD_FINDINGS_CAP);
+  const hiddenFindings = groups
+    .slice(shown.length)
+    .reduce((n, g) => n + g.count, 0);
   return (
     <div className="doctor-findings">
-      {shown.map((f, i) => (
+      {shown.map(({ first: f, count, subjects }, i) => (
         <div className="df-row" key={`${f.code}-${i}`} title={f.fixHint ?? undefined}>
           <span className={`sev-chip ${sevClass(f.severity)}`}>{sevLabel(f.severity)}</span>
           <span className="df-code">{f.code}</span>
-          <span className="df-msg">{f.message}</span>
+          <span className="df-msg">
+            {f.message}
+            {count > 1 && (
+              <span className="df-same">
+                {subjects.length === count
+                  ? `Same for ${subjects.slice(1).join(" · ")}`
+                  : `${count - 1} more like this`}
+              </span>
+            )}
+          </span>
         </div>
       ))}
-      {hidden > 0 && <div className="df-more">+{hidden} more (see `caliper doctor`)</div>}
+      {hidden > 0 && (
+        <div className="df-more">
+          +{hiddenFindings} more (see `caliper doctor`)
+        </div>
+      )}
       {canRepair(doctor) && (
         <button
           className="btn df-repair"
@@ -60,20 +80,51 @@ export function Hud() {
     );
   if (!robot)
     return (
-      <div className="hud">
+      <div className="hud tcp">
         <span className="eyebrow">Loading robot…</span>
       </div>
     );
 
   const tip = frames[robot.tip];
   const pos = tip ? [tip[12], tip[13], tip[14]] : [0, 0, 0];
+  const rpy = tip ? rpyFromColMajor(tip) : [0, 0, 0];
   const tipName = robot.frames[robot.tip]?.name ?? "—";
+  const mm = (x: number) => (x * 1000).toFixed(1).replace("-", "−");
+  const deg = (x: number) => ((x * 180) / Math.PI).toFixed(1).replace("-", "−");
 
   return (
-    <div className="hud">
-      <span className="eyebrow">Tool center point</span>
-      <div className="tip-name">{tipName}</div>
-      <div className="mono">xyz {pos.map((p) => p.toFixed(3)).join("  ")}</div>
+    <div className="hud tcp">
+      <span className="eyebrow" title="tool centre point, in the robot's base frame">
+        Tool · {tipName}
+      </span>
+      <div className="tcp-xyz">
+        <span>
+          <small>x</small>
+          {mm(pos[0])}
+        </span>
+        <span>
+          <small>y</small>
+          {mm(pos[1])}
+        </span>
+        <span>
+          <small>z</small>
+          {mm(pos[2])}
+          <span className="u">mm</span>
+        </span>
+        <span>
+          <small>r</small>
+          {deg(rpy[0])}
+        </span>
+        <span>
+          <small>p</small>
+          {deg(rpy[1])}
+        </span>
+        <span>
+          <small>y</small>
+          {deg(rpy[2])}
+          <span className="u">°</span>
+        </span>
+      </div>
       {repairedFrom && (
         <div className="mono repaired-note" title={repairedFrom}>
           repaired copy of {baseName(repairedFrom)}
@@ -81,10 +132,10 @@ export function Hud() {
       )}
       <div className={`ik ${ikOk ? "ok" : ikOk === false ? "fail" : ""}`}>
         {ikOk == null
-          ? "drag the tip gizmo to solve IK"
+          ? "Drag the tip gizmo to solve IK"
           : ikOk
-            ? `IK ✓  r=${res?.toExponential(1)}`
-            : `IK ✗  r=${res?.toExponential(1)}`}
+            ? `IK solved · residual ${res?.toExponential(1)}`
+            : `IK did not converge · residual ${res?.toExponential(1)}`}
       </div>
     </div>
   );

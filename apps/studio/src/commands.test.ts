@@ -25,6 +25,8 @@ function mkCtx(over: Partial<CommandCtx> = {}): CommandCtx {
     urdfPath: "/fx/showcase6.urdf",
     datasetLoaded: false,
     contactEngine: false, // default pins the no-mujoco build baseline
+    themePref: "system",
+    theme: "dark",
     actions: {
       openUrdf: noop,
       openTask: noop,
@@ -48,6 +50,7 @@ function mkCtx(over: Partial<CommandCtx> = {}): CommandCtx {
       openDataset: noop,
       refreshDataset: noop,
       showTour: noop,
+      setThemePref: noop,
     },
     ...over,
   };
@@ -288,6 +291,36 @@ describe("filterCommands", () => {
   });
 });
 
+describe("theme commands", () => {
+  it("the toggle names the other theme and makes it an explicit choice", () => {
+    const calls: string[] = [];
+    const ctx = mkCtx({ theme: "dark" });
+    ctx.actions.setThemePref = (p) => calls.push(p);
+    const t = byId(buildCommands(ctx), "view.theme.toggle");
+    expect(t.title).toBe("Switch to light theme");
+    expect(t.hint).toBe("following the system");
+    t.run();
+    expect(calls).toEqual(["light"]);
+    const light = byId(buildCommands(mkCtx({ theme: "light", themePref: "light" })), "view.theme.toggle");
+    expect(light.title).toBe("Switch to dark theme");
+    expect(light.hint).toBeUndefined();
+  });
+  it("follow-the-system is offered only after an explicit choice", () => {
+    expect(byId(buildCommands(mkCtx()), "view.theme.system").enabled).toBe(false);
+    const calls: string[] = [];
+    const ctx = mkCtx({ themePref: "dark" });
+    ctx.actions.setThemePref = (p) => calls.push(p);
+    const s = byId(buildCommands(ctx), "view.theme.system");
+    expect(s.enabled).toBe(true);
+    s.run();
+    expect(calls).toEqual(["system"]);
+  });
+  it("is never gated by robot or mode", () => {
+    const c = buildCommands(mkCtx({ robotLoaded: false, mode: "data" }));
+    expect(byId(c, "view.theme.toggle").enabled).toBe(true);
+  });
+});
+
 describe("baseName", () => {
   it("takes the last segment of unix and windows paths", () => {
     expect(baseName("/a/b/arm.urdf")).toBe("arm.urdf");
@@ -295,3 +328,4 @@ describe("baseName", () => {
     expect(baseName("bare.urdf")).toBe("bare.urdf");
   });
 });
+

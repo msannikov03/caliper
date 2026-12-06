@@ -11,7 +11,7 @@
 
 import { describe, it, expect } from "vitest";
 import * as THREE from "three";
-import { DISPLAY_UP, DISPLAY_UP_INV } from "./coords";
+import { DISPLAY_UP, DISPLAY_UP_INV, rpyFromColMajor } from "./coords";
 import { composeWorld, primitiveSpec } from "./three/Visuals";
 import type { VisualInfo } from "./store";
 
@@ -159,5 +159,28 @@ describe("Visuals helpers — composeWorld / primitiveSpec", () => {
     expect(cyl?.zAligned).toBe(true);
     // meshes carry no primitive spec (loaded asynchronously instead).
     expect(primitiveSpec({ ...base, kind: "mesh" })).toBeNull();
+  });
+});
+
+describe("rpyFromColMajor", () => {
+  const pose = (roll: number, pitch: number, yaw: number) => {
+    // URDF rpy: R = Rz(yaw) · Ry(pitch) · Rx(roll); three's "ZYX" order is the same
+    const m = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(roll, pitch, yaw, "ZYX"));
+    return m.elements; // column-major, like the engine's frames
+  };
+  it("recovers roll, pitch and yaw", () => {
+    const [r, p, y] = rpyFromColMajor(pose(0.3, -0.4, 1.2));
+    expect(r).toBeCloseTo(0.3);
+    expect(p).toBeCloseTo(-0.4);
+    expect(y).toBeCloseTo(1.2);
+  });
+  it("is identity at rest", () => {
+    expect(rpyFromColMajor(new THREE.Matrix4().elements).map((x) => x + 0)).toEqual([0, 0, 0]);
+  });
+  it("stays finite at gimbal lock", () => {
+    const [r, p, y] = rpyFromColMajor(pose(0, Math.PI / 2, 0.7));
+    expect(r).toBe(0);
+    expect(p).toBeCloseTo(Math.PI / 2);
+    expect(Number.isFinite(y)).toBe(true);
   });
 });

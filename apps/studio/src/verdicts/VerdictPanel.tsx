@@ -93,8 +93,8 @@ function Findings({ raw, clean }: { raw: FindingDoc[]; clean: string }) {
                   </span>
                 ))}
               </span>
+              {f.suggestion && <div className="vc-fix">Fix: {f.suggestion}</div>}
             </div>
-            {f.suggestion && <div className="vc-fix">fix: {f.suggestion}</div>}
           </div>
         );
       })}
@@ -239,7 +239,7 @@ function DebugBody({ doc }: { doc: DebugDoc }) {
   return (
     <div className="vc-section">
       <div className="vc-path" title={doc.policy_dir}>
-        {doc.policy_dir}
+        <bdi dir="ltr">{doc.policy_dir}</bdi>
       </div>
       <Findings raw={doc.findings} clean="No policy findings — every P-check passed." />
     </div>
@@ -266,32 +266,32 @@ function AutopsyBody({ doc }: { doc: AutopsyDoc }) {
     <div className="vc-section">
       <div className="vc-verdict">{doc.verdict}</div>
       <div className="vc-pair">
-        <span className="di-key">policy</span>
+        <span className="di-key">Policy</span>
         <span className="vc-path" title={doc.policy_dir}>
-          {doc.policy_dir}
+          <bdi dir="ltr">{doc.policy_dir}</bdi>
         </span>
       </div>
       <div className="vc-pair">
-        <span className="di-key">dataset</span>
+        <span className="di-key">Dataset</span>
         <span className="vc-path" title={doc.dataset_root}>
-          {doc.dataset_root}
+          <bdi dir="ltr">{doc.dataset_root}</bdi>
         </span>
       </div>
 
       <div className="vc-band">
-        <span className="eyebrow accent">D</span> dataset doctor
+        <span className="eyebrow strong">D</span> dataset doctor
       </div>
       <DatasetBody ds={doc.dataset} />
 
       <div className="vc-band">
-        <span className="eyebrow accent">P</span> policy debugger
+        <span className="eyebrow strong">P</span> policy debugger
       </div>
       <div className="vc-section">
         <Findings raw={doc.policy_findings} clean="No policy findings — every P-check passed." />
       </div>
 
       <div className="vc-band">
-        <span className="eyebrow accent">E</span> closed-loop eval
+        <span className="eyebrow strong">E</span> closed-loop eval
       </div>
       {doc.eval ? (
         <EvalBody doc={doc.eval} />
@@ -300,7 +300,7 @@ function AutopsyBody({ doc }: { doc: AutopsyDoc }) {
       )}
 
       <div className="vc-band">
-        <span className="eyebrow accent">L</span> deploy latency
+        <span className="eyebrow strong">L</span> deploy latency
       </div>
       {doc.latency ? (
         <ProfileBody doc={doc.latency} />
@@ -342,7 +342,7 @@ export function VerdictPanel() {
     return (
       <div className="verdict-card">
         <div className="vc-head">
-          <span className="eyebrow accent">Verdict</span>
+          <span className="eyebrow strong">Verdict</span>
           <button className="dd-close" aria-label="dismiss verdict error" onClick={clear}>
             ×
           </button>
@@ -355,14 +355,14 @@ export function VerdictPanel() {
   return (
     <div className="verdict-card">
       <div className="vc-head">
-        <span className="eyebrow accent">{verdictLabel(verdict.kind)}</span>
+        <span className="eyebrow strong">{verdictLabel(verdict.kind)}</span>
         <span className="vc-sum">{headerSummary(verdict)}</span>
         <button className="dd-close" aria-label="close verdict" onClick={clear}>
           ×
         </button>
       </div>
       <div className="vc-file" title={verdict.path}>
-        {verdict.path}
+        <bdi dir="ltr">{verdict.path}</bdi>
       </div>
       {verdict.kind === "eval" && <EvalBody doc={verdict.doc} />}
       {verdict.kind === "profile" && <ProfileBody doc={verdict.doc} />}

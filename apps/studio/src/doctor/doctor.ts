@@ -75,6 +75,48 @@ export function visibleFindings<T>(findings: T[], cap: number): { shown: T[]; hi
   return { shown: findings.slice(0, cap), hidden: findings.length - cap };
 }
 
+/** Findings that say the same thing about different subjects, as one entry:
+ *  the first (the engine sorts worst-first, so order of first appearance is
+ *  kept), how many there are, and the backtick-quoted subject of each (`L1`,
+ *  `L2`… — a link or joint name) so the rest can be listed by name instead of
+ *  repeated in full. Two findings fold only when their code matches AND their
+ *  messages are identical once the first quoted name is set aside: one code
+ *  has several message templates in the engine (A001, A002), and some carry
+ *  per-finding numbers (A006 vertex counts) that must stay visible. */
+export interface FindingGroup<T> {
+  first: T;
+  count: number;
+  subjects: string[];
+}
+export function groupFindings<
+  T extends { code: string; message: string; severity?: string; fixHint?: string | null; autoFixable?: boolean },
+>(
+  findings: T[],
+): FindingGroup<T>[] {
+  const groups = new Map<string, FindingGroup<T>>();
+  for (const f of findings) {
+    const subject = /`([^`]+)`/.exec(f.message)?.[1];
+    // the hint and repairability are part of "the same finding": one message
+    // can come with different advice (A016: auto-repair on a revolute joint,
+    // fix-by-hand on a prismatic one)
+    const key = [
+      f.code,
+      f.severity ?? "",
+      f.fixHint ?? "",
+      f.autoFixable ? "auto" : "",
+      f.message.replace(/`[^`]+`/, "`…`"),
+    ].join("\u0000");
+    const g = groups.get(key);
+    if (g) {
+      g.count += 1;
+      if (subject) g.subjects.push(subject);
+    } else {
+      groups.set(key, { first: f, count: 1, subjects: subject ? [subject] : [] });
+    }
+  }
+  return [...groups.values()];
+}
+
 /** True when a repair run would actually change something — gates the
  *  "Repair & reload" button. */
 export function canRepair(report: DoctorReport | null): boolean {

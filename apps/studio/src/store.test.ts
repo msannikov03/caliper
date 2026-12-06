@@ -3082,3 +3082,46 @@ describe("openVerdict — verdict files land in the store or say why not", () =>
     expect(useStore.getState().verdictError).toBeNull();
   });
 });
+
+describe("freeSpot (where a new graph node lands)", () => {
+  it("falls back below everything when no spot near the point is clear", async () => {
+    const { freeSpot } = await import("./store");
+    const huge = [{ id: "h", position: { x: -5000, y: -5000 }, measured: { width: 10000, height: 10000 } }];
+    const p = freeSpot({ x: 0, y: 0 }, huge as never);
+    expect(p.y).toBeGreaterThanOrEqual(5000 + 16);
+  });
+  const at = (x: number, y: number, w = 240, h = 150) => ({
+    position: { x, y },
+    measured: { width: w, height: h },
+  });
+  it("takes the asked spot when it is free", async () => {
+    const { freeSpot } = await import("./store");
+    expect(freeSpot({ x: 100.4, y: 50.6 }, [])).toEqual({ x: 100, y: 51 });
+    expect(freeSpot({ x: 0, y: 0 }, [at(400, 0)])).toEqual({ x: 0, y: 0 });
+  });
+  it("moves to the nearest spot whose box clears every node", async () => {
+    const { freeSpot } = await import("./store");
+    const nodes = [at(0, 0)];
+    const p = freeSpot({ x: 0, y: 0 }, nodes);
+    // no overlap with the node's box grown by the 16 px gap
+    const clear =
+      p.x + 240 <= -16 || p.x >= 240 + 16 || p.y + 150 <= -16 || p.y >= 150 + 16;
+    expect(clear).toBe(true);
+    // and it is the near side: straight below (166 → 168 on the grid)
+    expect(p).toEqual({ x: 0, y: 168 });
+  });
+  it("never stacks a run of new nodes", async () => {
+    const { freeSpot } = await import("./store");
+    const nodes: ReturnType<typeof at>[] = [];
+    for (let k = 0; k < 6; k++) {
+      const p = freeSpot({ x: 0, y: 0 }, nodes);
+      for (const n of nodes) {
+        const overlap =
+          p.x < n.position.x + 240 && p.x + 240 > n.position.x &&
+          p.y < n.position.y + 150 && p.y + 150 > n.position.y;
+        expect(overlap).toBe(false);
+      }
+      nodes.push(at(p.x, p.y));
+    }
+  });
+});

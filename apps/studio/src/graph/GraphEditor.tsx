@@ -5,7 +5,9 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import "@xyflow/react/dist/style.css";
 import "./graph.css";
 import { useStore } from "../store";
+import { usePalette, useTheme } from "../theme";
 import { IS_MAC } from "../keys";
+import { Icon } from "../ui/icons";
 import { nodeTypes } from "./nodes";
 import { KIND_ORDER, NODE_SPECS } from "./spec";
 import type { KindName, NodeCategory } from "./spec";
@@ -18,8 +20,10 @@ let flow: ReactFlowInstance<CNode, CEdge> | null = null;
 
 /** Re-frame the canvas around the whole graph (Fit button + palette command). */
 export function fitGraphView(): void {
-  void flow?.fitView({ padding: 0.15, duration: 220 });
+  void flow?.fitView({ ...FIT, duration: 220 });
 }
+/** Fit never zooms past 1:1: one node shouldn't fill the canvas. */
+const FIT = { padding: 0.18, maxZoom: 1 };
 
 /** Native save dialog → write the CURRENT canvas as a .caliper-graph.json. */
 export async function exportGraphToFile(): Promise<void> {
@@ -51,6 +55,20 @@ const CATEGORY_LABEL: Record<NodeCategory, string> = {
   sink: "Sinks",
 };
 
+/** The middle of the visible canvas right of the node palette, in flow
+ *  coordinates, less half a node: where a new node lands. */
+function viewMiddle(): { x: number; y: number } | undefined {
+  const el = document.querySelector(".graph-editor .react-flow");
+  if (!flow || !el) return undefined;
+  const r = el.getBoundingClientRect();
+  const left = r.left + 176; // the palette card covers the left edge
+  const p = flow.screenToFlowPosition({
+    x: left + (r.right - left) / 2,
+    y: r.top + r.height * 0.42,
+  });
+  return { x: p.x - 120, y: p.y - 60 };
+}
+
 function Palette() {
   const addGraphNode = useStore((s) => s.addGraphNode);
   const cats: NodeCategory[] = ["source", "compute", "sink"];
@@ -65,8 +83,9 @@ function Palette() {
               key={k}
               className={`g-palette-btn pb-${cat}`}
               title={NODE_SPECS[k].blurb}
-              onClick={() => addGraphNode(k)}
+              onClick={() => addGraphNode(k, viewMiddle())}
             >
+              <i className="pb-dot" aria-hidden="true" />
               {NODE_SPECS[k].label}
             </button>
           ))}
@@ -77,6 +96,8 @@ function Palette() {
 }
 
 export function GraphEditor() {
+  const theme = useTheme();
+  const palette = usePalette();
   const nodes = useStore((s) => s.graphNodes);
   const edges = useStore((s) => s.graphEdges);
   const onNodesChange = useStore((s) => s.onGraphNodesChange);
@@ -119,102 +140,137 @@ export function GraphEditor() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // drop the module-scope instance when the editor unmounts (mode switch)
-  useEffect(() => () => {
-    flow = null;
-  }, []);
+  // publish the instance module-wide while this editor is mounted. State + an
+  // effect, not a bare onInit assignment: a StrictMode remount runs the
+  // cleanup again, and onInit is not called a second time.
+  const [instance, setInstance] = useState<ReactFlowInstance<CNode, CEdge> | null>(null);
+  useEffect(() => {
+    flow = instance;
+    return () => {
+      if (flow === instance) flow = null;
+    };
+  }, [instance]);
 
   return (
     <div className="graph-editor">
       <div className="g-toolbar">
-        <button className="g-run" disabled={!robot} onClick={() => void runGraph()}>
-          ▶ Run
+        <button className="btn primary" disabled={!robot} onClick={() => void runGraph()}>
+          <Icon name="play" size={13} />
+          Run
         </button>
         <button
-          className="g-run-live"
+          className="btn"
           disabled={!robot}
           title="Run, then stream the Scope traces in for a live feel (build-checked only)"
           onClick={() => void runGraphLive()}
         >
-          ⦿ Run Live
+          <Icon name="record" size={13} />
+          Run live
         </button>
-        <button className="g-validate" disabled={!robot} onClick={() => void validateGraph()}>
-          ✓ Validate
-        </button>
-        <span className="g-sep" />
-        <input
-          className="g-name"
-          placeholder="graph name"
-          value={graphName}
-          onChange={(e) => setGraphName(e.target.value)}
-        />
-        <button
-          disabled={!graphName.trim()}
-          onClick={() => void saveGraph(graphName.trim())}
-        >
-          Save
-        </button>
-        <select
-          className="g-load"
-          value={loadSel}
-          onChange={(e) => setLoadSel(e.target.value)}
-        >
-          <option value="">load…</option>
-          {saved.map((n) => (
-            <option key={n} value={n}>
-              {n}
-            </option>
-          ))}
-        </select>
-        <button disabled={!loadSel} onClick={() => void loadGraph(loadSel)}>
-          Load
-        </button>
-        <button title="refresh saved list" onClick={() => void refreshGraphList()}>
-          ⟳
+        <button className="btn" disabled={!robot} onClick={() => void validateGraph()}>
+          <Icon name="check" size={13} />
+          Validate
         </button>
         <span className="g-sep" />
+        <span className="g-save">
+          <input
+            className="g-name"
+            placeholder="Graph name"
+            aria-label="Graph name"
+            value={graphName}
+            onChange={(e) => setGraphName(e.target.value)}
+          />
+          <button
+            className="btn"
+            disabled={!graphName.trim()}
+            title="Save this graph under the name"
+            onClick={() => void saveGraph(graphName.trim())}
+          >
+            <Icon name="save" size={13} />
+            Save
+          </button>
+        </span>
+        <span className="g-saved">
+          <span className="g-select">
+            <select
+              className="g-load"
+              aria-label="Saved graphs"
+              value={loadSel}
+              disabled={saved.length === 0}
+              onChange={(e) => setLoadSel(e.target.value)}
+            >
+              <option value="">{saved.length ? "Saved graphs" : "No saved graphs"}</option>
+              {saved.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            <Icon name="chevron" size={13} className="g-chev" />
+          </span>
+          <button className="btn" disabled={!loadSel} onClick={() => void loadGraph(loadSel)}>
+            Load
+          </button>
+          <button
+            className="icon-btn"
+            title="Refresh the saved list"
+            aria-label="Refresh the saved list"
+            onClick={() => void refreshGraphList()}
+          >
+            <Icon name="reload" size={14} />
+          </button>
+        </span>
+        <span className="g-sp" />
         <button
-          disabled={!robot}
-          title="Export the canvas to a .caliper-graph.json file"
-          onClick={() => void exportGraphToFile()}
-        >
-          Export…
-        </button>
-        <button
+          className="icon-btn"
           title="Import a .caliper-graph.json file"
+          aria-label="Import graph file"
           onClick={() => void importGraphFromFile()}
         >
-          Import…
-        </button>
-        <span className="g-sep" />
-        <button title="Fit the view to the graph" onClick={fitGraphView}>
-          Fit
+          <Icon name="open" size={15} />
         </button>
         <button
-          className="g-danger"
+          className="icon-btn"
+          disabled={!robot}
+          title="Export the canvas to a .caliper-graph.json file"
+          aria-label="Export graph file"
+          onClick={() => void exportGraphToFile()}
+        >
+          <Icon name="download" size={15} />
+        </button>
+        <button
+          className="icon-btn"
+          title="Fit the view to the graph"
+          aria-label="Fit the view to the graph"
+          onClick={fitGraphView}
+        >
+          <Icon name="fit" size={15} />
+        </button>
+        <button
+          className="icon-btn danger"
           disabled={!hasSelection}
           title={`Delete selected nodes/edges (${IS_MAC ? "⌫ / ⌦" : "Backspace / Delete"})`}
+          aria-label="Delete selection"
           onClick={deleteSelection}
         >
-          ✕ Delete
+          <Icon name="trash" size={15} />
         </button>
       </div>
       {banner && <div className="g-banner">{banner}</div>}
       <div className="g-canvas">
         <Palette />
         <ReactFlow
+          colorMode={theme}
           nodes={nodes}
           edges={edges}
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
-          onInit={(inst) => {
-            flow = inst;
-          }}
+          onInit={setInstance}
           nodeTypes={nodeTypes}
-          colorMode="dark"
           deleteKeyCode={["Backspace", "Delete"]}
           fitView
+          fitViewOptions={FIT}
           minZoom={0.2}
           maxZoom={2.5}
           defaultEdgeOptions={{ animated: false }}
@@ -224,17 +280,19 @@ export function GraphEditor() {
             variant={BackgroundVariant.Dots}
             gap={22}
             size={1}
-            color="rgba(255,255,255,0.06)"
+            color={theme === "light" ? "rgba(20,22,26,0.14)" : "rgba(255,255,255,0.07)"}
           />
           <Controls showInteractive={false} />
-          <MiniMap
-            pannable
-            zoomable
-            bgColor="#0b0d10"
-            nodeColor="#22262e"
-            nodeStrokeColor="rgba(255,255,255,0.12)"
-            maskColor="rgba(11,13,16,0.66)"
-          />
+          {nodes.length > 0 && (
+            <MiniMap
+              pannable
+              zoomable
+              bgColor={palette.surface}
+              nodeColor={theme === "light" ? "#e3e1dc" : "#30333a"}
+              nodeStrokeColor={palette.border}
+              maskColor={theme === "light" ? "rgba(236,235,231,0.7)" : "rgba(17,18,20,0.66)"}
+            />
+          )}
         </ReactFlow>
       </div>
     </div>

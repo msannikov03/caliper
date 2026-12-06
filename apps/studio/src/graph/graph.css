@@ -1,15 +1,10 @@
 /* ============================================================
-   CALIPER STUDIO — GRAPH EDITOR · DIRECTION A · "INSTRUMENT"
-   Co-located styling for the typed-dataflow editor. Matches the
-   lookbook "(b) Graph editor" screen: machined node cards over a
-   dark base with a faint dot grid, typed color-coded handles, and
-   a palette-themed uPlot Scope.
-
-   All rules are scoped under `.graph-editor` / `.react-flow` so they
-   are self-sufficient AND reliably out-specify any legacy single-class
-   graph rules in App.css regardless of stylesheet load order. Tokens
-   come from design/tokens.css (auto-loaded). Accent (#7C82FF) is
-   reserved for active / primary / running only.
+   CALIPER STUDIO — GRAPH EDITOR · "PENDANT"
+   The typed-dataflow editor: node cards over the view colour with a
+   faint dot grid, typed colour-coded handles, a palette-themed Scope.
+   Buttons come from the shared vocabulary in App.css (.btn, .icon-btn);
+   this file only lays them out. Everything is scoped under .graph-editor.
+   Amber marks the one primary action, a selection, or a running node.
    ============================================================ */
 
 /* ---- shell ------------------------------------------------- */
@@ -21,127 +16,95 @@
   background: var(--base);
 }
 
-/* ---- toolbar (command bar) --------------------------------- */
+/* ---- toolbar: run · save/load · file and view ------------- */
 .graph-editor .g-toolbar {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 8px;
   flex-wrap: wrap;
-  padding: 9px 14px;
-  background: linear-gradient(180deg, var(--surface), var(--base));
+  gap: 6px;
+  row-gap: 6px;
+  min-height: 48px;
+  padding: 8px 12px;
+  background: var(--base);
   border-bottom: 1px solid var(--border);
-  flex: 0 0 auto;
 }
-.graph-editor .g-toolbar button {
-  font-family: var(--ui);
-  background: var(--raised);
-  color: var(--text);
-  border: 1px solid var(--border-2);
-  border-radius: var(--r);
-  padding: 6px 13px;
-  cursor: pointer;
-  font-size: 12.5px;
-  font-weight: 500;
-  letter-spacing: -0.005em;
-  transition:
-    background 0.16s ease,
-    border-color 0.16s ease,
-    transform 0.08s ease;
-}
-.graph-editor .g-toolbar button:hover:not(:disabled) {
-  background: var(--raised-2);
-  border-color: rgba(255, 255, 255, 0.18);
-}
-.graph-editor .g-toolbar button:active:not(:disabled) {
-  transform: translateY(1px);
-}
-.graph-editor .g-toolbar button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.graph-editor .g-toolbar button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-/* primary "Run" — the one accent in the bar */
-.graph-editor .g-toolbar button.g-run {
-  background: var(--accent);
-  color: #fff;
-  font-weight: 600;
-  border-color: transparent;
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.18) inset,
-    0 6px 18px -8px var(--accent-glow);
-}
-.graph-editor .g-toolbar button.g-run:hover:not(:disabled) {
-  background: #8b90ff;
-}
-/* Run Live — accent-outlined ghost */
-.graph-editor .g-toolbar button.g-run-live {
-  color: var(--accent);
-  font-weight: 600;
-  border-color: rgba(124, 130, 255, 0.4);
-}
-.graph-editor .g-toolbar button.g-run-live:hover:not(:disabled) {
-  background: rgba(124, 130, 255, 0.08);
-}
-/* Validate — quiet good/green cast */
-.graph-editor .g-toolbar button.g-validate {
-  color: var(--good);
-}
-.graph-editor .g-toolbar button.g-validate:hover:not(:disabled) {
-  border-color: rgba(61, 214, 140, 0.4);
-}
-/* Delete selected — quiet danger cast (keyboard ⌫/⌦ is the primary path) */
-.graph-editor .g-toolbar button.g-danger {
-  color: var(--singular);
-}
-.graph-editor .g-toolbar button.g-danger:hover:not(:disabled) {
-  border-color: rgba(255, 92, 108, 0.4);
-}
-
 .graph-editor .g-sep {
   width: 1px;
   height: 18px;
-  background: var(--border);
   margin: 0 4px;
+  background: var(--border-2);
+}
+.graph-editor .g-sp {
+  flex: 1;
+}
+.graph-editor .g-save,
+.graph-editor .g-saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .graph-editor .g-name,
 .graph-editor .g-load {
-  background: var(--base);
+  height: 28px;
+  padding: 0 9px;
+  background: var(--field);
   color: var(--text);
   border: 1px solid var(--border-2);
   border-radius: var(--r);
-  padding: 6px 9px;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
+  font-family: var(--ui);
+  font-size: 12px;
   outline: none;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .graph-editor .g-name {
-  width: 116px;
+  width: 128px;
+}
+.graph-editor .g-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.graph-editor .g-load {
+  appearance: none;
+  -webkit-appearance: none;
+  max-width: 160px;
+  padding-right: 26px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.graph-editor .g-load:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+.graph-editor .g-load option {
+  background: var(--surface);
+  color: var(--text);
+}
+.graph-editor .g-chev {
+  position: absolute;
+  right: 8px;
+  pointer-events: none;
+  color: var(--muted);
 }
 .graph-editor .g-name::placeholder {
   color: var(--faint);
 }
 .graph-editor .g-name:focus,
 .graph-editor .g-load:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(124, 130, 255, 0.15);
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-/* diagnostics banner */
+/* diagnostics banner: a problem, so red */
 .graph-editor .g-banner {
   flex: 0 0 auto;
   padding: 7px 14px;
-  background: rgba(255, 92, 108, 0.12);
-  color: var(--singular);
-  border-bottom: 1px solid rgba(255, 92, 108, 0.28);
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-bottom: 1px solid rgb(var(--danger-rgb) / 0.28);
   font-family: var(--mono);
   font-size: 11.5px;
-  letter-spacing: 0.01em;
 }
 
 /* ---- canvas ------------------------------------------------ */
@@ -149,93 +112,85 @@
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
-  /* soft central glow over the base, echoing the lookbook graph-stage */
-  background: radial-gradient(760px 520px at 32% 38%, #14171d 0%, #0b0d10 70%);
+  background: var(--view);
 }
 .graph-editor .react-flow {
   background: transparent;
 }
-/* the dot grid is drawn by <Background variant=dots>; keep it faint */
-.graph-editor .react-flow__background {
-  opacity: 0.9;
-}
 
-/* ---- node palette (floating glass, top-left) --------------- */
+/* ---- node palette: a card, top-left ------------------------ */
 .graph-editor .g-palette {
   position: absolute;
   top: 12px;
   left: 12px;
   z-index: 6;
-  width: 132px;
+  width: 156px;
   max-height: calc(100% - 24px);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 12px;
-  border: 1px solid var(--border-2);
+  gap: 2px;
+  padding: 10px 8px 8px;
+  border: 1px solid var(--border);
   border-radius: var(--r-lg);
-  background: linear-gradient(180deg, rgba(23, 27, 33, 0.82), rgba(16, 19, 24, 0.82));
-  backdrop-filter: blur(16px);
-  box-shadow: var(--e3);
+  background: var(--surface); /* opaque: nodes pass under it */
+  box-shadow: var(--hud-shadow), var(--e2);
 }
 .graph-editor .g-palette-title {
-  font-family: var(--mono);
-  font-size: 10.5px;
+  padding: 0 6px 2px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.16em;
-  color: var(--muted);
-  text-transform: uppercase;
+  color: var(--text);
 }
 .graph-editor .g-palette-group {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 1px;
 }
 .graph-editor .g-palette-cat {
-  margin: 6px 0 1px;
-  font-family: var(--mono);
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  color: var(--faint);
-  text-transform: uppercase;
+  margin: 8px 6px 3px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
 }
 .graph-editor .g-palette-btn {
-  font-family: var(--ui);
-  background: var(--raised);
-  color: var(--text);
-  border: 1px solid var(--border-2);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 27px;
+  padding: 0 6px;
+  background: transparent;
+  color: var(--text-2);
+  border: 0;
   border-radius: var(--r-sm);
-  border-left-width: 2px;
-  padding: 5px 8px;
-  cursor: pointer;
-  font-size: 11px;
+  font-family: var(--ui);
+  font-size: 12px;
   text-align: left;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 .graph-editor .g-palette-btn:hover {
-  background: var(--raised-2);
-  border-color: var(--border-2);
+  background: var(--raised);
+  color: var(--text);
 }
-/* category identity: source=warn · compute=accent · sink=good */
-.graph-editor .g-palette-btn.pb-source {
-  border-left-color: var(--warn);
+.graph-editor .g-palette-btn:active {
+  background: var(--raised-hover);
 }
-.graph-editor .g-palette-btn.pb-compute {
-  border-left-color: var(--accent);
+/* category identity, said once by a dot: source · compute · sink */
+.graph-editor .pb-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
 }
-.graph-editor .g-palette-btn.pb-sink {
-  border-left-color: var(--good);
+.graph-editor .pb-source .pb-dot {
+  background: var(--info);
 }
-.graph-editor .g-palette-btn.pb-source:hover {
-  border-left-color: var(--warn);
+.graph-editor .pb-compute .pb-dot {
+  background: var(--muted);
 }
-.graph-editor .g-palette-btn.pb-compute:hover {
-  border-left-color: var(--accent);
-}
-.graph-editor .g-palette-btn.pb-sink:hover {
-  border-left-color: var(--good);
+.graph-editor .pb-sink .pb-dot {
+  background: var(--good);
 }
 
 /* ---- node cards (machined blocks) -------------------------- */
@@ -260,7 +215,7 @@
 }
 .graph-editor .gnode.gn-error {
   border-color: var(--singular);
-  box-shadow: 0 0 0 1px rgba(255, 92, 108, 0.28), var(--e2);
+  box-shadow: 0 0 0 1px rgb(var(--danger-rgb) / 0.28), var(--e2);
 }
 /* selected / running → the accent ring */
 .graph-editor .react-flow__node.selected .gnode {
@@ -268,7 +223,7 @@
   box-shadow: 0 0 0 1px var(--accent-glow), var(--e2);
 }
 .graph-editor .gnode.gn-running {
-  border-color: rgba(245, 183, 89, 0.5);
+  border-color: var(--accent-line);
 }
 
 .graph-editor .gnode-head {
@@ -278,7 +233,7 @@
   padding: 8px 12px;
   border-bottom: 1px solid var(--hairline);
   border-radius: var(--r-lg) var(--r-lg) 0 0;
-  background: rgba(255, 255, 255, 0.015);
+  background: rgb(var(--ink-rgb) / 0.015);
   font-weight: 600;
   font-size: 12px;
   letter-spacing: -0.005em;
@@ -297,8 +252,8 @@
   box-shadow: 0 0 0 2px var(--surface);
 }
 .graph-editor .gnode-source .gnode-ring.idle {
-  background: var(--warn);
-  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgba(245, 183, 89, 0.55);
+  background: var(--info);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgb(var(--info-rgb) / 0.55);
 }
 .graph-editor .gnode-compute .gnode-ring.idle {
   background: var(--accent);
@@ -306,20 +261,20 @@
 }
 .graph-editor .gnode-sink .gnode-ring.idle {
   background: var(--good);
-  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgba(61, 214, 140, 0.55);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgb(var(--good-rgb) / 0.55);
 }
 .graph-editor .gnode-ring.running {
-  background: var(--warn);
-  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgba(245, 183, 89, 0.7);
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgb(var(--accent-rgb) / 0.7);
   animation: gpulse 0.8s infinite alternate;
 }
 .graph-editor .gnode-ring.ok {
   background: var(--good);
-  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgba(61, 214, 140, 0.6);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgb(var(--good-rgb) / 0.6);
 }
 .graph-editor .gnode-ring.error {
   background: var(--singular);
-  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgba(255, 92, 108, 0.6);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 8px rgb(var(--danger-rgb) / 0.6);
 }
 @keyframes gpulse {
   from {
@@ -350,7 +305,7 @@
   width: 9px;
   height: 9px;
   border: 1px solid var(--base);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 0 0 1px rgb(var(--shade-rgb) / 0.4);
   transition: box-shadow 0.14s ease;
 }
 .graph-editor .ghandle:hover {
@@ -359,20 +314,37 @@
 .graph-editor .react-flow__handle-connecting.ghandle {
   box-shadow: 0 0 0 3px var(--accent-glow);
 }
-.graph-editor .ghandle-label {
-  position: absolute;
-  transform: translateY(-50%);
+/* port rows: inputs on the left edge, outputs on the right */
+.graph-editor .gnode-ports {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 0;
+}
+.graph-editor .gp-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.graph-editor .gp-col.out {
+  align-items: flex-end;
+}
+.graph-editor .gport {
+  position: relative; /* the handle centres on its own row */
+  display: flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 12px;
   font-family: var(--mono);
-  font-size: 8.5px;
-  letter-spacing: 0.04em;
+  font-size: 10px;
   color: var(--muted);
-  pointer-events: none;
+  white-space: nowrap;
 }
-.graph-editor .ghandle-label.in {
-  left: 12px;
+.graph-editor .gnode-ports + .gnode-body {
+  border-top: 1px solid var(--hairline);
 }
-.graph-editor .ghandle-label.out {
-  right: 12px;
+.graph-editor .gnode-body:empty {
+  display: none;
 }
 
 /* ---- inline param controls --------------------------------- */
@@ -380,11 +352,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  font-family: var(--mono);
-  font-size: 10px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  gap: 8px;
+  font-size: 11px;
   color: var(--muted);
 }
 .graph-editor .gfield > span {
@@ -393,7 +362,7 @@
 .graph-editor .gfield input,
 .graph-editor .gfield select {
   width: 88px;
-  background: var(--base);
+  background: var(--field);
   border: 1px solid var(--border-2);
   border-radius: var(--r-sm);
   color: var(--text);
@@ -401,15 +370,13 @@
   font-family: var(--mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  text-transform: none;
-  letter-spacing: -0.01em;
   outline: none;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .graph-editor .gfield input:focus,
 .graph-editor .gfield select:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(124, 130, 255, 0.15);
+  box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.15);
 }
 .graph-editor .gpose-grid {
   display: grid;
@@ -423,10 +390,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-family: var(--mono);
-  font-size: 10px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 11px;
   color: var(--muted);
 }
 .graph-editor .gcheck input[type="checkbox"] {
@@ -448,8 +412,7 @@
   gap: 6px;
 }
 .graph-editor .gconf-name {
-  font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 10.5px;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -477,10 +440,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 11px;
   color: var(--muted);
 }
 .graph-editor .gbox-row {
@@ -489,7 +449,7 @@
 }
 .graph-editor .gbox-row input {
   width: 30px;
-  background: var(--base);
+  background: var(--field);
   border: 1px solid var(--border-2);
   border-radius: var(--r-sm);
   color: var(--text);
@@ -587,12 +547,8 @@
   border-radius: var(--r);
   box-shadow: var(--e2);
 }
-.graph-editor .react-flow__minimap-mask {
-  fill: rgba(11, 13, 16, 0.66);
-}
-
 .graph-editor .react-flow__attribution {
-  background: rgba(19, 22, 27, 0.6);
+  background: var(--hud);
   border-radius: var(--r-sm) 0 0 0;
 }
 .graph-editor .react-flow__attribution a {

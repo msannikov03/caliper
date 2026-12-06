@@ -1,21 +1,17 @@
 import { useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { useStore } from "../store";
-import { severity } from "../sevColor";
+import { rampColor, severity } from "../sevColor";
+import { usePalette } from "../theme";
 
 const GAIN = 0.12; // cosmetic: σ (m/rad·m) -> scene metres. Single-robot view only.
 
 // Direction A · Instrument semantic palette (good → warn → singular). three.js
 // needs literal hex, so the token values are inlined here (same thresholds as
 // sevColor.rampColor; colours tuned to the lookbook tokens).
-function rampHex(f: number): string {
-  if (f >= 0.66) return "#3DD68C"; // good — well-conditioned
-  if (f >= 0.33) return "#F5B759"; // warn — approaching
-  return "#FF5C6C"; // singular — rank-deficient
-}
-
 export function Ellipsoid() {
   const report = useStore((s) => s.report);
+  const palette = usePalette();
   const ref = useRef<THREE.Mesh>(null!);
   const mat = useMemo(() => new THREE.Matrix4(), []);
 
@@ -36,7 +32,7 @@ export function Ellipsoid() {
 
   if (!report) return null;
   const f = severity(report.sigmaMin, report.epsActivate);
-  const c = rampHex(f);
+  const c = rampColor(f, palette);
   return (
     <mesh ref={ref} matrixAutoUpdate={false} renderOrder={2}>
       <sphereGeometry args={[1, 48, 32]} />

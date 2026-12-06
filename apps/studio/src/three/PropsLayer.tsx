@@ -15,9 +15,8 @@ import { useStore } from "../store";
 import { DISPLAY_UP } from "../coords";
 import { frameIndexAt } from "../sim/props";
 import type { PropTrack } from "../sim/props";
+import { usePalette } from "../theme";
 
-/** Neutral accent for props without an rgba (matches the joint-marker teal). */
-const PROP_NEUTRAL = "#36c6d4";
 
 function PropNode({ track, pose }: { track: PropTrack; pose: number[] }) {
   const ref = useRef<THREE.Group>(null!);
@@ -34,12 +33,14 @@ function PropNode({ track, pose }: { track: PropTrack; pose: number[] }) {
     ref.current.matrixWorldNeedsUpdate = true;
   }, [f]);
 
+  // a prop without its own rgba takes the theme's prop colour
+  const neutral = usePalette().prop;
   const color = useMemo(
     () =>
       track.rgba
         ? new THREE.Color(track.rgba[0], track.rgba[1], track.rgba[2])
-        : new THREE.Color(PROP_NEUTRAL),
-    [track.rgba],
+        : new THREE.Color(neutral),
+    [track.rgba, neutral],
   );
   const alpha = track.rgba ? track.rgba[3] : 1;
   const material = (

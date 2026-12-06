@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
+import { chartAxes } from "../chartTheme";
+import { usePalette, useTheme } from "../theme";
 
 const WIDTH = 224;
 const HEIGHT = 116;
@@ -33,9 +35,14 @@ export function ScopeChart({
 }) {
   const host = useRef<HTMLDivElement>(null);
   const plot = useRef<uPlot | null>(null);
+  // the series whose live reveal already finished: a theme rebuild paints it
+  // whole instead of replaying the reveal
+  const revealed = useRef<number[] | null>(null);
   const labelRef = useRef(label);
   labelRef.current = label;
 
+  const theme = useTheme();
+  const palette = usePalette();
   useEffect(() => {
     if (!host.current) return;
     const opts: uPlot.Options = {
@@ -46,16 +53,12 @@ export function ScopeChart({
       scales: { x: { time: false } },
       axes: [
         {
-          stroke: "#8a9099",
-          grid: { stroke: "rgba(255,255,255,0.05)", width: 1 },
-          ticks: { stroke: "rgba(255,255,255,0.08)", width: 1 },
+          ...chartAxes(theme, palette),
           font: "9px 'JetBrains Mono', ui-monospace, monospace",
-          size: 22,
+          size: 28, // ticks + gap + a 9 px label; 22 clipped the label's foot
         },
         {
-          stroke: "#8a9099",
-          grid: { stroke: "rgba(255,255,255,0.05)", width: 1 },
-          ticks: { stroke: "rgba(255,255,255,0.08)", width: 1 },
+          ...chartAxes(theme, palette),
           font: "9px 'JetBrains Mono', ui-monospace, monospace",
           size: 34,
         },
@@ -64,8 +67,8 @@ export function ScopeChart({
         {},
         {
           label: labelRef.current,
-          stroke: "#7c82ff",
-          fill: "rgba(124,130,255,0.10)",
+          stroke: palette.accent,
+          fill: "rgba(242,169,59,0.12)",
           width: 1.5,
           points: { show: false },
         },
@@ -76,15 +79,15 @@ export function ScopeChart({
       plot.current?.destroy();
       plot.current = null;
     };
-    // build once; data updates ride the second effect.
+    // build once per theme; data updates ride the second effect.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [theme]);
 
   useEffect(() => {
     const p = plot.current;
     if (!p) return;
     // Static render (the unchanged batch path): paint the full series at once.
-    if (!live || t.length === 0) {
+    if (!live || t.length === 0 || revealed.current === y) {
       p.setData([t, y] as uPlot.AlignedData);
       return;
     }
@@ -101,10 +104,13 @@ export function ScopeChart({
       const yLive: (number | null)[] = y.map((v, i) => (i < cursor ? v : null));
       p.setData([t, yLive] as uPlot.AlignedData);
       if (frac < 1) raf = requestAnimationFrame(tick);
+      else revealed.current = y;
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [t, y, live]);
+    // theme: the plot was rebuilt (effect above runs first), so the reveal
+    // restarts on the new plot instead of writing into the destroyed one
+  }, [t, y, live, theme]);
 
   return <div ref={host} className="scope-chart nodrag nowheel" />;
 }

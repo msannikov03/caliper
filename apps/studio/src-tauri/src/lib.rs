@@ -3629,7 +3629,6 @@ fn dataset_doctor(path: String) -> Result<DataDoctorDto, String> {
     logged("dataset_doctor", dataset_doctor_impl(&path))
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Linux: can this process load OpenGL ES? WebKitGTK's web process aborts
 /// (taking the whole page with it) the moment a page asks for a WebGL context
 /// and libGLESv2 is missing, and no page script can catch that. The AppImage
@@ -3640,8 +3639,15 @@ fn dataset_doctor(path: String) -> Result<DataDoctorDto, String> {
 fn missing_gles() -> Option<&'static str> {
     const LIB: &str = "libGLESv2.so.2";
     let name = std::ffi::CString::new(LIB).expect("no NUL in a literal");
-    // SAFETY: dlopen/dlclose with a valid C string; the handle is closed at once.
-    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    // SAFETY: dlopen/dlclose with a valid C string. RTLD_NODELETE: closing the
+    // handle never unmaps the library (GL drivers do not all survive an unload;
+    // WebKit loads it again anyway).
+    let handle = unsafe {
+        libc::dlopen(
+            name.as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+        )
+    };
     if handle.is_null() {
         Some(LIB)
     } else {
@@ -3661,6 +3667,7 @@ fn gl_init_script() -> String {
     String::new()
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Panic hook FIRST — before the Builder ever runs — so even a panic during
     // plugin/setup init leaves a trace. Captures message + location at error

@@ -21,6 +21,7 @@ import { GraphEditor } from "./graph/GraphEditor";
 import { DataMode } from "./data/DataMode";
 import { useStore } from "./store";
 import { checkForUpdate, type UpdateOffer } from "./update";
+import { WebGLRenderer } from "three";
 import { probeWebgl } from "./webgl";
 import { CanvasBoundary, WebglNotice } from "./ui/WebglNotice";
 import { info as logInfo, error as logError } from "@tauri-apps/plugin-log";
@@ -194,6 +195,10 @@ export default function App() {
   const docked = isGraph || isData; // canvas docks right; jog/motion overlays hide
   // Once per launch: without WebGL the canvas would just stay empty, silently.
   const [webgl] = useState(() => probeWebgl());
+  // R3F builds the renderer inside a promise nobody awaits: if that throws, no
+  // error boundary sees it and the canvas stays dead. Building it here turns
+  // the failure into state, and the WebGL notice replaces the canvas.
+  const [rendererFailed, setRendererFailed] = useState(false);
   useEffect(() => {
     if (webgl.ok) void logInfo(`webgl ok: ${webgl.renderer}`).catch(() => {});
     else void logError(`webgl unavailable: ${webgl.reason}`).catch(() => {});
@@ -222,9 +227,22 @@ export default function App() {
         )}
         {/* keyed so inserting a side pane never reconciles/remounts the GL Canvas */}
         <div className="gl-stage" key="glstage">
-          {webgl.ok ? (
+          {webgl.ok && !rendererFailed ? (
             <CanvasBoundary>
-              <Canvas camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}>
+              <Canvas
+                camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}
+                gl={(defaults) => {
+                  try {
+                    return new WebGLRenderer(defaults);
+                  } catch (e) {
+                    void logError(
+                      `webgl unavailable: renderer creation failed: ${String(e)}`,
+                    ).catch(() => {});
+                    setRendererFailed(true);
+                    throw e;
+                  }
+                }}
+              >
                 <SceneChrome />
                 <RobotView />
                 {/* contact-sim free props follow the same playback clock */}

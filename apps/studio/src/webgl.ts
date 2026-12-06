@@ -47,3 +47,10 @@ export function webglHint(userAgent: string): string {
         "sudo apt install libgles2 libegl1 libgl1-mesa-dri) and restart Caliper Studio."
     : "Update the graphics driver and restart Caliper Studio.";
 }
+
+/** Is this error the GPU/WebGL layer failing (show the "3D view unavailable"
+ *  notice), or a bug somewhere in the scene (show the error itself)? three.js
+ *  reports a failed context as "Error creating WebGL context." */
+export function isWebglError(err: unknown): boolean {
+  return /webgl/i.test(String(err));
+}

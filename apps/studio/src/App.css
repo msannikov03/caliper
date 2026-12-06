@@ -1433,3 +1433,11 @@ input[type="range"] {
 .webgl-missing .faint {
   color: var(--muted);
 }
+.webgl-missing .mono {
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.webgl-missing button {
+  margin-top: 12px;
+}

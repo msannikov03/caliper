@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { probeWebgl, webglHint } from "./webgl";
+import { isWebglError, probeWebgl, webglHint } from "./webgl";
 
 function fakeDoc(getContext: (kind: string) => unknown): Document {
   return { createElement: () => ({ getContext }) } as unknown as Document;
@@ -66,5 +66,15 @@ describe("webglHint", () => {
   it("names the Linux packages on Linux only", () => {
     expect(webglHint("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15")).toMatch(/libgles2/);
     expect(webglHint("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")).not.toMatch(/libgles2/);
+  });
+});
+
+describe("isWebglError", () => {
+  it("is true for three.js context failures, false for scene bugs", () => {
+    expect(isWebglError(new Error("Error creating WebGL context."))).toBe(true);
+    expect(isWebglError("THREE.WebGLRenderer: A WebGL context could not be created")).toBe(true);
+    expect(
+      isWebglError(new TypeError("Cannot read properties of undefined (reading 'frames')")),
+    ).toBe(false);
   });
 });

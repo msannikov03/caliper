@@ -23,7 +23,8 @@ no ROS, no GPU, no cloud.
 Debian 12+ (`sudo apt install ./Caliper.Studio_*_amd64.deb`) or the AppImage
 for other distros (`chmod +x` it and run; where FUSE is unavailable, add
 `--appimage-extract-and-run`). Both update themselves. If the 3D view says it
-is unavailable, install `libgles2 libegl1 libgl1-mesa-dri` and restart.
+is unavailable, install the OpenGL ES libraries (Debian/Ubuntu:
+`sudo apt install libgles2 libegl1 libgl1-mesa-dri`) and restart.
 
 **CLI + Python face (from source — also where the sample robots live):**
 

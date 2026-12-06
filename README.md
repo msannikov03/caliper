@@ -32,7 +32,7 @@ drawer. Caliper's bet is that most arm work needs neither:
 
 | | GPU-sim platforms (Isaac Sim/Lab) | The duct-tape stack (ROS + MoveIt + URDF scripts + notebooks) | **Caliper** |
 |---|---|---|---|
-| Install | tens of GB + a driver matrix | a workspace, a distro pin, an env per tool | one signed `.dmg` / `.deb` / AppImage, or `cargo build` / `maturin develop` |
+| Install | tens of GB + a driver matrix | a workspace, a distro pin, an env per tool | one `.dmg` (signed, notarized) / `.deb` / AppImage, or `cargo build` / `maturin develop` |
 | Hardware floor | workstation-class RTX GPU | a Linux box you're afraid to update | a laptop — CPU only ([measured](docs/book/src/reference/lightweight.md)) |
 | Robot on screen | after the download and the launcher | after the launch files agree | under a minute ¹ |
 | The loop (load → plan → sim → record → train → judge) | sim + learning; bring your own everything else | five tools, five configs, five data formats | one engine, one artifact, three faces |
@@ -244,13 +244,13 @@ normally.
   (apt pulls in WebKitGTK); it updates itself through the usual system
   password prompt; or
 - the AppImage (other distros): `chmod +x Caliper.Studio_*_amd64.AppImage` and
-  run it. It mounts itself with the system's `fusermount` (package `fuse3`);
+  run it. It mounts itself with the system's `fusermount3` (package `fuse3`);
   where FUSE is unavailable (some containers), run it with
   `--appimage-extract-and-run`. It updates itself in place.
 
 The 3D view needs OpenGL ES from the system, which desktops have. If Studio
-says "3D view unavailable", install `libgles2 libegl1 libgl1-mesa-dri` and
-restart.
+says "3D view unavailable", install them (Debian/Ubuntu:
+`sudo apt install libgles2 libegl1 libgl1-mesa-dri`) and restart.
 
 **Or run from source:**
 

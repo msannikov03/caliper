@@ -74,9 +74,9 @@ jobs:
   # separate from the build, so a failing AppImage smoke never hides the .deb
   # checks below (both only need the uploaded bundles)
   # In clean distro containers, like the .deb checks: a user's machine, not
-  # the runner host. (On the ubuntu-22.04 runner host itself the AppImage's web
-  # content never started, silently; the same file renders on a real 24.04
-  # machine, so the runner image is not treated as a target.) No FUSE in a
+  # the runner host. (On the ubuntu-22.04 runner host itself neither the
+  # AppImage nor the .deb ever paints, silently, while both render on a real
+  # 24.04 machine as a normal user: the runner image is not a target.) No FUSE in a
   # container, so it runs the way FUSE-less desktops do: extract-and-run.
   appimage-smoke:
     needs: build
@@ -85,7 +85,9 @@ jobs:
       fail-fast: false
       matrix:
         image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      options: --cap-add=SYS_PTRACE  # gdb backtraces when a run fails
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -95,7 +97,7 @@ jobs:
       - name: Virtual display, GL and fonts (no OpenGL ES yet)
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb imagemagick procps \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb imagemagick procps gdb \
             libgl1 libegl1 libgl1-mesa-dri fontconfig fonts-dejavu-core
           chmod +x scripts/ci/studio_linux_smoke.sh dist/appimage/*.AppImage
           cp dist/appimage/*.AppImage /tmp/studio.AppImage
@@ -117,16 +119,15 @@ jobs:
       - name: Smoke test again as an unprivileged user
         env:
           SMOKE_DISPLAY: ":97"
+          SMOKE_RUN_AS: tester
+          SMOKE_BACKTRACE: "1"
         run: |
           useradd -m tester
           chmod 755 /tmp/studio.AppImage
           # the root runs above extracted into /tmp/appimage_extracted_*,
           # root-owned: a second user could not extract over it
           mkdir -p /tmp/root-runs && mv /tmp/appimage_extracted_* /tmp/root-runs/ 2>/dev/null || true
-          su tester -c "cd $PWD && scripts/ci/studio_linux_smoke.sh /tmp/smoke-user /tmp/studio.AppImage"
-      - name: Collect the unprivileged run
-        if: always()
-        run: cp -r /tmp/smoke-user smoke-appimage-user 2>/dev/null || true
+          scripts/ci/studio_linux_smoke.sh smoke-appimage-user /tmp/studio.AppImage
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -137,52 +138,6 @@ jobs:
             smoke-appimage-nogles/
             smoke-appimage-user/
 
-  # DIAGNOSTIC, non-blocking: Studio on the ubuntu-22.04 runner HOST as the
-  # unprivileged runner user. Earlier runs here: the AppImage stays alive but
-  # never spawns a WebKit process or maps a window, with or without WebKit's
-  # sandbox. `deb` is the control (same host, the .deb instead of the
-  # AppImage); `appimage-dbus` gives it a private session bus; every variant
-  # dumps a gdb backtrace if the UI never comes up.
-  appimage-host:
-    needs: build
-    runs-on: ubuntu-22.04
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [appimage, appimage-dbus, deb]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: studio-linux-x86_64
-          path: dist
-      - name: Packages
-        run: |
-          sudo apt-get update
-          # what any desktop has: EGL/GLES from mesa
-          sudo apt-get install -y xvfb imagemagick gdb libegl1 libgles2 libgl1-mesa-dri dbus
-          if [ "${{ matrix.variant }}" = deb ]; then
-            sudo apt-get install -y ./dist/deb/*.deb
-          fi
-      - name: Run Studio on the host (diagnostic)
-        env:
-          SMOKE_BACKTRACE: "1"
-        run: |
-          chmod +x scripts/ci/studio_linux_smoke.sh dist/appimage/*.AppImage
-          cp dist/appimage/*.AppImage /tmp/studio.AppImage
-          case "${{ matrix.variant }}" in
-            appimage) scripts/ci/studio_linux_smoke.sh smoke-host /tmp/studio.AppImage ;;
-            appimage-dbus) dbus-run-session -- scripts/ci/studio_linux_smoke.sh smoke-host /tmp/studio.AppImage ;;
-            deb) scripts/ci/studio_linux_smoke.sh smoke-host /usr/bin/caliper-studio ;;
-          esac
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: studio-host-${{ matrix.variant }}
-          include-hidden-files: true
-          path: smoke-host/
-
   deb-install:
     needs: build
     runs-on: ubuntu-latest
@@ -190,7 +145,9 @@ jobs:
       fail-fast: false
       matrix:
         image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      options: --cap-add=SYS_PTRACE  # gdb backtraces when a run fails
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -200,14 +157,24 @@ jobs:
       - name: Install the .deb with apt (pulls its declared dependencies)
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/deb/*.deb xvfb imagemagick procps
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/deb/*.deb xvfb imagemagick procps gdb
       - name: Smoke test the installed app
         run: |
           chmod +x scripts/ci/studio_linux_smoke.sh
           scripts/ci/studio_linux_smoke.sh smoke-deb /usr/bin/caliper-studio
+      - name: Smoke test again as an unprivileged user
+        env:
+          SMOKE_DISPLAY: ":97"
+          SMOKE_RUN_AS: tester
+          SMOKE_BACKTRACE: "1"
+        run: |
+          useradd -m tester
+          scripts/ci/studio_linux_smoke.sh smoke-deb-user /usr/bin/caliper-studio
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: studio-deb-smoke-${{ strategy.job-index }}
           include-hidden-files: true
-          path: smoke-deb/
+          path: |
+            smoke-deb/
+            smoke-deb-user/

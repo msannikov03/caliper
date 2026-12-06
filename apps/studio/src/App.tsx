@@ -231,6 +231,9 @@ export default function App() {
             <CanvasBoundary>
               <Canvas
                 camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}
+                // logged once three.js has a working renderer (the CI smoke
+                // test waits for it: a passing probe alone does not prove that)
+                onCreated={() => void logInfo("renderer ready").catch(() => {})}
                 gl={(defaults) => {
                   try {
                     return new WebGLRenderer(defaults);

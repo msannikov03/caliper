@@ -9,6 +9,8 @@
 #
 # Needs Xvfb plus ImageMagick `import` (or ffmpeg) for the screenshot. Runs
 # the app with a throwaway HOME so it never touches a real user profile.
+# SMOKE_RUN_AS=<user> (when run as root): launch the app as that user, the
+# way a desktop runs it, while this script keeps root for the diagnostics.
 set -uo pipefail
 
 OUT="$1"; shift
@@ -21,7 +23,16 @@ export HOME="$OUT/home"; mkdir -p "$HOME"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
 export APPIMAGE_EXTRACT_AND_RUN=1 NO_AT_BRIDGE=1
 
-Xvfb "$DISP" -screen 0 1600x1000x24 -nolisten tcp > "$OUT/xvfb.log" 2>&1 &
+RUN=()
+if [ -n "${SMOKE_RUN_AS:-}" ]; then
+  chown -R "$SMOKE_RUN_AS" "$OUT"
+  RUN=(runuser -u "$SMOKE_RUN_AS" -- env HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME"
+       XDG_DATA_HOME="$XDG_DATA_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME"
+       APPIMAGE_EXTRACT_AND_RUN=1 NO_AT_BRIDGE=1 DISPLAY="$DISP")
+fi
+
+# -ac: the app may run as another user than this display's owner
+Xvfb "$DISP" -screen 0 1600x1000x24 -nolisten tcp -ac > "$OUT/xvfb.log" 2>&1 &
 XPID=$!
 sleep 2
 if ! kill -0 "$XPID" 2>/dev/null; then
@@ -31,7 +42,7 @@ export DISPLAY="$DISP"
 
 # own session, so the app's whole process tree is ours: the AppImage runtime
 # execs AppRun, which execs the real binary
-setsid "$@" > "$OUT/app.log" 2>&1 &
+setsid "${RUN[@]}" "$@" > "$OUT/app.log" 2>&1 &
 APID=$!
 sleep "$WAIT"
 
@@ -95,15 +106,25 @@ else
   echo "webgl: NOT available ($(grep -h -o "webgl unavailable: .*" "$OUT/app.log" | head -n1))"
   [ "${SMOKE_ALLOW_NO_WEBGL:-0}" = 1 ] || fail=1
 fi
+# ...and once three.js has actually built its renderer (App.tsx, onCreated):
+# the probe passing does not prove the canvas works
+if grep -q "renderer ready" "$OUT/app.log" "$HOME"/.local/share/*/logs/*.log 2>/dev/null; then
+  echo "renderer: ready"
+else
+  echo "renderer: NOT ready"
+  [ "${SMOKE_ALLOW_NO_WEBGL:-0}" = 1 ] || fail=1
+fi
 
 # diagnostic: where is a live-but-unpainted app stuck? (SMOKE_BACKTRACE=1;
-# needs gdb, and root or passwordless sudo for ptrace)
+# needs gdb, and root with ptrace rights or passwordless sudo). The web
+# process is the one that renders the page, so it is traced first.
 if [ "$fail" = 1 ] && [ "${SMOKE_BACKTRACE:-0}" = 1 ] && kill -0 "$BIN_PID" 2>/dev/null; then
   SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
-  echo "--- backtrace of pid $BIN_PID"
-  $SUDO gdb -p "$BIN_PID" -batch -ex "thread apply all bt 30" 2>&1 \
-    | grep -E "^(Thread|#)" | cut -c1-220 | head -n 200
-  ls /proc/"$BIN_PID"/task 2>/dev/null | wc -l | sed 's/^/threads: /'
+  for P in $(pgrep -s "$APID" -f WebKitWebProcess) "$BIN_PID"; do
+    echo "--- backtrace of pid $P ($(cat /proc/"$P"/comm 2>/dev/null))"
+    $SUDO gdb -p "$P" -batch -ex "thread apply all bt 25" 2>&1 \
+      | grep -E "^(Thread|#)|ptrace|denied|not permitted" | cut -c1-220 | head -n 160
+  done
 fi
 
 kill -- -"$APID" 2>/dev/null; sleep 1

@@ -1,0 +1,60 @@
+name: studio-update-e2e
+
+# Manual, after a release's latest.json is up: an OLDER Linux build (the
+# studio-linux artifact of an earlier run) is launched as a normal user in a
+# clean container, its update chip is clicked, and it must download, verify,
+# install and relaunch as the released version. See scripts/ci/studio_update_e2e.sh.
+on:
+  workflow_dispatch:
+    inputs:
+      old_run_id:
+        description: "studio-linux run whose studio-linux-x86_64 artifact is the OLD build"
+        required: true
+      version:
+        description: "the released version the old build must update to, e.g. 0.3.1"
+        required: true
+      chip_x:
+        description: "update chip x (1600x1000 display, window at 0,0)"
+        required: true
+      chip_y:
+        description: "update chip y"
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [appimage, deb]
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-linux-x86_64
+          path: old
+          run-id: ${{ inputs.old_run_id }}
+          github-token: ${{ github.token }}
+      - name: Packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb xdotool imagemagick procps curl \
+            ca-certificates libgles2 libegl1 libgl1-mesa-dri fontconfig fonts-dejavu-core
+      - name: Update the old build through its own update chip
+        run: |
+          chmod +x scripts/ci/studio_update_e2e.sh
+          if [ "${{ matrix.kind }}" = appimage ]; then OLD=$(ls old/appimage/*.AppImage); else OLD=$(ls old/deb/*.deb); fi
+          # apt needs a path, not a bare file name
+          case "$OLD" in /*) ;; *) OLD="$PWD/$OLD" ;; esac
+          scripts/ci/studio_update_e2e.sh ${{ matrix.kind }} "$OLD" "${{ inputs.version }}" "${{ inputs.chip_x }}" "${{ inputs.chip_y }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: studio-update-e2e-${{ matrix.kind }}
+          include-hidden-files: true
+          path: e2e-${{ matrix.kind }}/

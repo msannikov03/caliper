@@ -113,6 +113,17 @@ jobs:
         run: |
           DEBIAN_FRONTEND=noninteractive apt-get install -y libgles2
           scripts/ci/studio_linux_smoke.sh smoke-appimage /tmp/studio.AppImage
+      # users do not run apps as root
+      - name: Smoke test again as an unprivileged user
+        env:
+          SMOKE_DISPLAY: ":97"
+        run: |
+          useradd -m tester
+          chmod 755 /tmp/studio.AppImage
+          su tester -c "cd $PWD && scripts/ci/studio_linux_smoke.sh /tmp/smoke-user /tmp/studio.AppImage"
+      - name: Collect the unprivileged run
+        if: always()
+        run: cp -r /tmp/smoke-user smoke-appimage-user 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -121,6 +132,47 @@ jobs:
           path: |
             smoke-appimage/
             smoke-appimage-nogles/
+            smoke-appimage-user/
+
+  # DIAGNOSTIC, non-blocking: the AppImage on the ubuntu-22.04 runner HOST (the
+  # first run here showed a blank window with no output at all), as the
+  # unprivileged runner user, without and with a system WebKitGTK + bubblewrap
+  # (what that first run's build job had installed), and with WebKit's sandbox
+  # off to test the bubblewrap hypothesis.
+  appimage-host:
+    needs: build
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [plain, system-webkit, system-webkit-nosandbox]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-linux-x86_64
+          path: dist
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb imagemagick
+          if [ "${{ matrix.variant }}" != plain ]; then
+            sudo apt-get install -y libwebkit2gtk-4.1-0 bubblewrap
+          fi
+          dpkg -l | grep -E "libwebkit2gtk-4.1-0|bubblewrap|libgles2" || true
+      - name: Smoke the AppImage on the host (diagnostic)
+        run: |
+          [ "${{ matrix.variant }}" = system-webkit-nosandbox ] && export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+          chmod +x scripts/ci/studio_linux_smoke.sh dist/appimage/*.AppImage
+          cp dist/appimage/*.AppImage /tmp/studio.AppImage
+          scripts/ci/studio_linux_smoke.sh smoke-host /tmp/studio.AppImage
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: studio-appimage-host-${{ matrix.variant }}
+          include-hidden-files: true
+          path: smoke-host/
 
   deb-install:
     needs: build

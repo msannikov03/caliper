@@ -3889,14 +3889,24 @@ mod tests {
             .iter()
             .filter(|v| matches!(&v.shape, VisualShape::Mesh { path: Some(_), .. }))
             .count();
-        assert!(mesh_visuals > visual_mesh_allowlist(&m).len(), "fixture must reuse a mesh");
+        assert!(
+            mesh_visuals > visual_mesh_allowlist(&m).len(),
+            "fixture must reuse a mesh"
+        );
         assert_eq!(unresolved_mesh_files(&m), 0);
         // negative control: a copy with one mesh file gone reports exactly one
         let dir = std::env::temp_dir().join(format!("caliper-so101-{}", std::process::id()));
         let meshes = dir.join("so101");
         std::fs::create_dir_all(&meshes).unwrap();
         std::fs::copy(fixture("so101.urdf"), dir.join("so101.urdf")).unwrap();
-        for e in std::fs::read_dir(Path::new(&fixture("so101.urdf")).parent().unwrap().join("so101")).unwrap() {
+        for e in std::fs::read_dir(
+            Path::new(&fixture("so101.urdf"))
+                .parent()
+                .unwrap()
+                .join("so101"),
+        )
+        .unwrap()
+        {
             let e = e.unwrap();
             std::fs::copy(e.path(), meshes.join(e.file_name())).unwrap();
         }

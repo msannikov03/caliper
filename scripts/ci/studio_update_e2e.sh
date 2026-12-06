@@ -12,7 +12,10 @@
 set -uo pipefail
 
 KIND="$1"; OLD="$2"; WANT="$3"; CX="$4"; CY="$5"
-OUT="$PWD/e2e-$KIND"; mkdir -p "$OUT/home"
+OUT="$PWD/e2e-$KIND"
+# never judge this run by an earlier run's log: a used output dir is an error
+if [ -e "$OUT" ]; then echo "FAIL: $OUT already exists (a previous run's log would count); use a fresh checkout"; exit 2; fi
+mkdir -p "$OUT/home"
 DISP=:95
 useradd -m tester 2>/dev/null || true
 
@@ -20,11 +23,17 @@ case "$KIND" in
   appimage)
     # a directory the user owns: the updater replaces the file in place
     APP=/opt/studio/Caliper.Studio.AppImage
-    mkdir -p /opt/studio && cp "$OLD" "$APP" && chmod 755 "$APP" && chown -R tester /opt/studio
+    mkdir -p /opt/studio && cp "$OLD" "$APP" && chmod 755 "$APP" && chown -R tester /opt/studio \
+      || { echo "FAIL: could not stage the old AppImage"; exit 2; }
+    sha256sum "$APP" | sed 's/^/starting AppImage sha256 /'
     CMD=("$APP")
     ;;
   deb)
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "$OLD" sudo >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$OLD" sudo >/dev/null \
+      || { echo "FAIL: could not install the old package"; exit 2; }
+    V0="$(dpkg-query -W -f '${Version}' caliper-studio)"
+    echo "starting package version $V0"
+    [ "$V0" != "$WANT" ] || { echo "FAIL: the old package is already v$WANT"; exit 2; }
     echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/tester
     CMD=(/usr/bin/caliper-studio)
     ;;

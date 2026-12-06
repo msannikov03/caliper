@@ -11,6 +11,42 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+### Changed
+- **Caliper Studio redesign.** A mode rail on the left (Jog, Motion,
+  Simulate, Graph, Data; `⌘1`–`⌘5`), a full-width 3D view, and a joint deck
+  under it: one horizontal jog bar per joint, in two columns, with −/+ nudge
+  buttons (hold to repeat), a step picker (0.001 / 0.01 / 0.1) and a typed
+  value that takes units (`45°`, `12 mm`). In a live Simulate session the bars
+  edit the hold target, and each bar marks the measured position.
+- **Dark and light themes.** Studio follows the system until you pick one with
+  the ☀/☾ switch; the 3D scene, the charts, the graph editor and the native
+  title bar follow too. One amber accent; problems are red.
+- A new app icon: the rail's caliper mark, amber on a dark tile.
+- Asset doctor: a finding repeated on several links folds into one row
+  ("Same for L2 · L3 …") when the message, the hint and the repair match.
+- The guided tour's card sits next to the control it points at.
+- Floating panels (⌘K, the graph's node list, the tour) are opaque: WebKitGTK
+  draws no backdrop blur.
+
+### Fixed
+- Update chip: a 30-minute download timeout with live progress
+  (`updating 42%`); a double click no longer starts a second install;
+  permission and read-only errors say what to do; a failed check no longer
+  claims to be offline. The session is saved after the verified download,
+  right before the install.
+- AppImage: the relaunched app no longer keeps the old AppImage's runtime and
+  mount alive (inherited descriptors are set close-on-exec at startup).
+- Studio: a −/+ button held while the deck locked (playback, Simulate) no
+  longer resumes jogging once the deck unlocks.
+- Studio: left-truncated path boxes keep their leading `/`.
+- Studio: the 3D environment map's render target is freed with the scene.
+- Studio: a graph node added where nothing near is free lands below the
+  others instead of on top of one.
+
+### Added
+- CI: a first-frame smoke gate (logged once three.js has drawn a frame), and a
+  manual end-to-end Linux self-update test against the live release.
+
 ## [0.3.1] — 2026-12-06
 
 ### Added

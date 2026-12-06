@@ -86,7 +86,8 @@ above.
 These are properties, not aspirations — each is enforced by something that
 runs in CI:
 
-- **Single artifact per face.** One CLI binary, one `.dmg`, one abi3 wheel.
+- **Single artifact per face.** One CLI binary, one Studio package per
+  platform (a `.dmg`; a `.deb` or an AppImage), one abi3 wheel.
   No ROS workspace, no conda environment, no driver installation.
   ([Lightweight, measured](./lightweight.md) keeps the sizes honest.)
 - **No GPU requirement, anywhere.** The engine is pure CPU; the optional

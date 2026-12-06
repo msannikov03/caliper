@@ -4,6 +4,7 @@ import { flushSession, useStore } from "../store";
 import { installPendingUpdate, type UpdateOffer } from "../update";
 import { baseName } from "../commands";
 import "./panels.css";
+import { kbd } from "../keys";
 
 // Load `path`, recording/pruning it in the recents list. `record` re-adds a
 // successfully-loaded path to the top (used by Open… and reselecting a recent);
@@ -155,8 +156,8 @@ export function Toolbar({
           {installing ? "updating…" : `update v${update.version} ⟳`}
         </button>
       )}
-      <button className="kbd-chip" data-tour="palette" title="Command palette (⌘K)" onClick={onPalette}>
-        ⌘K
+      <button className="kbd-chip" data-tour="palette" title={`Command palette (${kbd("K")})`} onClick={onPalette}>
+        {kbd("K")}
       </button>
     </header>
   );

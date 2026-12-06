@@ -15,6 +15,8 @@
 // ============================================================
 
 /** localStorage flag: present (any value) = the tour was finished or skipped. */
+import { kbd } from "./keys";
+
 export const TOUR_KEY = "caliper.tourDone";
 
 export interface TourStep {
@@ -34,7 +36,7 @@ export const TOUR_STEPS: readonly TourStep[] = [
     anchor: "open",
     title: "Open a robot",
     body:
-      "Load any URDF from disk — Open URDF… (⌘O) — or pick a bundled sample " +
+      `Load any URDF from disk — Open URDF… (${kbd("O")}) — or pick a bundled sample ` +
       "from the dropdown. Every load runs the asset doctor in the background; " +
       "broken files get a findings list and, when possible, a Repair & reload.",
   },
@@ -75,11 +77,11 @@ export const TOUR_STEPS: readonly TourStep[] = [
   {
     id: "palette",
     anchor: "palette",
-    title: "⌘K runs everything",
+    title: `${kbd("K")} runs everything`,
     body:
-      "The command palette knows every action — loading, modes (⌘1…⌘5), " +
+      `The command palette knows every action — loading, modes (${kbd("1")}…${kbd("5")}), ` +
       "planning, sim runs, graph and dataset commands. Replay this tour any " +
-      "time: ⌘K → “Show tour”.",
+      `time: ${kbd("K")} → “Show tour”.`,
   },
 ];
 

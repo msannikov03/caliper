@@ -6,6 +6,7 @@ import { DISPLAY_UP } from "../coords";
 import { Ellipsoid } from "./Ellipsoid";
 import { TipPath } from "./TipPath";
 import { Visuals } from "./Visuals";
+import { scaffoldFlags } from "./scaffold";
 
 const AX_X = "#ff5a5a";
 const AX_Y = "#5aff7a";
@@ -76,7 +77,7 @@ function JointMarker({ frame }: { frame: FrameInfo }) {
 }
 
 /** One frame: a group whose LOCAL matrix is the engine's URDF-world pose. */
-function FrameNode({ index }: { index: number }) {
+function FrameNode({ index, markers }: { index: number; markers: boolean }) {
   const ref = useRef<THREE.Group>(null!);
   const frame = useStore((s) => s.robot!.frames[index]);
   const m = useStore((s) => s.frames[index]);
@@ -91,7 +92,7 @@ function FrameNode({ index }: { index: number }) {
   return (
     <group ref={ref} matrixAutoUpdate={false}>
       <Triad tip={isTip} size={isTip ? 0.06 : 0.04} />
-      <JointMarker frame={frame} />
+      {markers && <JointMarker frame={frame} />}
     </group>
   );
 }
@@ -135,10 +136,12 @@ function VisualsLayer({ visuals, robotKey }: { visuals: VisualInfo[]; robotKey: 
   return <Visuals visuals={visuals} frames={frames} robotKey={robotKey} />;
 }
 
-/** Machined base plate at the root, on the floor. */
+/** Machined base plate at the root, for robots WITHOUT their own geometry
+ *  (the rod-skeleton fallback). It floats 1 mm above the floor: a cap exactly
+ *  on z = 0 would be coplanar with the grid and z-fight. */
 function BasePlate() {
   return (
-    <mesh position={[0, 0, 0.007]} rotation={[Math.PI / 2, 0, 0]}>
+    <mesh position={[0, 0, 0.008]} rotation={[Math.PI / 2, 0, 0]}>
       <cylinderGeometry args={[0.09, 0.09, 0.014, 48]} />
       <meshStandardMaterial color="#17171c" metalness={0.9} roughness={0.35} />
     </mesh>
@@ -149,20 +152,30 @@ function BasePlate() {
 export function RobotView() {
   const robot = useStore((s) => s.robot);
   const matrix = useMemo(() => DISPLAY_UP.clone(), []);
-  if (!robot) return null;
+  const flags = useMemo(
+    () => (robot ? scaffoldFlags(robot.frames, robot.visuals ?? []) : null),
+    [robot],
+  );
+  if (!robot || !flags) return null;
   const visuals = robot.visuals ?? [];
   const hasVisuals = visuals.length > 0;
   return (
     <group matrixAutoUpdate={false} matrix={matrix}>
-      <BasePlate />
+      {/* A robot whose root link has URDF <visual> geometry brings its own
+          base. Drawing the plate as well put two coplanar discs in the same
+          place (showcase6's base visual IS a 0.09 x 0.014 cylinder at z 0.007),
+          which flickered. */}
+      {flags.plate && <BasePlate />}
       {/* URDF <visual> geometry is the robot body when present; the plain rod
-          skeleton remains the fallback. Triads + joint markers stay as a
-          subtle overlay either way. */}
+          skeleton remains the fallback. Triads stay as a thin overlay either
+          way. A joint knuckle (32 mm cyan cylinder) is drawn only where the
+          moving link has no geometry of its own: on a real-size arm such as
+          the SO-101 the knuckles covered the actual motors. */}
       {hasVisuals ? <VisualsLayer visuals={visuals} robotKey={robot.name} /> : <Rods />}
       <TipPath />
       <Ellipsoid />
       {robot.frames.map((_, i) => (
-        <FrameNode key={i} index={i} />
+        <FrameNode key={i} index={i} markers={flags.markers[i] ?? true} />
       ))}
     </group>
   );

@@ -13,6 +13,7 @@ import type { Command } from "../commands";
 import { hasContactEngine } from "../sim/props";
 import { openUrdf, selectRobot } from "./Toolbar";
 import { showTour } from "./Tour";
+import { IS_MAC } from "../keys";
 import { openDatasetDialog } from "../data/DataMode";
 import { exportGraphToFile, fitGraphView, importGraphFromFile } from "../graph/GraphEditor";
 import "./palette.css";
@@ -132,7 +133,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
     >
       <div className="cmdk" onKeyDown={onKeyDown}>
         <div className="cmdk-input">
-          <span className="cmdk-glyph">⌘</span>
+          <span className="cmdk-glyph">{IS_MAC ? "⌘" : "›"}</span>
           <input
             ref={inputRef}
             autoFocus

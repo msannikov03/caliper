@@ -4835,6 +4835,7 @@ dependencies = [
  "caliper-doctor",
  "caliper-robotics",
  "caliper-sim-mujoco",
+ "libc",
  "log",
  "nalgebra",
  "serde",

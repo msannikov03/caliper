@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/lib/caliper-studio/libmujoco.so.3.9.0": "vendor/libmujoco.so.3.9.0"
+        },
+        "section": "science"
+      }
+    }
+  }
+}

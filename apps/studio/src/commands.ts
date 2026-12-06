@@ -6,6 +6,7 @@
 // ============================================================
 
 import type { StudioMode } from "./store";
+import { kbd } from "./keys";
 
 export type CommandSection =
   | "Robot"
@@ -124,7 +125,7 @@ export function buildCommands(ctx: CommandCtx): Command[] {
   cmds.push({
     id: "robot.open",
     title: "Open URDF…",
-    hint: "⌘O",
+    hint: kbd("O"),
     section: "Robot",
     enabled: true,
     run: actions.openUrdf,
@@ -178,7 +179,7 @@ export function buildCommands(ctx: CommandCtx): Command[] {
     cmds.push({
       id: `mode.${t.id}`,
       title: `Switch to ${t.label}`,
-      hint: robotGate ?? (active ? "active" : needsInertia ? "no inertial data" : `⌘${i + 1}`),
+      hint: robotGate ?? (active ? "active" : needsInertia ? "no inertial data" : kbd(`${i + 1}`)),
       section: "Mode",
       enabled: robotGate === null && !active && !needsInertia,
       run: () => actions.setMode(t.id),
@@ -292,7 +293,7 @@ export function buildCommands(ctx: CommandCtx): Command[] {
   cmds.push({
     id: "graph.duplicate",
     title: "Duplicate selected node",
-    hint: graphGate ?? "⌘D",
+    hint: graphGate ?? kbd("D"),
     section: "Graph",
     enabled: graphGate === null,
     run: actions.duplicateSelection,

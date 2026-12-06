@@ -21,6 +21,10 @@ import { GraphEditor } from "./graph/GraphEditor";
 import { DataMode } from "./data/DataMode";
 import { useStore } from "./store";
 import { checkForUpdate, type UpdateOffer } from "./update";
+import { WebGLRenderer } from "three";
+import { probeWebgl } from "./webgl";
+import { CanvasBoundary, WebglNotice } from "./ui/WebglNotice";
+import { info as logInfo, error as logError } from "@tauri-apps/plugin-log";
 import "./App.css";
 
 function ModeTabs() {
@@ -63,7 +67,10 @@ function SceneChrome() {
       <directionalLight position={[5, 8, 5]} intensity={1.1} />
       <directionalLight position={[-6, 3, -4]} intensity={0.4} color="#7c82ff" />
       <directionalLight position={[3, -2, -6]} intensity={0.3} color="#6e9bff" />
+      {/* 1 mm below z = 0, so a robot base resting on the floor never shares
+          a plane with the grid (coplanar faces z-fight as the camera moves) */}
       <Grid
+        position={[0, -0.001, 0]}
         args={[24, 24]}
         cellSize={0.25}
         cellThickness={0.6}
@@ -75,7 +82,14 @@ function SceneChrome() {
         fadeStrength={1.2}
         infiniteGrid
       />
-      <OrbitControls makeDefault enableDamping dampingFactor={0.1} />
+      {/* never orbit under the floor: from below, the grid and the robot's
+          base caps are seen edge-on and back-face first */}
+      <OrbitControls
+        makeDefault
+        enableDamping
+        dampingFactor={0.1}
+        maxPolarAngle={Math.PI / 2 - 0.02}
+      />
       <GizmoHelper alignment="bottom-right" margin={[72, 72]}>
         <GizmoViewport axisColors={["#FF6470", "#56D98C", "#6E9BFF"]} labelColor="#8A9099" />
       </GizmoHelper>
@@ -179,6 +193,16 @@ export default function App() {
   const isGraph = mode === "graph";
   const isData = mode === "data";
   const docked = isGraph || isData; // canvas docks right; jog/motion overlays hide
+  // Once per launch: without WebGL the canvas would just stay empty, silently.
+  const [webgl] = useState(() => probeWebgl());
+  // R3F builds the renderer inside a promise nobody awaits: if that throws, no
+  // error boundary sees it and the canvas stays dead. Building it here turns
+  // the failure into state, and the WebGL notice replaces the canvas.
+  const [rendererFailed, setRendererFailed] = useState(false);
+  useEffect(() => {
+    if (webgl.ok) void logInfo(`webgl ok: ${webgl.renderer}`).catch(() => {});
+    else void logError(`webgl unavailable: ${webgl.reason}`).catch(() => {});
+  }, [webgl]);
 
   return (
     <div className="app">
@@ -203,15 +227,37 @@ export default function App() {
         )}
         {/* keyed so inserting a side pane never reconciles/remounts the GL Canvas */}
         <div className="gl-stage" key="glstage">
-          <Canvas camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}>
-            <SceneChrome />
-            <RobotView />
-            {/* contact-sim free props follow the same playback clock */}
-            <PropsLayer />
-            {/* target zones of the loaded task — static, non-physical */}
-            <ZonesLayer />
-            {!docked && <IkGizmo />}
-          </Canvas>
+          {webgl.ok && !rendererFailed ? (
+            <CanvasBoundary>
+              <Canvas
+                camera={{ position: [0.7, 0.7, 0.7], fov: 50 }}
+                // logged once three.js has a working renderer (the CI smoke
+                // test waits for it: a passing probe alone does not prove that)
+                onCreated={() => void logInfo("renderer ready").catch(() => {})}
+                gl={(defaults) => {
+                  try {
+                    return new WebGLRenderer(defaults);
+                  } catch (e) {
+                    void logError(
+                      `webgl unavailable: renderer creation failed: ${String(e)}`,
+                    ).catch(() => {});
+                    setRendererFailed(true);
+                    throw e;
+                  }
+                }}
+              >
+                <SceneChrome />
+                <RobotView />
+                {/* contact-sim free props follow the same playback clock */}
+                <PropsLayer />
+                {/* target zones of the loaded task — static, non-physical */}
+                <ZonesLayer />
+                {!docked && <IkGizmo />}
+              </Canvas>
+            </CanvasBoundary>
+          ) : (
+            <WebglNotice />
+          )}
           {!docked && <JointPanel />}
           {!docked && <PosePanel />}
           {!docked && <SimulatePanel />}

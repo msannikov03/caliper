@@ -407,6 +407,23 @@ fn visual_mesh_allowlist(model: &Model) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// Distinct visual mesh files that no longer resolve (left out of the
+/// allowlist). Counted per FILE: one mesh reused by several visuals (the
+/// SO-101's motor) is one file, and never a "drop" while it exists.
+fn unresolved_mesh_files(model: &Model) -> usize {
+    model
+        .visuals
+        .iter()
+        .filter_map(|v| match &v.shape {
+            VisualShape::Mesh { path: Some(p), .. } => Some(p),
+            _ => None,
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|p| std::fs::canonicalize(p).is_err())
+        .count()
+}
+
 /// Resolve + gate a webview-supplied mesh path against the allowlist (pure
 /// w.r.t. state; shared with the tests). Canonicalizing the INCOMING path
 /// before the check defeats `..`/symlink tricks.
@@ -459,6 +476,7 @@ fn engine_version() -> String {
 /// `oracle/fixtures/robots`, each shipped in the app bundle as
 /// `fixtures/robots/<stem>.urdf` (`bundle.resources` in tauri.conf.json).
 const FIXTURES: &[&str] = &[
+    "so101",
     "showcase6",
     "visual_arm",
     "dyn_pendulum2",
@@ -584,14 +602,9 @@ fn load_robot_into_state(path: &str, state: &AppState) -> Result<RobotInfo, Stri
     // Record the resolved visual-mesh paths BEFORE publishing the model, so a
     // `read_mesh` racing this load can never see the new model with a stale list.
     let allowlist = visual_mesh_allowlist(&model);
-    // Mesh visuals whose file no longer canonicalizes are silently dropped from
-    // the allowlist — surface the count so a blank-geometry report is diagnosable.
-    let mesh_visuals = model
-        .visuals
-        .iter()
-        .filter(|v| matches!(&v.shape, VisualShape::Mesh { path: Some(_), .. }))
-        .count();
-    let dropped = mesh_visuals.saturating_sub(allowlist.len());
+    // Mesh files that no longer canonicalize are silently left out of the
+    // allowlist — surface the count so a blank-geometry report is diagnosable.
+    let dropped = unresolved_mesh_files(&model);
     log::info!(
         target: "studio::cmd",
         "robot_info: loaded '{}' ndof={} visuals={} mesh_allowlist={} dropped_meshes={} in {} ms",
@@ -3616,6 +3629,44 @@ fn dataset_doctor(path: String) -> Result<DataDoctorDto, String> {
     logged("dataset_doctor", dataset_doctor_impl(&path))
 }
 
+/// Linux: can this process load OpenGL ES? WebKitGTK's web process aborts
+/// (taking the whole page with it) the moment a page asks for a WebGL context
+/// and libGLESv2 is missing, and no page script can catch that. The AppImage
+/// relies on the host's copy (GL libraries must match the host driver, so they
+/// are never bundled); the .deb depends on it. Checked here, before any
+/// webview exists, with the same loader search the web process will use.
+#[cfg(target_os = "linux")]
+fn missing_gles() -> Option<&'static str> {
+    const LIB: &str = "libGLESv2.so.2";
+    let name = std::ffi::CString::new(LIB).expect("no NUL in a literal");
+    // SAFETY: dlopen/dlclose with a valid C string. RTLD_NODELETE: closing the
+    // handle never unmaps the library (GL drivers do not all survive an unload;
+    // WebKit loads it again anyway).
+    let handle = unsafe {
+        libc::dlopen(
+            name.as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+        )
+    };
+    if handle.is_null() {
+        Some(LIB)
+    } else {
+        unsafe { libc::dlclose(handle) };
+        None
+    }
+}
+
+/// Page script run before the app's own code: tells the frontend (src/webgl.ts)
+/// not to touch WebGL at all when the system cannot provide it.
+fn gl_init_script() -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(lib) = missing_gles() {
+        // (logged by the frontend: the log plugin is not up yet at this point)
+        return format!("window.__CALIPER_GL_MISSING__ = {lib:?};");
+    }
+    String::new()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Panic hook FIRST — before the Builder ever runs — so even a panic during
@@ -3647,6 +3698,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState::default())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("caliper-gl")
+                .js_init_script(gl_init_script())
+                .build(),
+        )
         .setup(|app| {
             // Saved poses persist next to the saved graphs.
             if let Ok(dir) = app.path().app_data_dir() {
@@ -3812,6 +3868,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The SO-101 sample (real meshes, Apache-2.0, see so101/NOTICE.md) loads
+    /// as a 6-joint arm and the doctor finds no error or warning in it: a
+    /// sample must not open with an error badge.
+    #[test]
+    fn the_so101_sample_loads_clean() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).expect("so101 loads");
+        assert_eq!(m.ndof, 6);
+        let report = caliper_doctor::diagnose(&fixture("so101.urdf")).unwrap();
+        let bad: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity != caliper_doctor::Severity::Info)
+            .map(|f| f.code.clone())
+            .collect();
+        assert!(bad.is_empty(), "doctor findings above info: {bad:?}");
+    }
+
+    #[test]
+    fn reused_meshes_are_not_counted_as_dropped() {
+        // so101: 17 mesh visuals over 13 files (the motor mesh is reused)
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let mesh_visuals = m
+            .visuals
+            .iter()
+            .filter(|v| matches!(&v.shape, VisualShape::Mesh { path: Some(_), .. }))
+            .count();
+        assert!(
+            mesh_visuals > visual_mesh_allowlist(&m).len(),
+            "fixture must reuse a mesh"
+        );
+        assert_eq!(unresolved_mesh_files(&m), 0);
+        // negative control: a copy with one mesh file gone reports exactly one
+        let dir = std::env::temp_dir().join(format!("caliper-so101-{}", std::process::id()));
+        let meshes = dir.join("so101");
+        std::fs::create_dir_all(&meshes).unwrap();
+        std::fs::copy(fixture("so101.urdf"), dir.join("so101.urdf")).unwrap();
+        for e in std::fs::read_dir(
+            Path::new(&fixture("so101.urdf"))
+                .parent()
+                .unwrap()
+                .join("so101"),
+        )
+        .unwrap()
+        {
+            let e = e.unwrap();
+            std::fs::copy(e.path(), meshes.join(e.file_name())).unwrap();
+        }
+        let m2 = Model::from_urdf(&dir.join("so101.urdf")).unwrap();
+        std::fs::remove_file(meshes.join("sts3215_03a_v1.stl")).unwrap();
+        let unresolved = unresolved_mesh_files(&m2);
+        let _ = std::fs::remove_dir_all(&dir); // this test's own temp copy
+        assert_eq!(unresolved, 1);
     }
 
     #[test]

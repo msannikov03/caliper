@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import "@xyflow/react/dist/style.css";
 import "./graph.css";
 import { useStore } from "../store";
+import { IS_MAC } from "../keys";
 import { nodeTypes } from "./nodes";
 import { KIND_ORDER, NODE_SPECS } from "./spec";
 import type { KindName, NodeCategory } from "./spec";
@@ -192,7 +193,7 @@ export function GraphEditor() {
         <button
           className="g-danger"
           disabled={!hasSelection}
-          title="Delete selected nodes/edges (⌫ / ⌦)"
+          title={`Delete selected nodes/edges (${IS_MAC ? "⌫ / ⌦" : "Backspace / Delete"})`}
           onClick={deleteSelection}
         >
           ✕ Delete

@@ -12,9 +12,10 @@ through three faces that share the exact same code:
 - **Python** — `import caliper` (built with [maturin](https://www.maturin.rs/)), scriptable like MATLAB/NumPy
 - **Studio** — *Caliper Studio*, a Tauri + React desktop app with a 3D scene and a Simulink-style dataflow graph editor
 
-**⬇ Download**: [Caliper Studio for macOS (Apple Silicon)](https://github.com/msannikov03/caliper/releases/latest)
-— an 11 MB signed & **notarized** dmg with the MuJoCo contact sim inside;
-opens with no Gatekeeper warning. Python wheels are attached to the same
+**⬇ Download**: [Caliper Studio for macOS (Apple Silicon) and Linux (x86_64)](https://github.com/msannikov03/caliper/releases/latest)
+— a signed & **notarized** dmg for macOS (opens with no Gatekeeper warning), a
+`.deb` for Ubuntu 22.04+ / Debian 12+ and an AppImage for other distros; the
+MuJoCo contact sim is inside each, and each updates itself. Python wheels are attached to the same
 release. Rust: `cargo add caliper-robotics` (library, `use caliper::…`) or
 `cargo install caliper-cli` (the CLI) — all crates on crates.io. Everything
 also builds from source.
@@ -31,7 +32,7 @@ drawer. Caliper's bet is that most arm work needs neither:
 
 | | GPU-sim platforms (Isaac Sim/Lab) | The duct-tape stack (ROS + MoveIt + URDF scripts + notebooks) | **Caliper** |
 |---|---|---|---|
-| Install | tens of GB + a driver matrix | a workspace, a distro pin, an env per tool | one signed `.dmg`, or `cargo build` / `maturin develop` |
+| Install | tens of GB + a driver matrix | a workspace, a distro pin, an env per tool | one `.dmg` (signed, notarized) / `.deb` / AppImage, or `cargo build` / `maturin develop` |
 | Hardware floor | workstation-class RTX GPU | a Linux box you're afraid to update | a laptop — CPU only ([measured](docs/book/src/reference/lightweight.md)) |
 | Robot on screen | after the download and the launcher | after the launch files agree | under a minute ¹ |
 | The loop (load → plan → sim → record → train → judge) | sim + learning; bring your own everything else | five tools, five configs, five data formats | one engine, one artifact, three faces |
@@ -84,10 +85,13 @@ correctness/safety audit. See
 **[docs/VERIFICATION_REPORT.md](docs/VERIFICATION_REPORT.md)** for the honest
 trust map.
 
-¹ **The honest footnotes.** The packaged app is macOS (Apple Silicon) today;
-Linux/Windows builds are unproven. The `.dmg` is signed **and notarized**
-(opens with no Gatekeeper warning) and updates itself in place from the
-signed release manifest — install once. "Real-robot control"
+¹ **The honest footnotes.** The packaged app is macOS (Apple Silicon) and
+Linux x86_64: the `.deb` and the AppImage are smoke-tested in CI in clean
+Ubuntu 22.04 / 24.04 and Debian 12 containers and on an Ubuntu 24.04 machine.
+Linux ARM and Windows builds do not exist yet. The `.dmg` is signed **and
+notarized** (opens with no Gatekeeper warning); every format updates itself
+from the release manifest, and each update is checked against the app's
+signing key before it installs — install once. "Real-robot control"
 means the control loop, safety monitor, teleop and recording stack run against
 *simulated* backends; the CAN/Dynamixel hardware codecs are feature-gated
 skeletons that have never driven a physical arm. And "under a minute" is a
@@ -232,8 +236,21 @@ typed in your editor.
 
 **Install (macOS, Apple Silicon):** grab the `.dmg` from the
 [Releases](https://github.com/msannikov03/caliper/releases) page. The app is
-signed with a Developer ID and notarized (the 0.3.0 dmg is stapled), so it
-opens normally.
+signed with a Developer ID and notarized (the dmg is stapled), so it opens
+normally.
+
+**Install (Linux x86_64):** from the same page, either
+- the `.deb` (Ubuntu 22.04+, Debian 12+): `sudo apt install ./Caliper.Studio_*_amd64.deb`
+  (apt pulls in WebKitGTK); it updates itself through the usual system
+  password prompt; or
+- the AppImage (other distros): `chmod +x Caliper.Studio_*_amd64.AppImage` and
+  run it. It mounts itself with the system's `fusermount3` (package `fuse3`);
+  where FUSE is unavailable (some containers), run it with
+  `--appimage-extract-and-run`. It updates itself in place.
+
+The 3D view needs OpenGL ES from the system, which desktops have. If Studio
+says "3D view unavailable", install them (Debian/Ubuntu:
+`sudo apt install libgles2 libegl1 libgl1-mesa-dri`) and restart.
 
 **Or run from source:**
 

@@ -477,32 +477,32 @@ describe("headline / metric formatting", () => {
   it("builds the eval, latency and dataset readout rows", () => {
     const ev = asEval(evalFixture);
     expect(evalMetrics(ev)).toEqual([
-      ["mean return", "-2.731"],
-      ["median return", "-2.551"],
-      ["steps to success", "16.3"],
-      ["episodes", "6"],
+      ["Mean return", "-2.731"],
+      ["Median return", "-2.551"],
+      ["Steps to success", "16.3"],
+      ["Episodes", "6"],
     ]);
     const pr = asProfile(profileFixture);
     expect(latencyMetrics(pr)).toEqual([
-      ["rate", "200 Hz"],
-      ["budget", "5.000 ms"],
-      ["achievable", "278 Hz"],
-      ["ticks", "40"],
-      ["jitter", "0.426 ms"],
-      ["over budget", "0%"],
+      ["Rate", "200 Hz"],
+      ["Budget", "5.000 ms"],
+      ["Achievable", "278 Hz"],
+      ["Ticks", "40"],
+      ["Jitter", "0.426 ms"],
+      ["Over budget", "0%"],
     ]);
     const ap = asAutopsy(autopsyFixture);
     expect(datasetMetrics(ap.dataset)).toEqual([
-      ["episodes", "4"],
-      ["frames", "128"],
-      ["fps", "25"],
+      ["Episodes", "4"],
+      ["Frames", "128"],
+      ["FPS", "25"],
     ]);
   });
 
   it("prints an em dash for values a report legitimately has none of", () => {
     const doc = clone(evalFixture) as EvalDoc;
     doc.mean_steps_to_success = null; // zero successes: there is no such mean
-    expect(evalMetrics(doc)[2]).toEqual(["steps to success", "—"]);
+    expect(evalMetrics(doc)[2]).toEqual(["Steps to success", "—"]);
     expect(fmtNum(null)).toBe("—");
     expect(fmtNum(undefined)).toBe("—");
     expect(fmtMs(null)).toBe("—");

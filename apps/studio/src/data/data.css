@@ -475,10 +475,14 @@
   flex-direction: column;
   gap: 3px;
 }
+/* chip · code · message on one line; the refs (episode, feature) go on a
+   second line under the message, so a long ref never squeezes the text */
 .data-doctor .dd-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
   align-items: baseline;
-  gap: 6px;
+  column-gap: 6px;
+  row-gap: 3px;
   padding: 3px 4px;
   border-radius: var(--r-sm);
   text-align: left;
@@ -508,9 +512,13 @@
   word-break: break-word;
 }
 .data-doctor .dd-refs {
-  flex: none;
+  grid-column: 3;
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
+}
+.data-doctor .dd-refs:empty {
+  display: none;
 }
 .data-doctor .dd-ref {
   font-family: var(--mono);
@@ -672,7 +680,7 @@
   line-height: 1.6;
   color: var(--text);
   padding: 8px 10px;
-  border-left: 2px solid var(--accent);
+  border-left: 2px solid rgb(var(--ink-rgb) / 0.22);
   background: var(--raised);
   border-radius: 0 var(--r-sm) var(--r-sm) 0;
 }
@@ -796,14 +804,17 @@
   font-size: 10px;
   color: var(--muted);
 }
+/* the doctor's grid: chip · code · message, then refs and the fix under the
+   message, so neither squeezes it */
 .verdict-card .vc-frow {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
   align-items: baseline;
-  gap: 6px;
-  min-width: 0;
+  column-gap: 6px;
+  row-gap: 3px;
 }
 .verdict-card .vc-fix {
-  margin: 2px 0 0 40px;
+  grid-column: 3;
   font-size: 10.5px;
   line-height: 1.5;
   color: var(--faint);
@@ -829,10 +840,13 @@
   word-break: break-word;
 }
 .verdict-card .dd-refs {
-  flex: none;
+  grid-column: 3;
   display: flex;
   gap: 4px;
   flex-wrap: wrap;
+}
+.verdict-card .dd-refs:empty {
+  display: none;
 }
 .verdict-card .dd-ref {
   font-family: var(--mono);

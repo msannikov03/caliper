@@ -44,6 +44,7 @@ import {
   thumbFrameIndices,
 } from "./episodes";
 import { Icon } from "../ui/icons";
+import { ltrPath } from "../commands";
 import "./data.css";
 
 /** Native FOLDER picker → open the dataset + switch to Data mode. Module-scope
@@ -69,7 +70,7 @@ function DataDoctorPanel({ ds }: { ds: DatasetSummary }) {
   return (
     <div className="data-doctor">
       <div className="dd-head">
-        <span className="eyebrow accent">Doctor</span>
+        <span className="eyebrow strong">Doctor</span>
         <span className="dd-sum">{doctorSummary(dd.errors, dd.warnings, dd.infos)}</span>
         <button className="dd-close" aria-label="dismiss doctor report" onClick={clear}>
           ×
@@ -141,7 +142,7 @@ function DatasetInfo({ ds }: { ds: DatasetSummary }) {
         </div>
       ))}
       <div className="di-path" title={ds.path}>
-        {ds.path}
+        {ltrPath(ds.path)}
       </div>
     </div>
   );
@@ -326,7 +327,7 @@ function ReplayTransport({ ds }: { ds: DatasetSummary }) {
       >
         {playing ? "❚❚" : "▶"}
       </button>
-      <span className="eyebrow accent">Replay ep {episode}</span>
+      <span className="eyebrow strong">Replay ep {episode}</span>
       <input
         type="range"
         min={0}
@@ -397,7 +398,7 @@ function EpisodeDetail({
   return (
     <div className="data-detail-body">
       <div className="data-editbar">
-        <span className="eyebrow accent">Episode {sel}</span>
+        <span className="eyebrow strong">Episode {sel}</span>
         <span className="de-meta">
           {row.length} frames · {fmtDuration(row.durationS)}
         </span>

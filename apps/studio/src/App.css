@@ -293,8 +293,9 @@ label,
   letter-spacing: 0.01em;
   color: var(--muted);
 }
-.eyebrow.accent {
-  color: var(--accent-text);
+/* a panel's own title (Doctor, Verdict, the autopsy's D·P·E·L bands) */
+.eyebrow.strong {
+  color: var(--text);
 }
 
 .panel {

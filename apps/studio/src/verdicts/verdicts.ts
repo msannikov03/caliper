@@ -607,30 +607,30 @@ export function chunkSummary(c: ChunkStatsDoc): string {
 /** Key/value readouts above a latency table. */
 export function latencyMetrics(doc: ProfileDoc): [string, string][] {
   return [
-    ["rate", `${doc.fps} Hz`],
-    ["budget", `${fmtMs(doc.budget_s)} ms`],
-    ["achievable", `${doc.achievable_hz.toFixed(0)} Hz`],
-    ["ticks", String(doc.ticks)],
-    ["jitter", `${fmtMs(doc.jitter_s)} ms`],
-    ["over budget", fmtPct(doc.frac_over_budget, 0)],
+    ["Rate", `${doc.fps} Hz`],
+    ["Budget", `${fmtMs(doc.budget_s)} ms`],
+    ["Achievable", `${doc.achievable_hz.toFixed(0)} Hz`],
+    ["Ticks", String(doc.ticks)],
+    ["Jitter", `${fmtMs(doc.jitter_s)} ms`],
+    ["Over budget", fmtPct(doc.frac_over_budget, 0)],
   ];
 }
 
 /** Key/value readouts of an eval report (everything not in the headline). */
 export function evalMetrics(doc: EvalDoc): [string, string][] {
   return [
-    ["mean return", fmtNum(doc.mean_return)],
-    ["median return", fmtNum(doc.median_return)],
-    ["steps to success", fmtNum(doc.mean_steps_to_success, 1)],
-    ["episodes", String(doc.n_episodes)],
+    ["Mean return", fmtNum(doc.mean_return)],
+    ["Median return", fmtNum(doc.median_return)],
+    ["Steps to success", fmtNum(doc.mean_steps_to_success, 1)],
+    ["Episodes", String(doc.n_episodes)],
   ];
 }
 
 /** Key/value readouts of an autopsy's dataset section. */
 export function datasetMetrics(ds: DatasetSectionDoc): [string, string][] {
   return [
-    ["episodes", String(ds.total_episodes)],
-    ["frames", String(ds.total_frames)],
-    ["fps", String(ds.fps)],
+    ["Episodes", String(ds.total_episodes)],
+    ["Frames", String(ds.total_frames)],
+    ["FPS", String(ds.fps)],
   ];
 }

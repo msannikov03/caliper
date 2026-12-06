@@ -24,22 +24,29 @@ export APPIMAGE_EXTRACT_AND_RUN=1 NO_AT_BRIDGE=1
 Xvfb "$DISP" -screen 0 1600x1000x24 -nolisten tcp > "$OUT/xvfb.log" 2>&1 &
 XPID=$!
 sleep 2
+if ! kill -0 "$XPID" 2>/dev/null; then
+  echo "Xvfb did not start on $DISP"; cat "$OUT/xvfb.log"; exit 1
+fi
 export DISPLAY="$DISP"
 
-"$@" > "$OUT/app.log" 2>&1 &
+# own session, so the app's whole process tree is ours: the AppImage runtime
+# execs AppRun, which execs the real binary
+setsid "$@" > "$OUT/app.log" 2>&1 &
 APID=$!
 sleep "$WAIT"
 
 fail=0
-# the AppImage runtime may exec the real binary as a child: find it by its
-# process name (exact match, so this script's own command line never counts)
-BIN_PID="$(pgrep -x caliper-studio | head -n1)"
+# the Studio binary inside OUR session only (never another running instance)
+BIN_PID="$(pgrep -s "$APID" -x caliper-studio | head -n1)"
 [ -n "$BIN_PID" ] || BIN_PID="$APID"
 if kill -0 "$BIN_PID" 2>/dev/null; then
   echo "alive after ${WAIT}s: pid $BIN_PID"
 else
   echo "NOT alive after ${WAIT}s"; fail=1
 fi
+
+echo "--- processes in the app's session"
+ps -s "$APID" -o pid,stat,etime,comm,args --no-headers 2>/dev/null | cut -c1-200
 
 MJ="$(grep -o '/[^ ]*libmujoco[^ ]*' "/proc/$BIN_PID/maps" 2>/dev/null | sort -u)"
 if [ -n "$MJ" ]; then
@@ -61,9 +68,32 @@ if command -v import >/dev/null; then
 elif command -v ffmpeg >/dev/null; then
   ffmpeg -loglevel error -y -f x11grab -video_size 1600x1000 -i "$DISP" -frames:v 1 "$OUT/screen.png"
 fi
-[ -s "$OUT/screen.png" ] && echo "screenshot: $OUT/screen.png" || echo "no screenshot"
+if [ -s "$OUT/screen.png" ]; then
+  echo "screenshot: $OUT/screen.png"
+  # a window that never painted its UI is one flat colour on a black root
+  if command -v identify >/dev/null; then
+    NCOL="$(identify -format %k "$OUT/screen.png" 2>/dev/null || echo 0)"
+    echo "distinct colours on screen: $NCOL"
+    if [ "${NCOL:-0}" -lt "${SMOKE_MIN_COLOURS:-64}" ]; then
+      echo "the window looks blank (UI not painted)"; fail=1
+    fi
+  fi
+else
+  echo "no screenshot"; fail=1
+fi
 
-kill "$APID" "$BIN_PID" 2>/dev/null; sleep 1
+# the frontend logs this once React has mounted (src/main.tsx)
+if grep -q "frontend mounted" "$OUT/app.log" "$HOME"/.local/share/*/logs/*.log 2>/dev/null; then
+  echo "frontend mounted: yes"
+else
+  echo "frontend mounted: NO"; fail=1
+fi
+
+kill -- -"$APID" 2>/dev/null; sleep 1
+kill -9 -- -"$APID" 2>/dev/null
 kill "$XPID" 2>/dev/null
-echo "--- app log (tail)"; tail -n 30 "$OUT/app.log"
+echo "--- app log (tail)"; tail -n 40 "$OUT/app.log"
+for f in "$HOME"/.local/share/*/logs/*.log; do
+  [ -f "$f" ] && { echo "--- $f (tail)"; tail -n 40 "$f"; }
+done
 exit $fail

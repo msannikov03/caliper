@@ -1,6 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { error as logError } from "@tauri-apps/plugin-log";
+import { error as logError, info as logInfo } from "@tauri-apps/plugin-log";
 import { formatErrorEvent, formatRejection, makeDedupe } from "./logging";
 
 // Forward uncaught webview errors + unhandled rejections to the backend log
@@ -36,8 +36,20 @@ import "./design/tokens.css";
 
 import App from "./App";
 
+// One log line once the whole App tree has committed (an uncaught render error
+// unmounts the root, so this effect never runs then). The Linux smoke test
+// (scripts/ci/studio_linux_smoke.sh) waits for it: it proves the UI exists, not
+// just a live process with a blank window.
+function MountedSignal() {
+  React.useEffect(() => {
+    void logInfo("frontend mounted").catch(() => {});
+  }, []);
+  return null;
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <App />
+    <MountedSignal />
   </React.StrictMode>,
 );

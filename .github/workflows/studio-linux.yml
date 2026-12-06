@@ -70,24 +70,44 @@ jobs:
           path: |
             target/release/bundle/appimage/*.AppImage
             target/release/bundle/deb/*.deb
+
+  # separate from the build, so a failing AppImage smoke never hides the .deb
+  # checks below (both only need the uploaded bundles)
+  # In clean distro containers, like the .deb checks: a user's machine, not
+  # the runner host. (On the ubuntu-22.04 runner host itself the AppImage's web
+  # content never started, silently; the same file renders on a real 24.04
+  # machine, so the runner image is not treated as a target.) No FUSE in a
+  # container, so it runs the way FUSE-less desktops do: extract-and-run.
+  appimage-smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-linux-x86_64
+          path: dist
+      - name: Virtual display + what a desktop already has (GL, fonts)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb imagemagick procps \
+            libgl1 libegl1 libgl1-mesa-dri fontconfig fonts-dejavu-core
       - name: Smoke test the AppImage (virtual display)
         run: |
-          chmod +x scripts/ci/studio_linux_smoke.sh
+          chmod +x scripts/ci/studio_linux_smoke.sh dist/appimage/*.AppImage
+          cp dist/appimage/*.AppImage /tmp/studio.AppImage
           scripts/ci/studio_linux_smoke.sh smoke-appimage /tmp/studio.AppImage
-      - name: Smoke test again with WebKit compositing off (diagnostic)
-        if: always()
-        env:
-          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
-          SMOKE_DISPLAY: ":98"
-        run: scripts/ci/studio_linux_smoke.sh smoke-appimage-nocomp /tmp/studio.AppImage || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: studio-linux-smoke
+          name: studio-appimage-smoke-${{ strategy.job-index }}
           include-hidden-files: true
-          path: |
-            smoke-appimage/
-            smoke-appimage-nocomp/
+          path: smoke-appimage/
 
   deb-install:
     needs: build

@@ -167,6 +167,9 @@ describe("cardPlacement / ringBox", () => {
       1600 - 400 - 12,
     );
   });
+  it("a toolbar control just right of the rail still gets the card below it", () => {
+    expect(cardPlacement({ left: 86, top: 7, width: 150, height: 30 }, card, view).top).toBe(53);
+  });
   it("centres with no anchor, and never goes above/left of the margin", () => {
     expect(cardPlacement(null, card, view)).toEqual({ left: 600, top: 410 });
     expect(cardPlacement(null, card, { width: 300, height: 100 })).toEqual({ left: 12, top: 12 });

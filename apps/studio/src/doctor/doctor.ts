@@ -88,13 +88,24 @@ export interface FindingGroup<T> {
   count: number;
   subjects: string[];
 }
-export function groupFindings<T extends { code: string; message: string }>(
+export function groupFindings<
+  T extends { code: string; message: string; severity?: string; fixHint?: string | null; autoFixable?: boolean },
+>(
   findings: T[],
 ): FindingGroup<T>[] {
   const groups = new Map<string, FindingGroup<T>>();
   for (const f of findings) {
     const subject = /`([^`]+)`/.exec(f.message)?.[1];
-    const key = `${f.code}\u0000${f.message.replace(/`[^`]+`/, "`…`")}`;
+    // the hint and repairability are part of "the same finding": one message
+    // can come with different advice (A016: auto-repair on a revolute joint,
+    // fix-by-hand on a prismatic one)
+    const key = [
+      f.code,
+      f.severity ?? "",
+      f.fixHint ?? "",
+      f.autoFixable ? "auto" : "",
+      f.message.replace(/`[^`]+`/, "`…`"),
+    ].join("\u0000");
     const g = groups.get(key);
     if (g) {
       g.count += 1;

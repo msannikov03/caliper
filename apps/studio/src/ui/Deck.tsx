@@ -5,7 +5,7 @@
 //     PD hold target: the thumb is the target, ▲ is the measured joint.
 //   Motion: saved poses and the last plan's report.
 // ============================================================
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
 import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
@@ -63,23 +63,34 @@ export function nudgeJoint(i: number, dir: number): void {
   st.selectLiveJoint(i);
 }
 
-/** Press-and-hold repeat for the nudge buttons. */
-function useHold(fn: () => void) {
+/** Press-and-hold repeat for the nudge buttons. The repeat also stops when
+ *  the button disables mid-hold (a disabled button gets no pointerup), when
+ *  the pointer is released anywhere, and when the window loses focus. */
+function useHold(fn: () => void, disabled: boolean) {
   const ref = useRef(fn);
   ref.current = fn;
   const timer = useRef<number | undefined>(undefined);
-  const stop = () => {
+  // one identity for the hook's life, so the window listeners it adds are
+  // the ones it removes
+  const stop = useCallback(function stop() {
     window.clearTimeout(timer.current);
     window.clearInterval(timer.current);
     timer.current = undefined;
-  };
-  useEffect(() => stop, []);
+    window.removeEventListener("pointerup", stop);
+    window.removeEventListener("blur", stop);
+  }, []);
+  useEffect(() => stop, [stop]);
+  useEffect(() => {
+    if (disabled) stop();
+  }, [disabled, stop]);
   return {
     onPointerDown: (e: PointerEvent) => {
       if (e.button !== 0) return;
       e.preventDefault();
       stop();
       ref.current();
+      window.addEventListener("pointerup", stop);
+      window.addEventListener("blur", stop);
       timer.current = window.setTimeout(() => {
         timer.current = window.setInterval(() => ref.current(), 50);
       }, 380);
@@ -87,18 +98,21 @@ function useHold(fn: () => void) {
     onPointerUp: stop,
     onPointerLeave: stop,
     onPointerCancel: stop,
+    // Enter/Space and assistive tech activate a button with a click whose
+    // detail is 0; a mouse press already nudged on pointerdown (detail >= 1)
+    onClick: (e: MouseEvent) => {
+      if (e.detail === 0) ref.current();
+    },
+    // keep Enter/Space on the button: the app keymap must not also see them
+    // (Space would toggle playback / freeze)
     onKeyDown: (e: KeyboardEvent) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        e.stopPropagation();
-        ref.current();
-      }
+      if (e.key === "Enter" || e.key === " ") e.stopPropagation();
     },
   };
 }
 
 function Nudge({ dir, i, disabled, label }: { dir: -1 | 1; i: number; disabled: boolean; label: string }) {
-  const hold = useHold(() => nudgeJoint(i, dir));
+  const hold = useHold(() => nudgeJoint(i, dir), disabled);
   return (
     <button className="jb-nudge" disabled={disabled} aria-label={label} title={label} {...hold}>
       <Icon name={dir < 0 ? "minus" : "plus"} size={15} stroke={2.1} />
@@ -124,6 +138,11 @@ function ValueField({
   const [draft, setDraft] = useState<string | null>(null);
   const [bad, setBad] = useState(false);
   const cancel = useRef(false);
+  // locked while being edited (playback starts, the session ends): drop the
+  // draft, so the field shows the live value and never commits stale text
+  useEffect(() => {
+    if (disabled) setDraft(null);
+  }, [disabled]);
   const commit = () => {
     if (draft === null) return;
     if (cancel.current) {

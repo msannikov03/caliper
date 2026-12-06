@@ -547,10 +547,6 @@
   border-radius: var(--r);
   box-shadow: var(--e2);
 }
-.graph-editor .react-flow__minimap-mask {
-  fill: rgb(var(--ink-rgb) / 0.04);
-}
-
 .graph-editor .react-flow__attribution {
   background: var(--hud);
   border-radius: var(--r-sm) 0 0 0;

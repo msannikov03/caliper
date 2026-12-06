@@ -3084,6 +3084,12 @@ describe("openVerdict — verdict files land in the store or say why not", () =>
 });
 
 describe("freeSpot (where a new graph node lands)", () => {
+  it("falls back below everything when no spot near the point is clear", async () => {
+    const { freeSpot } = await import("./store");
+    const huge = [{ id: "h", position: { x: -5000, y: -5000 }, measured: { width: 10000, height: 10000 } }];
+    const p = freeSpot({ x: 0, y: 0 }, huge as never);
+    expect(p.y).toBeGreaterThanOrEqual(5000 + 16);
+  });
   const at = (x: number, y: number, w = 240, h = 150) => ({
     position: { x, y },
     measured: { width: w, height: h },

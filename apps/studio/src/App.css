@@ -1128,7 +1128,11 @@ input[type="radio"] {
   flex-direction: column;
   gap: 10px;
   padding: 12px;
-  overflow: hidden;
+  /* a tall stack (doctor findings + tool + conditioning) on a short window
+     scrolls instead of being cut off */
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
 }
 .viewport.graph-mode .hud-col.right {
   align-items: stretch;

@@ -179,7 +179,8 @@ export function cardPlacement(
       left: clamp((view.width - card.width) / 2, margin, maxLeft),
       top: clamp((view.height - card.height) / 2, margin, maxTop),
     };
-  if (anchor.left < 120)
+  // a mode-rail item: it ends inside the rail (72 px), so the card goes beside it
+  if (anchor.left + anchor.width <= 80)
     return {
       left: clamp(anchor.left + anchor.width + gap, margin, maxLeft),
       top: clamp(anchor.top, margin, maxTop),

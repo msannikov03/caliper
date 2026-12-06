@@ -41,11 +41,13 @@ function SceneEnvironment({ intensity }: { intensity: number }) {
   useEffect(() => {
     const pmrem = new PMREMGenerator(gl);
     const room = new RoomEnvironment();
-    const env = pmrem.fromScene(room, 0.04).texture;
-    scene.environment = env;
+    // fromScene returns a render target: disposing only its texture would
+    // leave the framebuffer allocated
+    const rt = pmrem.fromScene(room, 0.04);
+    scene.environment = rt.texture;
     return () => {
       scene.environment = null;
-      env.dispose();
+      rt.dispose();
       room.dispose();
       pmrem.dispose();
     };

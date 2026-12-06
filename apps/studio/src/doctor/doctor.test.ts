@@ -205,6 +205,18 @@ describe("groupFindings", () => {
     ]);
     expect(g.map((x) => x.count)).toEqual([1, 1, 1, 1, 1, 1]);
   });
+  it("keeps findings apart when the advice differs", () => {
+    const msg = (j: string) => `joint \`${j}\` <limit lower="x"> is not a number`;
+    const g = groupFindings([
+      { code: "A016", message: msg("j1"), fixHint: "repair with inject_limits", autoFixable: true },
+      { code: "A016", message: msg("j2"), fixHint: "fix the value by hand", autoFixable: false },
+      { code: "A016", message: msg("j3"), fixHint: "fix the value by hand", autoFixable: false },
+    ]);
+    expect(g.map((x) => [x.first.fixHint, x.count, x.subjects])).toEqual([
+      ["repair with inject_limits", 1, ["j1"]],
+      ["fix the value by hand", 2, ["j2", "j3"]],
+    ]);
+  });
   it("counts findings without a quoted subject too", () => {
     const g = groupFindings([f("A002", "no root link"), f("A002", "no root link")]);
     expect(g).toHaveLength(1);

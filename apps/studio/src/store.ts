@@ -637,7 +637,9 @@ export function freeSpot(
       if (free(x, y)) return { x, y };
     }
   }
-  return { x: x0, y: y0 };
+  // nothing clear within the search: below every box is always clear
+  const bottom = Math.max(...boxes.map((b) => b.y + b.h));
+  return { x: x0, y: Math.ceil(bottom) };
 }
 
 export const useStore = create<StudioState>((set, get) => ({

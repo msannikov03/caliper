@@ -35,6 +35,9 @@ export function ScopeChart({
 }) {
   const host = useRef<HTMLDivElement>(null);
   const plot = useRef<uPlot | null>(null);
+  // the series whose live reveal already finished: a theme rebuild paints it
+  // whole instead of replaying the reveal
+  const revealed = useRef<number[] | null>(null);
   const labelRef = useRef(label);
   labelRef.current = label;
 
@@ -84,7 +87,7 @@ export function ScopeChart({
     const p = plot.current;
     if (!p) return;
     // Static render (the unchanged batch path): paint the full series at once.
-    if (!live || t.length === 0) {
+    if (!live || t.length === 0 || revealed.current === y) {
       p.setData([t, y] as uPlot.AlignedData);
       return;
     }
@@ -101,10 +104,13 @@ export function ScopeChart({
       const yLive: (number | null)[] = y.map((v, i) => (i < cursor ? v : null));
       p.setData([t, yLive] as uPlot.AlignedData);
       if (frac < 1) raf = requestAnimationFrame(tick);
+      else revealed.current = y;
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [t, y, live]);
+    // theme: the plot was rebuilt (effect above runs first), so the reveal
+    // restarts on the new plot instead of writing into the destroyed one
+  }, [t, y, live, theme]);
 
   return <div ref={host} className="scope-chart nodrag nowheel" />;
 }

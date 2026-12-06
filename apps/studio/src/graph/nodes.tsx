@@ -18,9 +18,6 @@ type Box = [[number, number, number], [number, number, number]];
 function dataOf(p: NodeProps): CaliperNodeData {
   return p.data as unknown as CaliperNodeData;
 }
-function handleTop(i: number, n: number): string {
-  return `${((i + 1) / (n + 1)) * 100}%`;
-}
 
 // ---- shared node chrome: title, status ring, typed color-coded handles ----
 function NodeShell({
@@ -41,45 +38,41 @@ function NodeShell({
         <span className={`gnode-ring ${status}`} />
         <span className="gnode-title">{spec.label}</span>
       </div>
-      {spec.inputs.map((port, i) => (
-        <Handle
-          key={`in-${port.name}`}
-          type="target"
-          position={Position.Left}
-          id={port.name}
-          className="ghandle"
-          style={{ top: handleTop(i, spec.inputs.length), background: inHandleColor(port) }}
-        />
-      ))}
-      {spec.inputs.map((port, i) => (
-        <span
-          key={`inl-${port.name}`}
-          className="ghandle-label in"
-          style={{ top: handleTop(i, spec.inputs.length) }}
-        >
-          {port.name}
-          {port.required ? "" : "?"}
-        </span>
-      ))}
-      {spec.outputs.map((port, i) => (
-        <Handle
-          key={`out-${port.name}`}
-          type="source"
-          position={Position.Right}
-          id={port.name}
-          className="ghandle"
-          style={{ top: handleTop(i, spec.outputs.length), background: PORT_COLORS[port.type] }}
-        />
-      ))}
-      {spec.outputs.map((port, i) => (
-        <span
-          key={`outl-${port.name}`}
-          className="ghandle-label out"
-          style={{ top: handleTop(i, spec.outputs.length) }}
-        >
-          {port.name}
-        </span>
-      ))}
+      {(spec.inputs.length > 0 || spec.outputs.length > 0) && (
+        // ports get rows of their own between the title and the params, so a
+        // label never sits on a field; each handle centres on its row
+        <div className="gnode-ports">
+          <div className="gp-col">
+            {spec.inputs.map((port) => (
+              <div className="gport in" key={`in-${port.name}`}>
+                <Handle
+                  type="target"
+                  position={Position.Left}
+                  id={port.name}
+                  className="ghandle"
+                  style={{ background: inHandleColor(port) }}
+                />
+                {port.name}
+                {port.required ? "" : "?"}
+              </div>
+            ))}
+          </div>
+          <div className="gp-col out">
+            {spec.outputs.map((port) => (
+              <div className="gport out" key={`out-${port.name}`}>
+                {port.name}
+                <Handle
+                  type="source"
+                  position={Position.Right}
+                  id={port.name}
+                  className="ghandle"
+                  style={{ background: PORT_COLORS[port.type] }}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="gnode-body">{children}</div>
     </div>
   );
@@ -207,7 +200,7 @@ function BoxesEditor({ id, boxes }: { id: string; boxes: Box[] }) {
   return (
     <div className="gboxes">
       <div className="gboxes-head">
-        <span>obstacle boxes</span>
+        <span>Obstacle boxes</span>
         <button
           className="nodrag"
           onClick={() => set([...boxes, [[0, 0, 0.2], [0.1, 0.1, 0.1]]])}
@@ -263,7 +256,7 @@ function NamedConfigNode(p: NodeProps) {
   return (
     <NodeShell kind="namedConfig" status={d.status} error={d.error}>
       <TextField
-        label="name"
+        label="Name"
         value={(d.params.name as string) ?? ""}
         onChange={(v) => update(p.id, { name: v })}
       />
@@ -304,7 +297,7 @@ function IkNode(p: NodeProps) {
   return (
     <NodeShell kind="ik" status={d.status} error={d.error}>
       <TextField
-        label="frame"
+        label="Frame"
         placeholder="(tip)"
         value={(d.params.frame as string) ?? ""}
         onChange={(v) => update(p.id, { frame: v })}
@@ -324,7 +317,7 @@ function MoveLNode(p: NodeProps) {
   return (
     <NodeShell kind="moveL" status={d.status} error={d.error}>
       <TextField
-        label="frame"
+        label="Frame"
         placeholder="(tip)"
         value={(d.params.frame as string) ?? ""}
         onChange={(v) => update(p.id, { frame: v })}
@@ -340,20 +333,20 @@ function PlanRrtNode(p: NodeProps) {
   return (
     <NodeShell kind="planRrt" status={d.status} error={d.error}>
       <NumField
-        label="seed"
+        label="Seed"
         step={1}
         min={0}
         value={(d.params.seed as number) ?? 1}
         onChange={(v) => update(p.id, { seed: Math.max(0, Math.trunc(v)) })}
       />
       <CheckRow
-        label="ground plane"
+        label="Ground plane"
         checked={groundOn}
         onChange={(v) => update(p.id, { groundOn: v })}
       />
       {groundOn && (
         <NumField
-          label="ground z"
+          label="Ground z"
           step={0.01}
           value={(d.params.ground as number) ?? 0}
           onChange={(v) => update(p.id, { ground: v })}
@@ -370,13 +363,13 @@ function ControlNode(p: NodeProps) {
   return (
     <NodeShell kind="control" status={d.status} error={d.error}>
       <NumField
-        label="kp"
+        label="Kp"
         step={1}
         value={(d.params.kp as number) ?? 100}
         onChange={(v) => update(p.id, { kp: v })}
       />
       <NumField
-        label="kd"
+        label="Kd"
         step={1}
         value={(d.params.kd as number) ?? 20}
         onChange={(v) => update(p.id, { kd: v })}
@@ -391,12 +384,12 @@ function GravityDropNode(p: NodeProps) {
   return (
     <NodeShell kind="gravityDrop" status={d.status} error={d.error}>
       <CheckRow
-        label="earth gravity"
+        label="Earth gravity"
         checked={!!d.params.gravityOn}
         onChange={(v) => update(p.id, { gravityOn: v })}
       />
       <NumField
-        label="duration"
+        label="Duration"
         step={0.1}
         value={(d.params.duration as number) ?? 2}
         onChange={(v) => update(p.id, { duration: v })}
@@ -418,13 +411,13 @@ function CollisionCheckNode(p: NodeProps) {
   return (
     <NodeShell kind="collisionCheck" status={d.status} error={d.error}>
       <CheckRow
-        label="ground plane"
+        label="Ground plane"
         checked={groundOn}
         onChange={(v) => update(p.id, { groundOn: v })}
       />
       {groundOn && (
         <NumField
-          label="ground z"
+          label="Ground z"
           step={0.01}
           value={(d.params.ground as number) ?? 0}
           onChange={(v) => update(p.id, { ground: v })}
@@ -455,7 +448,7 @@ function ScopeNode(p: NodeProps) {
   return (
     <NodeShell kind="scope" status={d.status} error={d.error}>
       <label className="gfield">
-        <span>signal</span>
+        <span>Signal</span>
         <select
           className="nodrag"
           value={signal}

@@ -1,39 +1,41 @@
 /* ============================================================
-   HUD component styling — Direction A · Instrument
-   Co-located styles for SingularityHud / Hud (the tip readout).
-   Reuses the global .hud-card / .metric / .gauge / .eyebrow / .mono
-   vocabulary from App.css; adds only the pieces unique to these two
-   floating readouts (the singularity card frame + ellipsoid mini-viz).
+   Cards over the 3D view: the conditioning card (SingularityHud) and the
+   tool-centre-point / error card (Hud). The card frame, .metric and .gauge
+   live in App.css; this adds what is unique to these two.
    ============================================================ */
 
-/* --- singularity HUD: floating instrument card, top-left over viewport --- */
+/* --- conditioning: manipulability ellipse + metrics --- */
 .sing-hud {
-  position: absolute;
-  top: 16px;
-  left: 16px;
-  z-index: 4;
-  width: 262px;
-  pointer-events: none; /* informational — orbit the viewport through it */
+  width: 288px;
+  max-width: 100%;
 }
-
-.sing-hud .h-status .led {
-  transition: background 0.12s linear, box-shadow 0.12s linear;
+.sing-hud .h-status {
+  color: var(--good);
 }
-
-/* manipulability ellipsoid mini-viz + metric column */
+.sing-hud[data-state="near"] .h-status {
+  color: var(--caution);
+}
+.sing-hud[data-state="at"] {
+  border-color: rgb(var(--danger-rgb) / 0.45);
+}
+.sing-hud[data-state="at"] .h-status {
+  color: var(--danger);
+}
+.metric .m-val.hot {
+  color: var(--danger);
+}
 .sing-hud .ellipse-wrap {
   display: flex;
   align-items: center;
   gap: 14px;
 }
 .sing-hud .ellipse-box {
-  width: 104px;
-  height: 104px;
+  width: 84px;
+  height: 84px;
   flex: none;
-  border: 1px solid var(--hairline);
   border-radius: var(--r);
-  background: radial-gradient(circle at 50% 50%, #14181e, #0d0f13);
-  position: relative;
+  background: var(--field);
+  border: 1px solid var(--hairline);
   overflow: hidden;
 }
 .sing-hud .ellipse-box svg {
@@ -48,49 +50,20 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-}
-.sing-hud .gauge .needle {
-  transition: left 0.1s linear;
-}
-
-/* --- tip / IK readout (bottom-left): tighten the retargeted .hud --- */
-.hud {
-  display: flex;
-  flex-direction: column;
   gap: 3px;
 }
-.hud .tip-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text);
-  letter-spacing: -0.005em;
-}
-.hud .eyebrow {
-  margin-bottom: 1px;
-}
-.hud .ik {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 1px;
-}
-.hud.err {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+.sing-hud .note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
 }
 
-/* --- asset-doctor findings inside the error banner --- */
-.hud.err {
-  pointer-events: auto; /* the Repair button must be clickable */
-  max-width: 480px;
-}
+/* --- asset doctor findings, inside the error card --- */
 .doctor-findings {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: 3px;
+  gap: 5px;
 }
 .doctor-findings .df-row {
   display: flex;
@@ -101,26 +74,24 @@
   flex: none;
   font-family: var(--mono);
   font-size: 10.5px;
-  color: var(--faint);
+  color: var(--muted);
 }
 .doctor-findings .df-msg {
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.45;
-  color: var(--muted);
+  color: var(--text-2);
   word-break: break-word;
 }
 .doctor-findings .df-more {
   font-family: var(--mono);
-  font-size: 10px;
-  color: var(--faint);
+  font-size: 10.5px;
+  color: var(--muted);
 }
 .doctor-findings .df-repair {
   align-self: flex-start;
   margin-top: 4px;
-  font-size: 11px;
-  padding: 3px 10px;
 }
 .hud .repaired-note {
-  font-size: 10.5px;
-  color: var(--warn);
+  font-size: 11px;
+  color: var(--info);
 }

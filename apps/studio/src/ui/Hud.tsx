@@ -1,5 +1,6 @@
 import { useStore } from "../store";
 import { baseName } from "../commands";
+import { rpyFromColMajor } from "../coords";
 import { canRepair, sevClass, sevLabel, visibleFindings } from "../doctor/doctor";
 import "./hud.css";
 
@@ -60,20 +61,51 @@ export function Hud() {
     );
   if (!robot)
     return (
-      <div className="hud">
+      <div className="hud tcp">
         <span className="eyebrow">Loading robot…</span>
       </div>
     );
 
   const tip = frames[robot.tip];
   const pos = tip ? [tip[12], tip[13], tip[14]] : [0, 0, 0];
+  const rpy = tip ? rpyFromColMajor(tip) : [0, 0, 0];
   const tipName = robot.frames[robot.tip]?.name ?? "—";
+  const mm = (x: number) => (x * 1000).toFixed(1).replace("-", "−");
+  const deg = (x: number) => ((x * 180) / Math.PI).toFixed(1).replace("-", "−");
 
   return (
-    <div className="hud">
-      <span className="eyebrow">Tool center point</span>
-      <div className="tip-name">{tipName}</div>
-      <div className="mono">xyz {pos.map((p) => p.toFixed(3)).join("  ")}</div>
+    <div className="hud tcp">
+      <span className="eyebrow" title="tool centre point, in the robot's base frame">
+        Tool · {tipName}
+      </span>
+      <div className="tcp-xyz">
+        <span>
+          <small>x</small>
+          {mm(pos[0])}
+        </span>
+        <span>
+          <small>y</small>
+          {mm(pos[1])}
+        </span>
+        <span>
+          <small>z</small>
+          {mm(pos[2])}
+          <span className="u">mm</span>
+        </span>
+        <span>
+          <small>r</small>
+          {deg(rpy[0])}
+        </span>
+        <span>
+          <small>p</small>
+          {deg(rpy[1])}
+        </span>
+        <span>
+          <small>y</small>
+          {deg(rpy[2])}
+          <span className="u">°</span>
+        </span>
+      </div>
       {repairedFrom && (
         <div className="mono repaired-note" title={repairedFrom}>
           repaired copy of {baseName(repairedFrom)}
@@ -83,8 +115,8 @@ export function Hud() {
         {ikOk == null
           ? "drag the tip gizmo to solve IK"
           : ikOk
-            ? `IK ✓  r=${res?.toExponential(1)}`
-            : `IK ✗  r=${res?.toExponential(1)}`}
+            ? `IK solved · residual ${res?.toExponential(1)}`
+            : `IK did not converge · residual ${res?.toExponential(1)}`}
       </div>
     </div>
   );

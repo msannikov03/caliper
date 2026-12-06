@@ -4,6 +4,7 @@ import { PivotControls } from "@react-three/drei";
 import { useThree } from "@react-three/fiber";
 import { useStore } from "../store";
 import { DISPLAY_UP, DISPLAY_UP_INV } from "../coords";
+import { usePalette } from "../theme";
 
 /**
  * Drag-to-IK handle anchored at the tip frame.
@@ -23,6 +24,7 @@ import { DISPLAY_UP, DISPLAY_UP_INV } from "../coords";
  *     chased the lagging tip would slide out from under the cursor).
  */
 export function IkGizmo() {
+  const axes = usePalette().axes;
   const robot = useStore((s) => s.robot);
   const frames = useStore((s) => s.frames);
   const playing = useStore((s) => s.playing);
@@ -94,9 +96,12 @@ export function IkGizmo() {
         autoTransform={false}
         disableScaling
         depthTest={false}
-        scale={0.18}
+        // screen-space size: the same ~72 px on a desk arm and a 2 m robot,
+        // at any zoom (a fixed 0.18 m dwarfed small arms)
+        fixed
+        scale={72}
         lineWidth={2.5}
-        axisColors={["#ff5a5a", "#5aff7a", "#5a9bff"]}
+        axisColors={axes}
         onDragStart={() => {
           if (controls) controls.enabled = false;
           dragging.current = true;

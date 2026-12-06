@@ -1,0 +1,519 @@
+// ============================================================
+// Deck.tsx — the bottom deck under the 3D view.
+//   Jog / Simulate: one jog bar per joint (− / + nudges, a long track over
+//     the joint's range, a typed value). In a live session the bars edit the
+//     PD hold target: the thumb is the target, ▲ is the measured joint.
+//   Motion: saved poses and the last plan's report.
+// ============================================================
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useStore } from "../store";
+import { clampJoint } from "../sim/input";
+import { gripperControl } from "../sim/live";
+import { kbd } from "../keys";
+import { Icon } from "./icons";
+import {
+  STEPS,
+  altUnit,
+  atLimit,
+  jointRange,
+  parseJointInput,
+  signed,
+  trackGeometry,
+  useDeck,
+  type Kind,
+} from "./deckMath";
+import "./deck.css";
+
+/** The deck's view of the arm: what the bars show and whether they edit. */
+function useJointSource() {
+  const robot = useStore((s) => s.robot);
+  const q = useStore((s) => s.q);
+  const mode = useStore((s) => s.mode);
+  const playing = useStore((s) => s.playing);
+  const live = useStore((s) => s.live);
+  const liveTarget = useStore((s) => s.liveTarget);
+  // A live session hands the bars back: they stop being the pose (physics
+  // owns that) and become editors of the hold target the arm is pulled
+  // toward. Baked playback owns everything.
+  const driving = !!robot && !!live && mode === "simulate" && liveTarget.length === robot.ndof;
+  const locked = playing || (mode === "simulate" && !driving);
+  return { robot, q, driving, locked, liveTarget, live, mode, playing };
+}
+
+/** Set joint `i`, clamped into its range, on whichever thing the bars edit. */
+export function setJointValue(i: number, v: number): void {
+  const st = useStore.getState();
+  const r = st.robot;
+  if (!r || i < 0 || i >= r.ndof) return;
+  const c = clampJoint(v, r.limits[i], r.jointKinds[i]);
+  const driving = !!st.live && st.mode === "simulate" && st.liveTarget.length === r.ndof;
+  if (driving) st.setLiveTargetJoint(i, c);
+  else st.setJoint(i, c);
+}
+
+/** Nudge joint `i` by `dir` deck steps, reading the value at call time (a
+ *  held button repeats faster than React re-renders). */
+export function nudgeJoint(i: number, dir: number): void {
+  const st = useStore.getState();
+  const r = st.robot;
+  if (!r) return;
+  const driving = !!st.live && st.mode === "simulate" && st.liveTarget.length === r.ndof;
+  const cur = (driving ? st.liveTarget[i] : st.q[i]) ?? 0;
+  setJointValue(i, cur + dir * useDeck.getState().step);
+  st.selectLiveJoint(i);
+}
+
+/** Press-and-hold repeat for the nudge buttons. */
+function useHold(fn: () => void) {
+  const ref = useRef(fn);
+  ref.current = fn;
+  const timer = useRef<number | undefined>(undefined);
+  const stop = () => {
+    window.clearTimeout(timer.current);
+    window.clearInterval(timer.current);
+    timer.current = undefined;
+  };
+  useEffect(() => stop, []);
+  return {
+    onPointerDown: (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      stop();
+      ref.current();
+      timer.current = window.setTimeout(() => {
+        timer.current = window.setInterval(() => ref.current(), 50);
+      }, 380);
+    },
+    onPointerUp: stop,
+    onPointerLeave: stop,
+    onPointerCancel: stop,
+    onKeyDown: (e: KeyboardEvent) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        ref.current();
+      }
+    },
+  };
+}
+
+function Nudge({ dir, i, disabled, label }: { dir: -1 | 1; i: number; disabled: boolean; label: string }) {
+  const hold = useHold(() => nudgeJoint(i, dir));
+  return (
+    <button className="jb-nudge" disabled={disabled} aria-label={label} title={label} {...hold}>
+      <Icon name={dir < 0 ? "minus" : "plus"} size={15} stroke={2.1} />
+    </button>
+  );
+}
+
+/** The typed value: Enter (or leaving the field) commits, Esc reverts. Takes
+ *  a unit too: 45° / 45 deg on a revolute joint, 12 mm on a prismatic one. */
+function ValueField({
+  i,
+  v,
+  kind,
+  disabled,
+  name,
+}: {
+  i: number;
+  v: number;
+  kind: Kind;
+  disabled: boolean;
+  name: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [bad, setBad] = useState(false);
+  const cancel = useRef(false);
+  const commit = () => {
+    if (draft === null) return;
+    if (cancel.current) {
+      cancel.current = false;
+    } else if (draft.trim() !== "") {
+      const x = parseJointInput(draft, kind);
+      if (x === null) {
+        setBad(true);
+        window.setTimeout(() => setBad(false), 700);
+      } else {
+        setJointValue(i, x);
+      }
+    }
+    setDraft(null);
+  };
+  const unit = kind === "prismatic" ? "m" : "rad";
+  return (
+    <label className="jb-field" data-bad={bad || undefined}>
+      <input
+        className="mono"
+        value={draft ?? signed(v, 3)}
+        disabled={disabled}
+        inputMode="decimal"
+        spellCheck={false}
+        aria-label={`${name} value in ${unit}`}
+        title={kind === "prismatic" ? "metres, or e.g. 12 mm" : "radians, or e.g. 45°"}
+        onFocus={(e) => {
+          setDraft(v.toFixed(3));
+          useStore.getState().selectLiveJoint(i);
+          const el = e.currentTarget;
+          requestAnimationFrame(() => el.select());
+        }}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.currentTarget.blur();
+          } else if (e.key === "Escape") {
+            cancel.current = true;
+            e.currentTarget.blur();
+          }
+        }}
+        onBlur={commit}
+      />
+      <small>{unit}</small>
+    </label>
+  );
+}
+
+function JogBar({
+  i,
+  name,
+  kind,
+  lim,
+  v,
+  measured,
+  selected,
+  locked,
+}: {
+  i: number;
+  name: string;
+  kind: Kind;
+  lim: [number, number] | null;
+  v: number;
+  measured: number | null;
+  selected: boolean;
+  locked: boolean;
+}) {
+  const [lo, hi] = jointRange(lim, kind);
+  const g = trackGeometry(v, lo, hi);
+  const warn = atLimit(v, lim);
+  const delta = measured === null ? null : v - measured;
+  const side = warn
+    ? "at limit"
+    : delta !== null
+      ? `Δ ${delta >= 0 ? "+" : "−"}${Math.abs(delta).toFixed(3)}`
+      : altUnit(v, kind);
+  const limTitle = lim ? undefined : "no limit in the URDF: the track spans one turn";
+  return (
+    <div
+      className="jog-bar"
+      data-sel={selected || undefined}
+      data-warn={warn || undefined}
+      data-locked={locked || undefined}
+      onPointerDown={() => useStore.getState().selectLiveJoint(i)}
+    >
+      <div className="jb-name">
+        <div>
+          <b className="mono">j{i + 1}</b>
+          <span title={name}>{name}</span>
+        </div>
+        <small className="mono">{side}</small>
+      </div>
+      <Nudge dir={-1} i={i} disabled={locked} label={`${name}: step down`} />
+      <div className="jb-track">
+        <span className="jb-lim mono" title={limTitle}>
+          {signed(lo, 2)}
+        </span>
+        <div className="jb-rail">
+          <i className="jb-fill" style={{ left: `${g.fillLeft}%`, width: `${g.fillWidth}%` }} />
+          {g.zero !== null && <i className="jb-zero" style={{ left: `${g.zero}%` }} />}
+          {measured !== null && (
+            <i
+              className="jb-meas"
+              style={{ left: `${g.pct(measured)}%` }}
+              title={`measured ${signed(measured, 3)}`}
+            />
+          )}
+          <i className="jb-thumb" style={{ left: `${g.thumb}%` }} />
+          <input
+            type="range"
+            min={lo}
+            max={hi}
+            step={0.001}
+            value={Math.min(Math.max(v, lo), hi)}
+            disabled={locked}
+            aria-label={name}
+            onChange={(e) => setJointValue(i, parseFloat(e.target.value))}
+          />
+        </div>
+        <span className="jb-lim mono" title={limTitle}>
+          {signed(hi, 2)}
+        </span>
+      </div>
+      <Nudge dir={1} i={i} disabled={locked} label={`${name}: step up`} />
+      <ValueField i={i} v={v} kind={kind} disabled={locked} name={name} />
+    </div>
+  );
+}
+
+function StepPicker() {
+  const step = useDeck((s) => s.step);
+  return (
+    <div className="seg" role="group" aria-label="Nudge step">
+      {STEPS.map((s) => (
+        <button key={s} aria-pressed={step === s} onClick={() => useDeck.setState({ step: s })}>
+          {s}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Save the current pose under a name typed in place. */
+function SavePose() {
+  const savePose = useStore((s) => s.savePose);
+  const poses = useStore((s) => s.poses);
+  const [name, setName] = useState<string | null>(null);
+  if (name === null)
+    return (
+      <button
+        className="btn primary"
+        title="save the current joint values as a named pose"
+        onClick={() => setName(`pose ${poses.length + 1}`)}
+      >
+        <Icon name="save" size={15} />
+        Save pose
+      </button>
+    );
+  const done = (keep: boolean) => {
+    if (keep && name.trim()) void savePose(name.trim());
+    setName(null);
+  };
+  return (
+    <span className="save-inline">
+      <input
+        autoFocus
+        value={name}
+        aria-label="pose name"
+        onFocus={(e) => e.currentTarget.select()}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") done(true);
+          else if (e.key === "Escape") done(false);
+        }}
+      />
+      <button className="btn primary" disabled={!name.trim()} onClick={() => done(true)}>
+        Save
+      </button>
+      <button className="icon-btn" aria-label="cancel" onClick={() => done(false)}>
+        <Icon name="close" size={14} />
+      </button>
+    </span>
+  );
+}
+
+function Kbd({ k }: { k: string }) {
+  return <kbd>{k}</kbd>;
+}
+
+function JointDeck() {
+  const { robot, q, driving, locked, liveTarget, live, mode, playing } = useJointSource();
+  const liveJoint = useStore((s) => s.liveJoint);
+  const toggleGripper = useStore((s) => s.toggleGripper);
+  if (!robot) return null;
+  const n = robot.ndof;
+  const home = () => robot.jointNames.forEach((_, i) => setJointValue(i, 0));
+  const grip = driving ? gripperControl(live?.gripper ?? null, live?.gripperState ?? null) : null;
+
+  let title = "Joints";
+  let hint: React.ReactNode = (
+    <>
+      <Kbd k="[" />
+      <Kbd k="]" /> select · <Kbd k="−" />
+      <Kbd k="=" /> nudge · type a value or 45°
+    </>
+  );
+  if (driving) {
+    title = "Driving live target";
+    hint = (
+      <>
+        thumb = target · ▲ = measured · <Kbd k="[" />
+        <Kbd k="]" /> select · <Kbd k="−" />
+        <Kbd k="=" /> jog · <Kbd k="G" /> gripper · <Kbd k="Space" /> freeze
+      </>
+    );
+  } else if (playing) {
+    hint = "playing back · pause the transport to edit";
+  } else if (mode === "simulate") {
+    hint = "start a live session to drive the arm";
+  }
+
+  return (
+    <section className="deck" aria-label="Joints">
+      <header className="deck-head">
+        <span className="deck-title">{title}</span>
+        <span className="deck-sub mono">
+          {robot.name} · {n} DOF
+        </span>
+        <span className="deck-hint">{hint}</span>
+        <span className="sp" />
+        {!locked && (
+          <>
+            <span className="deck-label">Step</span>
+            <StepPicker />
+          </>
+        )}
+        {mode === "jog" && !playing && (
+          <>
+            <button className="btn" title="all joints to zero (clamped into their limits)" onClick={home}>
+              <Icon name="home" size={15} />
+              Home
+            </button>
+            <SavePose />
+          </>
+        )}
+        {grip && (
+          <button
+            className={grip.closed ? "btn primary" : "btn"}
+            disabled={grip.disabled}
+            title={grip.title}
+            onClick={() => void toggleGripper()}
+          >
+            <Icon name="grip" size={15} />
+            {grip.disabled ? "No gripper" : grip.closed ? "Open gripper" : "Close gripper"}
+          </button>
+        )}
+      </header>
+      <div className="deck-bars" data-cols={n >= 2 ? 2 : 1} style={{ ["--rows" as string]: Math.ceil(n / (n >= 2 ? 2 : 1)) }}>
+        {robot.jointNames.map((name, i) => {
+          const measured = q[i] ?? 0;
+          const v = driving ? (liveTarget[i] ?? measured) : measured;
+          return (
+            <JogBar
+              key={i}
+              i={i}
+              name={name}
+              kind={robot.jointKinds[i]}
+              lim={robot.limits[i]}
+              v={v}
+              measured={driving ? measured : null}
+              selected={!locked && liveJoint === i}
+              locked={locked}
+            />
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+/** "62.1%" for a utilization fraction; "∞" survives a degenerate limit. */
+function pct(x: number): string {
+  return Number.isFinite(x) ? `${(x * 100).toFixed(1)}%` : "∞";
+}
+
+/** Cycle time / conditioning / utilization of the last plan (rides on
+ *  TrajectoryDto.report; sim rollouts and graph clips carry none). */
+function PlanReport() {
+  const robot = useStore((s) => s.robot);
+  const report = useStore((s) => s.traj?.report ?? null);
+  if (!robot) return null;
+  if (!report)
+    return (
+      <div className="plan-report empty">
+        <span className="deck-label">Last plan</span>
+        <p>Plan a move to a pose (or home) to see its cycle time, conditioning and limit use.</p>
+      </div>
+    );
+  const jointName = (i: number) => (i >= 0 ? robot.jointNames[i] : "—");
+  return (
+    <div className="plan-report">
+      <span className="deck-label">Last plan</span>
+      <dl>
+        <dt>cycle time</dt>
+        <dd className="mono">{report.cycleTime.toFixed(3)} s</dd>
+        <dt>min σ_min</dt>
+        <dd className="mono">{report.minSigmaMin.toExponential(2)}</dd>
+        <dt title={`worst joint velocity vs limit: ${jointName(report.velUtilJoint)}`}>vel util</dt>
+        <dd className={report.velUtil > 1 ? "mono bad" : "mono"}>
+          {pct(report.velUtil)} <span>{jointName(report.velUtilJoint)}</span>
+        </dd>
+        <dt title={`worst joint acceleration vs limit: ${jointName(report.accUtilJoint)}`}>acc util</dt>
+        <dd className={report.accUtil > 1 ? "mono bad" : "mono"}>
+          {pct(report.accUtil)} <span>{jointName(report.accUtilJoint)}</span>
+        </dd>
+        {report.limitMargin !== null && (
+          <>
+            <dt title={`tightest distance to a position limit: ${jointName(report.limitMarginJoint)}`}>
+              limit margin
+            </dt>
+            <dd className={report.limitMargin < 0 ? "mono bad" : "mono"}>
+              {report.limitMargin.toFixed(3)} <span>{jointName(report.limitMarginJoint)}</span>
+            </dd>
+          </>
+        )}
+      </dl>
+    </div>
+  );
+}
+
+function MotionDeck() {
+  const robot = useStore((s) => s.robot);
+  const poses = useStore((s) => s.poses);
+  const deletePose = useStore((s) => s.deletePose);
+  const planMoveToPose = useStore((s) => s.planMoveToPose);
+  const planMoveJ = useStore((s) => s.planMoveJ);
+  if (!robot) return null;
+  return (
+    <section className="deck" aria-label="Poses">
+      <header className="deck-head">
+        <span className="deck-title">Poses</span>
+        <span className="deck-sub mono">
+          {poses.length} saved
+        </span>
+        <span className="deck-hint">plan a jerk-limited move to any of them · {kbd("1")} to jog the joints</span>
+        <span className="sp" />
+        <button
+          className="btn"
+          title="plan a jerk-limited MOVE_J to all-zero"
+          onClick={() => void planMoveJ(new Array(robot.ndof).fill(0))}
+        >
+          <Icon name="home" size={15} />
+          Plan to home
+        </button>
+        <SavePose />
+      </header>
+      <div className="motion-body">
+        <div className="pose-grid">
+          {poses.length === 0 && (
+            <p className="pose-empty">No saved poses yet. Jog the arm somewhere, then Save pose.</p>
+          )}
+          {poses.map((p) => (
+            <div className="pose-card" key={p.name}>
+              <span className="pose-name" title={p.name}>
+                {p.name}
+              </span>
+              <button className="btn small" onClick={() => void planMoveToPose(p.name)} title={`plan a move to ${p.name}`}>
+                <Icon name="motion" size={14} />
+                Move to
+              </button>
+              <button
+                className="icon-btn small"
+                aria-label={`delete ${p.name}`}
+                title={`delete ${p.name}`}
+                onClick={() => void deletePose(p.name)}
+              >
+                <Icon name="trash" size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+        <PlanReport />
+      </div>
+    </section>
+  );
+}
+
+export function Deck() {
+  const mode = useStore((s) => s.mode);
+  const robot = useStore((s) => s.robot);
+  if (!robot) return null;
+  return mode === "motion" ? <MotionDeck /> : <JointDeck />;
+}

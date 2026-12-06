@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { useStore } from "../store";
 import type { FrameInfo, VisualInfo } from "../store";
@@ -7,15 +7,12 @@ import { Ellipsoid } from "./Ellipsoid";
 import { TipPath } from "./TipPath";
 import { Visuals } from "./Visuals";
 import { scaffoldFlags } from "./scaffold";
+import { usePalette } from "../theme";
 
-const AX_X = "#ff5a5a";
-const AX_Y = "#5aff7a";
-const AX_Z = "#5a9bff";
-const ACCENT = "#36c6d4";
-const ROD = "#3a3d44";
 
 /** Three short axis lines (frame-local RGB triad). */
 function Triad({ size = 0.04, tip = false }: { size?: number; tip?: boolean }) {
+  const [AX_X, AX_Y, AX_Z] = usePalette().axes;
   const obj = useMemo(() => {
     const grp = new THREE.Group();
     const mk = (dir: [number, number, number], c: string) => {
@@ -32,13 +29,24 @@ function Triad({ size = 0.04, tip = false }: { size?: number; tip?: boolean }) {
     };
     grp.add(mk([1, 0, 0], AX_X), mk([0, 1, 0], AX_Y), mk([0, 0, 1], AX_Z));
     return grp;
-  }, [size, tip]);
+  }, [size, tip, AX_X, AX_Y, AX_Z]);
+  // a theme switch rebuilds the triad: free the old one's GPU buffers
+  useEffect(
+    () => () =>
+      obj.children.forEach((c) => {
+        const l = c as THREE.Line;
+        l.geometry.dispose();
+        (l.material as THREE.Material).dispose();
+      }),
+    [obj],
+  );
   return <primitive object={obj} />;
 }
 
 /** Joint marker oriented to the frame-local joint axis (parent group already
  *  applies the frame's world rotation). Revolute → hinge knuckle; prismatic → rail. */
 function JointMarker({ frame }: { frame: FrameInfo }) {
+  const ACCENT = usePalette().accent;
   const quat = useMemo(() => {
     if (!frame.axis) return new THREE.Quaternion();
     const a = new THREE.Vector3(...frame.axis).normalize();
@@ -52,24 +60,12 @@ function JointMarker({ frame }: { frame: FrameInfo }) {
       {frame.jointKind === "prismatic" ? (
         <mesh>
           <boxGeometry args={[0.012, 0.05, 0.012]} />
-          <meshStandardMaterial
-            color={ACCENT}
-            metalness={0.6}
-            roughness={0.3}
-            emissive="#0c3b42"
-            emissiveIntensity={0.4}
-          />
+          <meshStandardMaterial color={ACCENT} metalness={0.2} roughness={0.4} />
         </mesh>
       ) : (
         <mesh>
           <cylinderGeometry args={[0.016, 0.016, 0.03, 20]} />
-          <meshStandardMaterial
-            color={ACCENT}
-            metalness={0.6}
-            roughness={0.3}
-            emissive="#0c3b42"
-            emissiveIntensity={0.4}
-          />
+          <meshStandardMaterial color={ACCENT} metalness={0.2} roughness={0.4} />
         </mesh>
       )}
     </group>
@@ -99,6 +95,7 @@ function FrameNode({ index, markers }: { index: number; markers: boolean }) {
 
 /** Rods: one line segment per non-root frame, from its origin to its parent's. */
 function Rods() {
+  const rod = usePalette().rod;
   const frames = useStore((s) => s.frames);
   const info = useStore((s) => s.robot!.frames);
   const ref = useRef<THREE.LineSegments>(null!);
@@ -124,7 +121,7 @@ function Rods() {
   return (
     <lineSegments ref={ref}>
       <bufferGeometry />
-      <lineBasicMaterial color={ROD} linewidth={2} />
+      <lineBasicMaterial color={rod} linewidth={2} />
     </lineSegments>
   );
 }
@@ -140,10 +137,11 @@ function VisualsLayer({ visuals, robotKey }: { visuals: VisualInfo[]; robotKey: 
  *  (the rod-skeleton fallback). It floats 1 mm above the floor: a cap exactly
  *  on z = 0 would be coplanar with the grid and z-fight. */
 function BasePlate() {
+  const plate = usePalette().paintDark;
   return (
     <mesh position={[0, 0, 0.008]} rotation={[Math.PI / 2, 0, 0]}>
       <cylinderGeometry args={[0.09, 0.09, 0.014, 48]} />
-      <meshStandardMaterial color="#17171c" metalness={0.9} roughness={0.35} />
+      <meshStandardMaterial color={plate} metalness={0.6} roughness={0.35} />
     </mesh>
   );
 }

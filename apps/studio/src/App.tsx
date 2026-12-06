@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Canvas, useFrame } from "@react-three/fiber";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
+import { PMREMGenerator } from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { Grid, OrbitControls, GizmoHelper, GizmoViewport } from "@react-three/drei";
 import { invoke } from "@tauri-apps/api/core";
 import { RobotView } from "./three/RobotView";
@@ -10,13 +12,16 @@ import { Toolbar, openUrdf } from "./ui/Toolbar";
 import { Palette } from "./ui/Palette";
 import { TourOverlay } from "./ui/Tour";
 import { MODE_TABS, modeNeedsRobot } from "./commands";
-import { isJogKey, liveKeyAction, stepJoint } from "./sim/input";
-import { JointPanel } from "./ui/JointPanel";
+import { isJogKey, JOG_UP_KEYS, liveKeyAction, stepJoint } from "./sim/input";
+
+const isJogUp = (k: string) => JOG_UP_KEYS.includes(k);
 import { Hud } from "./ui/Hud";
 import { SingularityHud } from "./ui/SingularityHud";
 import { Transport } from "./ui/Transport";
-import { PosePanel } from "./ui/PosePanel";
-import { SimulatePanel } from "./ui/SimulatePanel";
+import { SimSessionCard, SimSideCard } from "./ui/SimulatePanel";
+import { Rail } from "./ui/Rail";
+import { Deck, nudgeJoint } from "./ui/Deck";
+import { usePalette, useTheme } from "./theme";
 import { GraphEditor } from "./graph/GraphEditor";
 import { DataMode } from "./data/DataMode";
 import { useStore } from "./store";
@@ -27,46 +32,42 @@ import { CanvasBoundary, WebglNotice } from "./ui/WebglNotice";
 import { info as logInfo, error as logError } from "@tauri-apps/plugin-log";
 import "./App.css";
 
-function ModeTabs() {
-  const mode = useStore((s) => s.mode);
-  const setMode = useStore((s) => s.setMode);
-  const robot = useStore((s) => s.robot);
-  // MODE_TABS is shared with the ⌘K palette so ⌘1…⌘5 always match tab order.
-  // The tabs render even with NO robot loaded (least-invasive change from the
-  // old early-return): robot-bound tabs just disable, so Data — which browses
-  // datasets robot-free — stays reachable.
-  return (
-    <div className="mode-tabs">
-      {MODE_TABS.map((t) => {
-        const noRobot = modeNeedsRobot(t.id) && !robot;
-        const noInertia = t.id === "simulate" && !!robot && !robot.hasInertia;
-        const disabled = noRobot || noInertia;
-        return (
-          <button
-            key={t.id}
-            data-tour={`tab-${t.id}`}
-            disabled={disabled}
-            title={noRobot ? "no robot loaded" : noInertia ? "no inertial data" : ""}
-            className={mode === t.id ? "active" : ""}
-            onClick={() => setMode(t.id)}
-          >
-            {t.label}
-          </button>
-        );
-      })}
-    </div>
-  );
+/** Soft image-based light from three's procedural room (no remote HDRI, so
+ *  the strict CSP holds): metal and plastic read as materials, not flat
+ *  shading. Built once per renderer; only its strength follows the theme. */
+function SceneEnvironment({ intensity }: { intensity: number }) {
+  const gl = useThree((s) => s.gl);
+  const scene = useThree((s) => s.scene);
+  useEffect(() => {
+    const pmrem = new PMREMGenerator(gl);
+    const room = new RoomEnvironment();
+    const env = pmrem.fromScene(room, 0.04).texture;
+    scene.environment = env;
+    return () => {
+      scene.environment = null;
+      env.dispose();
+      room.dispose();
+      pmrem.dispose();
+    };
+  }, [gl, scene]);
+  useEffect(() => {
+    scene.environmentIntensity = intensity;
+  }, [scene, intensity]);
+  return null;
 }
 
 function SceneChrome() {
+  const p = usePalette();
+  const theme = useTheme();
   return (
     <>
-      <color attach="background" args={["#0B0D10"]} />
-      {/* hand-rolled studio lighting — no remote HDRI, so a strict CSP holds */}
-      <ambientLight intensity={0.5} />
-      <directionalLight position={[5, 8, 5]} intensity={1.1} />
-      <directionalLight position={[-6, 3, -4]} intensity={0.4} color="#7c82ff" />
-      <directionalLight position={[3, -2, -6]} intensity={0.3} color="#6e9bff" />
+      <color attach="background" args={[p.view]} />
+      <SceneEnvironment intensity={theme === "light" ? 0.55 : 0.4} />
+      {/* neutral studio light: a key, a soft fill, a rim (no tinted fills) */}
+      <ambientLight intensity={p.ambient * 0.5} />
+      <directionalLight position={[5, 8, 5]} intensity={p.key} />
+      <directionalLight position={[-6, 3, -4]} intensity={p.fill} />
+      <directionalLight position={[3, -2, -6]} intensity={0.25} />
       {/* 1 mm below z = 0, so a robot base resting on the floor never shares
           a plane with the grid (coplanar faces z-fight as the camera moves) */}
       <Grid
@@ -74,10 +75,10 @@ function SceneChrome() {
         args={[24, 24]}
         cellSize={0.25}
         cellThickness={0.6}
-        cellColor="#1b1f26"
+        cellColor={p.grid.cell}
         sectionSize={1}
         sectionThickness={1}
-        sectionColor="#2a2f3a"
+        sectionColor={p.grid.section}
         fadeDistance={20}
         fadeStrength={1.2}
         infiniteGrid
@@ -90,8 +91,12 @@ function SceneChrome() {
         dampingFactor={0.1}
         maxPolarAngle={Math.PI / 2 - 0.02}
       />
-      <GizmoHelper alignment="bottom-right" margin={[72, 72]}>
-        <GizmoViewport axisColors={["#FF6470", "#56D98C", "#6E9BFF"]} labelColor="#8A9099" />
+      <GizmoHelper alignment="bottom-right" margin={[64, 64]}>
+        <GizmoViewport
+          axisColors={p.axes}
+          labelColor={theme === "light" ? "#ffffff" : "#111214"}
+          axisHeadScale={0.9}
+        />
       </GizmoHelper>
     </>
   );
@@ -167,6 +172,22 @@ export default function App() {
         }
       }
 
+      // Jog mode: the same keys move the deck's selected joint by the
+      // deck's step (held keys repeat at the OS rate). Not while a clip plays.
+      if (!mod && !e.altKey && st.mode === "jog" && st.robot && !st.playing) {
+        const act = liveKeyAction(e.key);
+        if (act === "prev-joint" || act === "next-joint") {
+          e.preventDefault();
+          st.selectLiveJoint(stepJoint(st.liveJoint, act === "next-joint" ? 1 : -1, st.robot.ndof));
+          return;
+        }
+        if (act === "jog") {
+          e.preventDefault();
+          nudgeJoint(st.liveJoint, isJogUp(e.key) ? 1 : -1);
+          return;
+        }
+      }
+
       if (mod && (e.key === "k" || e.key === "K")) {
         e.preventDefault();
         setPaletteOpen((o) => !o);
@@ -221,14 +242,13 @@ export default function App() {
   }, [webgl]);
 
   return (
-    <div className="app">
-      <Toolbar version={version} update={update} onPalette={() => setPaletteOpen(true)} />
-      {/* segmented mode switch floats centered over the command bar */}
-      <ModeTabs key="modetabs" />
+    <div className={`app mode-${mode}`}>
+      <Rail version={version} />
+      <Toolbar update={update} onPalette={() => setPaletteOpen(true)} />
       {/*
         Single persistent <Canvas>: in Graph/Data mode it docks to the right (the
-        live preview / a passive robot view); otherwise it fills the viewport. The
-        GL canvas is NEVER unmounted on a mode switch — only resized via CSS.
+        live preview / a passive robot view); otherwise it fills the viewport above
+        the deck. The GL canvas is NEVER unmounted on a mode switch — only resized.
       */}
       <main className={`viewport${isGraph ? " graph-mode" : ""}${isData ? " data-mode" : ""}`}>
         {isGraph && (
@@ -275,17 +295,22 @@ export default function App() {
           ) : (
             <WebglNotice />
           )}
-          {!docked && <JointPanel />}
-          {!docked && <PosePanel />}
-          {!docked && <SimulatePanel />}
-          {/* Data mode owns its own error banner, and its episode replay owns
-              its own compact transport INSIDE the panel — the docked stage is
-              28% wide, too narrow for the global scrubber. The robot HUDs would
-              only mislead over a passive preview. */}
-          {!isData && <Hud />}
-          {!isData && <SingularityHud />}
+          {/* cards over the view: two columns that never overlap. Data mode
+              owns its own error banner and its own compact replay transport;
+              the robot cards would only mislead over a passive preview. */}
+          <div className="hud-layer">
+            <div className="hud-col left">
+              {!isData && <Hud />}
+              {!docked && <SimSessionCard />}
+            </div>
+            <div className="hud-col right">
+              {!isData && <SingularityHud />}
+              {!docked && <SimSideCard />}
+            </div>
+          </div>
           {!isData && <Transport />}
         </div>
+        {!docked && <Deck />}
       </main>
       {/* overlay only — mounting/unmounting it never touches the GL Canvas */}
       {paletteOpen && <Palette onClose={() => setPaletteOpen(false)} />}

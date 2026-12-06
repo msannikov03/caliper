@@ -12,7 +12,7 @@
   justify-content: center;
   align-items: flex-start;
   padding-top: 14vh;
-  background: rgba(5, 6, 8, 0.55);
+  background: var(--scrim);
   backdrop-filter: blur(2px);
 }
 .cmdk {
@@ -23,8 +23,7 @@
   flex-direction: column;
   border: 1px solid var(--border-2);
   border-radius: var(--r-lg);
-  background: linear-gradient(180deg, rgba(23, 27, 33, 0.96), rgba(16, 19, 24, 0.96));
-  backdrop-filter: blur(16px);
+  background: var(--surface); /* opaque: blur isn't drawn everywhere */
   box-shadow: var(--e3);
   overflow: hidden;
 }
@@ -58,9 +57,7 @@
 }
 .cmdk-esc {
   font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 10.5px;
   color: var(--faint);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
@@ -73,12 +70,10 @@
   padding: 6px;
 }
 .cmdk-section {
-  font-family: var(--mono);
-  font-size: 9.5px;
+  font-family: var(--ui);
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--faint);
+  color: var(--muted);
   padding: 8px 9px 4px;
 }
 .cmdk-row {
@@ -108,7 +103,7 @@
   text-overflow: ellipsis;
 }
 .cmdk-row.sel .cmdk-title {
-  color: #fff;
+  color: var(--text);
 }
 .cmdk-hint {
   font-family: var(--mono);

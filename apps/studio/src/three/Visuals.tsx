@@ -19,10 +19,10 @@ import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { ColladaLoader } from "three/examples/jsm/loaders/ColladaLoader.js";
 import type { Mat4, VisualInfo } from "../store";
+import { usePalette } from "../theme";
 
 /** Neutral machined-aluminium tone for visuals without a URDF material
  *  (fits the Instrument palette's cool greys). */
-const NEUTRAL = "#9aa0aa";
 
 // ---- pure helpers (unit-tested headlessly) ----
 
@@ -146,15 +146,16 @@ async function fetchAndParse(path: string): Promise<LoadedMesh> {
 
 /** URDF rgba when present, else the neutral machined tone; alpha<1 → transparent. */
 function VisualMaterial({ rgba }: { rgba: VisualInfo["color"] }) {
+  const paint = usePalette().paint;
   const color = useMemo(
-    () => (rgba ? new THREE.Color(rgba[0], rgba[1], rgba[2]) : new THREE.Color(NEUTRAL)),
-    [rgba],
+    () => (rgba ? new THREE.Color(rgba[0], rgba[1], rgba[2]) : new THREE.Color(paint)),
+    [rgba, paint],
   );
   const alpha = rgba ? rgba[3] : 1;
   return (
     <meshStandardMaterial
       color={color}
-      metalness={0.35}
+      metalness={0.15}
       roughness={0.5}
       transparent={alpha < 1}
       opacity={alpha}

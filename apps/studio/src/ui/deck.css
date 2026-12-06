@@ -1,0 +1,450 @@
+/* ============================================================
+   DECK — the bottom panel under the 3D view (ui/Deck.tsx)
+   ============================================================ */
+.deck {
+  flex: none;
+  max-height: 38vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--base);
+  border-top: 1px solid var(--border);
+  padding: 10px 16px 14px;
+}
+.deck-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  margin-bottom: 10px;
+  white-space: nowrap;
+}
+.deck-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.deck-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+.deck-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.deck-hint kbd,
+.search-chip kbd {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 16px;
+  display: inline-block;
+  min-width: 16px;
+  text-align: center;
+  padding: 0 4px;
+  margin: 0 1px;
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--text-2);
+}
+.deck-head .sp {
+  flex: 1;
+}
+.deck-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* ---------- the bars: column-major, two columns ---------- */
+.deck-bars {
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(var(--rows, 3), 46px);
+  grid-auto-flow: column;
+  gap: 8px 16px;
+  /* room for the focus ring and the thumb shadow */
+  padding: 2px;
+  margin: -2px;
+}
+.deck-bars[data-cols="1"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 1100px) {
+  .deck-bars {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-auto-flow: row;
+    grid-auto-rows: 46px;
+  }
+}
+
+.jog-bar {
+  display: grid;
+  grid-template-columns: minmax(92px, 150px) 30px minmax(0, 1fr) 30px 104px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px 0 14px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+.jog-bar[data-sel] {
+  border-color: var(--accent);
+  background: var(--card-sel);
+}
+.jog-bar[data-locked] {
+  background: transparent;
+}
+
+.jb-name {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.jb-name > div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.jb-name b {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.jb-name span {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jb-name small {
+  font-size: 11px;
+  line-height: 13px;
+  color: var(--muted);
+}
+.jog-bar[data-warn] .jb-name small {
+  color: var(--danger);
+  font-family: var(--ui);
+  font-weight: 600;
+}
+
+.jb-nudge {
+  width: 30px;
+  height: 28px;
+  border-radius: 7px;
+  border: none;
+  display: grid;
+  place-items: center;
+  background: var(--raised);
+  color: var(--text);
+  cursor: pointer;
+  touch-action: none;
+  transition: background-color 0.12s ease;
+}
+.jb-nudge:hover:not(:disabled) {
+  background: var(--raised-hover);
+}
+.jb-nudge:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+.jog-bar[data-sel] .jb-nudge {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.jb-nudge:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.jb-track {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.jb-lim {
+  flex: none;
+  width: 34px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.jb-lim:first-child {
+  text-align: right;
+}
+.jb-rail {
+  position: relative;
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--track);
+}
+.jb-rail > i {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+}
+.jb-fill {
+  top: 0;
+  bottom: 0;
+  border-radius: 3px;
+  background: var(--fill);
+}
+.jog-bar[data-sel] .jb-fill {
+  background: var(--accent);
+}
+.jog-bar[data-warn] .jb-fill {
+  background: var(--danger);
+}
+.jb-zero {
+  top: -4px;
+  width: 2px;
+  height: 14px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--muted);
+  opacity: 0.7;
+}
+.jb-thumb {
+  top: 50%;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--thumb);
+  border: 2.5px solid var(--fill);
+  box-shadow: 0 1px 3px rgb(var(--shade-rgb) / 0.3);
+}
+.jog-bar[data-sel] .jb-thumb {
+  border-color: var(--accent);
+}
+.jog-bar[data-warn] .jb-thumb {
+  border-color: var(--danger);
+}
+.jog-bar[data-locked] .jb-thumb {
+  border-color: var(--faint);
+}
+/* the measured joint under the track while a live session runs */
+.jb-meas {
+  top: 12px;
+  width: 0;
+  height: 0;
+  transform: translateX(-50%);
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-bottom: 7px solid var(--text);
+}
+/* the native slider sits on top, invisible: drag, click and arrow keys for
+   free. It overhangs the rail by half a thumb, so its thumb centre maps to
+   the same percent as the drawn one. */
+.jb-rail input[type="range"] {
+  position: absolute;
+  left: -7.5px;
+  right: -7.5px;
+  top: -12px;
+  width: calc(100% + 15px);
+  height: 30px;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+.jb-rail input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 15px;
+  height: 30px;
+}
+.jb-rail input[type="range"]:disabled {
+  cursor: default;
+}
+.jog-bar:has(input[type="range"]:focus-visible) .jb-thumb {
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+.jb-field {
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px 0 2px;
+  border-radius: 7px;
+  background: var(--field);
+  border: 1px solid var(--border);
+  cursor: text;
+  transition: border-color 0.12s ease;
+}
+.jb-field input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: right;
+  padding: 0 2px 0 6px;
+}
+.jb-field input:disabled {
+  color: var(--muted);
+}
+.jb-field small {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.jog-bar[data-sel] .jb-field {
+  border-color: var(--accent-line);
+}
+.jb-field:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+.jb-field[data-bad] {
+  border-color: var(--danger);
+  animation: jb-shake 0.3s ease;
+}
+.jog-bar[data-warn] .jb-field input {
+  color: var(--danger);
+}
+@keyframes jb-shake {
+  25% {
+    transform: translateX(-3px);
+  }
+  75% {
+    transform: translateX(3px);
+  }
+}
+
+/* ---------- head controls ---------- */
+.seg {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  background: var(--raised);
+}
+.seg button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.seg button:hover:not([aria-pressed="true"]):not(:disabled) {
+  color: var(--text);
+}
+.seg button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--e1);
+}
+.save-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.save-inline input {
+  width: 150px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--accent);
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+/* ---------- Motion: poses + the last plan ---------- */
+.motion-body {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 16px;
+}
+.pose-grid {
+  min-height: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-auto-rows: 44px;
+  gap: 8px;
+  align-content: start;
+}
+.pose-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 14px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.pose-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+.pose-empty {
+  grid-column: 1 / -1;
+  margin: 0;
+  align-self: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.plan-report {
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  align-self: start;
+}
+.plan-report.empty p {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.plan-report dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 8px 0 0;
+  font-size: 12px;
+}
+.plan-report dt {
+  color: var(--muted);
+}
+.plan-report dd {
+  margin: 0;
+  color: var(--text);
+  text-align: right;
+}
+.plan-report dd span {
+  color: var(--muted);
+  margin-left: 4px;
+}
+.plan-report dd.bad {
+  color: var(--danger);
+}

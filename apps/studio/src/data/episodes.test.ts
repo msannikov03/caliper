@@ -217,6 +217,8 @@ describe("palette — dataset command gating", () => {
     urdfPath: null,
     datasetLoaded: false,
     contactEngine: false,
+    themePref: "system",
+    theme: "dark",
     actions: {
       openUrdf: noop,
       openTask: noop,
@@ -240,6 +242,7 @@ describe("palette — dataset command gating", () => {
       openDataset: noop,
       refreshDataset: noop,
       showTour: noop,
+      setThemePref: noop,
     },
     ...over,
   });

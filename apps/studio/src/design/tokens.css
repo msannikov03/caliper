@@ -1,57 +1,150 @@
 /* ============================================================
-   CALIPER STUDIO — DESIGN TOKENS · DIRECTION A · "INSTRUMENT"
-   A calm precision instrument for robots.
-   Copied verbatim from the lookbook :root + base.
+   CALIPER STUDIO — DESIGN TOKENS · "PENDANT"
+   One amber accent in both themes. Red means a problem, never amber.
+   The theme is <html data-theme="dark|light">, set before first paint
+   (src/theme.ts). Colours that need alpha variants carry an `-rgb`
+   triplet: rgb(var(--ink-rgb) / 0.08).
    ============================================================ */
 
-:root {
-  /* --- base + surfaces --- */
-  --base: #0b0d10; /* cool near-black */
-  --surface: #13161b; /* floating panel */
-  --raised: #1b1f26; /* raised card    */
-  --raised-2: #22262e; /* control track  */
-  --border: rgba(255, 255, 255, 0.07);
-  --border-2: rgba(255, 255, 255, 0.12);
-  --hairline: rgba(255, 255, 255, 0.045);
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* --- surfaces, back to front --- */
+  --view: #111214; /* the 3D viewport */
+  --base: #17181b; /* app canvas, toolbar, deck */
+  --rail-bg: #141518; /* mode rail */
+  --surface: #1d1f23; /* cards, panels */
+  --card-sel: #232428; /* selected card */
+  --raised: #26292e; /* buttons, chips */
+  --raised-hover: #2e3137;
+  --raised-2: #30333a; /* tracks, wells */
+  --field: #121315; /* inputs */
+  --hud: rgb(29 31 35 / 0.93); /* cards floating over the 3D view */
+  --scrim: rgb(8 9 11 / 0.55);
+
+  /* --- lines --- */
+  --ink-rgb: 255 255 255; /* hairlines and tints are ink over the surface */
+  --border: rgb(var(--ink-rgb) / 0.08);
+  --border-2: rgb(var(--ink-rgb) / 0.13);
+  --hairline: rgb(var(--ink-rgb) / 0.05);
 
   /* --- text --- */
-  --text: #e6e8ec;
-  --muted: #8a9099;
-  --faint: #565c66;
+  --text: #f1f2f4; /* strong: values, titles */
+  --text-2: #c9cdd3; /* body */
+  --muted: #8b919a; /* labels */
+  --faint: #60656e; /* tertiary, disabled */
 
-  /* --- accent --- */
-  --accent: #7c82ff; /* indigo-violet, active/primary ONLY */
-  --accent-dim: #5157cc;
-  --accent-glow: rgba(124, 130, 255, 0.28);
+  /* --- accent: selection and the one primary action --- */
+  --accent-rgb: 242 169 59;
+  --accent: rgb(var(--accent-rgb));
+  --accent-dim: #c98a2a;
+  --accent-soft: rgb(var(--accent-rgb) / 0.15);
+  --accent-line: rgb(var(--accent-rgb) / 0.5);
+  --accent-glow: rgb(var(--accent-rgb) / 0.28);
+  --accent-text: #f6bd62; /* amber text on a dark surface */
+  --on-accent: #1a1206;
 
-  /* --- semantic HUD (singularity proximity) --- */
-  --good: #3dd68c;
-  --warn: #f5b759;
-  --singular: #ff5c6c;
+  /* --- state --- */
+  --good-rgb: 76 195 138;
+  --good: rgb(var(--good-rgb));
+  --danger-rgb: 255 95 109;
+  --danger: rgb(var(--danger-rgb));
+  --danger-soft: rgb(var(--danger-rgb) / 0.16);
+  --danger-hatch: rgb(var(--danger-rgb) / 0.45);
+  --info-rgb: 90 162 255;
+  --info: rgb(var(--info-rgb));
+  /* singularity proximity scale (HUD): good → caution → singular. Caution
+     is the only non-accent use of amber and only ever sits on that scale. */
+  --caution: #e5c84b;
+  --warn: var(--caution);
+  --singular: var(--danger);
+  --rec: var(--danger);
 
-  /* --- axis triad (robotics-true: x=red y=green z=blue) --- */
-  --ax-x: #ff6470;
-  --ax-y: #56d98c;
-  --ax-z: #6e9bff;
+  /* --- 3D axis triad (x red, y green, z blue) --- */
+  --ax-x: #ff6b61;
+  --ax-y: #4cc38a;
+  --ax-z: #5aa2ff;
 
-  /* --- type --- */
+  /* --- jog bars --- */
+  --track: #30333a;
+  --fill: #8e939b;
+  --thumb: #f1f2f4;
+
+  /* --- elevation --- */
+  --shade-rgb: 0 0 0;
+  --e1: 0 1px 2px rgb(var(--shade-rgb) / 0.4);
+  --e2: 0 8px 24px -10px rgb(var(--shade-rgb) / 0.6);
+  --e3: 0 24px 60px -18px rgb(var(--shade-rgb) / 0.7), 0 0 0 0.5px rgb(var(--shade-rgb) / 0.4);
+  --hud-shadow: none;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --view: #ecebe7;
+  --base: #fbfaf8;
+  --rail-bg: #f3f2ef;
+  --surface: #ffffff;
+  --card-sel: #fffaf1;
+  --raised: #efeeea;
+  --raised-hover: #e7e6e1;
+  --raised-2: #e3e1dc;
+  --field: #f6f5f2;
+  --hud: rgb(255 255 255 / 0.95);
+  --scrim: rgb(40 38 34 / 0.28);
+
+  --ink-rgb: 20 22 26;
+  --border: rgb(var(--ink-rgb) / 0.09);
+  --border-2: rgb(var(--ink-rgb) / 0.15);
+  --hairline: rgb(var(--ink-rgb) / 0.05);
+
+  --text: #1b1c1f;
+  --text-2: #3d4249;
+  --muted: #6b717a;
+  --faint: #a2a6ad;
+
+  --accent-soft: rgb(var(--accent-rgb) / 0.2);
+  --accent-line: rgb(var(--accent-rgb) / 0.6);
+  --accent-glow: rgb(var(--accent-rgb) / 0.3);
+  --accent-dim: #d8922a;
+  --accent-text: #9a5b00;
+
+  --good-rgb: 31 157 98;
+  --danger-rgb: 214 52 70;
+  --danger-soft: rgb(var(--danger-rgb) / 0.1);
+  --danger-hatch: rgb(var(--danger-rgb) / 0.38);
+  --info-rgb: 47 111 235;
+  --caution: #a88a00;
+
+  --ax-x: #e5484d;
+  --ax-y: #2e9e5b;
+  --ax-z: #2f6feb;
+
+  --track: #e3e1dc;
+  --fill: #9a9ea6;
+  --thumb: #ffffff;
+
+  --shade-rgb: 20 22 26;
+  --e1: 0 1px 2px rgb(var(--shade-rgb) / 0.08);
+  --e2: 0 8px 24px -12px rgb(var(--shade-rgb) / 0.22);
+  --e3: 0 24px 60px -24px rgb(var(--shade-rgb) / 0.3), 0 0 0 0.5px rgb(var(--shade-rgb) / 0.14);
+  --hud-shadow: 0 1px 2px rgb(var(--shade-rgb) / 0.06), 0 8px 24px -12px rgb(var(--shade-rgb) / 0.18);
+}
+
+:root {
+  /* --- type (bundled, same on macOS and Linux) --- */
   --ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
 
   /* --- radius --- */
-  --r-sm: 4px;
-  --r: 6px;
-  --r-lg: 8px;
+  --r-sm: 5px;
+  --r: 7px;
+  --r-lg: 10px;
 
-  /* --- elevation --- */
-  --e1: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --e2:
-    0 8px 24px -8px rgba(0, 0, 0, 0.6), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
-  --e3:
-    0 20px 60px -16px rgba(0, 0, 0, 0.75),
-    0 1px 0 rgba(255, 255, 255, 0.05) inset;
-
-  color-scheme: dark;
+  /* --- shell geometry --- */
+  --rail-w: 72px;
+  --top-h: 44px;
 }
 
 * {
@@ -65,24 +158,27 @@ body,
   height: 100%;
 }
 
-html {
-  scroll-behavior: smooth;
-}
-
 body {
   background: var(--base);
-  color: var(--text);
+  color: var(--text-2);
   font-family: var(--ui);
-  font-size: 15px;
-  line-height: 1.6;
+  font-size: 13px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
-  letter-spacing: -0.006em;
+  letter-spacing: -0.003em;
   overflow: hidden;
+}
+
+/* a theme switch recolours everything at once; nothing animates through it */
+:root[data-theme-switching] *,
+:root[data-theme-switching] *::before,
+:root[data-theme-switching] *::after {
+  transition: none !important;
 }
 
 ::selection {
   background: var(--accent-glow);
-  color: #fff;
+  color: var(--text);
 }
 
 a {
@@ -90,9 +186,33 @@ a {
   text-decoration: none;
 }
 
-/* mono is the universal helper for ALL numerics + small uppercase labels */
+:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 1px;
+}
+
+/* mono is the helper for ALL numerics */
 .mono {
   font-family: var(--mono);
   font-feature-settings: "tnum" 1, "zero" 1;
   font-variant-numeric: tabular-nums;
+}
+
+/* thin scrollbars that follow the theme */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--ink-rgb) / 0.14);
+  border: 3px solid transparent;
+  border-radius: 6px;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgb(var(--ink-rgb) / 0.24);
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
 }

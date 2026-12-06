@@ -1,6 +1,7 @@
 import { useStore } from "../store";
 import type { SimTrajectoryDto } from "../store";
 import "./panels.css";
+import { Icon } from "./icons";
 
 /** seconds -> M:SS.cc, the instrument transport clock */
 function clock(t: number): string {
@@ -28,16 +29,7 @@ export function Transport() {
         aria-label={playing ? "pause" : "play"}
         onClick={() => (playing ? pause() : play())}
       >
-        {playing ? (
-          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-            <rect x="2.5" y="2" width="2.6" height="8" rx="0.6" fill="#fff" />
-            <rect x="6.9" y="2" width="2.6" height="8" rx="0.6" fill="#fff" />
-          </svg>
-        ) : (
-          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-            <path d="M3 2 L10 6 L3 10 Z" fill="#fff" />
-          </svg>
-        )}
+        <Icon name={playing ? "pause" : "play"} size={14} />
       </button>
       <input
         type="range"
@@ -71,14 +63,7 @@ export function Transport() {
       )}
       <span className="tp-rate">1.0×</span>
       <button aria-label="clear clip" title="clear clip" onClick={clearTraj}>
-        <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
-          <path
-            d="M3 3 L9 9 M9 3 L3 9"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-          />
-        </svg>
+        <Icon name="close" size={14} />
       </button>
     </aside>
   );

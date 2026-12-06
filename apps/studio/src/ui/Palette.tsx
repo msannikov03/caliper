@@ -13,12 +13,15 @@ import type { Command } from "../commands";
 import { hasContactEngine } from "../sim/props";
 import { openUrdf, selectRobot } from "./Toolbar";
 import { showTour } from "./Tour";
+import { setThemePref, useTheme, useThemePref } from "../theme";
 import { IS_MAC } from "../keys";
 import { openDatasetDialog } from "../data/DataMode";
 import { exportGraphToFile, fitGraphView, importGraphFromFile } from "../graph/GraphEditor";
 import "./palette.css";
 
 export function Palette({ onClose }: { onClose: () => void }) {
+  const theme = useTheme();
+  const themePref = useThemePref();
   const [query, setQuery] = useState("");
   const [sel, setSel] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -47,6 +50,8 @@ export function Palette({ onClose }: { onClose: () => void }) {
       urdfPath,
       datasetLoaded,
       contactEngine,
+      themePref,
+      theme,
       actions: {
         openUrdf: () => void openUrdf(),
         openTask: () => void useStore.getState().openTask(),
@@ -71,10 +76,23 @@ export function Palette({ onClose }: { onClose: () => void }) {
         refreshDataset: () => void useStore.getState().refreshDataset(),
         // runCmd closes the palette BEFORE running, so the tour lands on top
         showTour,
+        setThemePref,
       },
     });
     return filterCommands(query, all);
-  }, [query, fixtures, recents, poses, mode, robot, urdfPath, datasetLoaded, contactEngine]);
+  }, [
+    query,
+    fixtures,
+    recents,
+    poses,
+    mode,
+    robot,
+    urdfPath,
+    datasetLoaded,
+    contactEngine,
+    themePref,
+    theme,
+  ]);
 
   useEffect(() => inputRef.current?.focus(), []);
 
@@ -142,7 +160,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <span className="cmdk-esc">esc</span>
+          <span className="cmdk-esc">Esc</span>
         </div>
         <div className="cmdk-list" ref={listRef}>
           {commands.length === 0 && <div className="cmdk-empty">no matching command</div>}

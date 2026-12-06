@@ -1,11 +1,13 @@
 import { useLayoutEffect, useRef } from "react";
 import * as THREE from "three";
 import { useStore } from "../store";
+import { usePalette } from "../theme";
 
 /** Traced Cartesian tip path of the loaded trajectory. Rendered INSIDE the
  *  RobotView DISPLAY_UP group, so URDF-world tipPath points land in display space. */
 export function TipPath() {
   const traj = useStore((s) => s.traj);
+  const accent = usePalette().accent;
   const ref = useRef<THREE.Line>(null!);
   useLayoutEffect(() => {
     if (!ref.current) return;
@@ -21,7 +23,7 @@ export function TipPath() {
   return (
     <line ref={ref as never}>
       <bufferGeometry />
-      <lineBasicMaterial color="#36c6d4" transparent opacity={0.9} depthTest={false} />
+      <lineBasicMaterial color={accent} transparent opacity={0.9} depthTest={false} />
     </line>
   );
 }

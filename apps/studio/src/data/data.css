@@ -21,27 +21,24 @@
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
-  background: linear-gradient(180deg, var(--surface), var(--base));
+  background: var(--base);
 }
 .data-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap; /* four actions do not fit the 340px panel on one line */
+  flex-wrap: wrap;
   gap: 6px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--hairline);
-}
-.data-actions .btn {
-  font-size: 11.5px;
-  padding: 4px 9px;
+  min-height: 48px;
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid var(--border);
 }
 
 .data-banner {
   flex: 0 0 auto;
   padding: 6px 12px;
-  background: rgba(255, 92, 108, 0.12);
+  background: rgb(var(--danger-rgb) / 0.12);
   color: var(--singular);
-  border-bottom: 1px solid rgba(255, 92, 108, 0.28);
+  border-bottom: 1px solid rgb(var(--danger-rgb) / 0.28);
   font-family: var(--mono);
   font-size: 11px;
   word-break: break-word;
@@ -49,9 +46,32 @@
 
 .data-empty {
   padding: 18px 16px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+/* no dataset: say what this mode is for, and offer the one action */
+.data-empty.start {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 28px 20px;
+}
+.data-empty.start b {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.data-empty.start .btn {
+  margin-top: 6px;
+}
+.data-empty .de-icon {
   color: var(--faint);
-  font-size: 11.5px;
-  line-height: 1.6;
+}
+.data-empty.center {
+  margin: auto;
+  color: var(--faint);
 }
 
 /* info header: mono key/value metrics + the canonical path */
@@ -69,11 +89,10 @@
   min-width: 0;
 }
 .di-key {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--faint);
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
 }
 .di-val {
   font-family: var(--mono);
@@ -111,12 +130,10 @@
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--surface);
-  font-family: var(--mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+  background: var(--base);
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 500;
   color: var(--muted);
   text-align: left;
   padding: 6px 10px;
@@ -143,10 +160,10 @@
   cursor: pointer;
 }
 .data-table tbody tr:hover {
-  background: rgba(255, 255, 255, 0.025);
+  background: rgb(var(--ink-rgb) / 0.025);
 }
 .data-table tbody tr.sel {
-  background: rgba(124, 130, 255, 0.1);
+  background: rgb(var(--accent-rgb) / 0.1);
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
@@ -186,6 +203,9 @@
   flex: 1 1 auto;
   min-width: 0;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--view);
 }
 .data-detail-body {
   display: flex;
@@ -216,11 +236,10 @@
 .de-split {
   display: flex;
   align-items: center;
-  gap: 5px;
-  font-family: var(--mono);
-  font-size: 10px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  gap: 6px;
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 500;
   color: var(--muted);
 }
 .de-split input {
@@ -243,10 +262,10 @@
 }
 .de-danger {
   color: var(--singular) !important;
-  border-color: rgba(255, 92, 108, 0.35) !important;
+  border-color: rgb(var(--danger-rgb) / 0.35) !important;
 }
 .de-danger:hover:not(:disabled) {
-  background: rgba(255, 92, 108, 0.12) !important;
+  background: rgb(var(--danger-rgb) / 0.12) !important;
 }
 
 /* inline destructive-op confirm strip (never a browser dialog) */
@@ -255,9 +274,9 @@
   align-items: center;
   gap: 10px;
   padding: 7px 12px;
-  border: 1px solid rgba(255, 92, 108, 0.35);
+  border: 1px solid rgb(var(--danger-rgb) / 0.35);
   border-radius: var(--r);
-  background: rgba(255, 92, 108, 0.08);
+  background: rgb(var(--danger-rgb) / 0.08);
   font-family: var(--mono);
   font-size: 11px;
   color: var(--text);
@@ -356,8 +375,8 @@
   font-family: var(--mono);
   font-size: 8.5px;
   line-height: 1.4;
-  color: rgba(255, 255, 255, 0.9);
-  background: rgba(0, 0, 0, 0.55);
+  color: rgb(var(--ink-rgb) / 0.9);
+  background: rgb(var(--shade-rgb) / 0.55);
   border-radius: 2px;
   padding: 0 3px;
   pointer-events: none;
@@ -555,7 +574,7 @@
   justify-content: center;
   font-size: 10px;
   line-height: 1;
-  color: #fff;
+  color: var(--on-accent);
   background: var(--accent);
   border: none;
   border-radius: var(--r-sm);
@@ -665,10 +684,9 @@
   margin-top: 4px;
   padding-top: 8px;
   border-top: 1px solid var(--hairline);
-  font-family: var(--mono);
-  font-size: 10px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 600;
   color: var(--muted);
 }
 .verdict-card .vc-sub {
@@ -763,7 +781,7 @@
   color: var(--singular);
 }
 .verdict-card .vc-table tbody tr.vc-over td {
-  background: rgba(255, 92, 108, 0.08);
+  background: rgb(var(--danger-rgb) / 0.08);
 }
 
 /* findings — the doctor panel's row vocabulary, plus the fix hint spelled out

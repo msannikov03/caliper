@@ -511,7 +511,9 @@ export interface StudioState {
   onGraphNodesChange: (changes: NodeChange<CNode>[]) => void;
   onGraphEdgesChange: (changes: EdgeChange<CEdge>[]) => void;
   onGraphConnect: (c: Connection) => void;
-  addGraphNode: (kind: KindName) => void;
+  /** Add a node. `at` (flow coords, the editor passes the middle of the view)
+   *  is nudged down-right past any node already sitting there. */
+  addGraphNode: (kind: KindName, at?: { x: number; y: number }) => void;
   /** Clone the selected node(s): fresh ids, +24/+24 px, edges NOT copied (⌘D). */
   duplicateGraphSelection: () => void;
   /** Remove the selected nodes/edges; a removed node takes its edges with it. */
@@ -596,6 +598,46 @@ export interface StudioState {
   openVerdict: (path: string) => Promise<void>;
   /** Dismiss the verdict panel (and any error it is showing). */
   clearVerdict: () => void;
+}
+
+/** Where a new graph node lands: the spot nearest `at` (searched on a 24 px
+ *  grid, outward) where its box clears every node on the canvas by a 16 px
+ *  gap. Sizes are xyflow's measured ones; a node not drawn yet counts as a
+ *  typical card. */
+export function freeSpot(
+  at: { x: number; y: number },
+  nodes: { position: { x: number; y: number }; measured?: { width?: number; height?: number } }[],
+  size: { w: number; h: number } = { w: 240, h: 150 },
+): { x: number; y: number } {
+  const GAP = 16;
+  const boxes = nodes.map((n) => ({
+    x: n.position.x - GAP,
+    y: n.position.y - GAP,
+    w: (n.measured?.width ?? 240) + 2 * GAP,
+    h: (n.measured?.height ?? 150) + 2 * GAP,
+  }));
+  const free = (x: number, y: number) =>
+    boxes.every((b) => x + size.w <= b.x || x >= b.x + b.w || y + size.h <= b.y || y >= b.y + b.h);
+  const x0 = Math.round(at.x);
+  const y0 = Math.round(at.y);
+  if (free(x0, y0)) return { x: x0, y: y0 };
+  const STEP = 24;
+  for (let r = 1; r <= 60; r++) {
+    // the ring at Chebyshev radius r, nearest (Euclidean) candidates first
+    const ring: [number, number][] = [];
+    for (let k = -r; k <= r; k++) {
+      ring.push([k, -r], [k, r]);
+      if (k !== -r && k !== r) ring.push([-r, k], [r, k]);
+    }
+    // ties go below, then right: a new node reads as coming after the others
+    ring.sort((a, b) => a[0] * a[0] + a[1] * a[1] - (b[0] * b[0] + b[1] * b[1]) || b[1] - a[1] || b[0] - a[0]);
+    for (const [i, j] of ring) {
+      const x = x0 + i * STEP;
+      const y = y0 + j * STEP;
+      if (free(x, y)) return { x, y };
+    }
+  }
+  return { x: x0, y: y0 };
 }
 
 export const useStore = create<StudioState>((set, get) => ({
@@ -1588,13 +1630,17 @@ export const useStore = create<StudioState>((set, get) => ({
     };
     set({ graphEdges: addEdge<CEdge>(edge, kept), graphBanner: null });
   },
-  addGraphNode(kind) {
+  addGraphNode(kind, at) {
     const ndof = get().robot?.ndof ?? 0;
-    const count = get().graphNodes.length;
+    const nodes = get().graphNodes;
+    const count = nodes.length;
+    const position = at
+      ? freeSpot(at, nodes)
+      : { x: 90 + (count % 5) * 64, y: 70 + (count % 7) * 46 };
     const node: CNode = {
       id: nextNodeId(kind),
       type: kind,
-      position: { x: 90 + (count % 5) * 64, y: 70 + (count % 7) * 46 },
+      position,
       data: { kind, params: defaultParams(kind, ndof), status: "idle" },
     };
     set({ graphNodes: [...get().graphNodes, node] });
@@ -2148,7 +2194,7 @@ function adoptGraphJson(
   const colored = parsed.edges.map((e) => {
     const src = parsed.nodes.find((n) => n.id === e.source);
     const t = src && e.sourceHandle ? outPortType(src.data.kind, e.sourceHandle) : undefined;
-    const color = t ? PORT_COLORS[t] : "#6c6c7a";
+    const color = t ? PORT_COLORS[t] : "#8a8f98";
     return { ...e, data: { color }, style: { stroke: color } };
   });
   bumpNodeSeq(parsed.nodes);
@@ -2210,8 +2256,8 @@ function decorateWithDiagnostics(
   });
   const badEdge = new Set(diag.edgeErrors.map((e) => e.edgeIndex));
   const newEdges = edges.map((e, i) => {
-    const base = (e.data as { color?: string } | undefined)?.color ?? "#6c6c7a";
-    return { ...e, style: { ...(e.style ?? {}), stroke: badEdge.has(i) ? "#ff5a5a" : base } };
+    const base = (e.data as { color?: string } | undefined)?.color ?? "#8a8f98";
+    return { ...e, style: { ...(e.style ?? {}), stroke: badEdge.has(i) ? "#e5484d" : base } };
   });
   return { nodes: newNodes, edges: newEdges, banner: diagnosticsOk(diag) ? null : buildBanner(diag) };
 }

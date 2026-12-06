@@ -178,15 +178,16 @@ export function decodeThumbs(buf: ArrayBuffer, mime = "image/png"): Blob[] {
   return decodeThumbFrames(buf).map((bytes) => new Blob([bytes], { type: mime }));
 }
 
-/** Categorical stroke palette for multi-dim episode plots (accent first). */
+/** Categorical stroke palette for multi-dim episode plots (accent first).
+ *  Mid-tones, so every line reads on the dark and the light chart. */
 export const SERIES_COLORS = [
-  "#7c82ff",
-  "#3dd68c",
-  "#ffb02e",
-  "#ff5c6c",
-  "#56c8d8",
-  "#c792ea",
-  "#e0af68",
+  "#e8992f",
+  "#3b82f6",
+  "#22a06b",
+  "#e5484d",
+  "#14a3b8",
+  "#9b6dd6",
+  "#a8862c",
   "#8a9099",
 ] as const;
 export function seriesColor(i: number): string {

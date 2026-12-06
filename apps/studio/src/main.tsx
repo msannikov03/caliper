@@ -33,6 +33,7 @@ import "@fontsource/jetbrains-mono/700.css";
 
 // Design tokens + base body styles load before the app's own stylesheet.
 import "./design/tokens.css";
+import { initTheme } from "./theme";
 
 import App from "./App";
 
@@ -46,6 +47,10 @@ function MountedSignal() {
   }, []);
   return null;
 }
+
+// <html data-theme> before the first paint, so there is no flash of the
+// wrong theme (an inline script would break the strict CSP)
+initTheme();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

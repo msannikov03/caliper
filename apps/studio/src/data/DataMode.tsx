@@ -43,6 +43,7 @@ import {
   THUMB_COUNT,
   thumbFrameIndices,
 } from "./episodes";
+import { Icon } from "../ui/icons";
 import "./data.css";
 
 /** Native FOLDER picker → open the dataset + switch to Data mode. Module-scope
@@ -124,12 +125,12 @@ function DataDoctorPanel({ ds }: { ds: DatasetSummary }) {
 
 function DatasetInfo({ ds }: { ds: DatasetSummary }) {
   const rows: [string, string][] = [
-    ["robot", ds.robotType ?? "—"],
-    ["fps", String(ds.fps)],
-    ["version", ds.codebaseVersion],
-    ["episodes", String(ds.totalEpisodes)],
-    ["frames", String(ds.totalFrames)],
-    ["tasks", String(ds.totalTasks)],
+    ["Robot", ds.robotType ?? "—"],
+    ["FPS", String(ds.fps)],
+    ["Version", ds.codebaseVersion],
+    ["Episodes", String(ds.totalEpisodes)],
+    ["Frames", String(ds.totalFrames)],
+    ["Tasks", String(ds.totalTasks)],
   ];
   return (
     <div className="data-info">
@@ -161,10 +162,10 @@ function EpisodeTable({
         <thead>
           <tr>
             <th>#</th>
-            <th>len</th>
-            <th>dur</th>
-            <th>tasks</th>
-            <th>tags</th>
+            <th>Frames</th>
+            <th>Length</th>
+            <th>Tasks</th>
+            <th>Tags</th>
           </tr>
         </thead>
         <tbody>
@@ -402,7 +403,7 @@ function EpisodeDetail({
         </span>
         <span className="de-spacer" />
         <label className="de-split">
-          <span>split @</span>
+          <span>Split at</span>
           <input
             type="number"
             min={1}
@@ -577,20 +578,17 @@ export function DataMode() {
     <div className="data-root">
       <aside className="data-side">
         <div className="data-actions">
-          <span className="eyebrow">Dataset</span>
-          <span className="de-spacer" />
-          <button className="btn ghost" disabled={loading} onClick={() => void openDatasetDialog()}>
-            Open dataset…
-          </button>
           <button
-            className="btn ghost"
-            disabled={!ds || loading}
-            onClick={() => void refreshDataset()}
+            className="btn"
+            disabled={loading}
+            title="Open a LeRobotDataset v3.0 folder"
+            onClick={() => void openDatasetDialog()}
           >
-            Refresh
+            <Icon name="open" size={14} />
+            Open…
           </button>
           <button
-            className="btn ghost"
+            className="btn"
             disabled={!ds || loading || doctorLoading}
             title="pre-training diagnostics (streams every episode)"
             onClick={() => void runDataDoctor()}
@@ -599,11 +597,21 @@ export function DataMode() {
           </button>
           {/* a verdict is a run's own report — readable with no dataset open */}
           <button
-            className="btn ghost"
+            className="btn"
             title="open a caliper-learn eval / autopsy / profile / debug --json report"
             onClick={() => void openVerdictDialog()}
           >
             Verdict…
+          </button>
+          <span className="de-spacer" />
+          <button
+            className="icon-btn"
+            disabled={!ds || loading}
+            title="Re-read the dataset from disk"
+            aria-label="Refresh dataset"
+            onClick={() => void refreshDataset()}
+          >
+            <Icon name="reload" size={15} />
           </button>
         </div>
         {error && <div className="data-banner">{error}</div>}
@@ -615,9 +623,21 @@ export function DataMode() {
           </>
         ) : (
           !error && (
-            <div className="data-empty">
-              Open a LeRobotDataset v3.0 folder to browse, plot and edit its episodes. Works with
-              no robot loaded.
+            <div className="data-empty start">
+              <Icon name="dataset" size={22} className="de-icon" />
+              <b>No dataset open</b>
+              <span>
+                Open a LeRobotDataset v3.0 folder to browse, plot and edit its episodes. Works with
+                no robot loaded.
+              </span>
+              <button
+                className="btn primary"
+                disabled={loading}
+                onClick={() => void openDatasetDialog()}
+              >
+                <Icon name="open" size={14} />
+                Open dataset…
+              </button>
             </div>
           )
         )}
@@ -629,7 +649,9 @@ export function DataMode() {
         {ds && sel !== null ? (
           <EpisodeDetail ds={ds} sel={sel} series={series} loading={loading} />
         ) : (
-          <div className="data-empty">{ds ? "Select an episode to plot and edit it." : ""}</div>
+          <div className="data-empty center">
+            {ds ? "Select an episode to plot and edit it." : "Episodes plot here."}
+          </div>
         )}
       </section>
     </div>

@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
+import { chartAxes } from "../chartTheme";
+import { usePalette, useTheme } from "../theme";
 
 const WIDTH = 224;
 const HEIGHT = 116;
@@ -36,6 +38,8 @@ export function ScopeChart({
   const labelRef = useRef(label);
   labelRef.current = label;
 
+  const theme = useTheme();
+  const palette = usePalette();
   useEffect(() => {
     if (!host.current) return;
     const opts: uPlot.Options = {
@@ -46,16 +50,12 @@ export function ScopeChart({
       scales: { x: { time: false } },
       axes: [
         {
-          stroke: "#8a9099",
-          grid: { stroke: "rgba(255,255,255,0.05)", width: 1 },
-          ticks: { stroke: "rgba(255,255,255,0.08)", width: 1 },
+          ...chartAxes(theme, palette),
           font: "9px 'JetBrains Mono', ui-monospace, monospace",
-          size: 22,
+          size: 28, // ticks + gap + a 9 px label; 22 clipped the label's foot
         },
         {
-          stroke: "#8a9099",
-          grid: { stroke: "rgba(255,255,255,0.05)", width: 1 },
-          ticks: { stroke: "rgba(255,255,255,0.08)", width: 1 },
+          ...chartAxes(theme, palette),
           font: "9px 'JetBrains Mono', ui-monospace, monospace",
           size: 34,
         },
@@ -64,8 +64,8 @@ export function ScopeChart({
         {},
         {
           label: labelRef.current,
-          stroke: "#7c82ff",
-          fill: "rgba(124,130,255,0.10)",
+          stroke: palette.accent,
+          fill: "rgba(242,169,59,0.12)",
           width: 1.5,
           points: { show: false },
         },
@@ -76,9 +76,9 @@ export function ScopeChart({
       plot.current?.destroy();
       plot.current = null;
     };
-    // build once; data updates ride the second effect.
+    // build once per theme; data updates ride the second effect.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [theme]);
 
   useEffect(() => {
     const p = plot.current;

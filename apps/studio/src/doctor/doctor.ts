@@ -75,10 +75,14 @@ export function visibleFindings<T>(findings: T[], cap: number): { shown: T[]; hi
   return { shown: findings.slice(0, cap), hidden: findings.length - cap };
 }
 
-/** Findings that share a code, as one entry: the first (the engine sorts
- *  worst-first, so order of first appearance is kept), how many there are,
- *  and the backtick-quoted subject of each (`L1`, `L2`… — a link or joint
- *  name) so the rest can be listed by name instead of repeated in full. */
+/** Findings that say the same thing about different subjects, as one entry:
+ *  the first (the engine sorts worst-first, so order of first appearance is
+ *  kept), how many there are, and the backtick-quoted subject of each (`L1`,
+ *  `L2`… — a link or joint name) so the rest can be listed by name instead of
+ *  repeated in full. Two findings fold only when their code matches AND their
+ *  messages are identical once the first quoted name is set aside: one code
+ *  has several message templates in the engine (A001, A002), and some carry
+ *  per-finding numbers (A006 vertex counts) that must stay visible. */
 export interface FindingGroup<T> {
   first: T;
   count: number;
@@ -87,18 +91,19 @@ export interface FindingGroup<T> {
 export function groupFindings<T extends { code: string; message: string }>(
   findings: T[],
 ): FindingGroup<T>[] {
-  const byCode = new Map<string, FindingGroup<T>>();
+  const groups = new Map<string, FindingGroup<T>>();
   for (const f of findings) {
     const subject = /`([^`]+)`/.exec(f.message)?.[1];
-    const g = byCode.get(f.code);
+    const key = `${f.code}\u0000${f.message.replace(/`[^`]+`/, "`…`")}`;
+    const g = groups.get(key);
     if (g) {
       g.count += 1;
       if (subject) g.subjects.push(subject);
     } else {
-      byCode.set(f.code, { first: f, count: 1, subjects: subject ? [subject] : [] });
+      groups.set(key, { first: f, count: 1, subjects: subject ? [subject] : [] });
     }
   }
-  return [...byCode.values()];
+  return [...groups.values()];
 }
 
 /** True when a repair run would actually change something — gates the

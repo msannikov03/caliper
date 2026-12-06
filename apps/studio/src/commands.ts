@@ -90,15 +90,6 @@ export interface CommandCtx {
   };
 }
 
-/** A path for a box that truncates from the left (`direction: rtl`, so the
- *  distinguishing tail stays visible). Left-to-right marks at both ends keep
- *  the bidi algorithm from moving a leading "/" (a neutral character, which
- *  takes the box's RTL direction) to the far end: "/home/x" stays "/home/x",
- *  not "home/x/". */
-export function ltrPath(p: string): string {
-  return `\u200E${p}\u200E`;
-}
-
 /** Filename (last path segment) for display; full path goes in the hint/tooltip. */
 export function baseName(p: string): string {
   return p.split(/[\\/]/).pop() || p;

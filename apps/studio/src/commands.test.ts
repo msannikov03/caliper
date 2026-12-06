@@ -5,7 +5,7 @@
 // the content/gating rules and the ranking are machine-verified.
 
 import { describe, it, expect } from "vitest";
-import { buildCommands, filterCommands, baseName, ltrPath, MODE_TABS } from "./commands";
+import { buildCommands, filterCommands, baseName, MODE_TABS } from "./commands";
 import type { Command, CommandCtx } from "./commands";
 import { kbd } from "./keys";
 
@@ -329,9 +329,3 @@ describe("baseName", () => {
   });
 });
 
-describe("ltrPath", () => {
-  it("wraps the path in left-to-right marks and nothing else", () => {
-    expect(ltrPath("/home/x/data")).toBe("\u200E/home/x/data\u200E");
-    expect(ltrPath("/home/x/data").replace(/\u200E/g, "")).toBe("/home/x/data");
-  });
-});

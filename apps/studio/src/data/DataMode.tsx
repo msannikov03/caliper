@@ -44,7 +44,6 @@ import {
   thumbFrameIndices,
 } from "./episodes";
 import { Icon } from "../ui/icons";
-import { ltrPath } from "../commands";
 import "./data.css";
 
 /** Native FOLDER picker → open the dataset + switch to Data mode. Module-scope
@@ -142,7 +141,7 @@ function DatasetInfo({ ds }: { ds: DatasetSummary }) {
         </div>
       ))}
       <div className="di-path" title={ds.path}>
-        {ltrPath(ds.path)}
+        <bdi dir="ltr">{ds.path}</bdi>
       </div>
     </div>
   );

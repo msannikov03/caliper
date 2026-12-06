@@ -111,7 +111,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  direction: rtl; /* keep the distinguishing tail of the path visible */
+  direction: rtl; /* keep the path's tail visible; the text sits in <bdi dir=ltr> so its leading "/" stays put */
   text-align: left;
 }
 
@@ -655,7 +655,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  direction: rtl; /* keep the distinguishing tail of the path visible */
+  direction: rtl; /* keep the path's tail visible; the text sits in <bdi dir=ltr> so its leading "/" stays put */
   text-align: left;
 }
 .verdict-card .vc-section {

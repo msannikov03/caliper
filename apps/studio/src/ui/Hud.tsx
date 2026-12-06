@@ -25,8 +25,8 @@ function DoctorFindings() {
     .reduce((n, g) => n + g.count, 0);
   return (
     <div className="doctor-findings">
-      {shown.map(({ first: f, count, subjects }) => (
-        <div className="df-row" key={f.code} title={f.fixHint ?? undefined}>
+      {shown.map(({ first: f, count, subjects }, i) => (
+        <div className="df-row" key={`${f.code}-${i}`} title={f.fixHint ?? undefined}>
           <span className={`sev-chip ${sevClass(f.severity)}`}>{sevLabel(f.severity)}</span>
           <span className="df-code">{f.code}</span>
           <span className="df-msg">

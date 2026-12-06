@@ -194,6 +194,17 @@ describe("groupFindings", () => {
     expect(g[0].first.message).toBe("link `L1` has no <inertial>");
     expect(g[0].subjects).toEqual(["L1", "L2", "L3"]);
   });
+  it("keeps findings apart when the same code says something different", () => {
+    const g = groupFindings([
+      f("A001", "link `L1` has no <inertial>: massless"),
+      f("A001", "moving link `L2` has no <inertial>; welded bodies carry mass"),
+      f("A006", "collision mesh `a.stl` has 90000 vertices"),
+      f("A006", "collision mesh `b.stl` has 120000 vertices"),
+      f("A003", "mesh `a.stl` on link `L1` is missing"),
+      f("A003", "mesh `b.stl` on link `L2` is missing"),
+    ]);
+    expect(g.map((x) => x.count)).toEqual([1, 1, 1, 1, 1, 1]);
+  });
   it("counts findings without a quoted subject too", () => {
     const g = groupFindings([f("A002", "no root link"), f("A002", "no root link")]);
     expect(g).toHaveLength(1);

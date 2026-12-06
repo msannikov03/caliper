@@ -13,7 +13,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { useStore } from "../store";
 import { doctorSummary } from "../doctor/doctor";
-import { ltrPath } from "../commands";
 import type {
   AutopsyDoc,
   DatasetSectionDoc,
@@ -240,7 +239,7 @@ function DebugBody({ doc }: { doc: DebugDoc }) {
   return (
     <div className="vc-section">
       <div className="vc-path" title={doc.policy_dir}>
-        {ltrPath(doc.policy_dir)}
+        <bdi dir="ltr">{doc.policy_dir}</bdi>
       </div>
       <Findings raw={doc.findings} clean="No policy findings — every P-check passed." />
     </div>
@@ -269,13 +268,13 @@ function AutopsyBody({ doc }: { doc: AutopsyDoc }) {
       <div className="vc-pair">
         <span className="di-key">Policy</span>
         <span className="vc-path" title={doc.policy_dir}>
-          {ltrPath(doc.policy_dir)}
+          <bdi dir="ltr">{doc.policy_dir}</bdi>
         </span>
       </div>
       <div className="vc-pair">
         <span className="di-key">Dataset</span>
         <span className="vc-path" title={doc.dataset_root}>
-          {ltrPath(doc.dataset_root)}
+          <bdi dir="ltr">{doc.dataset_root}</bdi>
         </span>
       </div>
 
@@ -363,7 +362,7 @@ export function VerdictPanel() {
         </button>
       </div>
       <div className="vc-file" title={verdict.path}>
-        {ltrPath(verdict.path)}
+        <bdi dir="ltr">{verdict.path}</bdi>
       </div>
       {verdict.kind === "eval" && <EvalBody doc={verdict.doc} />}
       {verdict.kind === "profile" && <ProfileBody doc={verdict.doc} />}

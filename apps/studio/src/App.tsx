@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Canvas } from "@react-three/fiber";
+import { useEffect, useRef, useState } from "react";
+import { Canvas, useFrame } from "@react-three/fiber";
 import { Grid, OrbitControls, GizmoHelper, GizmoViewport } from "@react-three/drei";
 import { invoke } from "@tauri-apps/api/core";
 import { RobotView } from "./three/RobotView";
@@ -95,6 +95,22 @@ function SceneChrome() {
       </GizmoHelper>
     </>
   );
+}
+
+/** Logs once a frame has really been drawn: R3F's onCreated ("renderer
+ *  ready") fires before the first frame, so a scene that throws while
+ *  rendering would still pass a gate built on it. three.js counts finished
+ *  render() calls in info.render.frame; seeing it above zero in a later
+ *  frame's callback means one went through. */
+function FirstFrameLog() {
+  const done = useRef(false);
+  useFrame((state) => {
+    if (!done.current && state.gl.info.render.frame > 0) {
+      done.current = true;
+      void logInfo(`first frame drawn (${state.gl.info.render.calls} draw calls)`).catch(() => {});
+    }
+  });
+  return null;
 }
 
 export default function App() {
@@ -247,6 +263,7 @@ export default function App() {
                 }}
               >
                 <SceneChrome />
+                <FirstFrameLog />
                 <RobotView />
                 {/* contact-sim free props follow the same playback clock */}
                 <PropsLayer />

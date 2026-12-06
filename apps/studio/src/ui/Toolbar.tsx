@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { flushSession, useStore } from "../store";
-import { installPendingUpdate, type UpdateOffer } from "../update";
+import { installPendingUpdate, UpdateCancelled, updateErrorText, type UpdateOffer } from "../update";
 import { baseName } from "../commands";
 import "./panels.css";
 import { kbd } from "../keys";
@@ -45,6 +45,10 @@ export function Toolbar({
   onPalette: () => void;
 }) {
   const [installing, setInstalling] = useState(false);
+  const [progress, setProgress] = useState<number | null>(null);
+  // taken synchronously on click, before anything is awaited: a double click
+  // must not queue a second dialog or start a second install
+  const busy = useRef(false);
   const robot = useStore((s) => s.robot);
   const loading = useStore((s) => s.loading);
   const recentUrdfs = useStore((s) => s.recentUrdfs);
@@ -133,27 +137,47 @@ export function Toolbar({
           disabled={installing}
           title={update.notes ?? `update to v${update.version} and relaunch`}
           onClick={async () => {
+            if (busy.current) return;
+            busy.current = true;
             // The relaunch ends this process: a running live session stops and
             // a take still being recorded is lost (finished takes are on disk).
-            if (
-              useStore.getState().live &&
-              !(await ask(
+            const liveOk = () =>
+              ask(
                 "Updating relaunches Caliper Studio. The live session stops, and a take that " +
                   "is still recording is lost (finished takes are already saved). Update now?",
                 { title: `Update to v${update.version}`, kind: "warning" },
-              ))
-            ) {
-              return;
-            }
-            flushSession(); // robot, mode, pose and open task come back after the relaunch
-            setInstalling(true);
-            installPendingUpdate().catch((e) => {
+              );
+            try {
+              let asked = false;
+              if (useStore.getState().live) {
+                if (!(await liveOk())) return;
+                asked = true;
+              }
+              setInstalling(true);
+              await installPendingUpdate({
+                onProgress: setProgress,
+                beforeInstall: async () => {
+                  // a session started DURING the download gets the same question
+                  if (!asked && useStore.getState().live && !(await liveOk()))
+                    throw new UpdateCancelled();
+                  flushSession(); // robot, mode, pose and open task come back after the relaunch
+                },
+              });
+            } catch (e) {
               setInstalling(false);
-              useStore.setState({ error: `update failed: ${String(e)}` });
-            });
+              setProgress(null);
+              if (!(e instanceof UpdateCancelled))
+                useStore.setState({ error: updateErrorText(e, update.version) });
+            } finally {
+              busy.current = false;
+            }
           }}
         >
-          {installing ? "updating…" : `update v${update.version} ⟳`}
+          {installing
+            ? progress === null
+              ? "updating…"
+              : `updating ${Math.round(progress * 100)}%`
+            : `update v${update.version} ⟳`}
         </button>
       )}
       <button className="kbd-chip" data-tour="palette" title={`Command palette (${kbd("K")})`} onClick={onPalette}>

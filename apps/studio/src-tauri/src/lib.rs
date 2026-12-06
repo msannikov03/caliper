@@ -459,6 +459,7 @@ fn engine_version() -> String {
 /// `oracle/fixtures/robots`, each shipped in the app bundle as
 /// `fixtures/robots/<stem>.urdf` (`bundle.resources` in tauri.conf.json).
 const FIXTURES: &[&str] = &[
+    "so101",
     "showcase6",
     "visual_arm",
     "dyn_pendulum2",
@@ -3812,6 +3813,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The SO-101 sample (real meshes, Apache-2.0, see so101/NOTICE.md) loads
+    /// as a 6-joint arm and the doctor finds no error or warning in it: a
+    /// sample must not open with an error badge.
+    #[test]
+    fn the_so101_sample_loads_clean() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).expect("so101 loads");
+        assert_eq!(m.ndof, 6);
+        let report = caliper_doctor::diagnose(&fixture("so101.urdf")).unwrap();
+        let bad: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity != caliper_doctor::Severity::Info)
+            .map(|f| f.code.clone())
+            .collect();
+        assert!(bad.is_empty(), "doctor findings above info: {bad:?}");
     }
 
     #[test]

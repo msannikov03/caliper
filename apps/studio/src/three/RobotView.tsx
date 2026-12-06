@@ -76,7 +76,7 @@ function JointMarker({ frame }: { frame: FrameInfo }) {
 }
 
 /** One frame: a group whose LOCAL matrix is the engine's URDF-world pose. */
-function FrameNode({ index }: { index: number }) {
+function FrameNode({ index, markers }: { index: number; markers: boolean }) {
   const ref = useRef<THREE.Group>(null!);
   const frame = useStore((s) => s.robot!.frames[index]);
   const m = useStore((s) => s.frames[index]);
@@ -91,7 +91,7 @@ function FrameNode({ index }: { index: number }) {
   return (
     <group ref={ref} matrixAutoUpdate={false}>
       <Triad tip={isTip} size={isTip ? 0.06 : 0.04} />
-      <JointMarker frame={frame} />
+      {markers && <JointMarker frame={frame} />}
     </group>
   );
 }
@@ -161,13 +161,15 @@ export function RobotView() {
           base visual IS a 0.09 x 0.014 cylinder at z 0.007), which flickered. */}
       {!hasVisuals && <BasePlate />}
       {/* URDF <visual> geometry is the robot body when present; the plain rod
-          skeleton remains the fallback. Triads + joint markers stay as a
-          subtle overlay either way. */}
+          skeleton remains the fallback. Triads stay as a thin overlay either
+          way. The joint knuckles (32 mm cyan cylinders) are drawn only on the
+          rod skeleton: on a real-size arm such as the SO-101 they covered the
+          actual motors. */}
       {hasVisuals ? <VisualsLayer visuals={visuals} robotKey={robot.name} /> : <Rods />}
       <TipPath />
       <Ellipsoid />
       {robot.frames.map((_, i) => (
-        <FrameNode key={i} index={i} />
+        <FrameNode key={i} index={i} markers={!hasVisuals} />
       ))}
     </group>
   );

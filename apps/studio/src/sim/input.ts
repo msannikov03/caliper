@@ -19,7 +19,7 @@ export const JOG_RATE_REVOLUTE = 1.5;
 export const JOG_RATE_PRISMATIC = 0.25;
 
 /** Limit fallback for a joint the URDF leaves unbounded — the same ±π rad /
- *  ±0.5 m the JointPanel sliders fall back to, so the slider range and the
+ *  ±0.5 m the joint deck's bars fall back to, so the bar range and the
  *  keyboard jog can never disagree about where a joint ends. */
 export const JOG_SPAN_REVOLUTE = Math.PI;
 export const JOG_SPAN_PRISMATIC = 0.5;

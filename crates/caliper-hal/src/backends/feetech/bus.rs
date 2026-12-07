@@ -178,22 +178,6 @@ impl FeetechBus {
             .map_err(bus_err)
     }
 
-    /// Give motor `id` the id `new_id`, in EEPROM (its torque goes off and its lock
-    /// open). It reaches motors the bus does not hold, such as a new one at id 1.
-    pub fn change_id(&mut self, id: u8, new_id: u8) -> Result<(), Error> {
-        self.bus
-            .change_id(sts3215::DEFINITION, id, new_id)
-            .map_err(bus_err)
-    }
-
-    /// Set motor `id` to talk at `baud`, in EEPROM (its torque goes off and its lock
-    /// open). It answers at the old rate, then switches; the port stays where it is.
-    pub fn change_baud(&mut self, id: u8, baud: u32) -> Result<(), Error> {
-        self.bus
-            .change_baudrate(sts3215::DEFINITION, id, baud)
-            .map_err(bus_err)
-    }
-
     /// Every id answering at the port's baud rate, with its model number: one
     /// broadcast ping (about 0.8 s at 1 Mbaud), then a read of each.
     pub fn broadcast_scan(&mut self) -> Result<BTreeMap<u8, u16>, Error> {

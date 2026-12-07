@@ -16,7 +16,8 @@
 //!   turn that a new homing offset does not clear, and the first goal after torque-on
 //!   drives it a full turn away, into its mechanical stop (LeRobot issue #5324,
 //!   measured on an STS3215). RESET (0x0A), a change of operating mode or a power
-//!   cycle clears it.
+//!   cycle clears it; RESET also turns the torque off, as the reverse-engineered
+//!   firmware's `encoder_home_reset` does.
 //! - **One joint per servo:** mechanical stops, a speed- and acceleration-limited
 //!   position controller, load, a coarse temperature rise, and the voltage,
 //!   overheating and overload alarms.
@@ -451,7 +452,9 @@ impl Servo {
                 a
             }
             RESET_TURNS => {
+                // as the firmware's encoder_home_reset: the turns AND the torque
                 self.zero_turns();
+                self.mem[reg::TORQUE] = 0;
                 answers_all.then(|| (self.alarms(), Vec::new()))
             }
             _ => Some((self.alarms(), Vec::new())),

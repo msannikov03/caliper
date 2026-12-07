@@ -6,6 +6,8 @@
 //! LeRobot itself uses, and the servo behaviour the virtual arm reproduces comes
 //! from register-level measurements published in LeRobot issue #5324.
 //!
+//! - [`FeetechBackend`]: the SO-101 as a [`RobotBackend`](crate::RobotBackend):
+//!   connecting only reads, enabling clears the turn counts and holds, stop holds.
 //! - [`FeetechBus`]: the bus. Scan, read every servo's state in one transaction,
 //!   write goals, torque, turn-count reset.
 //! - [`Calibration`], [`So101Calibration`], [`Calibrator`]: LeRobot-compatible
@@ -15,10 +17,12 @@
 //!   servos that answer on the wire as real ones do, for development, CI and trying
 //!   the app without hardware.
 
+mod backend;
 mod bus;
 mod calibration;
 mod virtual_arm;
 
+pub use backend::{FeetechBackend, SO101_BAUD, check_so101_model};
 pub use bus::{Alarms, FeetechBus, SO101_IDS, STS3215_MODEL, ServoReading};
 pub use calibration::{
     Calibration, Calibrator, MAX_HOMING, MAX_RAW, MotorCalibration, NormMode, RangeRow,

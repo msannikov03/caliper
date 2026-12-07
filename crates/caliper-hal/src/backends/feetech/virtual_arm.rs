@@ -193,6 +193,8 @@ struct Servo {
     plugged: bool,
     /// Powered but neither hears nor answers (a broken data line).
     mute: bool,
+    /// Sync writes this servo will miss (noise on the line).
+    miss_sync: u32,
 }
 
 impl Servo {
@@ -214,6 +216,7 @@ impl Servo {
             overheated: false,
             plugged: true,
             mute: false,
+            miss_sync: 0,
         };
         s.factory_eeprom(id);
         s.flash.copy_from_slice(&s.mem[..reg::EEPROM_END]);
@@ -586,6 +589,8 @@ struct World {
     servos: Vec<Servo>,
     /// The next N answers go out with a bad checksum.
     corrupt_next: u32,
+    /// Answers let through before `corrupt_next` starts.
+    corrupt_skip: u32,
     stats: WireStats,
 }
 
@@ -602,7 +607,13 @@ impl World {
 
     fn emit(&mut self, out: &mut Vec<u8>, id: u8, err: u8, params: &[u8], collide: bool) {
         let mut p = status_packet(id, err, params);
-        if collide || self.corrupt_next > 0 {
+        let corrupt = if self.corrupt_skip > 0 {
+            self.corrupt_skip -= 1;
+            false
+        } else {
+            self.corrupt_next > 0
+        };
+        if collide || corrupt {
             if !collide {
                 self.corrupt_next -= 1;
             }
@@ -654,7 +665,12 @@ impl World {
                     let mut wp = vec![*addr];
                     wp.extend_from_slice(&chunk[1..]);
                     for i in self.listening(chunk[0], baud) {
-                        let _ = self.servos[i].execute(WRITE, &wp);
+                        let s = &mut self.servos[i];
+                        if s.miss_sync > 0 {
+                            s.miss_sync -= 1;
+                            continue;
+                        }
+                        let _ = s.execute(WRITE, &wp);
                     }
                 }
             }
@@ -788,6 +804,7 @@ impl VirtualArm {
             world: Arc::new(Mutex::new(World {
                 servos,
                 corrupt_next: 0,
+                corrupt_skip: 0,
                 stats: WireStats::default(),
             })),
         }
@@ -915,8 +932,21 @@ impl VirtualArm {
     }
 
     /// The next `n` answers on the bus go out with a bad checksum.
+    /// Servo `slot` misses the next `n` sync writes addressed to it, as noise on
+    /// the line would make it: nothing answers a sync write, so nobody notices.
+    pub fn miss_sync_writes(&self, slot: usize, n: u32) {
+        lock(&self.world).servos[slot].miss_sync = n;
+    }
+
     pub fn corrupt_next(&self, n: u32) {
-        lock(&self.world).corrupt_next = n;
+        self.corrupt_after(0, n);
+    }
+
+    /// Let `skip` answers through, then corrupt the `n` after them.
+    pub fn corrupt_after(&self, skip: u32, n: u32) {
+        let mut w = lock(&self.world);
+        w.corrupt_skip = skip;
+        w.corrupt_next = n;
     }
 
     pub fn stats(&self) -> WireStats {

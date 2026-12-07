@@ -407,6 +407,18 @@ impl So101Calibration {
         Ok(raw)
     }
 
+    /// How far one raw step turns each joint of the model, radians: a servo's
+    /// speed in steps/s times this is the joint's velocity. Signed: a gripper
+    /// inverted in software turns the other way.
+    pub fn joint_rad_per_step(&self) -> [f64; 6] {
+        let mut out = [std::f64::consts::TAU / MAX_RAW as f64; 6];
+        let g = self.motors[GRIPPER];
+        let (lo, hi) = SO101_GRIPPER_LIMITS_RAD;
+        let sign = if g.drive_mode != 0 { -1.0 } else { 1.0 };
+        out[GRIPPER] = sign * (hi - lo) / (g.range_max - g.range_min) as f64;
+        out
+    }
+
     /// Raw positions clamped into each motor's calibrated range.
     pub fn clamp_to_range(&self, raw: &[i64; 6]) -> [i64; 6] {
         let mut out = *raw;
@@ -694,9 +706,59 @@ impl Calibrator {
     }
 }
 
+/// Calibrating the virtual arm by hand, for tests here and in the backend.
+#[cfg(test)]
+pub(crate) mod testkit {
+    use super::super::VirtualArm;
+    use super::*;
+
+    /// Hold each joint at `deg` by hand, for 3 s.
+    pub(crate) fn pose(arm: &VirtualArm, deg: [f64; 6]) {
+        for (slot, d) in deg.into_iter().enumerate() {
+            arm.hand_to(slot, d, 120.0);
+        }
+        arm.step(3.0);
+    }
+
+    /// Move one joint by hand to `deg`, sampling every 20 ms.
+    pub(crate) fn sweep(
+        arm: &VirtualArm,
+        bus: &mut FeetechBus,
+        cal: &mut Calibrator,
+        slot: usize,
+        deg: f64,
+    ) -> Result<(), Error> {
+        arm.hand_to(slot, deg, 150.0);
+        for _ in 0..150 {
+            arm.step(0.02);
+            cal.sample(bus)?;
+        }
+        Ok(())
+    }
+
+    /// LeRobot's procedure, by hand, on the virtual arm: start from wherever the
+    /// arm lies, hold the middle, move each joint to both stops, finish.
+    pub(crate) fn calibrate(arm: &VirtualArm, bus: &mut FeetechBus) -> So101Calibration {
+        let mut cal = Calibrator::start(bus).unwrap();
+        pose(arm, [0.0; 6]);
+        cal.set_middle(bus).unwrap();
+        for slot in [0, 1, 2, 3, 5] {
+            sweep(arm, bus, &mut cal, slot, 200.0).unwrap(); // into the stop
+            sweep(arm, bus, &mut cal, slot, -200.0).unwrap();
+            sweep(arm, bus, &mut cal, slot, 0.0).unwrap();
+        }
+        sweep(arm, bus, &mut cal, 1, 20.0).unwrap(); // past the raw encoder's zero: homed, no turn
+        for slot in 0..6 {
+            arm.let_go(slot);
+        }
+        cal.finish(bus).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::VirtualArm;
+    use super::testkit::{calibrate, pose, sweep};
     use super::*;
 
     const GOLDEN: &str = include_str!("../../../testdata/feetech/lerobot_norm_golden.txt");
@@ -987,48 +1049,6 @@ mod tests {
         let urdf = include_str!("../../../../caliper-cli/zoo/so101_new_calib.urdf");
         assert!(urdf.contains(r#"lower="-0.174533" upper="1.74533""#));
         assert_eq!(SO101_GRIPPER_LIMITS_RAD, (-0.174533, 1.74533));
-    }
-
-    /// Hold each joint at `deg` by hand, `t` seconds.
-    fn pose(arm: &VirtualArm, deg: [f64; 6]) {
-        for (slot, d) in deg.into_iter().enumerate() {
-            arm.hand_to(slot, d, 120.0);
-        }
-        arm.step(3.0);
-    }
-
-    /// Move one joint by hand to `deg`, sampling every 20 ms.
-    fn sweep(
-        arm: &VirtualArm,
-        bus: &mut FeetechBus,
-        cal: &mut Calibrator,
-        slot: usize,
-        deg: f64,
-    ) -> Result<(), Error> {
-        arm.hand_to(slot, deg, 150.0);
-        for _ in 0..150 {
-            arm.step(0.02);
-            cal.sample(bus)?;
-        }
-        Ok(())
-    }
-
-    /// LeRobot's procedure, by hand, on the virtual arm: start from wherever the
-    /// arm lies, hold the middle, move each joint to both stops, finish.
-    fn calibrate(arm: &VirtualArm, bus: &mut FeetechBus) -> So101Calibration {
-        let mut cal = Calibrator::start(bus).unwrap();
-        pose(arm, [0.0; 6]);
-        cal.set_middle(bus).unwrap();
-        for slot in [0, 1, 2, 3, 5] {
-            sweep(arm, bus, &mut cal, slot, 200.0).unwrap(); // into the stop
-            sweep(arm, bus, &mut cal, slot, -200.0).unwrap();
-            sweep(arm, bus, &mut cal, slot, 0.0).unwrap();
-        }
-        sweep(arm, bus, &mut cal, 1, 20.0).unwrap(); // past the raw encoder's zero: homed, no turn
-        for slot in 0..6 {
-            arm.let_go(slot);
-        }
-        cal.finish(bus).unwrap()
     }
 
     #[test]

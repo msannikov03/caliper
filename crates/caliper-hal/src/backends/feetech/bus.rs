@@ -128,6 +128,10 @@ impl FeetechBus {
         self.retries = retries;
     }
 
+    pub fn retries(&self) -> u32 {
+        self.retries
+    }
+
     /// Which of `ids` answer, with their model number. Reaches ids the bus does not
     /// hold (a new motor at its factory id).
     pub fn scan(&mut self, ids: &[u8]) -> Result<BTreeMap<u8, u16>, Error> {
@@ -180,16 +184,22 @@ impl FeetechBus {
 
     /// One register of every servo, in id order (one Sync Write, no answers).
     pub fn sync_write_register(&mut self, name: &str, values: &[i64]) -> Result<(), Error> {
-        if values.len() != self.ids.len() {
+        let ids = self.ids.clone();
+        self.sync_write_to(&ids, name, values)
+    }
+
+    /// One register of some motors, `values` in the order of `ids`, in one
+    /// transaction. Unanswered: nothing says every motor got it.
+    pub fn sync_write_to(&mut self, ids: &[u8], name: &str, values: &[i64]) -> Result<(), Error> {
+        if values.len() != ids.len() {
             return Err(Error::DofMismatch {
-                expected: self.ids.len(),
+                expected: ids.len(),
                 got: values.len(),
             });
         }
-        let ids = self.ids.clone();
         // no answers to check: a retry only covers a write the port refused
         self.bus
-            .with_retries(self.retries, |b| b.sync_write_register(&ids, name, values))
+            .with_retries(self.retries, |b| b.sync_write_register(ids, name, values))
             .map_err(bus_err)
     }
 

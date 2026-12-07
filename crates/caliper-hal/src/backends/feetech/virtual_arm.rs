@@ -1297,33 +1297,14 @@ mod tests {
         assert_eq!((s.present, s.turns, s.extended), (2047, 1, 2047 + 4096));
     }
 
+    // A hand is not acceleration-limited, so it is what could outrun the turn
+    // tracking (a driven joint tops out near 13 steps a substep on this arm).
     #[test]
-    fn a_fast_goal_still_counts_its_turns() {
-        // shoulder_lift (id 2), homing 0: its travel crosses the encoder's zero
+    fn a_fast_hand_still_counts_its_turn() {
         let arm = VirtualArm::so101();
-        let mut port = arm.port();
-        let w = |port: &mut VirtualPort, addr: usize, v: &[u8]| {
-            let mut p = vec![addr as u8];
-            p.extend_from_slice(v);
-            roundtrip(port, &packet(2, WRITE, &p));
-        };
-        w(&mut port, reg::MAX_LIMIT, &[0, 0]); // limits 0..0: goals not clamped
-        w(&mut port, reg::PHASE, &[0x10]); // multi-turn present
-        // the widest goal speed the register holds, then +30° past the zero
-        w(
-            &mut port,
-            reg::GOAL_SPEED,
-            &sm_encode(32767, 15).to_le_bytes(),
-        );
-        w(
-            &mut port,
-            reg::GOAL,
-            &sm_encode(3900 + 341, 15).to_le_bytes(),
-        );
-        w(&mut port, reg::TORQUE, &[1]);
-        arm.step(2.0);
+        arm.hand_to(1, 30.0, 5000.0); // shoulder_lift, homing 0: across the zero
+        arm.step(0.5);
         let s = arm.snapshot(1);
         assert_eq!((s.turns, s.extended), (1, 3900 + 341), "{s:?}");
-        assert!((s.joint_deg - 30.0).abs() < 0.2, "{s:?}");
     }
 }

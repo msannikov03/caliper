@@ -80,15 +80,17 @@ impl MotorCalibration {
         let inverted = self.drive_mode != 0;
         // LeRobot's `min(max_, max(min_, val))`: no panic if min > max
         let bounded = raw.max(lo).min(hi);
-        // in f64: an unchecked calibration's extreme values must not overflow
-        let span = hi as f64 - lo as f64;
+        // integer differences, as Python takes them, in i128: an unchecked
+        // calibration's extreme values must not overflow
+        let span = (i128::from(hi) - i128::from(lo)) as f64;
+        let from_lo = (i128::from(bounded) - i128::from(lo)) as f64;
         Ok(match mode {
             NormMode::RangeM100To100 => {
-                let n = (bounded as f64 - lo as f64) / span * 200.0 - 100.0;
+                let n = from_lo / span * 200.0 - 100.0;
                 if inverted { -n } else { n }
             }
             NormMode::Range0To100 => {
-                let n = (bounded as f64 - lo as f64) / span * 100.0;
+                let n = from_lo / span * 100.0;
                 if inverted { 100.0 - n } else { n }
             }
             NormMode::Degrees => (raw as f64 - mid(lo, hi)) * 360.0 / MAX_RAW as f64,
@@ -98,7 +100,8 @@ impl MotorCalibration {
     /// A position in LeRobot's units as a raw position, truncated toward zero as
     /// Python's `int()` does. Range modes clamp to −100/0…100 first; degrees are not
     /// clamped (see [`So101Calibration::clamp_to_range`]). A non-finite value is an
-    /// error (LeRobot's `int()` raises on one too).
+    /// error: LeRobot's range modes would clamp ±inf (and NaN) to an end of the
+    /// range, but an end of the range is no answer to a NaN.
     pub fn unnormalize(&self, mode: NormMode, value: f64) -> Result<i64, Error> {
         if !value.is_finite() {
             return Err(Error::NonFinite {
@@ -107,7 +110,7 @@ impl MotorCalibration {
         }
         let (lo, hi) = self.span()?;
         let inverted = self.drive_mode != 0;
-        let span = hi as f64 - lo as f64;
+        let span = (i128::from(hi) - i128::from(lo)) as f64;
         let raw = match mode {
             NormMode::RangeM100To100 => {
                 let v = if inverted { -value } else { value };
@@ -126,7 +129,7 @@ impl MotorCalibration {
 }
 
 fn mid(lo: i64, hi: i64) -> f64 {
-    (lo as f64 + hi as f64) / 2.0
+    (i128::from(lo) + i128::from(hi)) as f64 / 2.0
 }
 
 /// `x` truncated toward zero (Python's `int()`), or an error if no raw position
@@ -366,9 +369,16 @@ impl So101Calibration {
             let deg = self.motors[i].normalize(NormMode::Degrees, raw[i])?;
             q[i] = deg.to_radians() + self.joint_zero_rad[i];
         }
-        let pct = self.motors[GRIPPER].normalize(NormMode::Range0To100, raw[GRIPPER])?;
-        let (lo, hi) = SO101_GRIPPER_LIMITS_RAD;
-        q[GRIPPER] = lo + pct / 100.0 * (hi - lo);
+        // the gripper linearly onto the model's limits, not clamped (as the body
+        // joints): a reading past the range stays past it
+        let g = &self.motors[GRIPPER];
+        let (lo, hi) = g.span()?;
+        let mut frac = (i128::from(raw[GRIPPER]) - i128::from(lo)) as f64 / (hi - lo) as f64;
+        if g.drive_mode != 0 {
+            frac = 1.0 - frac;
+        }
+        let (glo, ghi) = SO101_GRIPPER_LIMITS_RAD;
+        q[GRIPPER] = glo + frac * (ghi - glo);
         Ok(q)
     }
 
@@ -629,7 +639,9 @@ impl Calibrator {
         if self.homing.is_none() {
             return Err(calib_err("set the middle pose first"));
         }
-        let now = read_present(bus)?;
+        // a joint could wrap and come back while reads fail, unseen: the
+        // recording is over
+        let now = read_present(bus).inspect_err(|_| self.homing = None)?;
         for i in (0..6).filter(|&i| i != WRIST_ROLL) {
             if (now[i] - self.last[i]).abs() > HALF_TURN {
                 self.homing = None;
@@ -656,8 +668,9 @@ impl Calibrator {
     /// encoder. Writes it to the motors, clears their turn counts (RESET: a joint
     /// moved across its encoder's zero while limp would otherwise keep a turn, and
     /// run a full turn into its stop at the first goal, LeRobot #5324) and leaves
-    /// the torque off. Fails, naming them, if joints did not move.
-    pub fn finish(self, bus: &mut FeetechBus) -> Result<So101Calibration, Error> {
+    /// the torque off. Fails, naming them, if joints did not move. Can be called
+    /// again after a failure part-way (a bus error): it writes everything again.
+    pub fn finish(&mut self, bus: &mut FeetechBus) -> Result<So101Calibration, Error> {
         let Some(homing) = self.homing else {
             return Err(calib_err("set the middle pose first"));
         };
@@ -973,10 +986,11 @@ mod tests {
         g.drive_mode = 1;
         inverted.insert("gripper", g);
         let inverted = So101Calibration::new(&inverted).unwrap();
+        // past the range too: nothing is clamped on the way
         for so in [&so, &inverted] {
             for i in 0..6 {
                 let m = so.motors()[i];
-                for r in m.range_min..=m.range_max {
+                for r in m.range_min - 60..=m.range_max + 60 {
                     let mut raw = mid;
                     raw[i] = r;
                     let back = so.from_joint_rad(&so.to_joint_rad(&raw).unwrap()).unwrap();
@@ -1015,6 +1029,16 @@ mod tests {
             range_max: 4095,
             ..m
         };
+        // integer differences as Python takes them, even past 2^53
+        let big = MotorCalibration {
+            range_min: 1 << 53,
+            range_max: (1 << 53) + 3,
+            ..m
+        };
+        assert_eq!(
+            big.normalize(NormMode::Range0To100, (1 << 53) + 1).unwrap(),
+            33.33333333333333
+        );
         assert!(m.unnormalize(NormMode::Degrees, 1e308).is_err());
         assert!(m.unnormalize(NormMode::Degrees, 1e20).is_err());
         assert_eq!(m.unnormalize(NormMode::Degrees, 0.0).unwrap(), 2047);
@@ -1158,6 +1182,37 @@ mod tests {
         cal.set_middle(&mut bus).unwrap();
         assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
         cal.sample(&mut bus).unwrap();
+
+        // a failed read ends the recording too: a wrap could hide behind it
+        arm.set_mute(4, true);
+        assert!(cal.sample(&mut bus).is_err());
+        arm.set_mute(4, false);
+        assert!(
+            cal.sample(&mut bus)
+                .unwrap_err()
+                .to_string()
+                .contains("middle")
+        );
+    }
+
+    // finish after a bus error part-way: called again, it writes everything again.
+    #[test]
+    fn finish_can_be_tried_again() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let mut cal = Calibrator::start(&mut bus).unwrap();
+        pose(&arm, [0.0; 6]);
+        cal.set_middle(&mut bus).unwrap();
+        for slot in 0..6 {
+            if slot != WRIST_ROLL {
+                sweep(&arm, &mut bus, &mut cal, slot, 20.0).unwrap();
+            }
+        }
+        arm.set_mute(5, true);
+        assert!(cal.finish(&mut bus).is_err());
+        arm.set_mute(5, false);
+        let so = cal.finish(&mut bus).unwrap();
+        assert!(so.differences(&mut bus).unwrap().is_empty());
     }
 
     #[test]

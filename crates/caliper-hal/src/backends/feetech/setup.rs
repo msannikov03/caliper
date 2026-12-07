@@ -30,8 +30,9 @@ const CLEAN_PINGS: usize = 3;
 /// searched first (about 8 s) and exactly one motor must answer; it must be an
 /// STS3215 and answer cleanly, its model and its position, before and after (two
 /// motors answering as one garble each other, their positions differing). A motor
-/// already set up is left as it is. Its torque is left off and its EEPROM lock
-/// closed; the bus's retries and baud rate are put back afterwards.
+/// already set up is left as it is: nothing is written but its EEPROM lock, closed
+/// if open. One set up here is left with its torque off (writing the EEPROM turns it
+/// off) and its lock closed. The bus's retries and baud rate are put back afterwards.
 ///
 /// A failure part-way (the id changed, the rate not yet) says so, and leaves a
 /// motor that a second run, with it still alone, finds and finishes.
@@ -241,6 +242,30 @@ pub fn configure(bus: &mut FeetechBus) -> Result<(), Error> {
             wrong.join("; ")
         )));
     }
+    let written = write_settings(bus);
+    // the locks the torque-off opened are closed on every path, each tried
+    let unclosed: Vec<String> = SO101_IDS
+        .into_iter()
+        .zip(SO101_MOTORS)
+        .filter(|&(id, _)| bus.write_register(id, "lock", 1).is_err())
+        .map(|(id, name)| format!("{name} (id {id})"))
+        .collect();
+    match (written, unclosed.is_empty()) {
+        (Ok(()), true) => Ok(()),
+        (Ok(()), false) => Err(Error::Backend(format!(
+            "the settings are written, but the EEPROM lock of {} could not be closed",
+            unclosed.join(", ")
+        ))),
+        (Err(e), true) => Err(e),
+        (Err(e), false) => Err(Error::Backend(format!(
+            "{e}; and the EEPROM lock of {} could not be closed",
+            unclosed.join(", ")
+        ))),
+    }
+}
+
+/// The torque off, then LeRobot's settings, only those that differ, each read back.
+fn write_settings(bus: &mut FeetechBus) -> Result<(), Error> {
     bus.set_torque(false)?;
     for i in 0..6 {
         let id = SO101_IDS[i];
@@ -263,9 +288,6 @@ pub fn configure(bus: &mut FeetechBus) -> Result<(), Error> {
                 )));
             }
         }
-    }
-    for id in SO101_IDS {
-        bus.write_register(id, "lock", 1)?;
     }
     Ok(())
 }
@@ -495,5 +517,25 @@ mod tests {
         let e = setup_motor(&mut bus, 1).unwrap_err().to_string();
         assert!(e.contains("several motors answer as id 3"), "{e}");
         assert_eq!(snapshots(&kit), before);
+    }
+
+    // A configure that fails part-way still closes every lock it opened.
+    #[test]
+    fn a_failed_configure_closes_the_locks() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        bus.set_torque(false).unwrap();
+        bus.write_register(3, "p_coefficient", 32).unwrap();
+        bus.set_torque(true).unwrap();
+        bus.set_retries(0);
+        // the presence scan (6) and the torque off (12) go through; then elbow_flex
+        // and the rest are read: corrupt from the first read of a setting on
+        let before = arm.stats().answers;
+        arm.corrupt_after(6 + 12 + 1, 1);
+        let e = configure(&mut bus).unwrap_err().to_string();
+        assert!(arm.stats().answers > before, "{e}");
+        for slot in 0..6 {
+            assert!(arm.snapshot(slot).lock, "{slot}: {e}");
+        }
     }
 }

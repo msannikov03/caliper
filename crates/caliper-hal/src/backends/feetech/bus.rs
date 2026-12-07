@@ -82,6 +82,19 @@ pub struct FeetechBus {
     bus: Bus,
     ids: Vec<u8>,
     retries: u32,
+    baud: u32,
+}
+
+/// How one motor answered a single read (no retries): the doctor's probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// A clean answer, with its model number.
+    Answers(u16),
+    /// Nothing came back.
+    Silent,
+    /// Something came back, but not a clean answer: corrupted, or several motors
+    /// answering as this id at once.
+    Garbled,
 }
 
 impl std::fmt::Debug for FeetechBus {
@@ -89,6 +102,7 @@ impl std::fmt::Debug for FeetechBus {
         f.debug_struct("FeetechBus")
             .field("ids", &self.ids)
             .field("retries", &self.retries)
+            .field("baud", &self.baud)
             .finish()
     }
 }
@@ -105,12 +119,55 @@ impl FeetechBus {
 
     /// The servos `ids` behind an already open port.
     pub fn with_port(port: Box<dyn SerialPort>, ids: &[u8]) -> Self {
+        let baud = port.baud_rate().unwrap_or(1_000_000);
         let motors = ids.iter().map(|&id| (id, sts3215::DEFINITION)).collect();
         FeetechBus {
             bus: Bus::new(port, motors),
             ids: ids.to_vec(),
             retries: 2,
+            baud,
         }
+    }
+
+    /// The port's baud rate.
+    pub fn baud(&self) -> u32 {
+        self.baud
+    }
+
+    /// Switch the port to `baud` (the motors stay where they are).
+    pub fn set_baud(&mut self, baud: u32) -> Result<(), Error> {
+        self.bus.set_baudrate(baud).map_err(bus_err)?;
+        self.baud = baud;
+        Ok(())
+    }
+
+    /// The baud rates an STS3215 can be set to, fastest first.
+    pub fn bauds() -> Vec<u32> {
+        let mut b: Vec<u32> = sts3215::DEFINITION
+            .info
+            .baudrates
+            .iter()
+            .map(|&(r, _)| r)
+            .collect();
+        b.sort_unstable_by(|a, b| b.cmp(a));
+        b
+    }
+
+    /// One read of motor `id`'s model number, not retried.
+    pub fn probe(&mut self, id: u8) -> Probe {
+        match self.bus.read_register(id, "model_number") {
+            Ok(m) => Probe::Answers(m as u16),
+            Err(e) if is_timeout(&*e) => Probe::Silent,
+            Err(_) => Probe::Garbled,
+        }
+    }
+
+    /// Every id answering at the port's baud rate, with its model number: one
+    /// broadcast ping (about 0.8 s at 1 Mbaud), then a read of each.
+    pub fn broadcast_scan(&mut self) -> Result<BTreeMap<u8, u16>, Error> {
+        self.bus
+            .broadcast_scan_all(sts3215::DEFINITION)
+            .map_err(bus_err)
     }
 
     /// The SO-101's six servos on a virtual arm's bus.

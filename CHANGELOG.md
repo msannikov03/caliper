@@ -41,6 +41,17 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   are clamped to the calibrated ranges.
   `check_so101_model` refuses a model whose joints are in another order.
   **Tested against the virtual arm only.**
+- `caliper-hal` (`feetech`): a hardware doctor for the SO-101, `diagnose` /
+  `diagnose_port`. In one read-only pass it reports what is wrong, on which
+  motor, and what to do, with stable codes H001-H013: the port, motors not
+  answering (and at which baud rate they do), several motors sharing an id,
+  the model, supply voltage and temperature against each servo's own limits,
+  servo alarms, calibration, a joint outside its range, the operating mode,
+  failed reads, and settings that differ from LeRobot's. A healthy, calibrated
+  arm gives no findings, and every refusal of `FeetechBackend` has a code. The
+  backend now also refuses motors reporting multi-turn positions. The virtual
+  SO-101 now carries the settings LeRobot writes. **Tested against the virtual
+  arm only.**
 
 ### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds

@@ -1,0 +1,892 @@
+//! Hardware doctor for an SO-101 on a Feetech bus: what is wrong, on which motor,
+//! and what to do about it, in one pass.
+//!
+//! It only reads: no register, torque or lock is ever written, and the bus's
+//! retries and baud rate are put back on every path. A motor that does not answer
+//! does not stop the others from being checked. A healthy, calibrated arm set up
+//! as LeRobot leaves it gives no findings.
+//!
+//! Every refusal of [`FeetechBackend`](super::FeetechBackend) has a code here, so the
+//! doctor explains why the arm will not connect or enable.
+//!
+//! | code | severity | finding |
+//! |---|---|---|
+//! | H001 | Error | the serial port cannot be opened |
+//! | H002 | Error | no motor answers at 1 Mbaud (with what answers at other rates) |
+//! | H003 | Error/Warn | a motor does not answer (Error), or an id the SO-101 does not use answers (Warn) |
+//! | H004 | Error | several motors answer as one id (a fresh kit leaves them all id 1) |
+//! | H005 | Error | a motor is not an STS3215 |
+//! | H006 | Error/Warn | supply voltage outside the servo's own limits (Error), or motors on one supply reading more than 1 V apart (Warn) |
+//! | H007 | Error/Warn | temperature at the servo's own limit (Error) or within 10 °C of it (Warn) |
+//! | H008 | Error | the servo reports an alarm (voltage, encoder, overheating, overload) |
+//! | H009 | Error/Info | the motors hold another calibration than the one given (Error), or none was given (Info) |
+//! | H010 | Error | a joint rests well outside its calibrated range (enabling refuses) |
+//! | H011 | Error | a motor is not in position mode, or reports multi-turn positions |
+//! | H012 | Error/Warn | reads fail: an unreliable link |
+//! | H013 | Info | settings differ from those LeRobot writes (P, I, D, return delay) |
+
+use serde::Serialize;
+
+use super::{Alarms, FeetechBus, Probe, SO101_IDS, SO101_MOTORS, STS3215_MODEL, So101Calibration};
+use crate::Error;
+
+/// Stable finding codes.
+pub mod hw_codes {
+    pub const PORT: &str = "H001";
+    pub const NO_ANSWER: &str = "H002";
+    pub const MOTOR_MISSING: &str = "H003";
+    pub const SHARED_ID: &str = "H004";
+    pub const WRONG_MODEL: &str = "H005";
+    pub const VOLTAGE: &str = "H006";
+    pub const TEMPERATURE: &str = "H007";
+    pub const ALARM: &str = "H008";
+    pub const CALIBRATION: &str = "H009";
+    pub const OUT_OF_RANGE: &str = "H010";
+    pub const NOT_POSITION_MODE: &str = "H011";
+    pub const UNRELIABLE_LINK: &str = "H012";
+    pub const SETTINGS: &str = "H013";
+}
+use hw_codes as code;
+
+/// How bad a finding is, as the asset doctor grades them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum HwSeverity {
+    /// The arm will not connect, enable or move as asked.
+    Error,
+    /// It works, but something is off and may get worse.
+    Warn,
+    /// Worth knowing; nothing is wrong.
+    Info,
+}
+
+/// One finding: `message` says what is wrong and where, `fix_hint` what to do.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HwFinding {
+    pub code: String,
+    pub severity: HwSeverity,
+    /// The motor, as "elbow_flex (id 3)", when the finding is about one.
+    pub motor: Option<String>,
+    pub message: String,
+    pub fix_hint: Option<String>,
+}
+
+/// Every finding of one pass, errors first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct HwReport {
+    pub findings: Vec<HwFinding>,
+}
+
+impl HwReport {
+    fn new(mut findings: Vec<HwFinding>) -> Self {
+        findings.sort_by_key(|f| f.severity);
+        HwReport { findings }
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|f| f.severity == HwSeverity::Error)
+    }
+
+    /// The findings with `code`.
+    pub fn with_code(&self, code: &str) -> Vec<&HwFinding> {
+        self.findings.iter().filter(|f| f.code == code).collect()
+    }
+}
+
+fn finding(
+    code: &str,
+    severity: HwSeverity,
+    motor: Option<usize>,
+    message: String,
+    fix: &str,
+) -> HwFinding {
+    HwFinding {
+        code: code.to_string(),
+        severity,
+        motor: motor.map(motor_name),
+        message,
+        fix_hint: (!fix.is_empty()).then(|| fix.to_string()),
+    }
+}
+
+fn motor_name(slot: usize) -> String {
+    format!("{} (id {})", SO101_MOTORS[slot], SO101_IDS[slot])
+}
+
+/// Settings LeRobot writes at every connect (`configure_motors` and the SO-101
+/// follower's `configure`): P, I, D coefficients and the return delay.
+const LEROBOT_SETTINGS: [(&str, i64); 4] = [
+    ("p_coefficient", 16),
+    ("i_coefficient", 0),
+    ("d_coefficient", 32),
+    ("return_delay_time", 0),
+];
+
+/// State reads made to measure the link.
+const LINK_READS: usize = 20;
+
+/// Steps a joint may rest outside its calibrated range before enabling refuses
+/// (the backend's own slack).
+const RANGE_SLACK: i64 = 45;
+
+/// Open the SO-101's serial port at 1 Mbaud and diagnose it; a port that will not
+/// open is itself a finding.
+pub fn diagnose_port(path: &str, cal: Option<&So101Calibration>) -> HwReport {
+    match FeetechBus::open(path, super::SO101_BAUD, &SO101_IDS) {
+        Ok(mut bus) => diagnose(&mut bus, cal).unwrap_or_else(|e| {
+            HwReport::new(vec![finding(
+                code::PORT,
+                HwSeverity::Error,
+                None,
+                format!("{path}: {e}"),
+                "",
+            )])
+        }),
+        Err(e) => HwReport::new(vec![port_finding(path, &e)]),
+    }
+}
+
+fn port_finding(path: &str, e: &Error) -> HwFinding {
+    let text = e.to_string();
+    let lower = text.to_lowercase();
+    let ports: Vec<String> = serialport::available_ports()
+        .map(|ps| ps.into_iter().map(|p| p.port_name).collect())
+        .unwrap_or_default();
+    let fix = if lower.contains("permission") {
+        "Your user may not open serial ports: on Linux, add it to the `dialout` group \
+         (then log out and in)."
+            .to_string()
+    } else if lower.contains("busy") || lower.contains("resource") {
+        "Another program has the port open (LeRobot, a terminal, another Studio): close it."
+            .to_string()
+    } else if ports.is_empty() {
+        "No serial port is present: plug the arm's controller board in (USB), and check \
+         its cable carries data."
+            .to_string()
+    } else {
+        format!("Ports present: {}. Pick the arm's.", ports.join(", "))
+    };
+    HwFinding {
+        code: code::PORT.to_string(),
+        severity: HwSeverity::Error,
+        motor: None,
+        message: format!("the port {path} cannot be opened: {text}"),
+        fix_hint: Some(fix),
+    }
+}
+
+/// Diagnose the SO-101 on `bus` (ids 1–6), against `cal` if given. Only reads; the
+/// bus's retries and baud rate are as they were afterwards. Fails only on a bus
+/// that does not hold the SO-101's ids.
+pub fn diagnose(bus: &mut FeetechBus, cal: Option<&So101Calibration>) -> Result<HwReport, Error> {
+    if bus.ids() != SO101_IDS {
+        return Err(Error::Backend(format!(
+            "the bus holds motors {:?}, not the SO-101's 1-6",
+            bus.ids()
+        )));
+    }
+    let (retries, baud) = (bus.retries(), bus.baud());
+    let findings = run(bus, cal);
+    bus.set_retries(retries);
+    if bus.baud() != baud {
+        let _ = bus.set_baud(baud);
+    }
+    Ok(HwReport::new(findings))
+}
+
+/// What a motor answered to three probes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Model(u16),
+    Garbled,
+    Silent,
+}
+
+fn run(bus: &mut FeetechBus, cal: Option<&So101Calibration>) -> Vec<HwFinding> {
+    let mut out = Vec::new();
+    bus.set_retries(0);
+    let seen: Vec<Seen> = SO101_IDS
+        .into_iter()
+        .map(|id| {
+            // up to three tries: a clean answer settles it
+            let mut garbled = false;
+            for _ in 0..3 {
+                match bus.probe(id) {
+                    Probe::Answers(m) => return Seen::Model(m),
+                    Probe::Garbled => garbled = true,
+                    Probe::Silent => {}
+                }
+            }
+            if garbled { Seen::Garbled } else { Seen::Silent }
+        })
+        .collect();
+    let answering: Vec<usize> = (0..6)
+        .filter(|&i| matches!(seen[i], Seen::Model(_)))
+        .collect();
+
+    for i in (0..6).filter(|&i| seen[i] == Seen::Garbled) {
+        out.push(finding(
+            code::SHARED_ID,
+            HwSeverity::Error,
+            Some(i),
+            format!(
+                "answers to id {} come back garbled: likely several motors share id {}",
+                SO101_IDS[i], SO101_IDS[i]
+            ),
+            "Motors leave the factory all as id 1: set them up one at a time (motor setup), \
+             each alone on the bus.",
+        ));
+    }
+
+    let silent: Vec<usize> = (0..6).filter(|&i| seen[i] == Seen::Silent).collect();
+    if answering.is_empty() && seen.contains(&Seen::Garbled) {
+        // a fresh kit plugged in whole: the shared id says it all
+        return out;
+    }
+    if answering.is_empty() {
+        let elsewhere = search_other_bauds(bus);
+        let message = if elsewhere.is_empty() {
+            format!(
+                "no motor answers at {} baud, nor at any other rate",
+                bus.baud()
+            )
+        } else {
+            format!(
+                "no motor answers at {} baud; at other rates: {}",
+                bus.baud(),
+                describe_found(&elsewhere)
+            )
+        };
+        let fix = if elsewhere.is_empty() {
+            "Check the motors' power supply (plugged in, switched on) and the cable from the \
+             controller board to the first motor."
+        } else {
+            "The motors are not set up for the SO-101 (id 1-6 at 1 Mbaud): run motor setup."
+        };
+        out.push(finding(
+            code::NO_ANSWER,
+            HwSeverity::Error,
+            None,
+            message,
+            fix,
+        ));
+        return out;
+    }
+    if !silent.is_empty() {
+        let elsewhere = search_other_bauds(bus);
+        for &i in &silent {
+            let id = SO101_IDS[i];
+            let other = elsewhere.iter().find(|&&(_, fid, _)| fid == id);
+            let (message, fix) = match other {
+                Some(&(b, _, _)) => (
+                    format!("does not answer at {} baud: it answers at {b}", bus.baud()),
+                    "Set this motor up again (motor setup), alone on the bus.".to_string(),
+                ),
+                None => (
+                    "does not answer".to_string(),
+                    match i {
+                        0 => "Check the cable from the controller board to it, and the power \
+                              supply."
+                            .to_string(),
+                        _ => format!(
+                            "Check the cable between {} and it: the motors are chained, so \
+                             a loose plug cuts off every motor after it.",
+                            SO101_MOTORS[i - 1]
+                        ),
+                    },
+                ),
+            };
+            out.push(finding(
+                code::MOTOR_MISSING,
+                HwSeverity::Error,
+                Some(i),
+                message,
+                &fix,
+            ));
+        }
+        let extra: Vec<(u32, u8, u16)> = elsewhere
+            .into_iter()
+            .filter(|&(b, id, _)| b == super::SO101_BAUD && !SO101_IDS.contains(&id))
+            .collect();
+        if !extra.is_empty() {
+            out.push(finding(
+                code::MOTOR_MISSING,
+                HwSeverity::Warn,
+                None,
+                format!(
+                    "ids the SO-101 does not use answer: {}",
+                    describe_found(&extra)
+                ),
+                "A motor with a wrong id: set it up again (motor setup), alone on the bus.",
+            ));
+        }
+    }
+
+    bus.set_retries(1);
+    let mut volts: Vec<(usize, i64)> = Vec::new();
+    let mut unlike_lerobot: Vec<String> = Vec::new();
+    let mut unreadable: Vec<usize> = Vec::new();
+    for &i in &answering {
+        match check_motor(bus, i, seen[i], cal, &mut out) {
+            Ok(m) => {
+                volts.push((i, m.voltage_dv));
+                unlike_lerobot.extend(m.unlike_lerobot);
+            }
+            Err(_) => unreadable.push(i),
+        }
+    }
+    if let (Some(lo), Some(hi)) = (
+        volts.iter().min_by_key(|v| v.1),
+        volts.iter().max_by_key(|v| v.1),
+    ) && hi.1 - lo.1 > 10
+    {
+        out.push(finding(
+            code::VOLTAGE,
+            HwSeverity::Warn,
+            None,
+            format!(
+                "motors on one supply read different voltages: {} {:.1} V, {} {:.1} V",
+                SO101_MOTORS[lo.0],
+                lo.1 as f64 / 10.0,
+                SO101_MOTORS[hi.0],
+                hi.1 as f64 / 10.0
+            ),
+            "A loose or thin power connection along the chain: reseat the plugs before the \
+             lower-reading motor.",
+        ));
+    }
+    if !unlike_lerobot.is_empty() {
+        out.push(finding(
+            code::SETTINGS,
+            HwSeverity::Info,
+            None,
+            format!(
+                "settings differ from those LeRobot writes: {}",
+                unlike_lerobot.join("; ")
+            ),
+            "Run configure (motor setup) to write LeRobot's settings.",
+        ));
+    }
+    if cal.is_none() {
+        out.push(finding(
+            code::CALIBRATION,
+            HwSeverity::Info,
+            None,
+            "no calibration given: the arm cannot be driven without one".to_string(),
+            "Calibrate the arm, or load the calibration file made for it.",
+        ));
+    }
+
+    // the link: repeated state reads of every motor, not retried
+    bus.set_retries(0);
+    if answering.len() == 6 && unreadable.is_empty() {
+        let failed = (0..LINK_READS).filter(|_| bus.read().is_err()).count();
+        if failed > 0 {
+            out.push(finding(
+                code::UNRELIABLE_LINK,
+                if failed * 10 >= LINK_READS {
+                    HwSeverity::Error
+                } else {
+                    HwSeverity::Warn
+                },
+                None,
+                format!("{failed} of {LINK_READS} reads of the arm failed"),
+                "Check the data cable and plugs along the chain, and that the supply holds \
+                 under load; a USB hub can also drop bytes.",
+            ));
+        }
+    }
+    for i in unreadable {
+        out.push(finding(
+            code::UNRELIABLE_LINK,
+            HwSeverity::Error,
+            Some(i),
+            "answers a ping but its registers could not be read".to_string(),
+            "Check its cable and plugs.",
+        ));
+    }
+    out
+}
+
+/// What a motor's own check leaves for the checks across motors.
+struct MotorFacts {
+    voltage_dv: i64,
+    unlike_lerobot: Vec<String>,
+}
+
+fn check_motor(
+    bus: &mut FeetechBus,
+    i: usize,
+    seen: Seen,
+    cal: Option<&So101Calibration>,
+    out: &mut Vec<HwFinding>,
+) -> Result<MotorFacts, Error> {
+    let id = SO101_IDS[i];
+    if let Seen::Model(m) = seen
+        && m != STS3215_MODEL
+    {
+        out.push(finding(
+            code::WRONG_MODEL,
+            HwSeverity::Error,
+            Some(i),
+            format!("is model {m}, not an STS3215 ({STS3215_MODEL})"),
+            "The SO-101 is built from STS3215 servos: replace this one, or check that this \
+             is the arm you meant.",
+        ));
+        return Err(Error::Backend("not an STS3215".into()));
+    }
+    let mut r = |name: &str| bus.read_register(id, name);
+    let mode = r("operating_mode")?;
+    let phase = r("phase")?;
+    let v = r("present_voltage")?;
+    let (v_min, v_max) = (r("min_voltage_limit")?, r("max_voltage_limit")?);
+    let t = r("present_temperature")?;
+    let t_max = r("max_temperature_limit")?;
+    let status = r("status")?;
+    let present = r("present_position")?;
+    let mut unlike_lerobot = Vec::new();
+    for (name, want) in LEROBOT_SETTINGS {
+        let got = r(name)?;
+        if got != want {
+            unlike_lerobot.push(format!("{} {name} {got} ({want})", SO101_MOTORS[i]));
+        }
+    }
+    let held = match cal {
+        Some(_) => Some((
+            r("homing_offset")?,
+            r("min_position_limit")?,
+            r("max_position_limit")?,
+        )),
+        None => None,
+    };
+
+    if mode != 0 {
+        out.push(finding(
+            code::NOT_POSITION_MODE,
+            HwSeverity::Error,
+            Some(i),
+            format!("is in operating mode {mode}, not position mode (0): a goal does not hold it"),
+            "Run motor setup (configure) to put it back in position mode.",
+        ));
+    }
+    if phase & 0x10 != 0 {
+        out.push(finding(
+            code::NOT_POSITION_MODE,
+            HwSeverity::Error,
+            Some(i),
+            "reports multi-turn positions (Phase bit 4): its readings are not one turn".into(),
+            "Run configure (motor setup): it clears the bit, as LeRobot does.",
+        ));
+    }
+    if v < v_min || v > v_max {
+        out.push(finding(
+            code::VOLTAGE,
+            HwSeverity::Error,
+            Some(i),
+            format!(
+                "reads {:.1} V, outside its limits {:.1}-{:.1} V",
+                v as f64 / 10.0,
+                v_min as f64 / 10.0,
+                v_max as f64 / 10.0
+            ),
+            "Check the power supply: its voltage must suit the motors (the 7.4 V and 12 V \
+             STS3215 versions differ), and it must be on.",
+        ));
+    }
+    if t >= t_max {
+        out.push(finding(
+            code::TEMPERATURE,
+            HwSeverity::Error,
+            Some(i),
+            format!("is at {t} °C, its limit ({t_max} °C): it stops driving"),
+            "Let it cool with the torque off; then lighten the load or the duty.",
+        ));
+    } else if t >= t_max - 10 {
+        out.push(finding(
+            code::TEMPERATURE,
+            HwSeverity::Warn,
+            Some(i),
+            format!("is at {t} °C, within 10 °C of its limit ({t_max} °C)"),
+            "Give it a rest with the torque off; a joint held against a load heats up.",
+        ));
+    }
+    let alarms = Alarms(status as u8);
+    if alarms.any() {
+        let mut what = Vec::new();
+        if alarms.voltage() {
+            what.push("voltage");
+        }
+        if alarms.encoder() {
+            what.push("encoder");
+        }
+        if alarms.overheating() {
+            what.push("overheating");
+        }
+        if alarms.overload() {
+            what.push("overload");
+        }
+        if what.is_empty() {
+            what.push("other");
+        }
+        out.push(finding(
+            code::ALARM,
+            HwSeverity::Error,
+            Some(i),
+            format!(
+                "reports an alarm: {} (status {status:#04x})",
+                what.join(", ")
+            ),
+            "An overload clears with the torque off; an encoder alarm that stays means the \
+             servo needs replacing.",
+        ));
+    }
+    if let (Some(cal), Some((homing, lo, hi))) = (cal, held) {
+        let m = cal.motors()[i];
+        let mut differ = Vec::new();
+        if homing != m.homing_offset {
+            differ.push(format!("homing offset {homing} ({})", m.homing_offset));
+        }
+        if lo != m.range_min {
+            differ.push(format!("min limit {lo} ({})", m.range_min));
+        }
+        if hi != m.range_max {
+            differ.push(format!("max limit {hi} ({})", m.range_max));
+        }
+        if !differ.is_empty() {
+            out.push(finding(
+                code::CALIBRATION,
+                HwSeverity::Error,
+                Some(i),
+                format!(
+                    "holds another calibration than the one given: {}",
+                    differ.join(", ")
+                ),
+                "Calibrate the arm again, or load the calibration file made for this arm.",
+            ));
+        } else {
+            let by = (m.range_min - present).max(present - m.range_max);
+            if by > RANGE_SLACK {
+                out.push(finding(
+                    code::OUT_OF_RANGE,
+                    HwSeverity::Error,
+                    Some(i),
+                    format!(
+                        "rests {:.0}° outside its calibrated range: enabling would refuse",
+                        by as f64 * 360.0 / 4096.0
+                    ),
+                    "Move the joint back into its range by hand, or calibrate again.",
+                ));
+            }
+        }
+    }
+    Ok(MotorFacts {
+        voltage_dv: v,
+        unlike_lerobot,
+    })
+}
+
+/// Every motor answering at a baud rate other than the bus's, and any id answering
+/// at the bus's own rate: (baud, id, model). The bus is left at its rate.
+fn search_other_bauds(bus: &mut FeetechBus) -> Vec<(u32, u8, u16)> {
+    let home = bus.baud();
+    let mut found = Vec::new();
+    for b in FeetechBus::bauds() {
+        if bus.set_baud(b).is_err() {
+            continue;
+        }
+        if let Ok(ids) = bus.broadcast_scan() {
+            found.extend(ids.into_iter().map(|(id, m)| (b, id, m)));
+        }
+    }
+    let _ = bus.set_baud(home);
+    // at the bus's own rate only the ids it does not hold are news
+    found.retain(|&(b, id, _)| b != home || !SO101_IDS.contains(&id));
+    found
+}
+
+fn describe_found(found: &[(u32, u8, u16)]) -> String {
+    found
+        .iter()
+        .map(|(b, id, m)| {
+            if *m == STS3215_MODEL {
+                format!("id {id} at {b} baud")
+            } else {
+                format!("id {id} (model {m}) at {b} baud")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::calibration::testkit::calibrate;
+    use super::super::{FeetechBackend, VirtualArm};
+    use super::*;
+    use crate::RobotBackend;
+
+    /// A virtual SO-101 set up as LeRobot leaves it, calibrated, and its bus.
+    fn arm() -> (VirtualArm, FeetechBus, So101Calibration) {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let cal = calibrate(&arm, &mut bus);
+        (arm, bus, cal)
+    }
+
+    fn codes(r: &HwReport) -> Vec<(&str, HwSeverity, Option<&str>)> {
+        r.findings
+            .iter()
+            .map(|f| (f.code.as_str(), f.severity, f.motor.as_deref()))
+            .collect()
+    }
+
+    fn snapshots(arm: &VirtualArm) -> Vec<super::super::ServoSnapshot> {
+        (0..arm.servo_count()).map(|i| arm.snapshot(i)).collect()
+    }
+
+    #[test]
+    fn a_healthy_calibrated_arm_is_clean_and_only_read() {
+        let (arm, mut bus, cal) = arm();
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        assert!(r.is_clean(), "{:?}", codes(&r));
+
+        // holding, too: nothing written, the bus as it was
+        let raw: Vec<i64> = bus.read().unwrap().iter().map(|s| s.position).collect();
+        bus.write_goals(&raw).unwrap();
+        bus.set_torque(true).unwrap();
+        let before = snapshots(&arm);
+        assert!(diagnose(&mut bus, Some(&cal)).unwrap().is_clean());
+        assert_eq!(snapshots(&arm), before);
+        assert_eq!((bus.retries(), bus.baud()), (2, 1_000_000));
+    }
+
+    #[test]
+    fn no_calibration_given_is_worth_knowing() {
+        let (_arm, mut bus, _cal) = arm();
+        let r = diagnose(&mut bus, None).unwrap();
+        assert_eq!(codes(&r), [(code::CALIBRATION, HwSeverity::Info, None)]);
+    }
+
+    // One motor unplugged and another overheated: both found, neither hides the
+    // other, and the bus comes back at its rate after the search of the others.
+    #[test]
+    fn an_unplugged_motor_and_an_overheated_one_are_both_reported() {
+        let (arm, mut bus, cal) = arm();
+        arm.set_plugged(3, false);
+        arm.set_temperature(1, 75.0);
+        let before = snapshots(&arm);
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        let wrist = r.with_code(code::MOTOR_MISSING);
+        assert_eq!(wrist.len(), 1);
+        assert_eq!(wrist[0].motor.as_deref(), Some("wrist_flex (id 4)"));
+        assert!(
+            wrist[0]
+                .fix_hint
+                .as_deref()
+                .unwrap()
+                .contains("between elbow_flex and it")
+        );
+        let hot = r.with_code(code::TEMPERATURE);
+        assert_eq!(hot.len(), 1);
+        assert_eq!(
+            (hot[0].severity, hot[0].motor.as_deref()),
+            (HwSeverity::Error, Some("shoulder_lift (id 2)"))
+        );
+        assert!(r.with_code(code::ALARM)[0].message.contains("overheating"));
+        assert_eq!(snapshots(&arm), before);
+        assert_eq!((bus.retries(), bus.baud()), (2, 1_000_000));
+    }
+
+    #[test]
+    fn a_motor_at_another_baud_rate_is_found_there() {
+        let (_arm, mut bus, cal) = arm();
+        bus.set_torque(false).unwrap();
+        bus.write_register(5, "baud_rate", 4).unwrap(); // 115200
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        let f = r.with_code(code::MOTOR_MISSING);
+        assert_eq!(f.len(), 1, "{:?}", codes(&r));
+        assert_eq!(f[0].motor.as_deref(), Some("wrist_roll (id 5)"));
+        assert!(
+            f[0].message.contains("answers at 115200"),
+            "{}",
+            f[0].message
+        );
+        assert_eq!(bus.baud(), 1_000_000);
+    }
+
+    // A fresh kit plugged in whole: every motor is id 1, so id 1 comes back garbled
+    // and 2-6 are silent. One finding says why.
+    #[test]
+    fn a_fresh_kit_plugged_in_whole_shares_id_1() {
+        let kit = VirtualArm::fresh_kit(6);
+        for slot in 0..6 {
+            kit.set_plugged(slot, true);
+        }
+        let mut bus = FeetechBus::virtual_so101(&kit);
+        let r = diagnose(&mut bus, None).unwrap();
+        assert_eq!(
+            codes(&r),
+            [(
+                code::SHARED_ID,
+                HwSeverity::Error,
+                Some("shoulder_pan (id 1)")
+            )]
+        );
+        assert!(r.findings[0].message.contains("several motors share id 1"));
+    }
+
+    #[test]
+    fn nothing_at_1_mbaud_says_where_the_motors_are_or_that_none_answer() {
+        let kit = VirtualArm::fresh_kit(1);
+        kit.set_plugged(0, true);
+        let mut bus = FeetechBus::virtual_so101(&kit);
+        bus.set_retries(2);
+        bus.bus_mut()
+            .write_register(1, "baud_rate", 5) // 57600
+            .unwrap();
+        let r = diagnose(&mut bus, None).unwrap();
+        assert_eq!(codes(&r), [(code::NO_ANSWER, HwSeverity::Error, None)]);
+        assert!(r.findings[0].message.contains("id 1 at 57600 baud"));
+        assert!(
+            r.findings[0]
+                .fix_hint
+                .as_deref()
+                .unwrap()
+                .contains("motor setup")
+        );
+
+        kit.set_plugged(0, false);
+        let r = diagnose(&mut bus, None).unwrap();
+        assert!(r.findings[0].message.contains("nor at any other rate"));
+        assert!(
+            r.findings[0]
+                .fix_hint
+                .as_deref()
+                .unwrap()
+                .contains("power supply")
+        );
+        assert_eq!(bus.baud(), 1_000_000);
+    }
+
+    #[test]
+    fn supply_voltage_outside_the_limits_or_uneven() {
+        let (arm, mut bus, cal) = arm();
+        arm.set_voltage(2, 6.2); // 1.2 V under the others
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        assert_eq!(codes(&r), [(code::VOLTAGE, HwSeverity::Warn, None)]);
+        arm.set_voltage(2, 4.0); // under its own 4.5 V limit
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.code == code::VOLTAGE && f.motor.as_deref() == Some("elbow_flex (id 3)"))
+        );
+    }
+
+    #[test]
+    fn a_warm_motor_is_a_warning() {
+        let (arm, mut bus, cal) = arm();
+        arm.set_temperature(0, 62.0);
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        assert_eq!(
+            codes(&r),
+            [(
+                code::TEMPERATURE,
+                HwSeverity::Warn,
+                Some("shoulder_pan (id 1)")
+            )]
+        );
+    }
+
+    #[test]
+    fn settings_unlike_lerobots_are_listed() {
+        let (_arm, mut bus, cal) = arm();
+        bus.set_torque(false).unwrap();
+        bus.write_register(1, "p_coefficient", 32).unwrap();
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        assert_eq!(codes(&r), [(code::SETTINGS, HwSeverity::Info, None)]);
+        assert!(
+            r.findings[0]
+                .message
+                .contains("shoulder_pan p_coefficient 32 (16)")
+        );
+    }
+
+    #[test]
+    fn an_unreliable_link_is_measured() {
+        let (arm, mut bus, cal) = arm();
+        // a clean pass, to count its answers: the link reads are the last 120
+        let a0 = arm.stats().answers;
+        assert!(diagnose(&mut bus, Some(&cal)).unwrap().is_clean());
+        let total = (arm.stats().answers - a0) as u32;
+        arm.corrupt_after(total - 120 + 30, 3);
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        let f = r.with_code(code::UNRELIABLE_LINK);
+        assert_eq!(f.len(), 1, "{:?}", codes(&r));
+        assert!(f[0].message.contains(&format!("of {LINK_READS} reads")));
+    }
+
+    #[test]
+    fn a_port_that_will_not_open() {
+        let r = diagnose_port("/dev/caliper-no-such-port", None);
+        assert_eq!(codes(&r), [(code::PORT, HwSeverity::Error, None)]);
+        assert!(r.findings[0].fix_hint.is_some());
+    }
+
+    // Every refusal of the backend has its code: the same fault, through both.
+    #[test]
+    fn the_doctor_explains_every_backend_refusal() {
+        type Fault = fn(&VirtualArm, &mut FeetechBus);
+        let faults: [(&str, Fault); 4] = [
+            (code::MOTOR_MISSING, |a, _| a.set_plugged(2, false)),
+            (code::NOT_POSITION_MODE, |_, b| {
+                b.set_torque(false).unwrap();
+                b.write_register(3, "operating_mode", 1).unwrap();
+            }),
+            (code::NOT_POSITION_MODE, |_, b| {
+                b.set_torque(false).unwrap();
+                b.write_register(2, "phase", 12 | 0x10).unwrap();
+            }),
+            (code::CALIBRATION, |_, b| {
+                b.set_torque(false).unwrap();
+                b.write_register(6, "homing_offset", 100).unwrap();
+            }),
+        ];
+        for (want, fault) in faults {
+            let (arm, mut bus, cal) = arm();
+            fault(&arm, &mut bus);
+            assert!(FeetechBackend::virtual_so101(&arm, cal).is_err(), "{want}");
+            let r = diagnose(&mut bus, Some(&cal)).unwrap();
+            assert!(
+                r.findings
+                    .iter()
+                    .any(|f| f.code == want && f.severity == HwSeverity::Error),
+                "{want}: {:?}",
+                codes(&r)
+            );
+        }
+
+        // out of range: connect works, enable refuses
+        let (arm, mut bus, cal) = arm();
+        arm.set_stops(2, -150.0, 150.0);
+        arm.hand_to(2, 150.0, 200.0);
+        arm.step(2.0);
+        arm.let_go(2);
+        let mut b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        assert!(b.enable().is_err());
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        assert_eq!(
+            codes(&r),
+            [(
+                code::OUT_OF_RANGE,
+                HwSeverity::Error,
+                Some("elbow_flex (id 3)")
+            )]
+        );
+    }
+}

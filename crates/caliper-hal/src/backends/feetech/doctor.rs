@@ -268,7 +268,7 @@ fn run(bus: &mut FeetechBus, cal: Option<&So101Calibration>) -> Result<Vec<HwFin
             )
         } else {
             format!(
-                "no motor answers at {} baud; at other rates: {}",
+                "none of the SO-101's motors (ids 1-6) answers at {} baud; found: {}",
                 bus.baud(),
                 describe_found(&elsewhere)
             )
@@ -311,9 +311,11 @@ fn run(bus: &mut FeetechBus, cal: Option<&So101Calibration>) -> Result<Vec<HwFin
                 &fix,
             ));
         }
+        // every other motor found: an id the SO-101 does not use, or a motor at
+        // another rate whose id another motor already answers as
         let extra: Vec<(u32, u8, u16)> = elsewhere
             .into_iter()
-            .filter(|&(b, id, _)| b == super::SO101_BAUD && !SO101_IDS.contains(&id))
+            .filter(|&(_, id, _)| !silent.iter().any(|&i| SO101_IDS[i] == id))
             .collect();
         if !extra.is_empty() {
             out.push(finding(
@@ -321,10 +323,11 @@ fn run(bus: &mut FeetechBus, cal: Option<&So101Calibration>) -> Result<Vec<HwFin
                 HwSeverity::Warn,
                 None,
                 format!(
-                    "ids the SO-101 does not use answer: {}",
+                    "motors the SO-101 does not expect answer: {}",
                     describe_found(&extra)
                 ),
-                "A motor with a wrong id: set it up again (motor setup), alone on the bus.",
+                "A motor with a wrong id or baud rate: set it up again (motor setup), alone \
+                 on the bus.",
             ));
         }
     }
@@ -494,27 +497,27 @@ fn check_motor(
     let id = SO101_IDS[i];
     let mut f = MotorFacts::default();
 
-    if let Some([mode, phase]) = regs(bus, id, ["operating_mode", "phase"], &mut f.failed) {
-        if mode != 0 {
-            out.push(finding(
-                code::NOT_POSITION_MODE,
-                HwSeverity::Error,
-                Some(i),
-                format!(
-                    "is in operating mode {mode}, not position mode (0): a goal does not hold it"
-                ),
-                "Run configure (motor setup) to put it back in position mode.",
-            ));
-        }
-        if phase & 0x10 != 0 {
-            out.push(finding(
-                code::NOT_POSITION_MODE,
-                HwSeverity::Error,
-                Some(i),
-                "reports multi-turn positions (Phase bit 4): its readings are not one turn".into(),
-                "Run configure (motor setup): it clears the bit, as LeRobot does.",
-            ));
-        }
+    if let Some([mode]) = regs(bus, id, ["operating_mode"], &mut f.failed)
+        && mode != 0
+    {
+        out.push(finding(
+            code::NOT_POSITION_MODE,
+            HwSeverity::Error,
+            Some(i),
+            format!("is in operating mode {mode}, not position mode (0): a goal does not hold it"),
+            "Run configure (motor setup) to put it back in position mode.",
+        ));
+    }
+    if let Some([phase]) = regs(bus, id, ["phase"], &mut f.failed)
+        && phase & 0x10 != 0
+    {
+        out.push(finding(
+            code::NOT_POSITION_MODE,
+            HwSeverity::Error,
+            Some(i),
+            "reports multi-turn positions (Phase bit 4): its readings are not one turn".into(),
+            "Run configure (motor setup): it clears the bit, as LeRobot does.",
+        ));
     }
 
     let volt_regs = ["present_voltage", "min_voltage_limit", "max_voltage_limit"];
@@ -600,14 +603,9 @@ fn check_motor(
         }
     }
 
-    let cal_regs = [
-        "homing_offset",
-        "min_position_limit",
-        "max_position_limit",
-        "present_position",
-    ];
+    let cal_regs = ["homing_offset", "min_position_limit", "max_position_limit"];
     if let Some(cal) = cal
-        && let Some([homing, lo, hi, present]) = regs(bus, id, cal_regs, &mut f.failed)
+        && let Some([homing, lo, hi]) = regs(bus, id, cal_regs, &mut f.failed)
     {
         let m = cal.motors()[i];
         let mut differ = Vec::new();
@@ -631,7 +629,7 @@ fn check_motor(
                 ),
                 "Calibrate the arm again, or load the calibration file made for this arm.",
             ));
-        } else {
+        } else if let Some([present]) = regs(bus, id, ["present_position"], &mut f.failed) {
             let by = (m.range_min - present).max(present - m.range_max);
             if by > RANGE_SLACK {
                 out.push(finding(
@@ -999,6 +997,41 @@ mod tests {
                 (code::UNRELIABLE_LINK, HwSeverity::Error, pan),
             ]
         );
+    }
+
+    // A motor at another rate is reported even when its id already answers, and so
+    // is an id the SO-101 does not use, at any rate.
+    #[test]
+    fn every_motor_found_elsewhere_is_reported() {
+        let (_arm, mut bus, cal) = arm();
+        bus.set_torque(false).unwrap();
+        bus.change_id(4, 9).unwrap();
+        bus.change_baud(9, 115_200).unwrap();
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        let f = r.with_code(code::MOTOR_MISSING);
+        assert_eq!(f.len(), 2, "{:?}", codes(&r));
+        assert_eq!(f[0].motor.as_deref(), Some("wrist_flex (id 4)"));
+        assert_eq!(f[1].severity, HwSeverity::Warn);
+        assert!(
+            f[1].message.contains("id 9 at 115200 baud"),
+            "{}",
+            f[1].message
+        );
+    }
+
+    // None of ids 1-6 at 1 Mbaud, but other ids there: said without contradiction.
+    #[test]
+    fn no_so101_id_answering_names_what_does() {
+        let (_arm, mut bus, _cal) = arm();
+        bus.set_torque(false).unwrap();
+        for id in 1..=6 {
+            bus.change_id(id, id + 10).unwrap();
+        }
+        let r = diagnose(&mut bus, None).unwrap();
+        assert_eq!(codes(&r), [(code::NO_ANSWER, HwSeverity::Error, None)]);
+        let m = &r.findings[0].message;
+        assert!(m.contains("none of the SO-101's motors (ids 1-6)"), "{m}");
+        assert!(m.contains("id 11 at 1000000 baud"), "{m}");
     }
 
     #[test]

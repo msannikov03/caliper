@@ -92,7 +92,7 @@ pub struct FeetechBus {
 pub enum Probe {
     /// A clean answer, with its model number.
     Answers(u16),
-    /// Nothing came back.
+    /// Nothing came back (or the port failed).
     Silent,
     /// Something came back, but not a clean answer: corrupted, or several motors
     /// answering as this id at once.
@@ -159,11 +159,23 @@ impl FeetechBus {
 
     /// One read of motor `id`'s model number, not retried.
     pub fn probe(&mut self, id: u8) -> Probe {
-        match self.bus.read_register(id, "model_number") {
-            Ok(m) => Probe::Answers(m as u16),
-            Err(e) if is_timeout(&*e) => Probe::Silent,
-            Err(_) => Probe::Garbled,
-        }
+        probe_of(self.bus.read_register(id, "model_number"))
+    }
+
+    /// Give motor `id` the id `new_id`, in EEPROM (its torque goes off and its lock
+    /// open). It reaches motors the bus does not hold, such as a new one at id 1.
+    pub fn change_id(&mut self, id: u8, new_id: u8) -> Result<(), Error> {
+        self.bus
+            .change_id(sts3215::DEFINITION, id, new_id)
+            .map_err(bus_err)
+    }
+
+    /// Set motor `id` to talk at `baud`, in EEPROM (its torque goes off and its lock
+    /// open). It answers at the old rate, then switches; the port stays where it is.
+    pub fn change_baud(&mut self, id: u8, baud: u32) -> Result<(), Error> {
+        self.bus
+            .change_baudrate(sts3215::DEFINITION, id, baud)
+            .map_err(bus_err)
     }
 
     /// Every id answering at the port's baud rate, with its model number: one
@@ -317,6 +329,27 @@ fn is_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
     ) || e
         .downcast_ref::<std::io::Error>()
         .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// What a model-number read says of the motor asked.
+fn probe_of(read: Result<i64, Box<dyn std::error::Error>>) -> Probe {
+    match read {
+        Ok(m) => Probe::Answers(m as u16),
+        Err(e) if is_garbled(&*e) => Probe::Garbled,
+        Err(_) => Probe::Silent,
+    }
+}
+
+/// An answer came back, but not a clean one of the id asked.
+fn is_garbled(e: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        e.downcast_ref::<CommunicationErrorKind>(),
+        Some(
+            CommunicationErrorKind::ChecksumError
+                | CommunicationErrorKind::ParsingError
+                | CommunicationErrorKind::IncorrectId(..)
+        )
+    )
 }
 
 fn describe(e: &(dyn std::error::Error + 'static)) -> String {
@@ -601,5 +634,25 @@ mod tests {
             "{}",
             arm.joint_deg(1)
         );
+    }
+
+    // Only an answer that came back wrong is garbled: silence and a failing port
+    // are not several motors answering.
+    #[test]
+    fn a_probe_tells_garbled_from_silent() {
+        let err = |e: Box<dyn std::error::Error>| probe_of(Err(e));
+        assert_eq!(probe_of(Ok(777)), Probe::Answers(777));
+        for garbled in [
+            CommunicationErrorKind::ChecksumError,
+            CommunicationErrorKind::ParsingError,
+        ] {
+            assert_eq!(err(Box::new(garbled)), Probe::Garbled);
+        }
+        assert_eq!(
+            err(Box::new(CommunicationErrorKind::TimeoutError)),
+            Probe::Silent
+        );
+        let io = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "unplugged");
+        assert_eq!(err(Box::new(io)), Probe::Silent);
     }
 }

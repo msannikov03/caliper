@@ -11,6 +11,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+### Fixed
+- Studio Data mode: episode charts often showed only axes and a grid, with
+  no lines and no time labels. The split-cursor repaint, which also runs
+  when a chart first appears, reset the chart's time range before the plot
+  had one; it now only repaints. Switching from
+  a short episode to a longer one no longer keeps the short episode's time
+  range.
+
 ## [0.4.0] — 2026-12-06
 
 ### Changed

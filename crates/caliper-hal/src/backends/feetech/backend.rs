@@ -393,6 +393,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    use super::super::SO101_GRIPPER_LIMITS_RAD;
     use super::super::calibration::testkit::{calibrate, pose};
     use super::*;
     use crate::{ControlLoop, HoldSetpoint};
@@ -635,6 +636,18 @@ mod tests {
             assert!((q - want).abs() < 0.02, "{i}: {q} vs {want}");
         }
         assert!((arm.joint_deg(2) - 0.5f64.to_degrees()).abs() < 1.0);
+    }
+
+    // The Studio's SO-101 (TheRobotStudio's current URDF, joints named after the
+    // motors) lists its joints in the backend's order, with the gripper last.
+    #[test]
+    fn the_studios_so101_model_matches() {
+        let urdf =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/fixtures/robots/so101.urdf");
+        let model = caliper_model::Model::from_urdf(&urdf).unwrap();
+        assert_eq!(model.joint_names, SO101_MOTORS);
+        check_so101_model(&model.joint_names).unwrap();
+        assert_eq!(model.limits[5], Some(SO101_GRIPPER_LIMITS_RAD));
     }
 
     #[test]

@@ -8,6 +8,11 @@ use crate::{Error, JointState, RobotBackend, check_finite, check_len};
 /// The baud rate LeRobot's motor setup leaves an SO-101 at.
 pub const SO101_BAUD: u32 = 1_000_000;
 
+/// How far outside its calibrated range a joint may rest and still be enabled,
+/// raw steps (about 4°). The servo's limits clamp its goal, so enabling a joint
+/// outside them moves it to the nearer limit: a few steps, not across the arm.
+const RANGE_SLACK: i64 = 45;
+
 /// An SO-101 (six STS3215 servos) as a [`RobotBackend`]. Positions are the SO-101
 /// model's joint angles in radians, in joint order ([`SO101_MOTORS`]), through a
 /// checked [`So101Calibration`] (its angle rule is provisional until checked on a
@@ -16,16 +21,20 @@ pub const SO101_BAUD: u32 = 1_000_000;
 /// - **Connecting only reads.** It checks that the six motors answer as STS3215s
 ///   and hold the calibration given. It never writes their EEPROM, never moves the
 ///   arm and never changes its torque.
-/// - **[`enable`](RobotBackend::enable)** turns the torque off and clears the turn
-///   counts (RESET, the fix for LeRobot issue #5324). It then sets every goal to
-///   where the joint is and turns the torque on, so the arm holds where it is. If
-///   the torque was on, the arm is limp for the few milliseconds this takes. When
-///   every servo has held since the backend's own RESET (after an e-stop or
-///   `disable`), no turn can have been added, so it only holds, without letting go.
+/// - **[`enable`](RobotBackend::enable)** refuses a joint resting well outside its
+///   calibrated range. It turns the torque off and clears the turn counts (RESET,
+///   the fix for LeRobot issue #5324), then sets every goal to where the joint is,
+///   checks every servo took it, and turns the torque on: the arm holds where it
+///   is. If the torque was on, the arm is limp for the few milliseconds this takes
+///   (a holding servo cannot prove it held throughout: an overheated one stops
+///   driving with its torque flag still set).
 /// - **[`estop`](RobotBackend::estop) and [`disable`](RobotBackend::disable) hold.**
-///   Every goal becomes where the joint is and the torque stays on, so a holding
-///   arm does not fall. Commands are refused until [`enable`](RobotBackend::enable);
-///   after an e-stop, [`clear_estop`](RobotBackend::clear_estop) is needed first.
+///   Each holding servo's goal becomes where its joint is, checked, and its torque
+///   stays on, so a holding arm does not fall; a limp servo stays limp (on an
+///   STS3215 a goal turns the torque on). If the state read fails, it goes servo
+///   by servo, holds those that answer and names the rest. Commands are refused
+///   until [`enable`](RobotBackend::enable); after an e-stop,
+///   [`clear_estop`](RobotBackend::clear_estop) is needed first.
 /// - **[`release_torque`](Self::release_torque)** is the one way to let the arm go
 ///   limp. Dropping the backend leaves the motors as they are.
 /// - **Commands** are clamped into each motor's calibrated range, the servos'
@@ -38,8 +47,6 @@ pub struct FeetechBackend {
     arm: Option<VirtualArm>,
     enabled: bool,
     estopped: bool,
-    /// Torque on since our own RESET, as far as the backend knows.
-    held_since_reset: bool,
     q: [f64; 6],
     qd: [f64; 6],
     readings: Vec<ServoReading>,
@@ -110,7 +117,6 @@ impl FeetechBackend {
             arm,
             enabled: false,
             estopped: false,
-            held_since_reset: false,
             q: [0.0; 6],
             qd: [0.0; 6],
             readings: Vec::new(),
@@ -132,10 +138,10 @@ impl FeetechBackend {
     }
 
     /// The bus, for what the backend does not cover (diagnostics). Writes through
-    /// it bypass the backend's state, so the next `enable` lets go and clears the
-    /// turn counts whatever the torque shows.
+    /// it bypass the backend's state, so the backend counts itself disabled:
+    /// commands are refused until [`enable`](RobotBackend::enable).
     pub fn bus_mut(&mut self) -> &mut FeetechBus {
-        self.held_since_reset = false;
+        self.enabled = false;
         &mut self.bus
     }
 
@@ -143,7 +149,6 @@ impl FeetechBackend {
     /// are refused until [`enable`](RobotBackend::enable).
     pub fn release_torque(&mut self) -> Result<(), Error> {
         self.enabled = false;
-        self.held_since_reset = false;
         self.bus.set_torque(false)
     }
 
@@ -161,10 +166,105 @@ impl FeetechBackend {
         Ok(raw)
     }
 
-    /// Every goal to where its joint is. The torque is left as it is.
+    /// Each holding servo's goal to where its joint is, checked; a limp servo is
+    /// left limp (a goal would turn its torque on). If the state read fails, servo
+    /// by servo: those that answer are held, and the error names the others.
     fn hold(&mut self) -> Result<(), Error> {
-        let raw = self.read_raw()?;
-        self.bus.write_goals(&raw)
+        let state = self
+            .bus
+            .sync_read_register("torque_enable")
+            .and_then(|t| Ok((t, self.read_raw()?)));
+        let Ok((torque, raw)) = state else {
+            return self.hold_one_by_one();
+        };
+        let goals: Vec<(u8, i64)> = SO101_IDS
+            .into_iter()
+            .zip(raw)
+            .zip(torque)
+            .filter(|&(_, t)| t != 0)
+            .map(|(g, _)| g)
+            .collect();
+        self.set_goals_checked(&goals)
+    }
+
+    /// Hold servo by servo: one try each first, so a dead motor does not hold up
+    /// the live ones, then the failures once more.
+    fn hold_one_by_one(&mut self) -> Result<(), Error> {
+        let retries = self.bus.retries();
+        self.bus.set_retries(0);
+        let mut failed: Vec<(usize, Error)> = (0..6)
+            .filter_map(|i| self.hold_servo(i).err().map(|e| (i, e)))
+            .collect();
+        self.bus.set_retries(retries);
+        failed.retain_mut(|(i, e)| match self.hold_servo(*i) {
+            Ok(()) => false,
+            Err(again) => {
+                *e = again;
+                true
+            }
+        });
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<String> = failed
+            .iter()
+            .map(|(i, e)| format!("{} (id {}): {e}", SO101_MOTORS[*i], SO101_IDS[*i]))
+            .collect();
+        Err(Error::Backend(format!(
+            "could not hold {}; the others hold",
+            names.join("; ")
+        )))
+    }
+
+    fn hold_servo(&mut self, i: usize) -> Result<(), Error> {
+        let id = SO101_IDS[i];
+        if self.bus.read_register(id, "torque_enable")? == 0 {
+            return Ok(());
+        }
+        let present = self.bus.read_register(id, "present_position")?;
+        // answered: the servo has it
+        self.bus.write_register(id, "goal_position", present)
+    }
+
+    /// Set the goals of some servos in one sync write, read them back, and write
+    /// any a servo missed again, one by one and answered. A sync write is not
+    /// answered, so a servo that missed it would otherwise keep its old goal and,
+    /// with the torque on, drive there.
+    fn set_goals_checked(&mut self, goals: &[(u8, i64)]) -> Result<(), Error> {
+        if goals.is_empty() {
+            return Ok(());
+        }
+        let (ids, values): (Vec<u8>, Vec<i64>) = goals.iter().copied().unzip();
+        self.bus.sync_write_to(&ids, "goal_position", &values)?;
+        let now = self.bus.sync_read_register("goal_position")?;
+        for &(id, want) in goals {
+            let i = usize::from(id - 1);
+            let m = self.cal.motors()[i];
+            // a servo may keep a goal clamped into its limits
+            if now[i] != want && now[i] != want.clamp(m.range_min, m.range_max) {
+                self.bus.write_register(id, "goal_position", want)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Joints resting more than [`RANGE_SLACK`] outside their calibrated range,
+    /// named, or `None`.
+    fn out_of_range(&self, raw: &[i64; 6]) -> Option<String> {
+        let out: Vec<String> = (0..6)
+            .filter_map(|i| {
+                let m = self.cal.motors()[i];
+                let by = (m.range_min - raw[i]).max(raw[i] - m.range_max);
+                (by > RANGE_SLACK).then(|| {
+                    format!(
+                        "{} is {:.0}° outside its calibrated range",
+                        SO101_MOTORS[i],
+                        by as f64 * 360.0 / 4096.0
+                    )
+                })
+            })
+            .collect();
+        (!out.is_empty()).then(|| out.join("; "))
     }
 }
 
@@ -196,29 +296,26 @@ impl RobotBackend for FeetechBackend {
     }
 
     fn enable(&mut self) -> Result<(), Error> {
+        // disabled until every step below has gone through
+        self.enabled = false;
         if self.estopped {
             return Err(Error::EStopActive);
         }
-        if self.held_since_reset {
-            // holding since our RESET: no turn can have been added; hold, don't
-            // let go. A servo that let go (overload or heat protection) starts over.
-            let torque = self.bus.sync_read_register("torque_enable")?;
-            if torque.iter().all(|&t| t != 0) {
-                self.hold()?;
-                self.enabled = true;
-                return Ok(());
-            }
-            self.held_since_reset = false;
+        let raw = self.read_raw()?;
+        if let Some(out) = self.out_of_range(&raw) {
+            return Err(Error::Backend(format!(
+                "{out}: move it back by hand, or calibrate again"
+            )));
         }
         // RESET drops the torque anyway (the firmware clears torque_enable), so
-        // off first, on purpose; then goal = present before the torque comes back,
-        // so nothing moves
+        // off first, on purpose; then goal = present, checked, before the torque
+        // comes back, so nothing moves (the goal itself turns the torque on)
         self.bus.set_torque(false)?;
         self.bus.reset_turn_count()?;
         let raw = self.read_raw()?;
-        self.bus.write_goals(&raw)?;
+        let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
+        self.set_goals_checked(&goals)?;
         self.bus.set_torque(true)?;
-        self.held_since_reset = true;
         self.enabled = true;
         Ok(())
     }
@@ -550,25 +647,105 @@ mod tests {
         assert!(check_so101_model(&names(&["1", "2"])).is_err());
     }
 
+    // A sync write goes unanswered: a servo that missed the goals would keep its
+    // old one and, with the torque on, drive there. Read back and written again.
     #[test]
-    fn enable_after_an_estop_holds_without_letting_go() {
+    fn a_goal_a_servo_missed_is_written_again() {
         let (arm, mut b) = arm();
         b.enable().unwrap();
-        b.estop().unwrap();
-        b.clear_estop().unwrap();
-        let before = arm.stats().instructions;
+        b.command_joint_positions(&[0.0, 0.0, 1.2, 0.0, 0.0, 0.0])
+            .unwrap();
+        b.step(2.0).unwrap();
+        b.release_torque().unwrap();
+        arm.hand_to(2, 0.0, 120.0); // the elbow's old goal is now 1.2 rad away
+        b.step(1.0).unwrap();
+        arm.let_go(2);
+        arm.miss_sync_writes(2, 1);
         b.enable().unwrap();
-        // a torque read, a state read, the goals: no torque-off, no RESET
-        assert_eq!(arm.stats().instructions - before, 3);
-        assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+        b.step(1.0).unwrap();
+        assert!(arm.joint_deg(2).abs() < 0.3, "held: {}", arm.joint_deg(2));
 
-        // a servo that let go (here, through the raw bus) means the full cycle
-        b.disable().unwrap();
-        b.bus_mut().write_register(4, "torque_enable", 0).unwrap();
-        let before = arm.stats().instructions;
+        // the same for a hold: an e-stop mid-move
+        b.command_joint_positions(&[0.0, 0.0, 1.2, 0.0, 0.0, 0.0])
+            .unwrap();
+        b.step(0.2).unwrap();
+        arm.miss_sync_writes(2, 1);
+        b.estop().unwrap();
+        let at = arm.joint_deg(2);
+        b.step(1.0).unwrap();
+        assert!(
+            (arm.joint_deg(2) - at).abs() < 2.0,
+            "held near {at}: {}",
+            arm.joint_deg(2)
+        );
+    }
+
+    // An e-stop with one motor silent still holds the five that answer, and names
+    // the silent one.
+    #[test]
+    fn estop_holds_the_motors_that_answer() {
+        let (arm, mut b) = arm();
         b.enable().unwrap();
-        assert!(arm.stats().instructions - before > 10);
-        assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+        b.command_joint_positions(&[1.0, -0.8, 1.0, -0.8, 1.5, 0.8])
+            .unwrap();
+        b.step(0.15).unwrap();
+        arm.set_mute(3, true);
+        let e = b.estop().unwrap_err().to_string();
+        assert!(e.contains("wrist_flex (id 4)"), "{e}");
+        assert!(b.is_estopped() && !b.is_enabled());
+        let at: Vec<f64> = (0..6).map(|i| arm.joint_deg(i)).collect();
+        b.step(1.0).unwrap();
+        for i in [0, 1, 2, 4, 5] {
+            assert!(
+                (arm.joint_deg(i) - at[i]).abs() < 2.0,
+                "{i} held near {}: {}",
+                at[i],
+                arm.joint_deg(i)
+            );
+        }
+    }
+
+    // A limp arm stays limp: on an STS3215 a goal turns the torque on, so a hold
+    // writes none to a servo that is not holding.
+    #[test]
+    fn disable_and_estop_leave_a_limp_arm_limp() {
+        let (arm, mut b) = arm();
+        b.enable().unwrap();
+        b.release_torque().unwrap();
+        b.disable().unwrap();
+        b.estop().unwrap();
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+    }
+
+    #[test]
+    fn enabling_again_after_a_failure_or_the_raw_bus_starts_disabled() {
+        let (arm, mut b) = arm();
+        b.enable().unwrap();
+        arm.set_mute(3, true);
+        assert!(b.enable().is_err());
+        assert!(!b.is_enabled(), "a failed enable leaves it disabled");
+        arm.set_mute(3, false);
+        b.enable().unwrap();
+        let _ = b.bus_mut();
+        assert!(!b.is_enabled(), "the raw bus disables it");
+        assert!(matches!(
+            b.command_joint_positions(&[0.0; 6]),
+            Err(Error::NotEnabled)
+        ));
+    }
+
+    // A joint resting well outside its calibrated range would be driven to the
+    // range's edge: enable refuses, names it, and changes nothing.
+    #[test]
+    fn enable_refuses_a_joint_well_outside_its_range() {
+        let (arm, mut b) = arm();
+        arm.set_stops(2, -150.0, 150.0);
+        arm.hand_to(2, arm.joint_deg(2) + 1000.0, 120.0); // up to the new stop
+        b.step(3.0).unwrap();
+        arm.let_go(2);
+        let e = b.enable().unwrap_err().to_string();
+        assert!(e.contains("elbow_flex is") && e.contains("outside"), "{e}");
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
     }
 
     #[test]

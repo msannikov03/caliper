@@ -33,9 +33,12 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   real or virtual, so Caliper's control loop and safety monitor can drive it.
   Connecting only reads: it refuses motors that are missing, of another model, or
   holding another calibration, and never writes EEPROM, moves the arm or changes
-  its torque. Enabling clears the turn counts and holds the arm where it is.
-  E-stop and disable hold the pose with the torque on; only `release_torque` lets
-  the arm go limp. Commands are clamped to the calibrated ranges.
+  its torque. Enabling refuses a joint resting well outside its calibrated range,
+  clears the turn counts, and holds the arm where it is, checking that every
+  servo took its goal. E-stop and disable hold each holding servo where it is
+  (a limp one stays limp); if one motor is silent, the others are still held and
+  the silent one is named. Only `release_torque` lets the arm go limp. Commands
+  are clamped to the calibrated ranges.
   `check_so101_model` refuses a model whose joints are in another order.
   **Tested against the virtual arm only.**
 

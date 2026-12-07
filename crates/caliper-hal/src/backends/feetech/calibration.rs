@@ -21,7 +21,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{FeetechBus, SO101_IDS};
-use crate::Error;
+use crate::{Error, check_finite};
 
 /// The highest raw position of a 12-bit encoder (the STS3215's: 4096 steps a turn).
 /// LeRobot's degrees are 360° per this many steps, not per 4096.
@@ -80,14 +80,15 @@ impl MotorCalibration {
         let inverted = self.drive_mode != 0;
         // LeRobot's `min(max_, max(min_, val))`: no panic if min > max
         let bounded = raw.max(lo).min(hi);
-        let span = (hi - lo) as f64;
+        // in f64: an unchecked calibration's extreme values must not overflow
+        let span = hi as f64 - lo as f64;
         Ok(match mode {
             NormMode::RangeM100To100 => {
-                let n = (bounded - lo) as f64 / span * 200.0 - 100.0;
+                let n = (bounded as f64 - lo as f64) / span * 200.0 - 100.0;
                 if inverted { -n } else { n }
             }
             NormMode::Range0To100 => {
-                let n = (bounded - lo) as f64 / span * 100.0;
+                let n = (bounded as f64 - lo as f64) / span * 100.0;
                 if inverted { 100.0 - n } else { n }
             }
             NormMode::Degrees => (raw as f64 - mid(lo, hi)) * 360.0 / MAX_RAW as f64,
@@ -106,7 +107,7 @@ impl MotorCalibration {
         }
         let (lo, hi) = self.span()?;
         let inverted = self.drive_mode != 0;
-        let span = (hi - lo) as f64;
+        let span = hi as f64 - lo as f64;
         let raw = match mode {
             NormMode::RangeM100To100 => {
                 let v = if inverted { -value } else { value };
@@ -120,12 +121,24 @@ impl MotorCalibration {
             }
             NormMode::Degrees => value * MAX_RAW as f64 / 360.0 + mid(lo, hi),
         };
-        Ok(raw as i64)
+        raw_from(raw, "position in LeRobot units")
     }
 }
 
 fn mid(lo: i64, hi: i64) -> f64 {
-    (lo + hi) as f64 / 2.0
+    (lo as f64 + hi as f64) / 2.0
+}
+
+/// `x` truncated toward zero (Python's `int()`), or an error if no raw position
+/// could be that far out (`as i64` would quietly saturate).
+fn raw_from(x: f64, what: &'static str) -> Result<i64, Error> {
+    if !x.is_finite() {
+        return Err(Error::NonFinite { what });
+    }
+    if x.abs() >= 2f64.powi(52) {
+        return Err(calib_err(format!("{what}: {x} is no position")));
+    }
+    Ok(x as i64)
 }
 
 /// A calibration file: each motor's calibration by name, in the order of the file
@@ -189,23 +202,35 @@ impl Calibration {
         Self::from_json(&text).map_err(|e| calib_err(format!("{}: {e}", path.display())))
     }
 
-    /// Write the file, creating its folder. The write is atomic (a temporary file
-    /// renamed over the old one), and a file it replaces is kept beside it as
-    /// `<name>.prev`.
+    /// Write the file, creating its folder. The write is atomic (a temporary file,
+    /// flushed to disk, renamed over the old one), and a file it replaces is kept
+    /// beside it as `<name>.prev` (written the same way).
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         let io = |e: std::io::Error| calib_err(format!("{}: {e}", path.display()));
+        if path.file_name().is_none() {
+            return Err(calib_err(format!("{}: not a file name", path.display())));
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(io)?;
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        std::fs::write(&tmp, self.to_json()).map_err(io)?;
+        let with = |ext: &str| {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            std::path::PathBuf::from(p)
+        };
+        let write_synced = |to: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(to)?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        };
         if path.exists() {
-            let mut prev = path.as_os_str().to_owned();
-            prev.push(".prev");
-            std::fs::copy(path, &prev).map_err(io)?;
+            let old = std::fs::read(path).map_err(io)?;
+            write_synced(&with(".prev.tmp"), &old).map_err(io)?;
+            std::fs::rename(with(".prev.tmp"), with(".prev")).map_err(io)?;
         }
-        std::fs::rename(&tmp, path).map_err(io)
+        write_synced(&with(".tmp"), self.to_json().as_bytes()).map_err(io)?;
+        std::fs::rename(with(".tmp"), path).map_err(io)
     }
 }
 
@@ -347,17 +372,28 @@ impl So101Calibration {
         Ok(q)
     }
 
-    /// Model joint angles as raw goals. Not clamped: see
+    /// Model joint angles as raw goals, each to the nearest step: the inverse of
+    /// [`to_joint_rad`](Self::to_joint_rad), so a position read and sent back is the
+    /// same step (LeRobot's `unnormalize` truncates, which can lose a step on the
+    /// way round). Not clamped, the gripper included: see
     /// [`clamp_to_range`](Self::clamp_to_range).
     pub fn from_joint_rad(&self, q: &[f64; 6]) -> Result<[i64; 6], Error> {
+        check_finite("q", q)?;
         let mut raw = [0; 6];
         for i in 0..5 {
+            let m = &self.motors[i];
             let deg = (q[i] - self.joint_zero_rad[i]).to_degrees();
-            raw[i] = self.motors[i].unnormalize(NormMode::Degrees, deg)?;
+            let x = deg * MAX_RAW as f64 / 360.0 + mid(m.range_min, m.range_max);
+            raw[i] = raw_from(x.round(), "joint angle")?;
         }
+        let g = &self.motors[GRIPPER];
         let (lo, hi) = SO101_GRIPPER_LIMITS_RAD;
-        let pct = (q[GRIPPER] - lo) / (hi - lo) * 100.0;
-        raw[GRIPPER] = self.motors[GRIPPER].unnormalize(NormMode::Range0To100, pct)?;
+        let mut frac = (q[GRIPPER] - lo) / (hi - lo);
+        if g.drive_mode != 0 {
+            frac = 1.0 - frac;
+        }
+        let x = frac * (g.range_max as f64 - g.range_min as f64) + g.range_min as f64;
+        raw[GRIPPER] = raw_from(x.round(), "gripper angle")?;
         Ok(raw)
     }
 
@@ -455,7 +491,7 @@ fn check_motor(name: &str, id: u8, m: &MotorCalibration) -> Result<(), Error> {
             m.range_min, m.range_max
         )));
     }
-    if m.homing_offset.abs() > MAX_HOMING {
+    if !(-MAX_HOMING..=MAX_HOMING).contains(&m.homing_offset) {
         return Err(calib_err(format!(
             "{name}: homing offset {} (an STS3215 holds -{MAX_HOMING}..{MAX_HOMING})",
             m.homing_offset
@@ -552,6 +588,10 @@ impl Calibrator {
     /// called again to start the recording over. Returns the offsets.
     pub fn set_middle(&mut self, bus: &mut FeetechBus) -> Result<[i64; 6], Error> {
         check_bus(bus)?;
+        // whatever happens below, the old middle no longer holds
+        self.homing = None;
+        // limp (and the EEPROM open): a new offset under torque would jerk the arm
+        bus.set_torque(false)?;
         reset_factory(bus)?;
         let offsets = read_present(bus)?.map(half_turn_homing);
         for (id, off) in SO101_IDS.into_iter().zip(offsets) {
@@ -568,14 +608,19 @@ impl Calibrator {
     /// One reading while the joints are moved through their travel. Returns each
     /// motor's lowest, present and highest position so far. A joint that jumps more
     /// than half a turn between two readings has wrapped around its encoder: the
-    /// middle was set too far from the middle of its travel, and this fails.
+    /// middle was set too far from the middle of its travel, and this fails; the
+    /// recording is then over (set the middle again). Sample often (every 50 ms or
+    /// so): no hand turns a joint half a turn in that time, so a jump that large
+    /// can only be a wrap.
     pub fn sample(&mut self, bus: &mut FeetechBus) -> Result<[RangeRow; 6], Error> {
+        check_bus(bus)?;
         if self.homing.is_none() {
             return Err(calib_err("set the middle pose first"));
         }
         let now = read_present(bus)?;
         for i in (0..6).filter(|&i| i != WRIST_ROLL) {
             if (now[i] - self.last[i]).abs() > HALF_TURN {
+                self.homing = None;
                 return Err(calib_err(format!(
                     "{} jumped from {} to {}: it wrapped around its encoder. Set the \
                      middle again with the joint nearer the middle of its travel",
@@ -781,8 +826,14 @@ mod tests {
                 .to_string()
                 .contains("\"elbow\"")
         );
-        let missing = Calibration::from_json(&ISSUE_3942.replace("gripper", "grip")).unwrap();
-        assert!(So101Calibration::new(&missing).is_err());
+        let mut missing = Calibration::new();
+        for (name, m) in good.iter().filter(|(n, _)| *n != "gripper") {
+            missing.insert(name, *m);
+        }
+        let e = So101Calibration::new(&missing).unwrap_err().to_string();
+        assert!(e.contains("missing motor \"gripper\""), "{e}");
+        // the most negative offset: no overflow, refused
+        assert!(edit("wrist_flex", &|m| m.homing_offset = i64::MIN).contains("wrist_flex: homing"));
 
         let twice = r#"{"gripper": {"id": 6, "drive_mode": 0, "homing_offset": 0, "range_min": 1, "range_max": 2},
                         "gripper": {"id": 6, "drive_mode": 0, "homing_offset": 0, "range_min": 1, "range_max": 2}}"#;
@@ -853,15 +904,58 @@ mod tests {
         assert!(
             (so.to_joint_rad(&raw).unwrap()[GRIPPER] - SO101_GRIPPER_LIMITS_RAD.1).abs() < 1e-12
         );
-        for raw in [
-            [900, 1000, 1200, 1500, 100, 2100],
-            [3000, 3100, 2900, 3200, 4000, 3500],
-        ] {
-            let back = so.from_joint_rad(&so.to_joint_rad(&raw).unwrap()).unwrap();
+        // every step of every range, the gripper both ways round, comes back as
+        // itself (truncating, as LeRobot's unnormalize does, loses some)
+        let mut inverted = Calibration::from_json(ISSUE_3942).unwrap();
+        let mut g = *inverted.get("gripper").unwrap();
+        g.drive_mode = 1;
+        inverted.insert("gripper", g);
+        let inverted = So101Calibration::new(&inverted).unwrap();
+        for so in [&so, &inverted] {
             for i in 0..6 {
-                assert!((back[i] - raw[i]).abs() <= 1, "{i}: {raw:?} -> {back:?}");
+                let m = so.motors()[i];
+                for r in m.range_min..=m.range_max {
+                    let mut raw = mid;
+                    raw[i] = r;
+                    let back = so.from_joint_rad(&so.to_joint_rad(&raw).unwrap()).unwrap();
+                    assert_eq!(back, raw, "joint {i}, step {r}");
+                }
             }
         }
+        let e = so.from_joint_rad(&[0.0, 0.0, f64::NAN, 0.0, 0.0, 0.0]);
+        assert!(matches!(e, Err(Error::NonFinite { .. })));
+        assert!(
+            so.from_joint_rad(&[1e300, 0.0, 0.0, 0.0, 0.0, 0.0])
+                .is_err()
+        );
+    }
+
+    // MotorCalibration's fields are public, so its conversions see unchecked values:
+    // no overflow panic, and no position quietly saturated.
+    #[test]
+    fn extreme_unchecked_values_do_not_panic() {
+        let m = MotorCalibration {
+            id: 1,
+            drive_mode: 0,
+            homing_offset: 0,
+            range_min: i64::MIN,
+            range_max: i64::MAX,
+        };
+        for mode in [
+            NormMode::Range0To100,
+            NormMode::RangeM100To100,
+            NormMode::Degrees,
+        ] {
+            assert!(m.normalize(mode, 0).unwrap().is_finite());
+        }
+        let m = MotorCalibration {
+            range_min: 0,
+            range_max: 4095,
+            ..m
+        };
+        assert!(m.unnormalize(NormMode::Degrees, 1e308).is_err());
+        assert!(m.unnormalize(NormMode::Degrees, 1e20).is_err());
+        assert_eq!(m.unnormalize(NormMode::Degrees, 0.0).unwrap(), 2047);
     }
 
     #[test]
@@ -1017,6 +1111,33 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("shoulder_pan") && e.contains("wrapped"), "{e}");
+        // the recording is over: nothing more is recorded or written
+        assert!(cal.sample(&mut bus).is_err());
+        assert!(
+            cal.finish(&mut bus)
+                .unwrap_err()
+                .to_string()
+                .contains("middle")
+        );
+    }
+
+    // Setting the middle again starts over, limp, even if the torque came on.
+    #[test]
+    fn set_middle_again_starts_over_limp() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let mut cal = Calibrator::start(&mut bus).unwrap();
+        pose(&arm, [0.0; 6]);
+        cal.set_middle(&mut bus).unwrap();
+        bus.set_torque(true).unwrap();
+        arm.set_mute(2, true);
+        assert!(cal.set_middle(&mut bus).is_err());
+        arm.set_mute(2, false);
+        let e = cal.sample(&mut bus).unwrap_err().to_string();
+        assert!(e.contains("middle"), "the old middle is gone: {e}");
+        cal.set_middle(&mut bus).unwrap();
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+        cal.sample(&mut bus).unwrap();
     }
 
     #[test]

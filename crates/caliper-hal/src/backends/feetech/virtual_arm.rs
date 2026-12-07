@@ -935,6 +935,15 @@ impl VirtualArm {
         lock(&self.world).servos[slot].mute = mute;
     }
 
+    /// Make servo `slot` another model: its model number, in ROM, as if a servo of
+    /// another kind were plugged in its place.
+    pub fn set_model(&self, slot: usize, model: u16) {
+        let mut w = lock(&self.world);
+        let s = &mut w.servos[slot];
+        put16(&mut s.flash, reg::MODEL, model);
+        put16(&mut s.mem, reg::MODEL, model);
+    }
+
     /// Servo `slot`'s supply voltage.
     pub fn set_voltage(&self, slot: usize, volts: f64) {
         let mut w = lock(&self.world);

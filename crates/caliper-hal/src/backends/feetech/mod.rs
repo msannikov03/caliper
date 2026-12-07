@@ -8,12 +8,20 @@
 //!
 //! - [`FeetechBus`]: the bus. Scan, read every servo's state in one transaction,
 //!   write goals, torque, turn-count reset.
+//! - [`Calibration`], [`So101Calibration`], [`Calibrator`]: LeRobot-compatible
+//!   calibration files, LeRobot's units, the SO-101 model's joint angles
+//!   (provisional until checked on a real arm), and the calibration procedure.
 //! - [`VirtualArm`] / [`VirtualPort`]: a virtual SO-101, six emulated STS3215
 //!   servos that answer on the wire as real ones do, for development, CI and trying
 //!   the app without hardware.
 
 mod bus;
+mod calibration;
 mod virtual_arm;
 
 pub use bus::{Alarms, FeetechBus, SO101_IDS, STS3215_MODEL, ServoReading};
+pub use calibration::{
+    Calibration, Calibrator, MAX_HOMING, MAX_RAW, MotorCalibration, NormMode, RangeRow,
+    SO101_GRIPPER_LIMITS_RAD, SO101_MOTORS, So101Calibration,
+};
 pub use virtual_arm::{ServoSnapshot, VirtualArm, VirtualPort, WireStats};

@@ -831,6 +831,15 @@ impl VirtualArm {
         lock(&self.world).servos[slot].hand = None;
     }
 
+    /// Move a joint's mechanical stops, in degrees from its middle: e.g. a joint
+    /// whose travel is not symmetric about the middle, as some real ones are.
+    pub fn set_stops(&self, slot: usize, lo_deg: f64, hi_deg: f64) {
+        let mut w = lock(&self.world);
+        let j = &mut w.servos[slot].joint;
+        j.lo_deg = lo_deg;
+        j.hi_deg = hi_deg;
+    }
+
     /// Ground truth: joint `slot`'s angle from its mechanical middle, degrees.
     pub fn joint_deg(&self, slot: usize) -> f64 {
         let w = lock(&self.world);

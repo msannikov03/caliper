@@ -21,6 +21,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   torque-on drive the joint a full turn into its stop; the bus can clear it
   (RESET) before torque-on. **Tested against the virtual arm only: it has not
   driven a physical arm yet.** Nothing in the Studio uses it yet.
+- `caliper-hal` (`feetech`): LeRobot-compatible SO-101 calibration. It reads and
+  writes LeRobot's calibration files, and converts positions to LeRobot's units
+  the way LeRobot does: equal to the bit on 468 cases from LeRobot's formulas, and
+  matching LeRobot's own Feetech tests. The calibration procedure comes as steps an
+  app drives. Beyond LeRobot's, it refuses a joint that wraps around while its
+  range is recorded, and clears the servos' turn counts at the end (LeRobot issue
+  #5324). The SO-101 model's joint angles are provisional until checked on a real
+  arm. **Tested against the virtual arm only.**
 
 ### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds

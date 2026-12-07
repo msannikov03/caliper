@@ -44,7 +44,8 @@ pub use backends::can_mks::{CanMksBackend, MksFrame};
 pub use backends::dynamixel::DynamixelBackend;
 #[cfg(feature = "feetech")]
 pub use backends::feetech::{
-    Alarms, FeetechBus, SO101_IDS, STS3215_MODEL, ServoReading, ServoSnapshot, VirtualArm,
+    Alarms, Calibration, Calibrator, FeetechBus, MotorCalibration, NormMode, RangeRow, SO101_IDS,
+    SO101_MOTORS, STS3215_MODEL, ServoReading, ServoSnapshot, So101Calibration, VirtualArm,
     VirtualPort, WireStats,
 };
 #[cfg(feature = "remote")]
@@ -119,6 +120,10 @@ pub enum Error {
     #[cfg(any(feature = "can", feature = "dynamixel", feature = "feetech"))]
     #[error("timeout")]
     Timeout,
+    /// A calibration file or procedure that cannot be used, naming the motor.
+    #[cfg(feature = "feetech")]
+    #[error("calibration: {0}")]
+    Calibration(String),
     #[error(transparent)]
     Dyn(#[from] DynError),
     /// A paced runner fell behind its schedule (a wake-up or a step later than

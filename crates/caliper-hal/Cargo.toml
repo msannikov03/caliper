@@ -27,7 +27,7 @@ remote = []
 # Feetech STS3215 servo arms (the SO-101): the bus through `rustypot` (the bus layer
 # LeRobot uses), plus the virtual SO-101, an emulated six-servo arm behind a fake
 # serial port. Off by default: it pulls `serialport` (banned from the lean core).
-feetech = ["dep:rustypot", "dep:serialport"]
+feetech = ["dep:rustypot", "dep:serialport", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 thiserror.workspace = true

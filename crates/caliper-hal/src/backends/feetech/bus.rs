@@ -420,6 +420,25 @@ mod tests {
         assert!((s.joint_deg - 20.0).abs() < 0.1, "held: {}", s.joint_deg);
     }
 
+    // A goal turns the torque on (reverse-engineered firmware, position mode): a
+    // goal written to a limp servo makes it drive. Writing the goal register in
+    // another mode does not.
+    #[test]
+    fn a_goal_turns_the_torque_on() {
+        let (arm, mut bus) = so101();
+        bus.set_torque(false).unwrap();
+        let start = arm.snapshot(0).present;
+        bus.write_register(1, "goal_position", start + 100).unwrap();
+        assert!(arm.snapshot(0).torque_on);
+        arm.step(1.0);
+        assert_eq!(arm.snapshot(0).present, start + 100);
+
+        bus.set_torque(false).unwrap();
+        bus.write_register(2, "operating_mode", 1).unwrap();
+        bus.write_register(2, "goal_position", 100).unwrap();
+        assert!(!arm.snapshot(1).torque_on, "not in velocity mode");
+    }
+
     // RESET turns the torque off (the firmware's encoder_home_reset): a joint
     // holding a pose lets go at RESET, so RESET is only sent with the torque off.
     #[test]

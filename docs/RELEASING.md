@@ -78,17 +78,62 @@ release.
    one folder under their upload names:
    `python3 scripts/verify_updater_sig.py --manifest latest.json --dir <folder>`
    (needs `cryptography`; exit 0 only if all verify).
-8. Release: `gh release create vX.Y.Z <dmg> <app.tar.gz> <AppImage> <deb> latest.json --title … --notes …`.
-   Attach `latest.json` only after each built app has been launched once
-   (samples load, a pose saves): it is what pushes the update to every
-   installed Studio. Until then, release the bundles without it; a manifest
-   may also carry only the platforms already checked.
-   The tag also triggers the release workflow (version-check, wheels attached
-   to the same release, PyPI publish if `PYPI_API_TOKEN` is set; the crates
-   dry-run is non-blocking until a first real crates.io publish exists).
-9. Keep **only the newest release public-facing**: older releases are deleted
-   (tags stay). `releases/latest/download/latest.json` — the endpoint baked
-   into shipped apps — always points at the newest release automatically.
+8. Release. The tag's release workflow (below) creates the GitHub release as
+   soon as the wheels are built, so by now it usually exists; add to it:
+   ```sh
+   gh release upload vX.Y.Z <dmg> <app.tar.gz> <AppImage> <deb>
+   gh release edit vX.Y.Z --title "vX.Y.Z — …" --notes-file notes.md --latest
+   ```
+   (only if it does not exist yet: `gh release create vX.Y.Z <same files> --title … --notes-file …`).
+   Attach `latest.json` (`gh release upload vX.Y.Z latest.json`) only after
+   each built app has been launched once (samples load, a pose saves): it is
+   what pushes the update to every installed Studio. Until then, release the
+   bundles without it; a manifest may also carry only the platforms already
+   checked. Check the live endpoint afterwards:
+   `curl -sL https://github.com/msannikov03/caliper/releases/latest/download/latest.json`.
+   The release workflow itself: version-check, wheels + sdist attached to the
+   same release, PyPI publish if `PYPI_API_TOKEN` is set, and a BLOCKING
+   `cargo publish --dry-run` of the 17 crates; the real crates.io publish there
+   needs a `workflow_dispatch` opt-in, so it is normally done from the Mac (step 9).
+9. crates.io, from this Mac, once the tagged commit is checked out and clean:
+   ```sh
+   CRATES=(-p caliper-spatial -p caliper-model -p caliper-kinematics -p caliper-dynamics
+     -p caliper-ik -p caliper-calib -p caliper-motion -p caliper-hal -p caliper-collision
+     -p caliper-dataset -p caliper-doctor -p caliper-trajopt -p caliper-planning
+     -p caliper-graph -p caliper-sim-mujoco -p caliper-robotics -p caliper-cli)
+   cargo publish "${CRATES[@]}"
+   ```
+   The token lives in `~/.cargo/credentials.toml`. It cannot be pre-checked
+   any more: since Dec 2026 crates.io answers `/api/v1/me` with "this action can
+   only be performed on the crates.io website" for API tokens. That is safe to
+   skip: cargo builds the whole set first and uploads in dependency order, so a
+   bad or expired token fails on the first upload with nothing published.
+   Verify: `curl -s -A release-check https://crates.io/api/v1/crates/caliper-cli`
+   (`crate.max_version`), and PyPI: `https://pypi.org/pypi/caliper-robotics/json`
+   (`info.version`).
+10. Linux self-update, end to end, once `latest.json` is live: an OLD build
+    updates itself through its own toolbar chip, AppImage and .deb, in CI.
+    ```sh
+    gh workflow run studio-update-e2e.yml -f old_run_id=<studio-linux run of the PREVIOUS tag> \
+      -f version=X.Y.Z -f chip_x=<x> -f chip_y=<y>
+    ```
+    The chip coordinates belong to the OLD build (its 1280x800 window at 0,0 on
+    the 1600x1000 display, no window manager):
+    | old build | chip_x, chip_y | notes |
+    |---|---|---|
+    | 0.3.x | 1127, 25 | |
+    | 0.4.x | 963, 22 | measured 2026-12-07: the chip spans x 895–1031, y 7.5–35.5 for "Update to v0.4.1" |
+    In 0.4.x the chip sits right after the toolbar spacer, just before
+    Commands, so only its own label width moves it; the fonts (Inter,
+    JetBrains Mono) ship with the app, so CI renders the same widths. If a
+    redesign moves it, measure the chip's box in the old build at 1280x800
+    before the release. The run uploads `1-offered.png` and `2-after.png`
+    per kind to check what was clicked. For a 0.4.0 old build:
+    `old_run_id=47724993574` (studio-linux on v0.4.0).
+11. Keep **only the newest release public-facing**: older releases are deleted
+    (tags stay), once the new version is installed and running on the Mac.
+    `releases/latest/download/latest.json` — the endpoint baked into shipped
+    apps — always points at the newest release automatically.
 
 ## Auto-update facts
 
@@ -106,5 +151,9 @@ release.
 - User data is untouched by every update (Studio keeps state in
   `localStorage` + OS log/config dirs, outside the bundle).
 - The check runs once, ~4 s after launch, and degrades to a log line offline.
+- A dev build (`tauri dev`, `cargo run`) has no bundle type, so its check
+  looks for a plain `linux-x86_64` entry and logs "None of the fallback
+  platforms ["linux-x86_64"] were found": expected. Installed AppImages and
+  .debs use their `-appimage` / `-deb` entries.
 - `CFBundleVersion`-style monotonicity: the updater compares semver — the
   shipped version must strictly increase.

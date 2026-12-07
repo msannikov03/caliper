@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rustypot::bus::Bus;
+use rustypot::servo::RegisterError;
 use rustypot::servo::feetech::sts3215;
 use rustypot::{CommunicationErrorKind, SyncReadError};
 use serialport::SerialPort;
@@ -35,7 +36,11 @@ const STATE: [&str; 5] = [
 /// Read timeout of a real port. A motor that does not answer costs this much.
 const PORT_TIMEOUT: Duration = Duration::from_millis(15);
 
-/// The alarm bits a servo reports in every answer (protocol v1 error byte).
+/// The alarm bits a servo reports in every answer (the status packet's error byte,
+/// which on a Feetech servo only reports alarms). Bits 1–3 as the
+/// reverse-engineered STS3215 firmware sets them
+/// (github.com/0o8o0-blip/sts3215-firmware), bit 0 as Feetech's table has it; not
+/// yet checked on a real servo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Alarms(pub u8);
 
@@ -44,14 +49,16 @@ impl Alarms {
     pub fn voltage(self) -> bool {
         self.0 & 0x01 != 0
     }
-    pub fn angle_limit(self) -> bool {
+    /// The magnetic encoder did not answer, or answered garbage.
+    pub fn encoder(self) -> bool {
         self.0 & 0x02 != 0
     }
     pub fn overheating(self) -> bool {
         self.0 & 0x04 != 0
     }
+    /// Overload protection: the current sat over its threshold too long.
     pub fn overload(self) -> bool {
-        self.0 & 0x20 != 0
+        self.0 & 0x08 != 0
     }
     pub fn any(self) -> bool {
         self.0 & 0x7F != 0
@@ -180,8 +187,9 @@ impl FeetechBus {
             });
         }
         let ids = self.ids.clone();
+        // no answers to check: a retry only covers a write the port refused
         self.bus
-            .sync_write_register(&ids, name, values)
+            .with_retries(self.retries, |b| b.sync_write_register(&ids, name, values))
             .map_err(bus_err)
     }
 
@@ -254,6 +262,11 @@ fn bus_err(e: Box<dyn std::error::Error>) -> Error {
     if is_timeout(&*e) {
         return Error::Timeout;
     }
+    // a register name, value or id the servo definition refuses: our mistake, not
+    // the bus's
+    if e.downcast_ref::<RegisterError>().is_some() {
+        return Error::Backend(e.to_string());
+    }
     Error::Io(e.to_string())
 }
 
@@ -318,13 +331,22 @@ mod tests {
     #[test]
     fn torque_on_at_the_present_position_holds() {
         let (arm, mut bus) = so101();
+        // moved by hand first, so the power-on goal is not where the joints are
+        let pose = [30.0, -40.0, 50.0, -20.0, 90.0, 25.0];
+        for (slot, deg) in pose.into_iter().enumerate() {
+            arm.hand_to(slot, deg, 120.0);
+        }
+        arm.step(1.0);
+        for slot in 0..6 {
+            arm.let_go(slot);
+        }
         let present: Vec<i64> = bus.read().unwrap().iter().map(|s| s.position).collect();
         bus.write_goals(&present).unwrap();
         bus.set_torque(true).unwrap();
         arm.step(1.0);
-        for slot in 0..6 {
+        for (slot, deg) in pose.into_iter().enumerate() {
             assert!(
-                arm.joint_deg(slot).abs() < 0.1,
+                (arm.joint_deg(slot) - deg).abs() < 0.1,
                 "slot {slot}: {}",
                 arm.joint_deg(slot)
             );
@@ -401,8 +423,10 @@ mod tests {
     #[test]
     fn the_eeprom_lock_follows_the_torque() {
         let (arm, mut bus) = so101();
+        bus.set_torque(false).unwrap();
+        assert!(!arm.snapshot(0).lock, "torque off opens it");
         bus.set_torque(true).unwrap();
-        assert!(arm.snapshot(0).lock);
+        assert!(arm.snapshot(0).lock, "torque on closes it");
         bus.set_torque(false).unwrap();
         assert!(!arm.snapshot(0).lock);
         bus.write_register(1, "homing_offset", -300).unwrap();
@@ -442,5 +466,32 @@ mod tests {
         bus.bus_mut().change_id(sts3215::DEFINITION, 1, 7).unwrap();
         let found: Vec<u8> = bus.scan(&[1, 7]).unwrap().into_keys().collect();
         assert_eq!(found, [7]);
+    }
+
+    // A joint homed with a positive offset, then moved past its encoder's zero: a
+    // power cycle must leave its multi-turn position equal to the one-turn one (as
+    // measured in #5324), or every SO-101 would jump at power-up.
+    #[test]
+    fn a_calibrated_joint_past_the_encoders_zero_holds_after_a_power_cycle() {
+        let (arm, mut bus) = so101();
+        home_like_lerobot(&mut bus, 2);
+        assert_eq!(arm.snapshot(1).homing_offset, 3900 - 2047);
+        arm.hand_to(1, 20.0, 60.0); // the encoder wraps; the homed position does not
+        arm.step(1.0);
+        arm.let_go(1);
+        assert_eq!(arm.snapshot(1).turns, 0);
+        arm.power_cycle();
+        let s = arm.snapshot(1);
+        // 20° = 227.6 steps past the middle (2047)
+        assert_eq!((s.present, s.extended), (2274, 2274));
+        let present: Vec<i64> = bus.read().unwrap().iter().map(|s| s.position).collect();
+        bus.write_goals(&present).unwrap();
+        bus.set_torque(true).unwrap();
+        arm.step(1.0);
+        assert!(
+            (arm.joint_deg(1) - 20.0).abs() < 0.1,
+            "{}",
+            arm.joint_deg(1)
+        );
     }
 }

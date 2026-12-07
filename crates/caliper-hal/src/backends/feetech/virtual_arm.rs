@@ -88,12 +88,19 @@ const BAUDS: [u32; 8] = [
     1_000_000, 500_000, 250_000, 128_000, 115_200, 57_600, 38_400, 19_200,
 ];
 
-// Error byte of a status packet (protocol v1) and the Status register.
+// Error byte of a status packet and the Status register. On a Feetech servo it
+// only reports alarms, never an instruction refused (rustypot's
+// `status_alarms_only`). Bits as the reverse-engineered STS3215 firmware sets
+// them (github.com/0o8o0-blip/sts3215-firmware: bit 1 encoder, bit 2
+// temperature, bit 3 overload); bit 0 voltage as in Feetech's table. Not yet
+// checked on a real servo.
 const ALARM_VOLTAGE: u8 = 1 << 0;
 const ALARM_OVERHEAT: u8 = 1 << 2;
-const ERR_RANGE: u8 = 1 << 3;
-const ALARM_OVERLOAD: u8 = 1 << 5;
-const ERR_INSTRUCTION: u8 = 1 << 6;
+const ALARM_OVERLOAD: u8 = 1 << 3;
+
+/// The firmware counts a turn when its homed position jumps by more than this
+/// between two reads (4096 - 20, as the reverse-engineered firmware does).
+const WRAP_THRESHOLD: i64 = 4076;
 
 // Instructions (protocol v1, Feetech).
 const PING: u8 = 0x01;
@@ -155,9 +162,11 @@ struct Servo {
     theta: f64,
     /// Shaft speed, steps/s.
     omega: f64,
-    /// The multiple of a turn taken off `floor(theta)` to give the firmware's
-    /// position: where the turn count lives. Set at power-on, RESET and a mode change.
-    base: i64,
+    /// The turn count the firmware keeps in RAM (#5324): whole turns its homed
+    /// position has wrapped since power-on, RESET or a mode change.
+    revs: i64,
+    /// The homed one-turn position at the firmware's last read, 0..4095.
+    last_homed: i64,
     /// A hand holding the joint (torque off): target `theta` and speed in steps/s.
     hand: Option<(f64, f64)>,
     /// Signed load, per mille of the maximum torque.
@@ -182,7 +191,8 @@ impl Servo {
             joint,
             theta: joint.enc_mid,
             omega: 0.0,
-            base: 0,
+            revs: 0,
+            last_homed: 0,
             hand: None,
             load: 0.0,
             temperature: 25.0,
@@ -261,27 +271,39 @@ impl Servo {
         self.theta.floor() as i64
     }
 
-    /// One-turn encoder value, 0..4095.
-    fn enc(&self) -> i64 {
-        self.floor_theta().rem_euclid(STEPS)
-    }
-
-    fn zero_turns(&mut self) {
-        self.base = self.floor_theta() - self.enc();
-    }
-
-    /// The firmware's multi-turn position, before the homing offset.
-    fn firmware_pos(&self) -> i64 {
-        self.floor_theta() - self.base
-    }
-
     fn homing(&self) -> i64 {
         sm_decode(get16(&self.mem, reg::HOMING), 11)
     }
 
-    /// What the position controller compares the goal with.
+    /// The encoder less the homing offset, one turn: what the firmware tracks.
+    fn homed(&self) -> i64 {
+        (self.floor_theta() - self.homing()).rem_euclid(STEPS)
+    }
+
+    /// The firmware's turn tracking: a jump of the homed position by nearly a turn
+    /// between two reads is a wrap. Run after every move and every register write.
+    fn track_turns(&mut self) {
+        let h = self.homed();
+        let d = h - self.last_homed;
+        if d > WRAP_THRESHOLD {
+            self.revs -= 1;
+        } else if d < -WRAP_THRESHOLD {
+            self.revs += 1;
+        }
+        self.last_homed = h;
+    }
+
+    /// RESET, a mode change or power-on: the multi-turn position becomes the
+    /// one-turn one.
+    fn zero_turns(&mut self) {
+        self.revs = 0;
+        self.last_homed = self.homed();
+    }
+
+    /// What the position controller compares the goal with: the homed position plus
+    /// the turns counted.
     fn extended(&self) -> i64 {
-        self.firmware_pos() - self.homing()
+        self.last_homed + self.revs * STEPS
     }
 
     /// `Present_Position`: one turn, unless `Phase` bit 4 asks for the multi-turn value.
@@ -289,12 +311,12 @@ impl Servo {
         if self.mem[reg::PHASE] & 0x10 != 0 {
             self.extended()
         } else {
-            self.extended().rem_euclid(STEPS)
+            self.last_homed
         }
     }
 
     fn turns(&self) -> i64 {
-        (self.firmware_pos() - self.enc()).div_euclid(STEPS)
+        self.revs
     }
 
     fn torque_on(&self) -> bool {
@@ -383,30 +405,34 @@ impl Servo {
             READ => {
                 let (addr, len) = match params {
                     [a, l, ..] => (usize::from(*a), usize::from(*l)),
-                    _ => return Some((ERR_INSTRUCTION, Vec::new())),
+                    _ => return Some((self.alarms(), Vec::new())),
                 };
                 // an answer's length byte (parameters + 2) caps a read at 253 bytes
                 if len > 253 || addr + len > self.mem.len() {
-                    return Some((self.alarms() | ERR_RANGE, Vec::new()));
+                    return Some((self.alarms(), Vec::new()));
                 }
                 self.refresh();
                 Some((self.alarms(), self.mem[addr..addr + len].to_vec()))
             }
             WRITE => {
                 let Some((&addr, data)) = params.split_first() else {
-                    return Some((ERR_INSTRUCTION, Vec::new()));
+                    return Some((self.alarms(), Vec::new()));
                 };
                 for (i, b) in data.iter().enumerate() {
                     if let Some(a) = usize::from(addr).checked_add(i).filter(|a| *a < 256) {
                         self.write_byte(a, *b);
                     }
                 }
+                // a new homing offset moves the homed position: the firmware's turn
+                // tracking sees the jump at its next read
+                self.track_turns();
                 answers_all.then(|| (self.alarms(), Vec::new()))
             }
             FACTORY_RESET => {
                 let id = self.id();
                 self.factory_eeprom(id);
                 self.flash.copy_from_slice(&self.mem[..reg::EEPROM_END]);
+                self.track_turns();
                 answers_all.then(|| (self.alarms(), Vec::new()))
             }
             REBOOT => {
@@ -418,7 +444,7 @@ impl Servo {
                 self.zero_turns();
                 answers_all.then(|| (self.alarms(), Vec::new()))
             }
-            _ => Some((ERR_INSTRUCTION, Vec::new())),
+            _ => Some((self.alarms(), Vec::new())),
         }
     }
 
@@ -428,11 +454,11 @@ impl Servo {
             self.load = 0.0;
             return;
         }
-        let mut t = 0.0;
-        while t < dt - 1e-12 {
-            let h = SUBSTEP.min(dt - t);
+        // a whole number of equal substeps, none longer than SUBSTEP
+        let n = (dt / SUBSTEP).ceil().max(1.0) as u64;
+        let h = dt / n as f64;
+        for _ in 0..n {
             self.substep(h);
-            t += h;
         }
         self.refresh();
     }
@@ -446,7 +472,9 @@ impl Servo {
         } else {
             cap_reg
         };
-        let driven = self.torque_on() && self.mem[reg::MODE] == 0;
+        // an overheated servo, or one allowed no torque, does not drive
+        let driven =
+            self.torque_on() && self.mem[reg::MODE] == 0 && !self.overheated && cap_reg > 0.0;
         let mut push = 0.0;
         if driven {
             let min = i64::from(get16(&self.mem, reg::MIN_LIMIT));
@@ -481,6 +509,7 @@ impl Servo {
             }
         }
         self.theta = theta;
+        self.track_turns();
         // overload: at the cap for longer than the protection time (10 ms units)
         if driven && self.load.abs() >= 0.95 * cap && cap > 0.0 {
             self.at_cap_s += h;
@@ -882,34 +911,42 @@ impl io::Write for VirtualPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let PortBufs { out, pending } = self.bufs.get_mut();
         pending.extend_from_slice(buf);
+        // parse with a cursor and drop what was consumed once, at the end: linear in
+        // the bytes written, whatever they are
+        let mut pos = 0;
         loop {
-            // resynchronise on the FF FF header, dropping what comes before it in one
-            // go; a lone trailing FF may be the first half of the next header
-            match pending.windows(2).position(|w| w == [0xFF, 0xFF]) {
-                Some(0) => {}
-                Some(i) => drop(pending.drain(..i)),
+            // resynchronise on the next FF FF header
+            match pending[pos..].windows(2).position(|w| w == [0xFF, 0xFF]) {
+                Some(i) => pos += i,
                 None => {
-                    let keep = usize::from(pending.last() == Some(&0xFF));
-                    pending.drain(..pending.len() - keep);
+                    // a lone trailing FF may be the first half of the next header
+                    let keep = usize::from(pending.len() > pos && pending.last() == Some(&0xFF));
+                    pos = pending.len() - keep;
                     break;
                 }
             }
-            if pending.len() < 4 {
+            if pending.len() - pos < 4 {
                 break;
             }
-            let total = 4 + usize::from(pending[3]);
-            if total < 6 {
-                pending.drain(..2);
+            // FF is not an id: an extra FF before the header's id is skipped
+            if pending[pos + 2] == 0xFF {
+                pos += 1;
                 continue;
             }
-            if pending.len() < total {
+            let total = 4 + usize::from(pending[pos + 3]);
+            if total < 6 {
+                pos += 2;
+                continue;
+            }
+            if pending.len() - pos < total {
                 break;
             }
-            let pkt: Vec<u8> = pending.drain(..total).collect();
-            let answer = lock(&self.world).handle(&pkt, self.baud);
+            let answer = lock(&self.world).handle(&pending[pos..pos + total], self.baud);
+            pos += total;
             let room = RX_CAPACITY.saturating_sub(out.len());
             out.extend(answer.into_iter().take(room));
         }
+        pending.drain(..pos);
         Ok(buf.len())
     }
 
@@ -1155,13 +1192,13 @@ mod tests {
     }
 
     #[test]
-    fn a_read_too_long_for_one_answer_is_refused_with_a_wellformed_packet() {
+    fn a_read_too_long_for_one_answer_gets_an_empty_wellformed_answer() {
         let arm = VirtualArm::so101();
         let mut port = arm.port();
         let rx = roundtrip(&mut port, &packet(1, READ, &[0, 254]));
         assert_eq!(rx.len(), 6, "{rx:02x?}");
         assert_eq!(rx[3], 2, "length byte");
-        assert_ne!(rx[4] & ERR_RANGE, 0);
+        assert_eq!(rx[4], 0, "a Feetech status reports alarms only");
         assert_eq!(rx[5], checksum(&rx[2..5]));
     }
 
@@ -1203,5 +1240,46 @@ mod tests {
         port.write_all(&tx).unwrap();
         let rx = roundtrip(&mut port, &packet(3, PING, &[])[1..]);
         assert_eq!(&rx[..3], [0xFF, 0xFF, 3]);
+    }
+
+    #[test]
+    fn an_extra_ff_before_a_header_is_skipped() {
+        let arm = VirtualArm::so101();
+        let mut port = arm.port();
+        let mut tx = vec![0xFF];
+        tx.extend(packet(1, PING, &[]));
+        let rx = roundtrip(&mut port, &tx);
+        assert_eq!(&rx[..3], [0xFF, 0xFF, 1]);
+    }
+
+    #[test]
+    fn a_flood_of_empty_headers_is_skipped_in_linear_time() {
+        let arm = VirtualArm::so101();
+        let mut port = arm.port();
+        let tx: Vec<u8> = [0xFF, 0xFF, 0x00, 0x00].repeat(1 << 20);
+        port.write_all(&tx).unwrap();
+        let rx = roundtrip(&mut port, &packet(3, PING, &[]));
+        assert_eq!(&rx[..3], [0xFF, 0xFF, 3]);
+    }
+
+    // The firmware counts turns on its homed position (the reverse-engineered
+    // firmware's encoder tracking): a new homing offset keeps the count, and the
+    // count changes only when the homed position wraps.
+    #[test]
+    fn a_new_homing_offset_keeps_the_turn_count() {
+        let arm = VirtualArm::so101();
+        arm.hand_to(1, 20.0, 60.0); // homing 0: the homed position wraps
+        arm.step(1.0);
+        assert_eq!(arm.snapshot(1).turns, 1);
+        let mut port = arm.port();
+        // unlock, then homing offset -2016 (sign-magnitude: bit 11 set)
+        roundtrip(&mut port, &packet(2, WRITE, &[reg::LOCK as u8, 0]));
+        let h = sm_encode(-2016, 11).to_le_bytes();
+        roundtrip(
+            &mut port,
+            &packet(2, WRITE, &[reg::HOMING as u8, h[0], h[1]]),
+        );
+        let s = arm.snapshot(1);
+        assert_eq!((s.present, s.turns, s.extended), (2047, 1, 2047 + 4096));
     }
 }

@@ -260,11 +260,22 @@ fn run(bus: &mut FeetechBus, cal: Option<&So101Calibration>) -> Result<Vec<HwFin
         return Ok(out);
     }
     if answering.is_empty() {
-        let elsewhere = search_other_bauds(bus)?;
-        let message = if elsewhere.is_empty() {
+        let Elsewhere {
+            found: elsewhere,
+            unsearched,
+        } = search_other_bauds(bus)?;
+        let message = if elsewhere.is_empty() && unsearched.is_empty() {
             format!(
                 "no motor answers at {} baud, nor at any other rate",
                 bus.baud()
+            )
+        } else if elsewhere.is_empty() {
+            let rates: Vec<String> = unsearched.iter().map(u32::to_string).collect();
+            format!(
+                "no motor answers at {} baud, nor at the other rates searched (not \
+                 searched: {} baud)",
+                bus.baud(),
+                rates.join(", ")
             )
         } else {
             format!(
@@ -289,10 +300,12 @@ fn run(bus: &mut FeetechBus, cal: Option<&So101Calibration>) -> Result<Vec<HwFin
         return Ok(out);
     }
     if !silent.is_empty() {
-        let elsewhere = search_other_bauds(bus)?;
+        let elsewhere = search_other_bauds(bus)?.found;
+        let mut explained = Vec::new();
         for &i in &silent {
             let id = SO101_IDS[i];
             let other = elsewhere.iter().find(|&&(_, fid, _)| fid == id);
+            explained.extend(other.copied());
             let (message, fix) = match other {
                 Some(&(b, _, _)) => (
                     format!("does not answer at {} baud: it answers at {b}", bus.baud()),
@@ -315,7 +328,7 @@ fn run(bus: &mut FeetechBus, cal: Option<&So101Calibration>) -> Result<Vec<HwFin
         // another rate whose id another motor already answers as
         let extra: Vec<(u32, u8, u16)> = elsewhere
             .into_iter()
-            .filter(|&(_, id, _)| !silent.iter().any(|&i| SO101_IDS[i] == id))
+            .filter(|f| !explained.contains(f))
             .collect();
         if !extra.is_empty() {
             out.push(finding(
@@ -648,20 +661,31 @@ fn check_motor(
     f
 }
 
-/// Motors answering at a baud rate other than the bus's, and ids the SO-101 does not
-/// use answering at the bus's own rate: (baud, id, model). At each rate one broadcast
-/// ping finds any id, and each of the SO-101's ids is also asked on its own, in case
-/// answers to the broadcast collide. The port is put back at its rate; failing that
-/// is an error, as every later read would go out at the wrong rate.
-fn search_other_bauds(bus: &mut FeetechBus) -> Result<Vec<(u32, u8, u16)>, Error> {
+/// What a search of the other baud rates found.
+struct Elsewhere {
+    /// Motors answering at a rate other than the bus's, and ids the SO-101 does not
+    /// use answering at the bus's own rate: (baud, id, model).
+    found: Vec<(u32, u8, u16)>,
+    /// Rates the port would not take, or where the broadcast ping failed.
+    unsearched: Vec<u32>,
+}
+
+/// Search every baud rate. At each one broadcast ping finds any id, and each of the
+/// SO-101's ids is also asked on its own, in case answers to the broadcast collide.
+/// The port is put back at its rate; failing that is an error, as every later read
+/// would go out at the wrong rate.
+fn search_other_bauds(bus: &mut FeetechBus) -> Result<Elsewhere, Error> {
     let home = bus.baud();
     let mut found = Vec::new();
+    let mut unsearched = Vec::new();
     for b in FeetechBus::bauds() {
         if bus.set_baud(b).is_err() {
+            unsearched.push(b);
             continue;
         }
-        if let Ok(ids) = bus.broadcast_scan() {
-            found.extend(ids.into_iter().map(|(id, m)| (b, id, m)));
+        match bus.broadcast_scan() {
+            Ok(ids) => found.extend(ids.into_iter().map(|(id, m)| (b, id, m))),
+            Err(_) => unsearched.push(b),
         }
         if b != home {
             for id in SO101_IDS {
@@ -676,7 +700,7 @@ fn search_other_bauds(bus: &mut FeetechBus) -> Result<Vec<(u32, u8, u16)>, Error
     bus.set_baud(home).map_err(|e| back_home(home, e))?;
     // at the bus's own rate only the ids it does not hold are news
     found.retain(|&(b, id, _)| b != home || !SO101_IDS.contains(&id));
-    Ok(found)
+    Ok(Elsewhere { found, unsearched })
 }
 
 fn describe_found(found: &[(u32, u8, u16)]) -> String {
@@ -1016,6 +1040,26 @@ mod tests {
             f[1].message.contains("id 9 at 115200 baud"),
             "{}",
             f[1].message
+        );
+    }
+
+    // Two motors answer as a missing id, at two other rates: one explains the
+    // missing motor, the other is still reported.
+    #[test]
+    fn a_second_motor_at_a_missing_id_is_reported() {
+        let (_arm, mut bus, cal) = arm();
+        bus.set_torque(false).unwrap();
+        bus.change_baud(4, 115_200).unwrap();
+        bus.change_id(5, 4).unwrap();
+        bus.change_baud(4, 57_600).unwrap();
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        let f = r.with_code(code::MOTOR_MISSING);
+        // wrist_flex and wrist_roll missing, one more motor reported
+        assert_eq!(f.len(), 3, "{:?}", codes(&r));
+        assert!(
+            f[2].message.contains("id 4 at 57600 baud"),
+            "{}",
+            f[2].message
         );
     }
 

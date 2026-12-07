@@ -29,6 +29,15 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   range is recorded, and clears the servos' turn counts at the end (LeRobot issue
   #5324). The SO-101 model's joint angles are provisional until checked on a real
   arm. **Tested against the virtual arm only.**
+- `caliper-hal` (`feetech`): `FeetechBackend`, an SO-101 as a `RobotBackend`,
+  real or virtual, so Caliper's control loop and safety monitor can drive it.
+  Connecting only reads: it refuses motors that are missing, of another model, or
+  holding another calibration, and never writes EEPROM, moves the arm or changes
+  its torque. Enabling clears the turn counts and holds the arm where it is.
+  E-stop and disable hold the pose with the torque on; only `release_torque` lets
+  the arm go limp. Commands are clamped to the calibrated ranges.
+  `check_so101_model` refuses a model whose joints are in another order.
+  **Tested against the virtual arm only.**
 
 ### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds

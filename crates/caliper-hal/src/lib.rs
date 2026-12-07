@@ -42,6 +42,11 @@ pub use recorder::{DatasetReader, DatasetSpec, Episode, Recorder, replay_frame};
 pub use backends::can_mks::{CanMksBackend, MksFrame};
 #[cfg(feature = "dynamixel")]
 pub use backends::dynamixel::DynamixelBackend;
+#[cfg(feature = "feetech")]
+pub use backends::feetech::{
+    Alarms, FeetechBus, SO101_IDS, STS3215_MODEL, ServoReading, ServoSnapshot, VirtualArm,
+    VirtualPort, WireStats,
+};
 #[cfg(feature = "remote")]
 pub use backends::remote::{RemoteBackend, RemoteCmd};
 
@@ -108,10 +113,10 @@ pub enum Error {
     HardwareRequired(&'static str),
     #[error("collision: {0}")]
     Collision(String),
-    #[cfg(any(feature = "can", feature = "dynamixel"))]
+    #[cfg(any(feature = "can", feature = "dynamixel", feature = "feetech"))]
     #[error("io: {0}")]
     Io(String),
-    #[cfg(any(feature = "can", feature = "dynamixel"))]
+    #[cfg(any(feature = "can", feature = "dynamixel", feature = "feetech"))]
     #[error("timeout")]
     Timeout,
     #[error(transparent)]

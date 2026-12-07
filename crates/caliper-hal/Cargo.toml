@@ -24,6 +24,10 @@ dynamixel = []
 # stub. Marker feature (no transport dep yet): the actual TCP/UDP/websocket socket
 # binding is deferred like the other hardware skeletons.
 remote = []
+# Feetech STS3215 servo arms (the SO-101): the bus through `rustypot` (the bus layer
+# LeRobot uses), plus the virtual SO-101, an emulated six-servo arm behind a fake
+# serial port. Off by default: it pulls `serialport` (banned from the lean core).
+feetech = ["dep:rustypot", "dep:serialport"]
 
 [dependencies]
 thiserror.workspace = true
@@ -37,6 +41,9 @@ arrow = { version = "59", default-features = false, optional = true }
 parquet = { version = "59", default-features = false, features = ["arrow", "snap"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+# feetech (optional). rustypot is pinned: its `bus` API is new and moves between minors.
+rustypot = { version = "=1.16.0", optional = true }
+serialport = { version = "4", default-features = false, optional = true }
 
 [dev-dependencies]
 approx.workspace = true

@@ -18,14 +18,15 @@ jobs:
       # studio (Tauri app) excluded: it needs a built frontend (dist/); see the `studio` job.
       - run: cargo clippy --workspace --exclude studio --all-targets -- -D warnings
       # Every feature except `mujoco` (needs the native library): the CAN,
-      # Dynamixel and remote backends and the dataset recorder are otherwise
-      # never linted.
+      # Dynamixel, remote and Feetech backends and the dataset recorder are
+      # otherwise never linted.
       - run: >-
           cargo clippy -p caliper-hal -p caliper-robotics --all-targets
-          --features caliper-hal/can,caliper-hal/dynamixel,caliper-hal/remote,caliper-hal/dataset,caliper-robotics/dataset
+          --features caliper-hal/can,caliper-hal/dynamixel,caliper-hal/remote,caliper-hal/feetech,caliper-hal/dataset,caliper-robotics/dataset
           -- -D warnings
       - run: cargo test --workspace --exclude studio
-      # the can/dynamixel/remote codec tests are feature-gated and ran in NO lane
+      # the can/dynamixel/remote codec tests and the feetech virtual-arm tests are
+      # feature-gated and ran in NO lane
       - run: cargo test -p caliper-hal --all-features
       - run: bash scripts/assert-lean.sh
       # Docs must build (catches doc-code + structural errors). Not -D warnings:

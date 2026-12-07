@@ -1,0 +1,438 @@
+//! The Feetech bus: `rustypot`'s [`Bus`] with a chain of STS3215 servos on it.
+//!
+//! Thin on purpose. The protocol, the control table and the sign-magnitude
+//! encodings are rustypot's (the layer LeRobot runs on); this adds the SO-101's
+//! ids, one-transaction state reads, retries for the corrupted status packets these
+//! buses produce now and then, and errors that name the motor.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use rustypot::bus::Bus;
+use rustypot::servo::feetech::sts3215;
+use rustypot::{CommunicationErrorKind, SyncReadError};
+use serialport::SerialPort;
+
+use super::VirtualArm;
+use crate::Error;
+
+/// The SO-101's motor ids, in joint order: shoulder_pan, shoulder_lift,
+/// elbow_flex, wrist_flex, wrist_roll, gripper (LeRobot's numbering).
+pub const SO101_IDS: [u8; 6] = [1, 2, 3, 4, 5, 6];
+
+/// The model number an STS3215 answers with.
+pub const STS3215_MODEL: u16 = 777;
+
+/// Read in one Sync Read: addresses 56–63, adjacent, so one transaction per cycle.
+const STATE: [&str; 5] = [
+    "present_position",
+    "present_speed",
+    "present_load",
+    "present_voltage",
+    "present_temperature",
+];
+
+/// Read timeout of a real port. A motor that does not answer costs this much.
+const PORT_TIMEOUT: Duration = Duration::from_millis(15);
+
+/// The alarm bits a servo reports in every answer (protocol v1 error byte).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Alarms(pub u8);
+
+impl Alarms {
+    /// Supply voltage outside the servo's limits.
+    pub fn voltage(self) -> bool {
+        self.0 & 0x01 != 0
+    }
+    pub fn angle_limit(self) -> bool {
+        self.0 & 0x02 != 0
+    }
+    pub fn overheating(self) -> bool {
+        self.0 & 0x04 != 0
+    }
+    pub fn overload(self) -> bool {
+        self.0 & 0x20 != 0
+    }
+    pub fn any(self) -> bool {
+        self.0 & 0x7F != 0
+    }
+}
+
+/// One servo's state, raw: steps, steps/s, per mille of max torque, 0.1 V, °C.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServoReading {
+    pub id: u8,
+    pub position: i64,
+    pub speed: i64,
+    pub load: i64,
+    pub voltage_dv: i64,
+    pub temperature_c: i64,
+    pub alarms: Alarms,
+}
+
+/// A chain of STS3215 servos on one serial port.
+pub struct FeetechBus {
+    bus: Bus,
+    ids: Vec<u8>,
+    retries: u32,
+}
+
+impl std::fmt::Debug for FeetechBus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeetechBus")
+            .field("ids", &self.ids)
+            .field("retries", &self.retries)
+            .finish()
+    }
+}
+
+impl FeetechBus {
+    /// Open the serial port at `path` (e.g. `/dev/ttyACM0`, `/dev/cu.usbmodem…`).
+    pub fn open(path: &str, baud: u32, ids: &[u8]) -> Result<Self, Error> {
+        let port = serialport::new(path, baud)
+            .timeout(PORT_TIMEOUT)
+            .open()
+            .map_err(|e| Error::Io(format!("{path}: {e}")))?;
+        Ok(Self::with_port(port, ids))
+    }
+
+    /// The servos `ids` behind an already open port.
+    pub fn with_port(port: Box<dyn SerialPort>, ids: &[u8]) -> Self {
+        let motors = ids.iter().map(|&id| (id, sts3215::DEFINITION)).collect();
+        FeetechBus {
+            bus: Bus::new(port, motors),
+            ids: ids.to_vec(),
+            retries: 2,
+        }
+    }
+
+    /// The SO-101's six servos on a virtual arm's bus.
+    pub fn virtual_so101(arm: &VirtualArm) -> Self {
+        Self::with_port(Box::new(arm.port()), &SO101_IDS)
+    }
+
+    pub fn ids(&self) -> &[u8] {
+        &self.ids
+    }
+
+    /// How many more times a failed read or write is tried (default 2, as LeRobot
+    /// does for the corrupted status packets these buses produce now and then).
+    pub fn set_retries(&mut self, retries: u32) {
+        self.retries = retries;
+    }
+
+    /// Which of `ids` answer, with their model number. Reaches ids the bus does not
+    /// hold (a new motor at its factory id).
+    pub fn scan(&mut self, ids: &[u8]) -> Result<BTreeMap<u8, u16>, Error> {
+        self.bus.scan(sts3215::DEFINITION, ids).map_err(bus_err)
+    }
+
+    /// Every servo's position, speed, load, voltage, temperature and alarms, in one
+    /// Sync Read.
+    pub fn read(&mut self) -> Result<Vec<ServoReading>, Error> {
+        let ids = self.ids.clone();
+        let rows = self
+            .bus
+            .with_retries(self.retries, |b| b.sync_read_block_with_error(&ids, &STATE))
+            .map_err(bus_err)?;
+        Ok(ids
+            .iter()
+            .zip(rows)
+            .map(|(&id, (v, status))| ServoReading {
+                id,
+                position: v[0],
+                speed: v[1],
+                load: v[2],
+                voltage_dv: v[3],
+                temperature_c: v[4],
+                alarms: Alarms(status.byte()),
+            })
+            .collect())
+    }
+
+    /// One register of one servo, by rustypot's register name.
+    pub fn read_register(&mut self, id: u8, name: &str) -> Result<i64, Error> {
+        self.bus
+            .with_retries(self.retries, |b| b.read_register(id, name))
+            .map_err(bus_err)
+    }
+
+    pub fn write_register(&mut self, id: u8, name: &str, value: i64) -> Result<(), Error> {
+        self.bus
+            .with_retries(self.retries, |b| b.write_register(id, name, value))
+            .map_err(bus_err)
+    }
+
+    /// One register of every servo, in id order.
+    pub fn sync_read_register(&mut self, name: &str) -> Result<Vec<i64>, Error> {
+        let ids = self.ids.clone();
+        self.bus
+            .with_retries(self.retries, |b| b.sync_read_register(&ids, name))
+            .map_err(bus_err)
+    }
+
+    /// One register of every servo, in id order (one Sync Write, no answers).
+    pub fn sync_write_register(&mut self, name: &str, values: &[i64]) -> Result<(), Error> {
+        if values.len() != self.ids.len() {
+            return Err(Error::DofMismatch {
+                expected: self.ids.len(),
+                got: values.len(),
+            });
+        }
+        let ids = self.ids.clone();
+        self.bus
+            .sync_write_register(&ids, name, values)
+            .map_err(bus_err)
+    }
+
+    /// Goal positions, raw steps, in id order.
+    pub fn write_goals(&mut self, raw: &[i64]) -> Result<(), Error> {
+        self.sync_write_register("goal_position", raw)
+    }
+
+    /// Torque on or off on every servo. On Feetech servos the EEPROM lock follows:
+    /// closed with the torque on, open with it off (rustypot's convention, LeRobot's).
+    pub fn set_torque(&mut self, on: bool) -> Result<(), Error> {
+        let ids = self.ids.clone();
+        failures(self.bus.set_torque(&ids, on, self.retries))
+    }
+
+    /// Clear the turn count each servo carries in RAM (RESET, 0x0A). A joint moved by
+    /// hand across its encoder's zero keeps a turn that its position controller uses,
+    /// so the first goal after torque-on would drive it a full turn away (LeRobot
+    /// issue #5324). Send with the torque off.
+    pub fn reset_turn_count(&mut self) -> Result<(), Error> {
+        let ids = self.ids.clone();
+        failures(self.bus.reset_turn_count(&ids, self.retries))
+    }
+
+    /// The rustypot bus underneath, for what this wrapper does not cover.
+    pub fn bus_mut(&mut self) -> &mut Bus {
+        &mut self.bus
+    }
+}
+
+fn failures(failed: BTreeMap<u8, Box<dyn std::error::Error>>) -> Result<(), Error> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let what: Vec<String> = failed
+        .iter()
+        .map(|(id, e)| format!("motor {id}: {}", describe(&**e)))
+        .collect();
+    Err(Error::Io(what.join("; ")))
+}
+
+fn is_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        e.downcast_ref::<CommunicationErrorKind>(),
+        Some(CommunicationErrorKind::TimeoutError)
+    ) || e
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+}
+
+fn describe(e: &(dyn std::error::Error + 'static)) -> String {
+    if is_timeout(e) {
+        return "did not answer".into();
+    }
+    match e.downcast_ref::<CommunicationErrorKind>() {
+        // In a Sync Read the motors answer in turn, so a silent one is usually seen
+        // as the next motor's answer arriving in its place.
+        Some(CommunicationErrorKind::ParsingError | CommunicationErrorKind::IncorrectId(..)) => {
+            "no answer of its own (silent, or another motor answered in its place)".into()
+        }
+        Some(CommunicationErrorKind::ChecksumError) => "corrupted answer (bad checksum)".into(),
+        _ => e.to_string(),
+    }
+}
+
+fn bus_err(e: Box<dyn std::error::Error>) -> Error {
+    if let Some(s) = e.downcast_ref::<SyncReadError>() {
+        return Error::Io(format!("motor {}: {}", s.id, describe(&*s.cause)));
+    }
+    if is_timeout(&*e) {
+        return Error::Timeout;
+    }
+    Error::Io(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn so101() -> (VirtualArm, FeetechBus) {
+        let arm = VirtualArm::so101();
+        let bus = FeetechBus::virtual_so101(&arm);
+        (arm, bus)
+    }
+
+    #[test]
+    fn scan_finds_the_six_servos() {
+        let (_arm, mut bus) = so101();
+        let found = bus.scan(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), SO101_IDS);
+        assert!(found.values().all(|&m| m == STS3215_MODEL));
+    }
+
+    #[test]
+    fn scan_misses_unpowered_mute_and_wrong_baud_servos() {
+        let (arm, mut bus) = so101();
+        arm.set_plugged(2, false);
+        arm.set_mute(4, true);
+        bus.write_register(1, "baud_rate", 1).unwrap(); // id 1 moves to 500 kbaud
+        let found: Vec<u8> = bus.scan(&SO101_IDS).unwrap().into_keys().collect();
+        assert_eq!(found, [2, 4, 6]);
+        bus.bus_mut().set_baudrate(500_000).unwrap();
+        let found: Vec<u8> = bus.scan(&SO101_IDS).unwrap().into_keys().collect();
+        assert_eq!(found, [1]);
+    }
+
+    #[test]
+    fn read_reports_every_servo_in_one_transaction() {
+        let (arm, mut bus) = so101();
+        let before = arm.stats().instructions;
+        let r = bus.read().unwrap();
+        assert_eq!(arm.stats().instructions - before, 1);
+        let pos: Vec<i64> = r.iter().map(|s| s.position).collect();
+        assert_eq!(
+            pos,
+            [2100, 3900, 1500, 2600, 2048, 1800],
+            "uncalibrated: the horns' encoder counts"
+        );
+        assert!(
+            r.iter()
+                .all(|s| s.voltage_dv == 74 && s.temperature_c == 25 && !s.alarms.any())
+        );
+    }
+
+    #[test]
+    fn read_follows_a_hand() {
+        let (arm, mut bus) = so101();
+        arm.hand_to(0, 30.0, 90.0);
+        arm.step(0.5);
+        let p = bus.read().unwrap()[0].position;
+        assert!((p - (2100 + 341)).abs() <= 1, "{p}");
+    }
+
+    #[test]
+    fn torque_on_at_the_present_position_holds() {
+        let (arm, mut bus) = so101();
+        let present: Vec<i64> = bus.read().unwrap().iter().map(|s| s.position).collect();
+        bus.write_goals(&present).unwrap();
+        bus.set_torque(true).unwrap();
+        arm.step(1.0);
+        for slot in 0..6 {
+            assert!(
+                arm.joint_deg(slot).abs() < 0.1,
+                "slot {slot}: {}",
+                arm.joint_deg(slot)
+            );
+        }
+    }
+
+    #[test]
+    fn a_goal_moves_the_joint_at_a_limited_speed() {
+        let (arm, mut bus) = so101();
+        bus.set_torque(true).unwrap();
+        bus.write_register(1, "goal_position", 2100 + 455).unwrap(); // +40°
+        arm.step(0.05);
+        let early = arm.joint_deg(0);
+        assert!(early > 1.0 && early < 14.0, "{early}");
+        arm.step(0.5);
+        assert!(
+            (arm.joint_deg(0) - 40.0).abs() < 0.2,
+            "{}",
+            arm.joint_deg(0)
+        );
+    }
+
+    /// LeRobot's half-turn homing (`set_half_turn_homings`): torque off, then the
+    /// offset that brings the present position to 2047.
+    fn home_like_lerobot(bus: &mut FeetechBus, id: u8) {
+        bus.set_torque(false).unwrap();
+        let present = bus.read_register(id, "present_position").unwrap();
+        bus.write_register(id, "homing_offset", -(2047 - present))
+            .unwrap();
+        assert_eq!(bus.read_register(id, "present_position").unwrap(), 2047);
+    }
+
+    // LeRobot issue #5324, measured on an STS3215: a joint moved by hand across its
+    // encoder's zero keeps a turn that homing does not clear, and the first goal
+    // after torque-on drives it a full turn away. RESET before torque-on fixes it.
+    #[test]
+    fn a_retained_turn_drives_the_joint_into_its_stop() {
+        let (arm, mut bus) = so101();
+        arm.hand_to(1, 20.0, 60.0); // shoulder_lift: crosses the encoder's zero
+        arm.step(1.0);
+        arm.let_go(1);
+        home_like_lerobot(&mut bus, 2);
+        let before = arm.snapshot(1);
+        assert_eq!(
+            (before.present, before.turns),
+            (2047, 1),
+            "reads right, carries a turn"
+        );
+        bus.write_register(2, "goal_position", 2047).unwrap();
+        bus.set_torque(true).unwrap();
+        arm.step(1.0);
+        let s = arm.snapshot(1);
+        assert!(s.joint_deg < -100.0, "drove into its stop: {}", s.joint_deg);
+        assert!(s.load.abs() > 900.0, "pushing at the cap: {}", s.load);
+    }
+
+    #[test]
+    fn resetting_the_turn_count_before_torque_on_holds() {
+        let (arm, mut bus) = so101();
+        arm.hand_to(1, 20.0, 60.0);
+        arm.step(1.0);
+        arm.let_go(1);
+        home_like_lerobot(&mut bus, 2);
+        bus.reset_turn_count().unwrap();
+        let present: Vec<i64> = bus.read().unwrap().iter().map(|s| s.position).collect();
+        bus.write_goals(&present).unwrap();
+        bus.set_torque(true).unwrap();
+        arm.step(1.0);
+        let s = arm.snapshot(1);
+        assert_eq!(s.turns, 0);
+        assert!((s.joint_deg - 20.0).abs() < 0.1, "held: {}", s.joint_deg);
+    }
+
+    #[test]
+    fn the_eeprom_lock_follows_the_torque() {
+        let (arm, mut bus) = so101();
+        bus.set_torque(true).unwrap();
+        assert!(arm.snapshot(0).lock);
+        bus.set_torque(false).unwrap();
+        assert!(!arm.snapshot(0).lock);
+        bus.write_register(1, "homing_offset", -300).unwrap();
+        arm.power_cycle();
+        assert_eq!(
+            arm.snapshot(0).homing_offset,
+            -300,
+            "written unlocked: saved"
+        );
+    }
+
+    #[test]
+    fn a_corrupted_answer_is_retried() {
+        let (arm, mut bus) = so101();
+        arm.corrupt_next(1);
+        assert_eq!(bus.read().unwrap().len(), 6);
+        assert_eq!(arm.stats().corrupted, 1);
+        bus.set_retries(0);
+        arm.corrupt_next(1);
+        assert!(bus.read().is_err());
+    }
+
+    #[test]
+    fn a_silent_motor_is_named() {
+        let (arm, mut bus) = so101();
+        arm.set_mute(3, true);
+        // motor 5 answers in motor 4's turn: the error names motor 4
+        let e = bus.read().unwrap_err().to_string();
+        assert!(e.contains("motor 4: no answer of its own"), "{e}");
+        let e = bus.read_register(4, "present_position").unwrap_err();
+        assert!(matches!(e, Error::Timeout), "{e}");
+    }
+}

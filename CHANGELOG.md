@@ -11,6 +11,17 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+### Added
+- `caliper-hal` feature `feetech`: a serial bus for Feetech STS3215 servos, the
+  SO-101's, built on `rustypot` (the bus layer LeRobot uses), and a virtual
+  SO-101: six emulated servos that answer on the wire like real ones, for
+  development, CI and trying things without hardware. The emulator reproduces
+  the turn count an STS3215 keeps after a joint is moved by hand across its
+  encoder's zero (LeRobot issue #5324), which makes the first goal after
+  torque-on drive the joint a full turn into its stop; the bus can clear it
+  (RESET) before torque-on. **Tested against the virtual arm only: it has not
+  driven a physical arm yet.** Nothing in the Studio uses it yet.
+
 ### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds
   to its status line and gauge (plus the way-out note near a singularity),

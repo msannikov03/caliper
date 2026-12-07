@@ -25,13 +25,16 @@ const CLEAN_PINGS: usize = 3;
 /// Set up the one motor on the bus as the SO-101's joint `slot` (0 = shoulder_pan
 /// … 5 = gripper): id `slot + 1` at 1 Mbaud, kept in its EEPROM.
 ///
-/// Every baud rate is searched first (about 8 s), and exactly one motor must
-/// answer: with two, a write could reach both, so nothing is written. The motor must
-/// be an STS3215 and answer cleanly before and after. A motor already set up is left
-/// as it is. The bus's retries and baud rate are put back afterwards.
+/// Plug in only that motor: software cannot prove it is alone, and two motors at
+/// one id and rate would both take every write. What is checked: every baud rate is
+/// searched first (about 8 s) and exactly one motor must answer; it must be an
+/// STS3215 and answer cleanly, its model and its position, before and after (two
+/// motors answering as one garble each other, their positions differing). A motor
+/// already set up is left as it is. Its torque is left off and its EEPROM lock
+/// closed; the bus's retries and baud rate are put back afterwards.
 ///
-/// A failure part-way (the id changed, the rate not yet) leaves a motor that a
-/// second run finds and finishes.
+/// A failure part-way (the id changed, the rate not yet) says so, and leaves a
+/// motor that a second run, with it still alone, finds and finishes.
 pub fn setup_motor(bus: &mut FeetechBus, slot: usize) -> Result<MotorSetup, Error> {
     if slot >= SO101_IDS.len() {
         return Err(Error::Backend(format!(
@@ -47,14 +50,20 @@ pub fn setup_motor(bus: &mut FeetechBus, slot: usize) -> Result<MotorSetup, Erro
     } else {
         bus.set_baud(baud)
     };
-    let done = done?;
-    back.map_err(|e| Error::Backend(format!("could not put the port back at {baud} baud: {e}")))?;
-    Ok(done)
+    match (done, back) {
+        (done, Ok(())) => done,
+        (Ok(_), Err(e)) => Err(Error::Backend(format!(
+            "the motor is set up, but the port could not be put back at {baud} baud: {e}"
+        ))),
+        (Err(e), Err(e2)) => Err(Error::Backend(format!(
+            "{e}; and the port could not be put back at {baud} baud: {e2}"
+        ))),
+    }
 }
 
 fn set_up(bus: &mut FeetechBus, slot: usize) -> Result<MotorSetup, Error> {
     let (name, target) = (SO101_MOTORS[slot], SO101_IDS[slot]);
-    let (found, shared) = find_motors(bus);
+    let (found, shared) = find_motors(bus)?;
     if let Some(b) = shared {
         return Err(Error::Backend(format!(
             "several motors answer as id 1 at {b} baud: plug in only the {name}'s motor"
@@ -89,21 +98,19 @@ fn set_up(bus: &mut FeetechBus, slot: usize) -> Result<MotorSetup, Error> {
     bus.set_baud(b)?;
     clean(bus, id, "before setup")?;
     let changed = (b, id) != (SO101_BAUD, target);
-    if id != target {
-        bus.change_id(id, target)?;
+    let rest = if changed {
+        write_id_and_rate(bus, b, id, target)
+    } else {
+        Ok(())
     }
-    if b != SO101_BAUD {
-        bus.change_baud(target, SO101_BAUD)?;
-        bus.set_baud(SO101_BAUD)?;
-    }
-    if changed {
-        clean(bus, target, "after setup").map_err(|e| {
-            Error::Backend(format!(
-                "{e}; it was id {id} at {b} baud, and should now be id {target} at \
-                 {SO101_BAUD}: run setup again"
-            ))
-        })?;
-    }
+    .and_then(|()| close_lock(bus, target));
+    rest.map_err(|e| {
+        Error::Backend(format!(
+            "setup stopped part-way: {e}. The motor may now be id {id} or {target}, at \
+             {b} or {SO101_BAUD} baud: with it still alone on the bus, run setup again, \
+             which finds it wherever it is"
+        ))
+    })?;
     Ok(MotorSetup {
         was_baud: b,
         was_id: id,
@@ -111,30 +118,57 @@ fn set_up(bus: &mut FeetechBus, slot: usize) -> Result<MotorSetup, Error> {
     })
 }
 
+/// Motor `id` at `b` becomes `target` at 1 Mbaud, and answers cleanly there.
+fn write_id_and_rate(bus: &mut FeetechBus, b: u32, id: u8, target: u8) -> Result<(), Error> {
+    if id != target {
+        bus.change_id(id, target)?;
+    }
+    if b != SO101_BAUD {
+        bus.change_baud(target, SO101_BAUD)?;
+        bus.set_baud(SO101_BAUD)?;
+    }
+    clean(bus, target, "after setup")
+}
+
+/// Close motor `id`'s EEPROM lock, which writing the EEPROM opens, unless it is
+/// closed already.
+fn close_lock(bus: &mut FeetechBus, id: u8) -> Result<(), Error> {
+    if bus.read_register(id, "lock")? != 1 {
+        bus.write_register(id, "lock", 1)?;
+    }
+    Ok(())
+}
+
 /// Every motor answering, as (baud, id, model), over every baud rate the STS3215
 /// knows, and the first rate (if any) where answers to id 1, the factory id, come
-/// back garbled: several fresh motors answering at once.
-fn find_motors(bus: &mut FeetechBus) -> (Vec<(u32, u8, u16)>, Option<u32>) {
+/// back garbled: several fresh motors answering at once. A rate the port cannot
+/// take is skipped (no write reaches a motor there either); a search that fails is
+/// an error, as a motor could hide behind it.
+fn find_motors(bus: &mut FeetechBus) -> Result<(Vec<(u32, u8, u16)>, Option<u32>), Error> {
     let mut found = Vec::new();
     let mut shared = None;
     for b in FeetechBus::bauds() {
         if bus.set_baud(b).is_err() {
             continue;
         }
-        let ids = bus.broadcast_scan().unwrap_or_default();
-        if !ids.contains_key(&1) && shared.is_none() && bus.probe(1) == Probe::Garbled {
+        let ids = bus
+            .broadcast_scan()
+            .map_err(|e| Error::Backend(format!("the search at {b} baud failed: {e}")))?;
+        if shared.is_none() && bus.probe(1) == Probe::Garbled {
             shared = Some(b);
         }
         found.extend(ids.into_iter().map(|(id, m)| (b, id, m)));
     }
-    (found, shared)
+    Ok((found, shared))
 }
 
-/// `CLEAN_PINGS` clean answers from motor `id`, each an STS3215's.
+/// `CLEAN_PINGS` clean answers from motor `id`: its model, an STS3215's, and its
+/// position, each read once, not retried.
 fn clean(bus: &mut FeetechBus, id: u8, when: &str) -> Result<(), Error> {
     for _ in 0..CLEAN_PINGS {
-        let answer = bus.scan(&[id])?;
-        if answer.get(&id) != Some(&STS3215_MODEL) {
+        let model = bus.probe(id);
+        let position = bus.read_register(id, "present_position");
+        if model != Probe::Answers(STS3215_MODEL) || position.is_err() {
             return Err(Error::Backend(format!(
                 "the motor did not answer cleanly as id {id} {when}: check its cable, and \
                  that it is the only motor plugged in"
@@ -166,9 +200,10 @@ const GRIPPER_SETTINGS: [(&str, i64); 3] = [
 /// current 250, overload torque 25). These live in EEPROM; the acceleration, which
 /// lives in RAM, is set at every enable instead.
 ///
-/// The torque goes off first and stays off. Only settings that differ are written,
-/// to spare the EEPROM, and each is read back. Every motor must answer as an
-/// STS3215 first, or nothing is written.
+/// The torque goes off first and stays off (LeRobot turns it back on; here enabling
+/// is a separate, deliberate step), and the EEPROM lock it opens is closed again.
+/// Only settings that differ are written, to spare the EEPROM, and each is read
+/// back. Every motor must answer as an STS3215 first, or nothing is written.
 pub fn configure(bus: &mut FeetechBus) -> Result<(), Error> {
     if bus.ids() != SO101_IDS {
         return Err(Error::Backend(format!(
@@ -216,6 +251,9 @@ pub fn configure(bus: &mut FeetechBus) -> Result<(), Error> {
             }
         }
     }
+    for id in SO101_IDS {
+        bus.write_register(id, "lock", 1)?;
+    }
     Ok(())
 }
 
@@ -243,6 +281,8 @@ mod tests {
         kit.set_plugged(0, true);
         let mut bus = FeetechBus::virtual_so101(&kit);
         let done = setup_motor(&mut bus, 2).unwrap();
+        let s = kit.snapshot(0);
+        assert_eq!((s.torque_on, s.lock), (false, true), "{s:?}");
         assert_eq!(
             done,
             MotorSetup {
@@ -335,6 +375,10 @@ mod tests {
         assert!(!r.with_code(hw_codes::SETTINGS).is_empty(), "{r:?}");
 
         configure(&mut bus).unwrap();
+        for slot in 0..6 {
+            let s = kit.snapshot(slot);
+            assert_eq!((s.torque_on, s.lock), (false, true), "{slot}: {s:?}");
+        }
         kit.power_cycle();
         let r = diagnose(&mut bus, None).unwrap();
         let left: Vec<(&str, HwSeverity)> = r
@@ -391,6 +435,33 @@ mod tests {
         bus.set_torque(false).unwrap();
         let torque_off = arm.stats().writes - before;
         configure(&mut bus).unwrap();
-        assert_eq!(arm.stats().writes - before, 2 * torque_off);
+        // the torque off, and the lock closed again on each motor
+        assert_eq!(arm.stats().writes - before, 2 * torque_off + 6);
+    }
+
+    // Cut off after the rate was written but before its answer came back: the motor
+    // is id 5 at 1 Mbaud, the error says what to do, and a second run finishes.
+    #[test]
+    fn a_setup_cut_off_part_way_is_finished_by_a_second_run() {
+        let kit = VirtualArm::fresh_kit(1);
+        kit.set_plugged(0, true);
+        let mut bus = FeetechBus::virtual_so101(&kit);
+        bus.change_baud(1, 57_600).unwrap();
+        // answers before the rate's: the search (ping, model, probe of id 1, all at
+        // 57600), the clean check (3 × model and position), the id change (torque,
+        // lock, id) and the rate change's torque and lock
+        kit.corrupt_after(3 + 6 + 3 + 2, 1);
+        let e = setup_motor(&mut bus, 4).unwrap_err().to_string();
+        assert!(e.contains("setup stopped part-way"), "{e}");
+        assert!(e.contains("run setup again"), "{e}");
+        assert_eq!(bus.baud(), 1_000_000);
+        assert_eq!(bus.scan(&[5]).unwrap().get(&5), Some(&STS3215_MODEL));
+
+        let done = setup_motor(&mut bus, 4).unwrap();
+        assert_eq!(
+            (done.was_baud, done.was_id, done.changed),
+            (1_000_000, 5, false)
+        );
+        assert!(kit.snapshot(0).lock);
     }
 }

@@ -420,6 +420,16 @@ mod tests {
         assert!((s.joint_deg - 20.0).abs() < 0.1, "held: {}", s.joint_deg);
     }
 
+    // RESET turns the torque off (the firmware's encoder_home_reset): a joint
+    // holding a pose lets go at RESET, so RESET is only sent with the torque off.
+    #[test]
+    fn reset_turns_the_torque_off() {
+        let (arm, mut bus) = so101();
+        bus.set_torque(true).unwrap();
+        bus.reset_turn_count().unwrap();
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+    }
+
     #[test]
     fn the_eeprom_lock_follows_the_torque() {
         let (arm, mut bus) = so101();

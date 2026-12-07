@@ -79,6 +79,31 @@ pub struct ServoReading {
     pub alarms: Alarms,
 }
 
+/// A serial port present on this machine, as the operating system names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortInfo {
+    /// The path to open (`/dev/ttyACM0`, `/dev/cu.usbmodem…`, `COM3`).
+    pub name: String,
+    /// The USB adapter's product or maker, when the port is a USB one.
+    pub description: Option<String>,
+}
+
+/// The serial ports present on this machine. Each USB one says what it is, so the
+/// arm's controller board can be told from other devices.
+pub fn serial_ports() -> Result<Vec<PortInfo>, Error> {
+    let ports = serialport::available_ports().map_err(|e| Error::Io(e.to_string()))?;
+    Ok(ports
+        .into_iter()
+        .map(|p| PortInfo {
+            description: match p.port_type {
+                serialport::SerialPortType::UsbPort(u) => u.product.or(u.manufacturer),
+                _ => None,
+            },
+            name: p.port_name,
+        })
+        .collect())
+}
+
 /// A chain of STS3215 servos on one serial port.
 pub struct FeetechBus {
     bus: Bus,

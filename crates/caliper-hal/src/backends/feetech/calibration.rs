@@ -706,9 +706,18 @@ impl Calibrator {
     }
 }
 
-/// Calibrating the virtual arm by hand, for tests here and in the backend.
-#[cfg(test)]
-pub(crate) mod testkit {
+/// Calibrate the virtual arm as a person would calibrate the real one, by LeRobot's
+/// procedure: hold the middle, move each joint by hand to both stops (wrist_roll,
+/// a full turn, stays put), finish. It runs in the arm's own time (about a minute of
+/// it, a moment of ours) and leaves the arm let go. This is the calibration the
+/// Studio's Virtual SO-101 connects with.
+pub fn calibrate_virtual(arm: &super::VirtualArm) -> Result<So101Calibration, Error> {
+    let mut bus = FeetechBus::virtual_so101(arm);
+    by_hand::calibrate(arm, &mut bus)
+}
+
+/// Calibrating the virtual arm by hand.
+pub(crate) mod by_hand {
     use super::super::VirtualArm;
     use super::*;
 
@@ -738,20 +747,36 @@ pub(crate) mod testkit {
 
     /// LeRobot's procedure, by hand, on the virtual arm: start from wherever the
     /// arm lies, hold the middle, move each joint to both stops, finish.
-    pub(crate) fn calibrate(arm: &VirtualArm, bus: &mut FeetechBus) -> So101Calibration {
-        let mut cal = Calibrator::start(bus).unwrap();
+    pub(crate) fn calibrate(
+        arm: &VirtualArm,
+        bus: &mut FeetechBus,
+    ) -> Result<So101Calibration, Error> {
+        let mut cal = Calibrator::start(bus)?;
         pose(arm, [0.0; 6]);
-        cal.set_middle(bus).unwrap();
+        cal.set_middle(bus)?;
         for slot in [0, 1, 2, 3, 5] {
-            sweep(arm, bus, &mut cal, slot, 200.0).unwrap(); // into the stop
-            sweep(arm, bus, &mut cal, slot, -200.0).unwrap();
-            sweep(arm, bus, &mut cal, slot, 0.0).unwrap();
+            sweep(arm, bus, &mut cal, slot, 200.0)?; // into the stop
+            sweep(arm, bus, &mut cal, slot, -200.0)?;
+            sweep(arm, bus, &mut cal, slot, 0.0)?;
         }
-        sweep(arm, bus, &mut cal, 1, 20.0).unwrap(); // past the raw encoder's zero: homed, no turn
+        sweep(arm, bus, &mut cal, 1, 20.0)?; // past the raw encoder's zero: homed, no turn
         for slot in 0..6 {
             arm.let_go(slot);
         }
-        cal.finish(bus).unwrap()
+        cal.finish(bus)
+    }
+}
+
+/// Calibrating the virtual arm by hand, for tests here and in the backend.
+#[cfg(test)]
+pub(crate) mod testkit {
+    use super::super::VirtualArm;
+    pub(crate) use super::by_hand::{pose, sweep};
+    use super::*;
+
+    /// [`calibrate_virtual`] on a bus the test holds.
+    pub(crate) fn calibrate(arm: &VirtualArm, bus: &mut FeetechBus) -> So101Calibration {
+        super::by_hand::calibrate(arm, bus).unwrap()
     }
 }
 

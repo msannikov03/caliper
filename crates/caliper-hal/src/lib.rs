@@ -45,9 +45,10 @@ pub use backends::dynamixel::DynamixelBackend;
 #[cfg(feature = "feetech")]
 pub use backends::feetech::{
     Alarms, Calibration, Calibrator, FeetechBackend, FeetechBus, HwFinding, HwReport, HwSeverity,
-    MotorCalibration, MotorSetup, NormMode, Probe, RangeRow, SO101_IDS, SO101_MOTORS,
+    MotorCalibration, MotorSetup, NormMode, PortInfo, Probe, RangeRow, SO101_IDS, SO101_MOTORS,
     STS3215_MODEL, ServoReading, ServoSnapshot, So101Calibration, VirtualArm, VirtualPort,
-    WireStats, check_so101_model, configure, diagnose, diagnose_port, hw_codes, setup_motor,
+    WireStats, calibrate_virtual, check_so101_model, configure, diagnose, diagnose_port, hw_codes,
+    serial_ports, setup_motor,
 };
 #[cfg(feature = "remote")]
 pub use backends::remote::{RemoteBackend, RemoteCmd};

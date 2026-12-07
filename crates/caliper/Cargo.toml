@@ -23,6 +23,9 @@ default = []
 # Opt-in LeRobotDataset record/replay (forwards to caliper-hal). OFF by default,
 # so the lean facade tree stays free of arrow/parquet.
 dataset = ["caliper-hal/dataset"]
+# Opt-in Feetech STS3215 arms (the SO-101) over a serial port (forwards to
+# caliper-hal/feetech). OFF by default: it pulls `serialport`.
+feetech = ["caliper-hal/feetech"]
 # Opt-in MuJoCo contact simulation (forwards to caliper-sim-mujoco/mujoco).
 # OFF by default: enabling it LINKS a shared libmujoco 3.9.0 — see
 # crates/caliper-sim-mujoco/Cargo.toml for the MUJOCO_DYNAMIC_LINK_DIR setup.

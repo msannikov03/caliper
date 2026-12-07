@@ -14,10 +14,10 @@ on:
         description: "the released version the old build must update to, e.g. 0.3.1"
         required: true
       chip_x:
-        description: "update chip x (1600x1000 display, window at 0,0)"
+        description: "update chip x of the OLD build (1600x1000 display, window at 0,0): 0.3.x 1127, 0.4.x 963 (docs/RELEASING.md step 10)"
         required: true
       chip_y:
-        description: "update chip y"
+        description: "update chip y of the OLD build: 0.3.x 25, 0.4.x 22"
         required: true
 
 permissions:

@@ -429,13 +429,8 @@ mod tests {
         assert!(moving.qd.as_ref().unwrap()[1] < -0.1, "{:?}", moving.qd);
         b.step(2.0).unwrap();
         let s = b.read_state().unwrap();
-        for i in 0..6 {
-            assert!(
-                (s.q[i] - target[i]).abs() < 0.01,
-                "{i}: {} vs {}",
-                s.q[i],
-                target[i]
-            );
+        for (i, (q, want)) in s.q.iter().zip(target).enumerate() {
+            assert!((q - want).abs() < 0.01, "{i}: {q} vs {want}");
         }
         assert!((arm.joint_deg(0) - 0.4f64.to_degrees()).abs() < 0.3);
     }
@@ -539,13 +534,8 @@ mod tests {
             cl.backend_mut().step(0.01).unwrap();
         }
         let q = cl.backend().joint_positions();
-        for i in 0..6 {
-            assert!(
-                (q[i] - target[i]).abs() < 0.02,
-                "{i}: {} vs {}",
-                q[i],
-                target[i]
-            );
+        for (i, (q, want)) in q.iter().zip(&target).enumerate() {
+            assert!((q - want).abs() < 0.02, "{i}: {q} vs {want}");
         }
         assert!((arm.joint_deg(2) - 0.5f64.to_degrees()).abs() < 1.0);
     }

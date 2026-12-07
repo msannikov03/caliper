@@ -99,8 +99,16 @@ const ALARM_OVERHEAT: u8 = 1 << 2;
 const ALARM_OVERLOAD: u8 = 1 << 3;
 
 /// The firmware counts a turn when its homed position jumps by more than this
-/// between two reads (4096 - 20, as the reverse-engineered firmware does).
+/// between two reads (4096 - 20, as the reverse-engineered firmware does). A
+/// homing-offset write is such a read too (its `uart_subsys.c` re-tracks on one),
+/// so an offset that moves the homed position across 0/4095 counts a turn there,
+/// as here.
 const WRAP_THRESHOLD: i64 = 4076;
+
+/// The fastest a shaft turns here, steps/s, driven or by hand: above an STS3215's
+/// no-load speed (about 3000), and well under the 20 steps a substep at which the
+/// turn tracking above would miss a wrap.
+const MAX_SPEED: f64 = 6000.0;
 
 // Instructions (protocol v1, Feetech).
 const PING: u8 = 0x01;
@@ -432,7 +440,9 @@ impl Servo {
                 let id = self.id();
                 self.factory_eeprom(id);
                 self.flash.copy_from_slice(&self.mem[..reg::EEPROM_END]);
-                self.track_turns();
+                // the operating mode and the offset go back to the factory's: as
+                // after any reset, no turns
+                self.zero_turns();
                 answers_all.then(|| (self.alarms(), Vec::new()))
             }
             REBOOT => {
@@ -485,7 +495,11 @@ impl Servo {
             }
             let err = (goal - self.extended()) as f64;
             let speed = sm_decode(get16(&self.mem, reg::GOAL_SPEED), 15).abs() as f64;
-            let vmax = if speed > 0.0 { speed } else { 3000.0 };
+            let vmax = if speed > 0.0 {
+                speed.min(MAX_SPEED)
+            } else {
+                3000.0
+            };
             let accel = f64::from(self.mem[reg::ACCEL]) * 100.0;
             let amax = if accel > 0.0 { accel } else { 60_000.0 };
             let v_des = (err * 40.0).clamp(-vmax, vmax);
@@ -792,7 +806,7 @@ impl VirtualArm {
         let mut w = lock(&self.world);
         let s = &mut w.servos[slot];
         let target = s.joint.enc_mid + deg * STEPS_PER_DEG;
-        s.hand = Some((target, deg_per_s.abs() * STEPS_PER_DEG));
+        s.hand = Some((target, (deg_per_s.abs() * STEPS_PER_DEG).min(MAX_SPEED)));
     }
 
     /// Let go of joint `slot`.
@@ -1290,5 +1304,16 @@ mod tests {
         );
         let s = arm.snapshot(1);
         assert_eq!((s.present, s.turns, s.extended), (2047, 1, 2047 + 4096));
+    }
+
+    // A hand is not acceleration-limited, so it is what could outrun the turn
+    // tracking (a driven joint tops out near 13 steps a substep on this arm).
+    #[test]
+    fn a_fast_hand_still_counts_its_turn() {
+        let arm = VirtualArm::so101();
+        arm.hand_to(1, 30.0, 5000.0); // shoulder_lift, homing 0: across the zero
+        arm.step(0.5);
+        let s = arm.snapshot(1);
+        assert_eq!((s.turns, s.extended), (1, 3900 + 341), "{s:?}");
     }
 }

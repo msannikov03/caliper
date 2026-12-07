@@ -26,6 +26,7 @@
 //! What it does not model: gravity, the real PID loop, the real thermal behaviour.
 //! Its factory register values are plausible, not the vendor's.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -384,7 +385,8 @@ impl Servo {
                     [a, l, ..] => (usize::from(*a), usize::from(*l)),
                     _ => return Some((ERR_INSTRUCTION, Vec::new())),
                 };
-                if addr + len > self.mem.len() {
+                // an answer's length byte (parameters + 2) caps a read at 253 bytes
+                if len > 253 || addr + len > self.mem.len() {
                     return Some((self.alarms() | ERR_RANGE, Vec::new()));
                 }
                 self.refresh();
@@ -600,9 +602,11 @@ impl World {
                 let who = self.listening(id, baud);
                 let mut answers: Vec<(u8, u8, Vec<u8>)> = Vec::new();
                 for &i in &who {
-                    let a = self.servos[i].execute(ins, params);
-                    if let Some((err, ps)) = a {
-                        answers.push((self.servos[i].id(), err, ps));
+                    // answered from the id it was addressed by: a write that changes
+                    // the id is answered from the old one (as rustypot expects)
+                    let sid = self.servos[i].id();
+                    if let Some((err, ps)) = self.servos[i].execute(ins, params) {
+                        answers.push((sid, err, ps));
                     }
                 }
                 if id == BROADCAST {
@@ -733,8 +737,7 @@ impl VirtualArm {
     pub fn port(&self) -> VirtualPort {
         VirtualPort {
             world: Arc::clone(&self.world),
-            out: VecDeque::new(),
-            pending: Vec::new(),
+            bufs: RefCell::default(),
             baud: BAUDS[0],
             timeout: Duration::from_millis(10),
         }
@@ -852,40 +855,60 @@ impl VirtualArm {
     }
 }
 
+/// Bytes a port holds unread before further answers are lost, as a USB serial
+/// adapter's receive buffer overruns.
+const RX_CAPACITY: usize = 4096;
+
+#[derive(Debug, Default)]
+struct PortBufs {
+    out: VecDeque<u8>,
+    pending: Vec<u8>,
+}
+
 /// A serial port onto a [`VirtualArm`]. Instruction packets written to it are
 /// executed at once; the answers wait to be read. A read with nothing waiting fails
 /// at once with `TimedOut`, as a real port does after its timeout.
 #[derive(Debug)]
 pub struct VirtualPort {
     world: Arc<Mutex<World>>,
-    out: VecDeque<u8>,
-    pending: Vec<u8>,
+    /// Answers not read yet, and a partial instruction. In a `RefCell` because
+    /// `SerialPort::clear` takes `&self`.
+    bufs: RefCell<PortBufs>,
     baud: u32,
     timeout: Duration,
 }
 
 impl io::Write for VirtualPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.pending.extend_from_slice(buf);
+        let PortBufs { out, pending } = self.bufs.get_mut();
+        pending.extend_from_slice(buf);
         loop {
-            // resynchronise on the FF FF header
-            while self.pending.len() >= 2 && !(self.pending[0] == 0xFF && self.pending[1] == 0xFF) {
-                self.pending.remove(0);
+            // resynchronise on the FF FF header, dropping what comes before it in one
+            // go; a lone trailing FF may be the first half of the next header
+            match pending.windows(2).position(|w| w == [0xFF, 0xFF]) {
+                Some(0) => {}
+                Some(i) => drop(pending.drain(..i)),
+                None => {
+                    let keep = usize::from(pending.last() == Some(&0xFF));
+                    pending.drain(..pending.len() - keep);
+                    break;
+                }
             }
-            if self.pending.len() < 4 {
+            if pending.len() < 4 {
                 break;
             }
-            let total = 4 + usize::from(self.pending[3]);
+            let total = 4 + usize::from(pending[3]);
             if total < 6 {
-                self.pending.drain(..2);
+                pending.drain(..2);
                 continue;
             }
-            if self.pending.len() < total {
+            if pending.len() < total {
                 break;
             }
-            let pkt: Vec<u8> = self.pending.drain(..total).collect();
+            let pkt: Vec<u8> = pending.drain(..total).collect();
             let answer = lock(&self.world).handle(&pkt, self.baud);
-            self.out.extend(answer);
+            let room = RX_CAPACITY.saturating_sub(out.len());
+            out.extend(answer.into_iter().take(room));
         }
         Ok(buf.len())
     }
@@ -897,14 +920,15 @@ impl io::Write for VirtualPort {
 
 impl io::Read for VirtualPort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.out.is_empty() {
+        let out = &mut self.bufs.get_mut().out;
+        if out.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "no answer on the virtual bus",
             ));
         }
-        let n = buf.len().min(self.out.len());
-        for (dst, src) in buf.iter_mut().zip(self.out.drain(..n)) {
+        let n = buf.len().min(out.len());
+        for (dst, src) in buf.iter_mut().zip(out.drain(..n)) {
             *dst = src;
         }
         Ok(n)
@@ -972,19 +996,26 @@ impl serialport::SerialPort for VirtualPort {
         Ok(true)
     }
     fn bytes_to_read(&self) -> serialport::Result<u32> {
-        Ok(self.out.len() as u32)
+        Ok(self.bufs.borrow().out.len() as u32)
     }
     fn bytes_to_write(&self) -> serialport::Result<u32> {
         Ok(0)
     }
-    fn clear(&self, _: serialport::ClearBuffer) -> serialport::Result<()> {
+    fn clear(&self, which: serialport::ClearBuffer) -> serialport::Result<()> {
+        use serialport::ClearBuffer::{All, Input, Output};
+        let mut b = self.bufs.borrow_mut();
+        if matches!(which, Input | All) {
+            b.out.clear();
+        }
+        if matches!(which, Output | All) {
+            b.pending.clear();
+        }
         Ok(())
     }
     fn try_clone(&self) -> serialport::Result<Box<dyn serialport::SerialPort>> {
         Ok(Box::new(VirtualPort {
             world: Arc::clone(&self.world),
-            out: VecDeque::new(),
-            pending: Vec::new(),
+            bufs: RefCell::default(),
             baud: self.baud,
             timeout: self.timeout,
         }))
@@ -1004,7 +1035,7 @@ mod tests {
 
     fn roundtrip(port: &mut VirtualPort, tx: &[u8]) -> Vec<u8> {
         port.write_all(tx).unwrap();
-        let mut rx = vec![0u8; port.out.len()];
+        let mut rx = vec![0u8; port.bufs.get_mut().out.len()];
         if !rx.is_empty() {
             port.read_exact(&mut rx).unwrap();
         }
@@ -1114,5 +1145,63 @@ mod tests {
             rx[5],
             "two id-1 servos answering at once garble the answer"
         );
+    }
+
+    fn packet(id: u8, ins: u8, params: &[u8]) -> Vec<u8> {
+        let mut p = vec![0xFF, 0xFF, id, params.len() as u8 + 2, ins];
+        p.extend_from_slice(params);
+        p.push(checksum(&p[2..]));
+        p
+    }
+
+    #[test]
+    fn a_read_too_long_for_one_answer_is_refused_with_a_wellformed_packet() {
+        let arm = VirtualArm::so101();
+        let mut port = arm.port();
+        let rx = roundtrip(&mut port, &packet(1, READ, &[0, 254]));
+        assert_eq!(rx.len(), 6, "{rx:02x?}");
+        assert_eq!(rx[3], 2, "length byte");
+        assert_ne!(rx[4] & ERR_RANGE, 0);
+        assert_eq!(rx[5], checksum(&rx[2..5]));
+    }
+
+    #[test]
+    fn clear_drops_unread_answers_and_a_partial_instruction() {
+        use serialport::{ClearBuffer, SerialPort};
+        let arm = VirtualArm::so101();
+        let mut port = arm.port();
+        port.write_all(&packet(1, PING, &[])).unwrap();
+        assert_eq!(port.bytes_to_read().unwrap(), 6);
+        port.clear(ClearBuffer::Input).unwrap();
+        assert_eq!(port.bytes_to_read().unwrap(), 0);
+        let ping = packet(1, PING, &[]);
+        port.write_all(&ping[..3]).unwrap();
+        port.clear(ClearBuffer::Output).unwrap();
+        // without the clear, the stale half would swallow the next header
+        let rx = roundtrip(&mut port, &packet(2, PING, &[]));
+        assert_eq!(&rx[..3], [0xFF, 0xFF, 2]);
+    }
+
+    #[test]
+    fn unread_answers_are_capped_like_a_receive_buffer() {
+        use serialport::SerialPort;
+        let arm = VirtualArm::so101();
+        let mut port = arm.port();
+        let ping = packet(1, PING, &[]);
+        for _ in 0..2000 {
+            port.write_all(&ping).unwrap();
+        }
+        assert_eq!(port.bytes_to_read().unwrap() as usize, RX_CAPACITY);
+    }
+
+    #[test]
+    fn a_flood_of_garbage_is_skipped_in_linear_time() {
+        let arm = VirtualArm::so101();
+        let mut port = arm.port();
+        let mut tx = vec![0x00; 4 << 20];
+        tx.push(0xFF); // a lone FF at the end: half a header, kept
+        port.write_all(&tx).unwrap();
+        let rx = roundtrip(&mut port, &packet(3, PING, &[])[1..]);
+        assert_eq!(&rx[..3], [0xFF, 0xFF, 3]);
     }
 }

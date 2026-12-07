@@ -435,4 +435,12 @@ mod tests {
         let e = bus.read_register(4, "present_position").unwrap_err();
         assert!(matches!(e, Error::Timeout), "{e}");
     }
+
+    #[test]
+    fn an_id_change_is_answered_from_the_old_id() {
+        let (_arm, mut bus) = so101();
+        bus.bus_mut().change_id(sts3215::DEFINITION, 1, 7).unwrap();
+        let found: Vec<u8> = bus.scan(&[1, 7]).unwrap().into_keys().collect();
+        assert_eq!(found, [7]);
+    }
 }

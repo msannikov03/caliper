@@ -64,9 +64,9 @@ pub fn setup_motor(bus: &mut FeetechBus, slot: usize) -> Result<MotorSetup, Erro
 fn set_up(bus: &mut FeetechBus, slot: usize) -> Result<MotorSetup, Error> {
     let (name, target) = (SO101_MOTORS[slot], SO101_IDS[slot]);
     let (found, shared) = find_motors(bus)?;
-    if let Some(b) = shared {
+    if let Some((b, id)) = shared {
         return Err(Error::Backend(format!(
-            "several motors answer as id 1 at {b} baud: plug in only the {name}'s motor"
+            "several motors answer as id {id} at {b} baud: plug in only the {name}'s motor"
         )));
     }
     let (b, id, model) = match found[..] {
@@ -143,11 +143,13 @@ fn close_lock(bus: &mut FeetechBus, id: u8) -> Result<(), Error> {
 type Found = (u32, u8, u16);
 
 /// Every motor answering, as (baud, id, model), over every baud rate the STS3215
-/// knows, and the first rate (if any) where answers to id 1, the factory id, come
-/// back garbled: several fresh motors answering at once. A rate the port cannot
+/// knows, and the first (rate, id) (if any) whose answers come back garbled:
+/// several motors answering as one id, such as fresh ones all at id 1. At each rate
+/// one broadcast ping finds any id, and each of the SO-101's ids is also asked on
+/// its own, so a collision the broadcast loses is still seen. A rate the port cannot
 /// take is skipped (no write reaches a motor there either); a search that fails is
 /// an error, as a motor could hide behind it.
-fn find_motors(bus: &mut FeetechBus) -> Result<(Vec<Found>, Option<u32>), Error> {
+fn find_motors(bus: &mut FeetechBus) -> Result<(Vec<Found>, Option<(u32, u8)>), Error> {
     let mut found = Vec::new();
     let mut shared = None;
     for b in FeetechBus::bauds() {
@@ -157,8 +159,12 @@ fn find_motors(bus: &mut FeetechBus) -> Result<(Vec<Found>, Option<u32>), Error>
         let ids = bus
             .broadcast_scan()
             .map_err(|e| Error::Backend(format!("the search at {b} baud failed: {e}")))?;
-        if shared.is_none() && bus.probe(1) == Probe::Garbled {
-            shared = Some(b);
+        for id in SO101_IDS {
+            match bus.probe(id) {
+                Probe::Garbled if shared.is_none() => shared = Some((b, id)),
+                Probe::Answers(m) if !ids.contains_key(&id) => found.push((b, id, m)),
+                _ => {}
+            }
         }
         found.extend(ids.into_iter().map(|(id, m)| (b, id, m)));
     }
@@ -450,9 +456,9 @@ mod tests {
         kit.set_plugged(0, true);
         let mut bus = FeetechBus::virtual_so101(&kit);
         bus.change_baud(1, 57_600).unwrap();
-        // answers before the rate's: the search (ping, model, probe of id 1, all at
-        // 57600), the clean check (3 × model and position), the id change (torque,
-        // lock, id) and the rate change's torque and lock
+        // answers before the rate's: the search (ping, model, probe of id 1; at
+        // 57600, where it is), the clean check (3 × model and position), the id
+        // change (torque, lock, id) and the rate change's torque and lock
         kit.corrupt_after(3 + 6 + 3 + 2, 1);
         let e = setup_motor(&mut bus, 4).unwrap_err().to_string();
         assert!(e.contains("setup stopped part-way"), "{e}");
@@ -466,5 +472,24 @@ mod tests {
             (1_000_000, 5, false)
         );
         assert!(kit.snapshot(0).lock);
+    }
+
+    // Two motors sharing an id other than the factory's, beside a third: the
+    // collision is seen, and nothing is written.
+    #[test]
+    fn a_collision_at_any_so101_id_is_refused() {
+        let kit = VirtualArm::fresh_kit(3);
+        let mut bus = FeetechBus::virtual_so101(&kit);
+        for slot in [0, 1] {
+            alone(&kit, slot);
+            bus.change_id(1, 3).unwrap();
+        }
+        for slot in 0..3 {
+            kit.set_plugged(slot, true);
+        }
+        let before = snapshots(&kit);
+        let e = setup_motor(&mut bus, 1).unwrap_err().to_string();
+        assert!(e.contains("several motors answer as id 3"), "{e}");
+        assert_eq!(snapshots(&kit), before);
     }
 }

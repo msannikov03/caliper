@@ -11,13 +11,17 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+### Changed
+- Studio: on windows 1100 px wide or narrower, the Conditioning card folds
+  to its status line and gauge (plus the way-out note near a singularity),
+  so it covers less of the 3D view; the chevron unfolds the full card.
+
 ### Fixed
 - Studio Data mode: episode charts often showed only axes and a grid, with
   no lines and no time labels. The split-cursor repaint, which also runs
   when a chart first appears, reset the chart's time range before the plot
-  had one; it now only repaints. Switching from
-  a short episode to a longer one no longer keeps the short episode's time
-  range.
+  had one; it now only repaints. Switching from a short episode to a longer
+  one no longer keeps the short episode's time range.
 
 ## [0.4.0] — 2026-12-06
 

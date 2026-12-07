@@ -18,6 +18,9 @@
 //!   measured on an STS3215). RESET (0x0A), a change of operating mode or a power
 //!   cycle clears it; RESET also turns the torque off, as the reverse-engineered
 //!   firmware's `encoder_home_reset` does.
+//! - **A goal turns the torque on:** in position mode, writing a goal sets
+//!   `torque_enable`, as the reverse-engineered firmware does. So a goal is never
+//!   written to a servo meant to stay limp.
 //! - **One joint per servo:** mechanical stops, a speed- and acceleration-limited
 //!   position controller, load, a coarse temperature rise, and the voltage,
 //!   overheating and overload alarms.
@@ -435,6 +438,17 @@ impl Servo {
                 // a new homing offset moves the homed position: the firmware's turn
                 // tracking sees the jump at its next read
                 self.track_turns();
+                // a goal in position (or step) mode turns the torque on: the
+                // reverse-engineered firmware's pid_compute sets torque_enable on
+                // every goal update in those modes
+                let goal = reg::GOAL..reg::GOAL + 2;
+                let written = usize::from(addr)..usize::from(addr) + data.len();
+                if written.start < goal.end
+                    && goal.start < written.end
+                    && matches!(self.mem[reg::MODE], 0 | 3)
+                {
+                    self.mem[reg::TORQUE] = 1;
+                }
                 answers_all.then(|| (self.alarms(), Vec::new()))
             }
             FACTORY_RESET => {

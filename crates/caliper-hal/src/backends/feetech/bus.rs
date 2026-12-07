@@ -33,8 +33,10 @@ const STATE: [&str; 5] = [
     "present_temperature",
 ];
 
-/// Read timeout of a real port. A motor that does not answer costs this much.
-const PORT_TIMEOUT: Duration = Duration::from_millis(15);
+/// Read timeout of a real port. A motor that does not answer costs this much. The
+/// vendor SDKs allow 16 ms for the latency timer of a USB serial adapter, which can
+/// hold a short answer that long before passing it on.
+const PORT_TIMEOUT: Duration = Duration::from_millis(20);
 
 /// The alarm bits a servo reports in every answer (the status packet's error byte,
 /// which on a Feetech servo only reports alarms). Bits 1–3 as the
@@ -120,7 +122,9 @@ impl FeetechBus {
     /// The servos `ids` behind an already open port.
     pub fn with_port(port: Box<dyn SerialPort>, ids: &[u8]) -> Self {
         let baud = port.baud_rate().unwrap_or(1_000_000);
-        let motors = ids.iter().map(|&id| (id, sts3215::DEFINITION)).collect();
+        // every id can be read (a new motor answers at its factory id); `ids` are those
+        // the sync reads and writes cover
+        let motors = (0..=253).map(|id| (id, sts3215::DEFINITION)).collect();
         FeetechBus {
             bus: Bus::new(port, motors),
             ids: ids.to_vec(),
@@ -189,10 +193,18 @@ impl FeetechBus {
         self.retries
     }
 
-    /// Which of `ids` answer, with their model number. Reaches ids the bus does not
-    /// hold (a new motor at its factory id).
+    /// Which of `ids` answer, with their model number: a read of each, retried, under
+    /// the port's own timeout (rustypot's `scan` waits only 5 ms at 1 Mbaud, which a
+    /// USB adapter's latency can outlast). Reaches ids the bus does not hold (a new
+    /// motor at its factory id). An absent id costs a timeout per try.
     pub fn scan(&mut self, ids: &[u8]) -> Result<BTreeMap<u8, u16>, Error> {
-        self.bus.scan(sts3215::DEFINITION, ids).map_err(bus_err)
+        Ok(ids
+            .iter()
+            .filter_map(|&id| {
+                let m = self.read_register(id, "model_number").ok()?;
+                Some((id, m as u16))
+            })
+            .collect())
     }
 
     /// Every servo's position, speed, load, voltage, temperature and alarms, in one

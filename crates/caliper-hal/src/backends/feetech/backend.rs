@@ -103,6 +103,7 @@ impl FeetechBackend {
         if !problems.is_empty() {
             return Err(Error::Backend(problems.join("; ")));
         }
+        check_position_mode(&mut bus)?;
         let differ = cal.differences(&mut bus)?;
         if !differ.is_empty() {
             return Err(Error::Calibration(format!(
@@ -184,7 +185,9 @@ impl FeetechBackend {
             .filter(|&(_, t)| t != 0)
             .map(|(g, _)| g)
             .collect();
+        // a servo can fall silent after the read: then servo by servo
         self.set_goals_checked(&goals)
+            .or_else(|_| self.hold_one_by_one())
     }
 
     /// Hold servo by servo: one try each first, so a dead motor does not hold up
@@ -210,8 +213,13 @@ impl FeetechBackend {
             .iter()
             .map(|(i, e)| format!("{} (id {}): {e}", SO101_MOTORS[*i], SO101_IDS[*i]))
             .collect();
+        let others = if failed.len() < 6 {
+            "; the others answered and hold (or stay limp)"
+        } else {
+            ""
+        };
         Err(Error::Backend(format!(
-            "could not hold {}; the others hold",
+            "could not hold {}{others}",
             names.join("; ")
         )))
     }
@@ -268,6 +276,29 @@ impl FeetechBackend {
     }
 }
 
+/// Every motor in position mode (0), or an error naming those that are not: in
+/// another mode a goal does not hold, and the torque drives at the mode's speed or
+/// PWM. The mode lives in EEPROM, which the backend does not write.
+fn check_position_mode(bus: &mut FeetechBus) -> Result<(), Error> {
+    let modes = bus.sync_read_register("operating_mode")?;
+    let wrong: Vec<String> = (0..6)
+        .filter(|&i| modes[i] != 0)
+        .map(|i| {
+            format!(
+                "{} (id {}) is in mode {}",
+                SO101_MOTORS[i], SO101_IDS[i], modes[i]
+            )
+        })
+        .collect();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Backend(format!(
+        "{}, not position mode (0): set the motors up again",
+        wrong.join("; ")
+    )))
+}
+
 /// Check that a model's joints are the SO-101's in the backend's order: joint `i`
 /// named after motor `i` (`shoulder_pan` … `gripper`, TheRobotStudio's current
 /// URDF) or numbered after its id (`"1"` … `"6"`, the older one Caliper's zoo
@@ -301,6 +332,7 @@ impl RobotBackend for FeetechBackend {
         if self.estopped {
             return Err(Error::EStopActive);
         }
+        check_position_mode(&mut self.bus)?;
         let raw = self.read_raw()?;
         if let Some(out) = self.out_of_range(&raw) {
             return Err(Error::Backend(format!(
@@ -539,6 +571,14 @@ mod tests {
         b.enable().unwrap();
         b.command_joint_positions(&[3.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             .unwrap();
+        // the goal written is the range's edge (the servo's own limits would clamp
+        // it too, so look at what was sent), both ways
+        assert_eq!(arm.snapshot(0).goal, b.calibration().motors()[0].range_max);
+        b.command_joint_positions(&[-3.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        assert_eq!(arm.snapshot(0).goal, b.calibration().motors()[0].range_min);
+        b.command_joint_positions(&[3.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .unwrap();
         b.step(3.0).unwrap();
         // the recorded range ends at the stop (115°): the servo is not driven into it
         assert!(
@@ -587,10 +627,17 @@ mod tests {
     fn disable_holds_and_release_torque_lets_go() {
         let (arm, mut b) = arm();
         b.enable().unwrap();
-        b.command_joint_positions(&[0.5, 0.0, 0.0, 0.0, 0.0, 0.0])
+        b.command_joint_positions(&[1.5, 0.0, 0.0, 0.0, 0.0, 0.0])
             .unwrap();
-        b.step(2.0).unwrap();
-        b.disable().unwrap();
+        b.step(0.2).unwrap();
+        b.disable().unwrap(); // mid-move
+        let at = arm.joint_deg(0);
+        b.step(1.0).unwrap();
+        assert!(
+            (arm.joint_deg(0) - at).abs() < 2.0,
+            "held near {at}: {}",
+            arm.joint_deg(0)
+        );
         assert!(arm.snapshot(0).torque_on);
         assert!(matches!(
             b.command_joint_positions(&[0.0; 6]),
@@ -693,6 +740,28 @@ mod tests {
         );
     }
 
+    // The goals read back fail (the line goes bad after the state read): the hold
+    // falls back to servo by servo, so a servo that missed its goal still holds.
+    #[test]
+    fn a_hold_whose_check_fails_goes_servo_by_servo() {
+        let (arm, mut b) = arm();
+        b.enable().unwrap();
+        b.command_joint_positions(&[0.0, 0.0, 1.2, 0.0, 0.0, 0.0])
+            .unwrap();
+        b.step(0.2).unwrap();
+        arm.miss_sync_writes(2, 1);
+        // the torque and state reads (12 answers) pass; every try of the read-back fails
+        arm.corrupt_after(12, 18);
+        b.estop().unwrap();
+        let at = arm.joint_deg(2);
+        b.step(1.0).unwrap();
+        assert!(
+            (arm.joint_deg(2) - at).abs() < 2.0,
+            "held near {at}: {}",
+            arm.joint_deg(2)
+        );
+    }
+
     // An e-stop with one motor silent still holds the five that answer, and names
     // the silent one.
     #[test]
@@ -716,6 +785,23 @@ mod tests {
                 arm.joint_deg(i)
             );
         }
+    }
+
+    // A motor not in position mode: refused at connect, and at enable if it got
+    // there after (through the raw bus). Nothing is written.
+    #[test]
+    fn a_motor_not_in_position_mode_is_refused() {
+        let (arm, mut b) = arm();
+        let cal = *b.calibration();
+        b.bus_mut().set_torque(false).unwrap();
+        b.bus_mut().write_register(3, "operating_mode", 1).unwrap();
+        let e = b.enable().unwrap_err().to_string();
+        assert!(e.contains("elbow_flex (id 3) is in mode 1"), "{e}");
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+        let e = FeetechBackend::virtual_so101(&arm, cal)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("elbow_flex (id 3) is in mode 1"), "{e}");
     }
 
     // A limp arm stays limp: on an STS3215 a goal turns the torque on, so a hold

@@ -8,6 +8,9 @@ use crate::{Error, JointState, RobotBackend, check_finite, check_len};
 /// The baud rate LeRobot's motor setup leaves an SO-101 at.
 pub const SO101_BAUD: u32 = 1_000_000;
 
+/// The acceleration LeRobot sets on every motor (in units of 100 steps/s²).
+const ACCELERATION: i64 = 254;
+
 /// How far outside its calibrated range a joint may rest and still be enabled,
 /// raw steps (about 4°). The servo's limits clamp its goal, so enabling a joint
 /// outside them moves it to the nearer limit: a few steps, not across the arm.
@@ -234,6 +237,21 @@ impl FeetechBackend {
         self.bus.write_register(id, "goal_position", present)
     }
 
+    /// LeRobot's acceleration settings, as its follower writes them at every
+    /// connect: both live in RAM, so a power cycle loses them. Only motors whose
+    /// value differs are written, each acknowledged.
+    fn set_acceleration(&mut self) -> Result<(), Error> {
+        for name in ["acceleration", "maximum_acceleration"] {
+            let now = self.bus.sync_read_register(name)?;
+            for (i, v) in now.into_iter().enumerate() {
+                if v != ACCELERATION {
+                    self.bus.write_register(SO101_IDS[i], name, ACCELERATION)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Set the goals of some servos in one sync write, read them back, and write
     /// any a servo missed again, one by one and answered. A sync write is not
     /// answered, so a servo that missed it would otherwise keep its old goal and,
@@ -350,6 +368,7 @@ impl RobotBackend for FeetechBackend {
         // comes back, so nothing moves (the goal itself turns the torque on)
         self.bus.set_torque(false)?;
         self.bus.reset_turn_count()?;
+        self.set_acceleration()?;
         let raw = self.read_raw()?;
         let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
         self.set_goals_checked(&goals)?;
@@ -503,6 +522,28 @@ mod tests {
             b.command_joint_positions(&[0.0, f64::NAN, 0.0, 0.0, 0.0, 0.0]),
             Err(Error::NonFinite { .. })
         ));
+    }
+
+    // The acceleration lives in RAM: every enable sets it again, as LeRobot's
+    // connect does, and writes nothing when it is already set.
+    #[test]
+    fn enable_sets_the_acceleration_a_power_cycle_lost() {
+        let (arm, mut b) = arm();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        b.enable().unwrap();
+        for name in ["acceleration", "maximum_acceleration"] {
+            assert_eq!(probe.sync_read_register(name).unwrap(), [254; 6], "{name}");
+        }
+        arm.power_cycle();
+        assert_eq!(probe.sync_read_register("acceleration").unwrap(), [0; 6]);
+        b.enable().unwrap();
+        assert_eq!(probe.sync_read_register("acceleration").unwrap(), [254; 6]);
+
+        let before = arm.stats().writes;
+        b.enable().unwrap();
+        // torque and lock off (12), the goal sync write (1), torque and lock on
+        // (12): nothing for the acceleration
+        assert_eq!(arm.stats().writes - before, 25);
     }
 
     #[test]

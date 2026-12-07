@@ -139,12 +139,15 @@ fn close_lock(bus: &mut FeetechBus, id: u8) -> Result<(), Error> {
     Ok(())
 }
 
+/// A motor answering: (baud, id, model).
+type Found = (u32, u8, u16);
+
 /// Every motor answering, as (baud, id, model), over every baud rate the STS3215
 /// knows, and the first rate (if any) where answers to id 1, the factory id, come
 /// back garbled: several fresh motors answering at once. A rate the port cannot
 /// take is skipped (no write reaches a motor there either); a search that fails is
 /// an error, as a motor could hide behind it.
-fn find_motors(bus: &mut FeetechBus) -> Result<(Vec<(u32, u8, u16)>, Option<u32>), Error> {
+fn find_motors(bus: &mut FeetechBus) -> Result<(Vec<Found>, Option<u32>), Error> {
     let mut found = Vec::new();
     let mut shared = None;
     for b in FeetechBus::bauds() {

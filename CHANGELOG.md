@@ -48,7 +48,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   the model, supply voltage and temperature against each servo's own limits,
   servo alarms, calibration, a joint outside its range, the operating mode,
   failed reads, and settings that differ from LeRobot's. A healthy, calibrated
-  arm gives no findings, and every refusal of `FeetechBackend` has a code. The
+  arm gives no findings, and every refusal of `FeetechBackend` the motors cause
+  has a code. The
   backend now also refuses motors reporting multi-turn positions. The virtual
   SO-101 now carries the settings LeRobot writes. **Tested against the virtual
   arm only.**

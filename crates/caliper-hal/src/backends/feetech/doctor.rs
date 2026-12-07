@@ -160,9 +160,8 @@ pub fn diagnose_port(path: &str, cal: Option<&So101Calibration>) -> HwReport {
 fn port_finding(path: &str, e: &Error) -> HwFinding {
     let text = e.to_string();
     let lower = text.to_lowercase();
-    let ports: Vec<String> = serialport::available_ports()
-        .map(|ps| ps.into_iter().map(|p| p.port_name).collect())
-        .unwrap_or_default();
+    let listed = serialport::available_ports()
+        .map(|ps| ps.into_iter().map(|p| p.port_name).collect::<Vec<String>>());
     let fix = if lower.contains("permission") {
         "Your user may not open serial ports: on Linux, add it to the `dialout` group \
          (then log out and in)."
@@ -170,12 +169,17 @@ fn port_finding(path: &str, e: &Error) -> HwFinding {
     } else if lower.contains("busy") || lower.contains("resource") {
         "Another program has the port open (LeRobot, a terminal, another Studio): close it."
             .to_string()
-    } else if ports.is_empty() {
-        "No serial port is present: plug the arm's controller board in (USB), and check \
-         its cable carries data."
-            .to_string()
     } else {
-        format!("Ports present: {}. Pick the arm's.", ports.join(", "))
+        match listed {
+            Ok(ports) if ports.is_empty() => "No serial port is present: plug the arm's \
+                 controller board in (USB), and check its cable carries data."
+                .to_string(),
+            Ok(ports) => format!("Ports present: {}. Pick the arm's.", ports.join(", ")),
+            Err(e) => format!(
+                "The serial ports could not be listed ({e}): check the path, and that the \
+                 arm's controller board is plugged in."
+            ),
+        }
     };
     HwFinding {
         code: code::PORT.to_string(),

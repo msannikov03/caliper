@@ -9,6 +9,46 @@
   width: 288px;
   max-width: 100%;
 }
+/* the fold toggle only exists on narrow windows (see the media query below) */
+.sing-hud .h-toggle {
+  display: none;
+  width: 20px;
+  height: 20px;
+  margin: -2px -6px -2px -2px;
+}
+.sing-hud .h-toggle svg {
+  transition: transform 0.15s ease;
+}
+.sing-hud[data-open] .h-toggle svg {
+  transform: rotate(180deg);
+}
+/* Narrow windows (the joint deck's breakpoint too): fold to the header and the
+   gauge, so the card covers about a third of the area it does unfolded. The
+   singularity note stays: it says how to get out. */
+@media (max-width: 1100px) {
+  /* two classes: App.css's .hud-card { width: 100% } loads later and would win */
+  .sing-hud.hud-card:not([data-open]) {
+    width: 232px;
+  }
+  .sing-hud .h-toggle {
+    display: grid;
+    margin-left: auto;
+  }
+  .sing-hud .h-status {
+    white-space: nowrap;
+  }
+  /* folded, the status names the card ("Well conditioned", "Near: wrist
+     singularity"), so the title goes and the status leads, on one line even
+     for the longest kind */
+  .sing-hud:not([data-open]) .h-title,
+  .sing-hud:not([data-open]) .ellipse-wrap,
+  .sing-hud:not([data-open]) .gauge-legend {
+    display: none;
+  }
+  .sing-hud:not([data-open]) .h-status {
+    margin-left: 0;
+  }
+}
 .sing-hud .h-status {
   color: var(--good);
 }

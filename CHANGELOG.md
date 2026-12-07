@@ -11,6 +11,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+### Changed
+- Studio: on windows 1100 px wide or narrower, the Conditioning card folds
+  to its status line and gauge (plus the way-out note near a singularity),
+  so it covers less of the 3D view; the chevron unfolds the full card.
+
 ## [0.4.0] — 2026-12-06
 
 ### Changed

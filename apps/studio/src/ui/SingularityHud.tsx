@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useStore } from "../store";
 import { proximity, severity } from "../sevColor";
 import "./hud.css";
@@ -18,6 +19,9 @@ const KIND_NOTE: Record<string, string> = {
 
 export function SingularityHud() {
   const r = useStore((s) => s.report);
+  // narrow windows (hud.css, <= 1100 px): the card folds to its header and
+  // gauge so it covers less of the 3D view; the chevron unfolds it
+  const [open, setOpen] = useState(false);
   if (!r) return null;
 
   const f = severity(r.sigmaMin, r.epsActivate); // 1 = well-conditioned, 0 = singular
@@ -40,13 +44,22 @@ export function SingularityHud() {
   const ry = smax > 0 ? Math.max(2, (r.sigmaMin / smax) * RMAX) : 2;
 
   return (
-    <div className="sing-hud hud-card" data-state={singular ? near : "ok"}>
+    <div className="sing-hud hud-card" data-state={singular ? near : "ok"} data-open={open || undefined}>
       <div className="h-head">
         <span className="h-title">Conditioning</span>
         <span className="h-status">
           {singular ? <Icon name="alert" size={13} stroke={2.1} /> : <span className="led" />}
           {label}
         </span>
+        <button
+          className="icon-btn h-toggle"
+          aria-expanded={open}
+          aria-label={open ? "hide the conditioning details" : "show the conditioning details"}
+          title={open ? "hide details" : "show details"}
+          onClick={() => setOpen((o) => !o)}
+        >
+          <Icon name="chevron" size={13} />
+        </button>
       </div>
       <div className="h-body ellipse-wrap">
         <div className="ellipse-box">

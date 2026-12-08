@@ -14,8 +14,7 @@ import { SO101_JOINTS, type HwTone } from "./hw";
 
 /** Camel-case mirror of hal's `StopCheck`. */
 export type HwStopCheck =
-  | { reached: true; errorDeg: number }
-  | { reached: false; shortDeg: number };
+  { reached: true; errorDeg: number } | { reached: false; shortDeg: number };
 
 /** Camel-case mirror of hal's `JointCheck`, with its `shift_deg()`. */
 export interface HwJointCheck {
@@ -75,18 +74,28 @@ export function checkRowView(
     };
   }
   if (!low.reached || !high.reached) {
-    const which = !low.reached && !high.reached ? "both stops" : !low.reached ? "the low stop" : "the high stop";
-    const short = [low, high]
-      .map((s, i) => (s.reached ? null : `${i === 0 ? "low" : "high"} ${s.shortDeg.toFixed(0)}° away`))
+    // one line: the card says above to take each joint to both stops
+    const away = [low, high]
+      .map((s, i) =>
+        s.reached
+          ? null
+          : `${i === 0 ? "low" : "high"} ${s.shortDeg.toFixed(0)}°`,
+      )
       .filter((x) => x !== null)
       .join(", ");
-    return { tone: "idle", label: `take it to ${which}`, detail: short, ok: false };
+    return { tone: "idle", label: `${away} away`, detail: null, ok: false };
   }
-  const worst = Math.abs(low.errorDeg) >= Math.abs(high.errorDeg) ? "low" : "high";
+  const worst =
+    Math.abs(low.errorDeg) >= Math.abs(high.errorDeg) ? "low" : "high";
   const err = worst === "low" ? low.errorDeg : high.errorDeg;
   if (Math.abs(err) <= tol) {
     const most = Math.max(Math.abs(low.errorDeg), Math.abs(high.errorDeg));
-    return { tone: "ok", label: `within ${most.toFixed(1)}°`, detail: null, ok: true };
+    return {
+      tone: "ok",
+      label: `within ${most.toFixed(1)}°`,
+      detail: null,
+      ok: true,
+    };
   }
   // one stop off: past it, the recording fell short of it; short of it, the
   // stop was not pushed home now (or it moved)
@@ -106,9 +115,12 @@ export function checkVerdict(
   rows: readonly HwJointCheck[],
   tol: number = CHECK_TOLERANCE_DEG,
 ): { tone: HwTone; label: string; passed: boolean } {
-  if (rows.length < SO101_JOINTS.length) return { tone: "idle", label: "starting…", passed: false };
+  if (rows.length < SO101_JOINTS.length)
+    return { tone: "idle", label: "starting…", passed: false };
   const views = rows.map((r, i) => checkRowView(i, r, tol));
-  const off = views.filter((v) => v.tone === "danger" || v.tone === "warn").length;
+  const off = views.filter(
+    (v) => v.tone === "danger" || v.tone === "warn",
+  ).length;
   const todo = views.filter((v) => v.tone === "idle" && !v.ok).length;
   if (off > 0) {
     return {
@@ -118,7 +130,11 @@ export function checkVerdict(
     };
   }
   if (todo > 0) {
-    return { tone: "idle", label: `${todo} ${todo === 1 ? "joint" : "joints"} to go`, passed: false };
+    return {
+      tone: "idle",
+      label: `${todo} ${todo === 1 ? "joint" : "joints"} to go`,
+      passed: false,
+    };
   }
   return { tone: "ok", label: "checks out", passed: true };
 }

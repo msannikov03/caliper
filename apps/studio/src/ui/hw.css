@@ -185,6 +185,10 @@
   flex: 1;
   min-width: 0;
 }
+/* over .card .hint's muted grey */
+.cal-save .hint.tone-warn {
+  color: var(--caution);
+}
 .cal-rows {
   display: flex;
   flex-direction: column;
@@ -192,7 +196,7 @@
 }
 .cal-row {
   display: grid;
-  grid-template-columns: 92px minmax(40px, 1fr) auto auto;
+  grid-template-columns: 92px minmax(40px, 1fr) 3.2em auto;
   align-items: center;
   gap: 8px;
   font-size: 11.5px;
@@ -235,10 +239,6 @@
   background: var(--field);
   border: 1px solid var(--border);
 }
-.cal-gauge.none {
-  background: none;
-  border-color: transparent;
-}
 .cal-gauge .band {
   position: absolute;
   top: 0;
@@ -262,12 +262,15 @@
   display: inline-flex;
   gap: 2px;
 }
+.cal-hand-gap {
+  visibility: hidden;
+}
 .cal-hand .btn.small {
   padding: 1px 6px;
   font-size: 10.5px;
 }
 .cal-verdict {
+  margin: 0;
   font-size: 11.5px;
   font-weight: 600;
-  white-space: nowrap;
 }

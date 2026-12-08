@@ -377,6 +377,8 @@ describe("the calibration wizard", () => {
     S.hw = connected({ unsaved: true, file: "/data/calibrations/so101-20261207-2300.json" });
     render(<HwCard />);
     expect(host.textContent).toContain("app's data folder");
+    // a caution, not an error: nothing failed
+    expect(host.querySelector(".cal-save .hint")?.className).toContain("tone-warn");
     act(() => button("Save as").click());
     expect(S.hwSaveCalibration).toHaveBeenCalled();
     // in a file: disconnecting asks nothing
@@ -403,10 +405,13 @@ describe("the calibration wizard", () => {
     expect(button("Torque on").disabled).toBe(true);
     act(() => button("Done").click());
     expect(S.hwCheckDone).toHaveBeenCalled();
+    expect(button("End check").className).not.toContain("primary");
     S.hw = connected({ ...limp, check: { final: true, rows: rows.map(() => row(reached)), error: null } });
     render(<HwCard />);
     expect(host.textContent).toContain("checks out");
     expect(host.textContent).not.toContain("Done");
+    // measured: ending it is what is left
+    expect(button("End check").className).toContain("primary");
     act(() => button("End check").click());
     expect(S.hwCheckEnd).toHaveBeenCalled();
   });

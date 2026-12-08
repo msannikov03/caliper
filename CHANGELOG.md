@@ -143,13 +143,18 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   moved by holding a joint's − or + in the deck (the UI renews the press every
   0.1 s; one not renewed for 0.3 s ends); letting go stops it, as do the
   pointer leaving the button, a context menu, the window losing focus, a
-  hidden tab, Stop and torque off. Speed 30°/s to start, 5 to 90°/s on a
+  hidden tab, Stop and torque off. It stops at its last goal, which the
+  joint lags a little (on the virtual arm under 1° at 30°/s, about 2° at
+  90°/s). Speed 30°/s to start, 5 to 90°/s on a
   slider; the servos themselves are capped. No goal goes within 3° of a
   joint's recorded stops or past the model's limits; a joint resting on a
   stop may stay or come in, never go further out. A joint 10° or more from
   where it was sent (an obstacle) stops the jog, and the arm is held where it
-  is until Clear. Torque off, a calibration and disconnecting put the servos
-  back to their top speed, for whatever drives them next. **Tested against
+  is until Clear. A motor that lets go by itself (an overload trip) stops
+  the jog until the torque is turned on again, a failed read in between
+  included. Torque off, a calibration and disconnecting put the servos back
+  to their top speed, for whatever drives them next, once each holding one
+  is held where it is (a hold that fails leaves the cap in). **Tested against
   the virtual arm only**; the 10° is a placeholder until a real arm's sag
   under load is measured.
 - `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;

@@ -909,7 +909,7 @@ impl LinkState {
             Link::Arm(mut b) => {
                 let prev = *b.calibration();
                 // the servos' top speed back, for whatever drives them next
-                let _ = b.release_speed_cap();
+                uncap(&mut b);
                 (b.into_bus(), Some(prev))
             }
             Link::Uncalibrated(bus) => (bus, None),
@@ -1111,12 +1111,18 @@ impl LinkState {
         // top speed again: a cap left in them would slow whatever drives them
         // next (LeRobot never writes it)
         if let Some(Link::Arm(b)) = self.link.as_mut() {
-            if b.is_enabled() {
-                let _ = b.disable();
-            }
-            let _ = b.release_speed_cap();
+            uncap(b);
         }
         left
+    }
+}
+
+/// The servos' top speed back, once each holding one's goal is where it is: a
+/// goal left ahead of a joint (a jog's, or one it lags) would be run to at full
+/// speed. A hold that fails leaves the cap in.
+fn uncap(b: &mut FeetechBackend) {
+    if b.disable().is_ok() {
+        let _ = b.release_speed_cap();
     }
 }
 
@@ -1721,6 +1727,58 @@ mod tests {
         assert!((s.goal - s.present).abs() <= 2, "held where it is: {s:?}");
     }
 
+    // A calibration started mid-jog: the jogged joint's goal is brought to
+    // where it is before the servos get their top speed back (a goal left
+    // ahead of it would be run to at full speed until the torque goes off).
+    #[test]
+    fn a_calibration_started_mid_jog_holds_before_it_uncaps() {
+        let (arm, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 20);
+        let at = arm.snapshot(0);
+        assert!(at.goal - at.present > 5, "the goal leads: {at:?}");
+        ok(&mut l, HwRequest::CalibrateStart);
+        assert_eq!(goal_speeds(&arm), [0; 6]);
+        // the goal register as the hold left it (the calibration then moves
+        // the homing offset, so the present reads otherwise)
+        let s = arm.snapshot(0);
+        assert!(
+            (s.goal - at.present).abs() <= 2,
+            "held at {} before the cap went: {s:?}",
+            at.present
+        );
+    }
+
+    // A hold that fails as the session ends leaves the cap in: the goal left
+    // ahead of the jogged joint is not run to at full speed.
+    #[test]
+    fn a_failed_hold_at_the_end_leaves_the_cap_in() {
+        // the answers a failing hold uses up, counted on a twin
+        let used = {
+            let (arm, mut l) = jog_link();
+            press(&mut l, 1, 0, 1).unwrap();
+            tick(&mut l, 20);
+            let before = arm.stats().corrupted;
+            arm.corrupt_next(100_000);
+            let Some(Link::Arm(b)) = l.link.as_mut() else {
+                panic!("an arm")
+            };
+            assert!(b.disable().is_err());
+            arm.corrupt_next(0);
+            (arm.stats().corrupted - before) as u32
+        };
+        let (arm, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 20);
+        arm.corrupt_next(used);
+        l.close();
+        assert!(
+            goal_speeds(&arm).iter().all(|&s| s > 0),
+            "{:?}",
+            goal_speeds(&arm)
+        );
+    }
+
     #[test]
     fn a_calibration_runs_through_and_is_kept_in_a_file_at_once() {
         let dir = temp_dir("finish");
@@ -1896,9 +1954,10 @@ mod tests {
     #[test]
     fn a_start_that_fails_part_way_is_undone() {
         let (arm, old, mut l) = arm_link(None);
-        // torque off and the operating mode (12 answers), the first motor's
-        // three factory writes; then the second's homing write, three tries
-        arm.corrupt_after(15, 3);
+        // the hold and the speed cap read (18 answers), torque off and the
+        // operating mode (12), the first motor's three factory writes; then
+        // the second's homing write, three tries
+        arm.corrupt_after(33, 3);
         refused(&mut l, HwRequest::CalibrateStart);
         assert_eq!(l.link_name(), "arm");
         assert!(holds(&arm, &old));

@@ -188,8 +188,13 @@ describe("connecting", () => {
     useStore.getState().setMode("motion");
     useStore.getState().setMode("jog");
     const order: string[] = [];
+    let disconnected!: () => void;
     mockInvoke.mockImplementation(async (cmd: string) => {
       order.push(cmd);
+      if (cmd === "hw_disconnect") {
+        await new Promise<void>((r) => (disconnected = r));
+        order.push("hw_disconnect:done");
+      }
       return cmd === "hw_connect" ? { sessionId: 8, error: null, findings: [] } : undefined;
     });
     const second = useStore.getState().connectHw();
@@ -198,11 +203,13 @@ describe("connecting", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(order).not.toContain("hw_connect");
     resolveFirst(ok7);
+    // the first disconnects what it opened; the second still waits for that
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual(["hw_disconnect"]);
+    disconnected();
     await first;
     await second;
-    // the first's disconnect lands before the second connect, never after it
-    expect(order.indexOf("hw_disconnect")).toBeLessThan(order.indexOf("hw_connect"));
-    expect(order.lastIndexOf("hw_disconnect")).toBeLessThan(order.indexOf("hw_connect"));
+    expect(order).toEqual(["hw_disconnect", "hw_disconnect:done", "hw_connect"]);
     expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
   });
 
@@ -376,6 +383,21 @@ describe("a connected arm", () => {
     expect(s.hw).toBeNull();
     expect(s.hwFindings).toBeNull();
     expect(s.hwError).toBeNull();
+  });
+
+  it("a doctor asked for while a request is out is not sent and clears nothing", async () => {
+    let release!: () => void;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_torque") await new Promise<void>((r) => (release = r));
+      return undefined;
+    });
+    useStore.setState({ hwFindings: [] });
+    const t = useStore.getState().hwTorque(false);
+    await useStore.getState().hwDoctor();
+    expect(invoked("hw_doctor")).toHaveLength(0);
+    expect(useStore.getState().hwFindings).toEqual([]);
+    release();
+    await t;
   });
 
   it("one request at a time", async () => {

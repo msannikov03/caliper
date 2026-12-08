@@ -390,9 +390,14 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     },
 
     async hwDoctor() {
+      // a request already out: this one is not sent, and the findings on
+      // screen stay
+      const s = get();
+      if (!s.hw || s.hwBusy) return;
+      const sid = s.hw.sessionId;
       set({ hwFindings: null });
       const findings = await request<HwFinding[]>(get, set, "hw_doctor");
-      if (findings) set({ hwFindings: findings });
+      if (findings && still(get, sid)) set({ hwFindings: findings });
     },
 
     dismissHwFindings() {

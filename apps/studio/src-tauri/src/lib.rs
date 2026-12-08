@@ -38,6 +38,9 @@ use tauri::Manager;
 mod calib_files;
 mod hw;
 mod hw_link;
+// wired into the session thread in PR5's hw_link step
+#[cfg_attr(not(test), allow(dead_code))]
+mod jog;
 mod live;
 mod policy;
 

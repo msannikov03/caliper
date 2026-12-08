@@ -385,8 +385,9 @@ impl LinkState {
     /// One request, by the link it finds (PR4b-DESIGN.md's table). `holding`:
     /// some motor's torque may be on (on, or not yet read).
     pub(crate) fn serve(&mut self, req: HwRequest, holding: bool) -> Reply {
-        // a notice is about what the last request did
-        self.notice = None;
+        // a notice stays until what it says stops being true (the arm is
+        // calibrated again, the calibration saved): another request does not
+        // clear it before the UI has seen it
         let latched = self.latched;
         let checking = self.check.is_some();
         let refuse_latched = || -> Reply { Err("Stop is latched: clear it first".to_string()) };
@@ -437,11 +438,15 @@ impl LinkState {
                     middle_set,
                     ..
                 } => {
+                    // whatever comes of it, the recording so far is over
                     *middle_set = false;
-                    cal.set_middle(bus).map_err(err)?;
-                    *middle_set = true;
+                    let set = cal.set_middle(bus);
                     self.calib_error = None;
                     self.calib_rows = None;
+                    set.map_err(err)?;
+                    if let Link::Calibrating { middle_set, .. } = self.link() {
+                        *middle_set = true;
+                    }
                     self.sample();
                     Ok(Vec::new())
                 }
@@ -465,6 +470,7 @@ impl LinkState {
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 self.file = Some(path);
                 self.unsaved = false;
+                self.notice = None;
                 Ok(Vec::new())
             }
             HwRequest::CalibrationWrite { path } => {
@@ -495,6 +501,9 @@ impl LinkState {
                 Ok(Vec::new())
             }
             HwRequest::CheckDone => match self.check.as_mut() {
+                Some(c) if c.error.is_some() => {
+                    Err("the check failed part-way: end it and start it again".into())
+                }
                 Some(c) => {
                     c.final_ = true;
                     c.rows = c.inner.final_rows();
@@ -569,6 +578,7 @@ impl LinkState {
             Ok(cal) => {
                 self.calib_rows = None;
                 self.calib_error = None;
+                self.notice = None;
                 self.link = Some(Link::Calibrating {
                     bus,
                     cal,
@@ -578,8 +588,9 @@ impl LinkState {
                 Ok(Vec::new())
             }
             Err(e) => {
-                // part of it may have gone through (factory calibration): undo
-                self.restore(bus, prev);
+                // part of it may have gone through (factory calibration): undo;
+                // what the motors' torque is now is not known
+                self.restore(bus, prev, false);
                 Err(e.to_string())
             }
         }
@@ -606,20 +617,26 @@ impl LinkState {
         self.calib_rows = None;
         self.calib_error = None;
         // kept at once in a file of its own: nothing after this can lose it
-        match &self.calib_dir {
-            Some(dir) => match crate::calib_files::autosave(dir, stamp, &new) {
-                Ok(path) => self.file = Some(path),
+        let kept = match &self.calib_dir {
+            Some(dir) => crate::calib_files::autosave(dir, stamp, &new).map(Some),
+            None => Ok(None),
+        };
+        self.attach(bus, new);
+        if matches!(self.link, Some(Link::Arm(_))) {
+            self.unsaved = true;
+            match kept {
+                Ok(file) => self.file = file,
                 Err(e) => {
                     self.file = None;
                     self.notice = Some(format!(
                         "the calibration could not be kept in a file ({e}): save it"
                     ));
                 }
-            },
-            None => self.file = None,
+            }
+        } else if let (Ok(Some(path)), Some(n)) = (&kept, &self.notice) {
+            // the motors hold it but it would not connect: its file is the way back
+            self.notice = Some(format!("{n}; it is kept in {}", path.display()));
         }
-        self.unsaved = true;
-        self.attach(bus, new);
         Ok(Vec::new())
     }
 
@@ -660,32 +677,42 @@ impl LinkState {
         let Some(Link::Calibrating { bus, prev, .. }) = self.link.take() else {
             unreachable!("only while calibrating");
         };
-        self.restore(bus, prev);
+        self.restore(bus, prev, true);
     }
 
     /// The motors get `prev` back, turn counts cleared, and the bus becomes the
     /// arm again; with nothing to give back, or a failure, an uncalibrated arm.
-    fn restore(&mut self, mut bus: FeetechBus, prev: Option<So101Calibration>) {
+    /// `limp`: every motor is known to have let go (a calibration under way:
+    /// `Calibrator::start` let them all go), so one that does not answer now
+    /// is limp too.
+    fn restore(&mut self, mut bus: FeetechBus, prev: Option<So101Calibration>, limp: bool) {
         self.calib_rows = None;
         self.calib_error = None;
+        // limp first: a turn count is cleared only on a limp motor (one that
+        // holds would drive a whole turn to its goal), and a calibration is
+        // written only to a limp arm
+        let limp = bus.set_torque(false).is_ok() || limp;
+        let written = match &prev {
+            Some(p) if limp => p.write_to(&mut bus).is_ok(),
+            _ => false,
+        };
+        // a turn kept from a joint moved across its encoder's zero is cleared
+        // on every motor, whatever else failed: another tool's first goal
+        // would drive that joint a whole turn (#5324)
+        let turns = limp && bus.reset_turn_count().is_ok();
         match prev {
-            Some(prev) => {
-                let restored = prev
-                    .write_to(&mut bus)
-                    .and_then(|()| bus.reset_turn_count());
-                match restored {
-                    Ok(()) => self.attach(bus, prev),
-                    Err(_) => {
-                        self.link = Some(Link::Uncalibrated(bus));
-                        self.notice = Some(LEFT_UNCALIBRATED.into());
-                    }
-                }
-            }
-            None => {
-                self.link = Some(Link::Uncalibrated(bus));
-                self.notice = Some(LEFT_UNCALIBRATED.into());
-            }
+            Some(prev) if written && turns => self.attach(bus, prev),
+            _ => self.uncalibrated(bus, LEFT_UNCALIBRATED.into()),
         }
+    }
+
+    /// The bus becomes an uncalibrated arm, saying why: no calibration, so no
+    /// file holds it and there is nothing to save.
+    fn uncalibrated(&mut self, bus: FeetechBus, why: String) {
+        self.link = Some(Link::Uncalibrated(bus));
+        self.file = None;
+        self.unsaved = false;
+        self.notice = Some(why);
     }
 
     /// The bus becomes the arm with `cal`; refused, it stays an uncalibrated
@@ -702,11 +729,10 @@ impl LinkState {
                     }
                 }
                 self.link = Some(Link::Arm(b));
+                // calibrated: an earlier "left uncalibrated" is over
+                self.notice = None;
             }
-            Err((e, bus)) => {
-                self.link = Some(Link::Uncalibrated(*bus));
-                self.notice = Some(format!("{LEFT_UNCALIBRATED} ({e})"));
-            }
+            Err((e, bus)) => self.uncalibrated(*bus, format!("{LEFT_UNCALIBRATED} ({e})")),
         }
     }
 
@@ -801,6 +827,14 @@ mod tests {
         cal.differences(&mut bus).unwrap().is_empty()
     }
 
+    /// A calibration no motor of `arm_link`'s arm holds: its pan's stops are
+    /// elsewhere.
+    fn another_calibration() -> So101Calibration {
+        let other = VirtualArm::so101();
+        other.set_stops(0, -90.0, 90.0);
+        calibrate_virtual(&other).unwrap()
+    }
+
     /// The calibration the link's arm is connected with.
     fn held(l: &LinkState) -> So101Calibration {
         match &l.link {
@@ -823,8 +857,11 @@ mod tests {
     fn a_calibration_runs_through_and_is_kept_in_a_file_at_once() {
         let dir = temp_dir("finish");
         let (arm, old, l) = arm_link(Some(dir.clone()));
+        // the app's record starts out wrong: only the session can make it right
+        let wrong = another_calibration();
+        assert_ne!(wrong, old);
         let cache: VirtualCache =
-            std::sync::Arc::new(std::sync::Mutex::new(Some((arm.clone(), old))));
+            std::sync::Arc::new(std::sync::Mutex::new(Some((arm.clone(), wrong))));
         let mut l = l.keeping(cache.clone());
         ok(&mut l, HwRequest::CalibrateStart);
         assert_eq!(l.link_name(), "calibrating");
@@ -970,8 +1007,8 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(Some((arm.clone(), old))));
         // what the app held before is long gone from the motors
         let mut l = l.keeping(cache.clone());
-        cache.lock().unwrap().as_mut().unwrap().1 =
-            calibrate_virtual(&VirtualArm::so101()).unwrap();
+        cache.lock().unwrap().as_mut().unwrap().1 = another_calibration();
+        assert_ne!(cache.lock().unwrap().as_ref().unwrap().1, old);
         ok(&mut l, HwRequest::CalibrationWrite { path: file.clone() });
         assert_eq!(l.link_name(), "arm");
         assert_eq!(
@@ -985,19 +1022,141 @@ mod tests {
         ok(&mut l, HwRequest::TorqueOn);
     }
 
-    // A start that fails part-way is undone as far as it can be, and the link
-    // is never lost.
+    // A start that fails part-way (the first motor's factory calibration
+    // written, the second's write never answered) is undone: the arm again,
+    // holding what it held.
     #[test]
-    fn a_start_that_fails_is_undone() {
+    fn a_start_that_fails_part_way_is_undone() {
         let (arm, old, mut l) = arm_link(None);
+        // torque off and the operating mode (12 answers), the first motor's
+        // three factory writes; then the second's homing write, three tries
+        arm.corrupt_after(15, 3);
+        refused(&mut l, HwRequest::CalibrateStart);
+        assert_eq!(l.link_name(), "arm");
+        assert!(holds(&arm, &old));
+        assert!(l.notice().is_none());
+    }
+
+    // A start that fails and cannot be undone leaves an uncalibrated arm,
+    // saying so; the link is never lost.
+    #[test]
+    fn a_start_that_cannot_be_undone_leaves_it_uncalibrated() {
+        let (arm, _, mut l) = arm_link(None);
         arm.set_mute(2, true);
         refused(&mut l, HwRequest::CalibrateStart);
         assert_eq!(l.link_name(), "uncalibrated");
         assert!(l.notice().unwrap().contains("uncalibrated"));
         arm.set_mute(2, false);
-        // still served
         l.read().unwrap();
-        assert!(!holds(&arm, &old) || l.link_name() == "uncalibrated");
+    }
+
+    // A notice stays until what it says stops being true: another request
+    // does not clear it before the UI has seen it.
+    #[test]
+    fn a_notice_stays_until_it_no_longer_holds() {
+        let dir = temp_dir("notice");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (arm, old, mut l) = arm_link(None);
+        start_recording(&mut l);
+        arm.set_mute(3, true);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        arm.set_mute(3, false);
+        ok(&mut l, HwRequest::LetGo { slot: 1 });
+        refused(&mut l, HwRequest::TorqueOn);
+        assert!(l.notice().unwrap().contains("uncalibrated"));
+        let file = dir.join("arm.json");
+        old.to_calibration().save(&file).unwrap();
+        ok(&mut l, HwRequest::CalibrationWrite { path: file });
+        assert!(l.notice().is_none(), "calibrated again");
+    }
+
+    // Leaving a calibration with nothing to give back (the arm came
+    // uncalibrated), or with the give-back failing, still clears the turn a
+    // joint kept from crossing its encoder's zero: another tool's first goal
+    // would drive it a whole turn (#5324).
+    #[test]
+    fn leaving_a_calibration_clears_the_turns_whatever_else_fails() {
+        for mute in [None, Some(3)] {
+            let arm = VirtualArm::so101();
+            let cal = calibrate_virtual(&arm).unwrap();
+            let link = match mute {
+                // nothing to give back
+                None => Link::Uncalibrated(FeetechBus::virtual_so101(&arm)),
+                Some(_) => Link::Arm(FeetechBackend::virtual_so101(&arm, cal).unwrap()),
+            };
+            let mut l = LinkState::new(link, Some(arm.clone()), None, None);
+            start_recording(&mut l);
+            ok(
+                &mut l,
+                HwRequest::Hand {
+                    slot: 1,
+                    to: HandTo::High,
+                },
+            );
+            run_for(&mut l, 1.5);
+            assert_ne!(
+                arm.snapshot(1).turns,
+                0,
+                "the lift crossed its encoder's zero"
+            );
+            if let Some(m) = mute {
+                arm.set_mute(m, true);
+            }
+            ok(&mut l, HwRequest::CalibrateCancel);
+            assert_eq!(l.link_name(), "uncalibrated", "{mute:?}");
+            assert_eq!(
+                arm.snapshot(1).turns,
+                0,
+                "{mute:?}: the lift's turn was cleared"
+            );
+        }
+    }
+
+    // Dropping to uncalibrated leaves no file and nothing to save.
+    #[test]
+    fn an_arm_left_uncalibrated_has_no_file_and_nothing_unsaved() {
+        let dir = temp_dir("stale");
+        let (arm, _, mut l) = arm_link(Some(dir));
+        start_recording(&mut l);
+        hand_all(&mut l, HandTo::Low);
+        hand_all(&mut l, HandTo::High);
+        ok(&mut l, HwRequest::CalibrateFinish { stamp: "x".into() });
+        assert!(l.unsaved() && l.file().is_some());
+        start_recording(&mut l);
+        arm.set_mute(3, true);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        assert_eq!(l.link_name(), "uncalibrated");
+        assert!(!l.unsaved());
+        assert!(l.file().is_none());
+    }
+
+    // A middle that cannot be set ends the recording: no rows from before.
+    #[test]
+    fn a_middle_that_fails_leaves_no_rows_behind() {
+        let (arm, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        hand_all(&mut l, HandTo::Low);
+        assert!(l.calib().unwrap().rows.is_some());
+        arm.set_mute(2, true);
+        refused(&mut l, HwRequest::CalibrateMiddle);
+        let c = l.calib().unwrap();
+        assert!(!c.middle_set);
+        assert!(c.rows.is_none());
+    }
+
+    // A check that failed part-way cannot be made final.
+    #[test]
+    fn a_failed_check_cannot_be_made_final() {
+        let (arm, _, mut l) = arm_link(None);
+        ok(&mut l, HwRequest::CheckStart);
+        arm.set_mute(2, true);
+        l.sample();
+        arm.set_mute(2, false);
+        assert!(l.check().unwrap().error.is_some());
+        let e = refused(&mut l, HwRequest::CheckDone);
+        assert!(e.contains("start it again"), "{e}");
+        assert!(!l.check().unwrap().final_);
+        ok(&mut l, HwRequest::CheckEnd);
     }
 
     // The session ending with a calibration it cannot undo says so.

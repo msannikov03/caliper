@@ -64,7 +64,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   off and every EEPROM lock is closed again. `FeetechBackend`
   sets LeRobot's acceleration, which lives in RAM, at every enable. **Tested
   against the virtual arm only.**
-- Studio (backend; no UI yet): a hardware session for one SO-101, real or
+- Studio (backend): a hardware session for one SO-101, real or
   virtual. Commands list the serial ports, connect (a port and the arm's LeRobot
   calibration file, or the virtual SO-101), disconnect, turn the torque on or
   off, Stop and clear it, and run the doctor on a limp arm. `hw://state` events
@@ -77,6 +77,17 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   `caliper` gains the opt-in feature `feetech`; `caliper-hal` gains
   `calibrate_virtual`, `serial_ports` and `FeetechBackend::read_torque`.
   **Tested against the virtual arm only.**
+- Studio: the Arm card, in Jog mode with the SO-101 loaded. Pick a port (or the
+  virtual SO-101) and the arm's LeRobot calibration file, and Connect: the 3D
+  arm and the joint bars follow the real one, and the singularity HUD with it.
+  The card says whether the arm holds, as its motors report it, and offers
+  Stop (never held back by another request), Clear stop, Torque on/off (a real
+  arm's Torque off asks twice: it drops) and Check, the hardware doctor, on a
+  limp arm. A Motors card shows each motor's temperature, voltage, load,
+  torque and alarms. While an arm is connected nothing else moves the 3D arm:
+  joint edits, the IK gizmo, plans and playback stand down. Leaving Jog or
+  loading another robot disconnects, leaving the arm as it is. **Tested
+  against the virtual arm only.**
 
 ### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds

@@ -233,9 +233,6 @@ pub struct HwConnectDto {
 pub(crate) trait HwEmitter: Send + 'static {
     fn state(&self, ev: &HwStateEvent);
     fn ended(&self, ev: &HwEndedEvent);
-    /// A calibration was finished on the arm (the virtual one's is kept across
-    /// reconnects).
-    fn calibrated(&self, _cal: &So101Calibration, _virtual_arm: bool) {}
 }
 
 struct TauriEmitter(tauri::AppHandle);
@@ -245,18 +242,6 @@ impl HwEmitter for TauriEmitter {
     }
     fn ended(&self, ev: &HwEndedEvent) {
         let _ = tauri::Emitter::emit(&self.0, "hw://ended", ev);
-    }
-    fn calibrated(&self, cal: &So101Calibration, virtual_arm: bool) {
-        if !virtual_arm {
-            return;
-        }
-        // the virtual motors hold it now: the next connect checks them against it
-        let state = self.0.state::<AppState>();
-        if let Ok(mut slot) = state.hw_virtual.lock() {
-            if let Some((_, c)) = slot.as_mut() {
-                *c = *cal;
-            }
-        };
     }
 }
 
@@ -533,9 +518,6 @@ fn run<E: HwEmitter>(
             torque_due = next_torque_read(&mut link, &mut torque);
             r
         });
-        if let Some(cal) = link.take_finished() {
-            emitter.calibrated(&cal, link.is_virtual());
-        }
         // the virtual arm: as much of its time as of ours
         let now = Instant::now();
         if !link.real_time() {
@@ -603,10 +585,11 @@ fn run<E: HwEmitter>(
     dead.store(true, Ordering::Release);
     drop(inbox);
     // a calibration under way is undone, whatever ended the session; one that
-    // could not be undone makes this an error end
+    // could not be undone makes this an error end, and says so in any case
     let reason = match link.close() {
-        Some(left) if !reason.starts_with("error") => format!("error: {left}"),
-        _ => reason,
+        Some(left) if reason.starts_with("error") => format!("{reason}; {left}"),
+        Some(left) => format!("error: {left}"),
+        None => reason,
     };
     // a session that failed says why, as the doctor sees it
     let findings = if reason.starts_with("error") {
@@ -708,9 +691,12 @@ fn open(
     };
     if req.port == VIRTUAL {
         let (arm, cal) = virtual_arm(state)?;
+        let cache = state.hw_virtual.clone();
         let bus = FeetechBus::virtual_so101(&arm);
         return match FeetechBackend::on_bus(bus, cal, Some(&arm)) {
-            Ok(b) => Ok(Ok(LinkState::new(Link::Arm(b), Some(arm), None, calib_dir))),
+            Ok(b) => Ok(Ok(
+                LinkState::new(Link::Arm(b), Some(arm), None, calib_dir).keeping(cache)
+            )),
             // its motors hold another calibration (one cut off part-way that
             // could not be undone, say): connected uncalibrated, to calibrate
             Err((caliper::hal::Error::Calibration(_), bus)) => Ok(Ok(LinkState::new(
@@ -718,7 +704,8 @@ fn open(
                 Some(arm),
                 None,
                 calib_dir,
-            ))),
+            )
+            .keeping(cache))),
             Err((e, bus)) => {
                 let mut bus = *bus;
                 let findings = diagnose(&mut bus, Some(&cal))
@@ -1565,6 +1552,182 @@ mod tests {
         });
         let s = state.hw.lock().unwrap().take().unwrap();
         s.end(false);
+    }
+
+    // ===== calibrating through the session thread =====
+
+    /// Wait (up to 8 s) until `f` holds.
+    fn wait_for(what: &str, f: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !f() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A calibrated virtual arm and a session holding it as the app's does: a
+    /// hand, and a folder for finished calibrations.
+    fn cal_session(dir: Option<PathBuf>) -> (VirtualArm, So101Calibration, HwSession, Collect) {
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let backend = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let link = LinkState::new(Link::Arm(backend), Some(arm.clone()), None, dir);
+        let out = Collect::default();
+        let s = HwSession::start_watched(link, so101(), None, out.clone()).unwrap();
+        out.until("a first state", |_| true);
+        (arm, cal, s, out)
+    }
+
+    fn rows(st: &HwStateEvent) -> Option<&Vec<crate::hw_link::RangeRowDto>> {
+        st.calib.as_ref().and_then(|c| c.rows.as_ref())
+    }
+
+    const STOPS: [usize; 5] = [0, 1, 2, 3, 5];
+
+    /// Start a calibration, set the middle, take every joint with stops to its
+    /// low one: the motors hold the recording's calibration now, not their own.
+    fn record_low(arm: &VirtualArm, ask: &dyn Fn(HwRequest) -> Reply, out: &Collect) {
+        ask(HwRequest::CalibrateStart).unwrap();
+        for slot in STOPS {
+            ask(HwRequest::Hand {
+                slot,
+                to: HandTo::Middle,
+            })
+            .unwrap();
+        }
+        wait_for("every joint in its middle", || {
+            STOPS.iter().all(|&i| arm.joint_deg(i).abs() < 0.5)
+        });
+        ask(HwRequest::CalibrateMiddle).unwrap();
+        for slot in STOPS {
+            ask(HwRequest::Hand {
+                slot,
+                to: HandTo::Low,
+            })
+            .unwrap();
+        }
+        out.until("every low stop recorded", |st| {
+            rows(st).is_some_and(|r| STOPS.iter().all(|&i| r[i].min < 1500))
+        });
+    }
+
+    fn motors_hold(arm: &VirtualArm, cal: &So101Calibration) -> bool {
+        let mut bus = FeetechBus::virtual_so101(arm);
+        cal.differences(&mut bus).unwrap().is_empty()
+    }
+
+    // The session calibrates the virtual arm by hand, saying so as it goes: no
+    // pose while calibrating, the recording's rows growing, then the arm again,
+    // kept in a file.
+    #[test]
+    fn a_session_calibrates_the_arm_and_says_so_as_it_goes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("caliper-hw-session-{nanos}"));
+        let (arm, old, s, out) = cal_session(Some(dir.clone()));
+        let req = s.requester();
+        let ask = |r| req.ask(r);
+        req.ask(HwRequest::CalibrateStart).unwrap();
+        let st = out.until("calibrating", |s| s.link == "calibrating");
+        assert!(st.q.is_none() && st.qd.is_none() && st.frames.is_none());
+        assert!(!st.calib.as_ref().unwrap().middle_set);
+        assert!(rows(&st).is_none());
+        req.ask(HwRequest::CalibrateCancel).unwrap();
+        out.until("the arm again", |s| s.link == "arm");
+        record_low(&arm, &ask, &out);
+        let low = out.last();
+        for slot in STOPS {
+            req.ask(HwRequest::Hand {
+                slot,
+                to: HandTo::High,
+            })
+            .unwrap();
+        }
+        let st = out.until("every high stop recorded", |st| {
+            rows(st).is_some_and(|r| STOPS.iter().all(|&i| r[i].max > 2600))
+        });
+        for i in STOPS {
+            let (a, b) = (&rows(&low).unwrap()[i], &rows(&st).unwrap()[i]);
+            assert!(b.max - b.min > a.max - a.min + 500, "{i}: the rows grow");
+        }
+        req.ask(HwRequest::CalibrateFinish {
+            stamp: "20261207-2300".into(),
+        })
+        .unwrap();
+        let st = out.until("the arm, calibrated", |s| s.link == "arm");
+        assert!(st.q.is_some() && st.frames.is_some() && st.calib.is_none());
+        assert!(st.unsaved);
+        let file = dir.join("so101-20261207-2300.json");
+        assert_eq!(st.file.as_deref(), Some(file.to_str().unwrap()));
+        assert!(!motors_hold(&arm, &old));
+        s.end(false);
+        assert_eq!(out.ended_with().reason, "stopped");
+    }
+
+    // Disconnecting (or anything else that ends the session) mid-calibration
+    // gives the motors back the calibration they held.
+    #[test]
+    fn a_session_ended_mid_calibration_gives_the_motors_their_calibration_back() {
+        let (arm, old, s, out) = cal_session(None);
+        record_low(&arm, &|r| s.requester().ask(r), &out);
+        assert!(!motors_hold(&arm, &old));
+        s.end(false);
+        assert_eq!(out.ended_with().reason, "stopped");
+        assert!(motors_hold(&arm, &old));
+    }
+
+    // An arm lost mid-calibration cannot be given its calibration back: the
+    // end says the arm is left uncalibrated, not only that it was lost.
+    #[test]
+    fn an_arm_lost_mid_calibration_is_said_to_be_left_uncalibrated() {
+        let (arm, _, s, out) = cal_session(None);
+        record_low(&arm, &|r| s.requester().ask(r), &out);
+        arm.set_plugged(2, false);
+        let end = out.ended_with();
+        assert!(end.reason.starts_with("error: "), "{}", end.reason);
+        assert!(end.reason.contains("left uncalibrated"), "{}", end.reason);
+        s.end(false);
+    }
+
+    // The virtual arm calibrated anew connects again as the arm: the app knows
+    // what its motors hold now.
+    #[test]
+    fn the_virtual_arm_calibrated_anew_connects_again_as_the_arm() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let req = || HwConnectReq {
+            port: VIRTUAL.into(),
+            calibration: None,
+        };
+        let out = Collect::default();
+        let id = connect_on(&state, req(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("a first state", |_| true);
+        let arm = state.hw_virtual.lock().unwrap().as_ref().unwrap().0.clone();
+        let ask = |r| ask(&state, Some(id), r);
+        record_low(&arm, &ask, &out);
+        for slot in STOPS {
+            ask(HwRequest::Hand {
+                slot,
+                to: HandTo::High,
+            })
+            .unwrap();
+        }
+        out.until("every high stop recorded", |st| {
+            rows(st).is_some_and(|r| STOPS.iter().all(|&i| r[i].max > 2600))
+        });
+        ask(HwRequest::CalibrateFinish { stamp: "x".into() }).unwrap();
+        out.until("the arm, calibrated", |s| s.link == "arm");
+        disconnect(&state).unwrap();
+        let again = Collect::default();
+        let r = connect_on(&state, req(), again.clone()).unwrap();
+        assert!(r.session_id.is_some(), "{:?}", r.error);
+        assert_eq!(again.until("a first state", |_| true).link, "arm");
+        disconnect(&state).unwrap();
     }
 
     // A session that is ending carries out nothing more that is queued but a

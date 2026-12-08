@@ -532,6 +532,21 @@ mod tests {
         Planner::new(model("collide_arm.urdf"), scene, PlannerConfig::default())
     }
 
+    // Studio's default robot: its shoulder sits on the base motor. With that
+    // pair checked, every start was "in collision" and "Plan to home" failed.
+    #[test]
+    fn the_so101_plans_to_home() {
+        let p = Planner::new(
+            model("so101.urdf"),
+            WorldScene::new(),
+            PlannerConfig::default(),
+        );
+        let start = vec![0.5, -0.4, 0.6, 0.3, 0.2, 0.4];
+        let path = p.plan(&start, &[0.0; 6]).unwrap();
+        assert_eq!(path.first().unwrap(), &start);
+        assert!(path.last().unwrap().iter().all(|v| v.abs() < 1e-9));
+    }
+
     #[test]
     fn connects_start_to_goal_collision_free() {
         let p = arm_planner(WorldScene::new());

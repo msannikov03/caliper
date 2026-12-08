@@ -401,12 +401,14 @@ fn seed_allowlist(model: &Model) -> HashSet<(usize, usize)> {
                 }
                 // Two base/world-fixed frames are one rigid body → always allowed.
                 (None, None) => true,
-                // A movable-anchored frame vs the base is NOT auto-allowlisted: the
-                // base shares no joint with a movable link in the adjacency sense (a
-                // root link can fold back and genuinely strike the base), so that
-                // pair must stay checked. Only the base itself / base-attached fixed
-                // frames (the (None,None) arm) are co-located with the base.
-                (None, Some(_)) | (Some(_), None) => false,
+                // A link that hangs on the base by its own joint (a root joint, no
+                // parent joint) shares that joint with the base: adjacent, like
+                // any parent and child link. Its meshes meet the base's at the
+                // joint by design (the SO-101's shoulder sits on the base motor at
+                // every pose), so checking the pair refuses every configuration.
+                // Links further down (no joint shared with the base) stay checked
+                // against it.
+                (None, Some(y)) | (Some(y), None) => model.parent[y].is_none(),
             };
             if adjacent {
                 let key = if fa < fb { (fa, fb) } else { (fb, fa) };
@@ -1468,14 +1470,13 @@ mod tests {
         );
     }
 
-    // ---- D3: base is not auto-allowlisted against a movable root link ----
+    // ---- the base and the link on a root joint share that joint: adjacent ----
 
     #[test]
-    fn base_not_allowlisted_against_movable_root() {
-        // Give the (collider-less) base its own collider, then confirm the base is
-        // NOT auto-allowlisted against l1 — a root link folding back onto the base
-        // is a real self-collision that must stay checked. Adjacent movable links
-        // (l1-l2) remain allowlisted; non-adjacent (l1-l3) remain checked.
+    fn base_allowlisted_against_its_joints_child_only() {
+        // Give the (collider-less) base its own collider: the base is adjacent to
+        // l1 (they share l1's root joint), as l1 is to l2; links further down
+        // (l2, l3) stay checked against the base, and l1-l3 stays checked.
         let mut m = Model::from_urdf(Path::new(&format!(
             "{}/../../oracle/fixtures/robots/collide_arm.urdf",
             env!("CARGO_MANIFEST_DIR")
@@ -1491,14 +1492,52 @@ mod tests {
         m.collision.push(g);
         let cm = CollisionModel::new(Arc::new(m), WorldScene::new(), 0.0);
         assert!(
-            !cm.allowlisted(base, l1),
-            "base must NOT be auto-allowlisted against a movable root link"
+            cm.allowlisted(base, l1),
+            "the base and the link on its root joint are adjacent"
+        );
+        assert!(
+            !cm.allowlisted(base, l2),
+            "a link two joints from the base stays checked against it"
+        );
+        assert!(
+            !cm.allowlisted(base, l3),
+            "a link three joints from the base stays checked against it"
         );
         assert!(
             cm.allowlisted(l1, l2),
             "adjacent movable links stay allowlisted"
         );
         assert!(!cm.allowlisted(l1, l3), "non-adjacent links stay checked");
+    }
+
+    // The SO-101 (Studio's default robot): its shoulder sits on the base motor,
+    // so with that pair checked every pose collided and every plan failed ("start
+    // configuration is in collision: frames [0, 1]").
+    #[test]
+    fn the_so101_is_clear_at_home_and_its_shoulder_may_touch_its_base() {
+        let m = model("so101.urdf");
+        let cm = CollisionModel::new(m.clone(), WorldScene::new(), 0.0);
+        let (base, shoulder) = (
+            m.frame_id("base_link").unwrap(),
+            m.frame_id("shoulder_link").unwrap(),
+        );
+        assert!(cm.num_colliders() > 0, "the meshes load as hulls");
+        assert!(cm.allowlisted(base, shoulder));
+        let home = cm.query(&[0.0; 6]).unwrap();
+        assert!(!home.has_collision(), "home collides: {home:?}");
+        // the upper arm hangs on the shoulder, not the base: still checked
+        let upper = m.frame_id("upper_arm_link").unwrap();
+        assert!(!cm.allowlisted(base, upper));
+        // the elbow folded right in brings the wrist and gripper down into the
+        // base: still a collision
+        let folded = cm.query(&[0.0, 0.0, 1.6, 0.8, 0.0, 0.0]).unwrap();
+        assert!(
+            folded
+                .self_pairs
+                .iter()
+                .any(|&(a, b)| (a == base || b == base) && a != shoulder && b != shoulder),
+            "folded onto the base, a link further down hits it: {folded:?}"
+        );
     }
 
     // ---- mesh / convex-hull (GJK) coverage + cross-validation ----

@@ -108,6 +108,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   loading another robot disconnects, leaving the arm as it is. **Tested
   against the virtual arm only.**
 
+### Fixed
+- Collision: a link on a root joint is adjacent to the base, like any parent
+  and child link, so the pair is no longer checked. The SO-101's shoulder sits
+  on the base motor: with the pair checked, every pose collided, Simulate's
+  "Check collision" always showed `base_link ↔ shoulder_link`, and "Plan to
+  home" failed with "start configuration is in collision". Links further from
+  the base are still checked against it.
+
 ## [0.4.1] — 2026-12-07
 
 ### Changed

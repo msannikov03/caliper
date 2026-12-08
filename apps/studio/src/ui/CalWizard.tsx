@@ -285,7 +285,7 @@ export function CalWizard() {
           <CheckRows check={check} hand={hand && !check.final} busy={busy} />
           {hand && !check.final && <HandAll to={["low", "high"]} disabled={busy} />}
           <div className="btn-row">
-            {!check.final && (
+            {!check.final && !check.error && (
               <button
                 className="btn primary"
                 disabled={busy}

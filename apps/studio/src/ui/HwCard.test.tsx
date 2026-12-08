@@ -411,6 +411,15 @@ describe("the calibration wizard", () => {
     expect(S.hwCheckEnd).toHaveBeenCalled();
   });
 
+  it("a check that failed part-way offers only to end it", () => {
+    const rows = Array.from({ length: 6 }, () => ({ low: reached, high: reached, shiftDeg: null }));
+    S.hw = connected({ ...limp, check: { final: false, rows, error: "a reading failed: start the check again" } });
+    render(<HwCard />);
+    expect(host.textContent).toContain("start the check again");
+    expect(host.textContent).not.toContain("Done");
+    expect(button("End check")).toBeTruthy();
+  });
+
   it("on a real arm that holds, the check asks twice; limp, it starts at once", () => {
     S.hw = connected();
     render(<HwCard />);

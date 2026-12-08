@@ -169,10 +169,21 @@ impl FeetechBackend {
     }
 
     /// Torque off on every motor: **the arm goes limp, so support it.** Commands
-    /// are refused until [`enable`](RobotBackend::enable).
+    /// are refused until [`enable`](RobotBackend::enable). The servos then go
+    /// back to their top speed ([`release_speed_cap`](Self::release_speed_cap)).
     pub fn release_torque(&mut self) -> Result<(), Error> {
         self.enabled = false;
-        self.bus.set_torque(false)
+        self.bus.set_torque(false)?;
+        self.release_speed_cap()
+    }
+
+    /// The servos back to their top speed (goal speed 0), the cap kept for the
+    /// next enable: for when Caliper lets go of the arm, so whatever drives it
+    /// next is not slowed until a power cycle (LeRobot never writes the goal
+    /// speed). A holding servo does not move for it (its goal is where it is),
+    /// and a goal-speed write does not turn the torque on.
+    pub fn release_speed_cap(&mut self) -> Result<(), Error> {
+        self.write_speed_cap(None)
     }
 
     /// Read every servo; update the readings, positions and velocities. Returns the
@@ -966,6 +977,30 @@ mod tests {
         assert_eq!(g.inner().speed_cap(), Some(30f64.to_radians()));
         g.set_speed_cap(None).unwrap();
         assert_eq!((g.monitor().ceiling(), g.inner().speed_cap()), (None, None));
+    }
+
+    // Letting go of the arm leaves its servos at their top speed for whatever
+    // drives them next; the next enable caps them again. Holding, the cap can
+    // go too (a disconnect) without anything moving.
+    #[test]
+    fn letting_go_puts_the_servos_back_to_their_top_speed() {
+        let (arm, mut b) = arm();
+        b.set_speed_cap(Some(1.0)).unwrap();
+        b.enable().unwrap();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap()[0], 651);
+        b.release_torque().unwrap();
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap(), [0; 6]);
+        assert_eq!(probe.sync_read_register("torque_enable").unwrap(), [0; 6]);
+        assert_eq!(b.speed_cap(), Some(1.0));
+        b.enable().unwrap();
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap()[0], 651);
+        let before = arm.joint_deg(0);
+        b.release_speed_cap().unwrap();
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap(), [0; 6]);
+        assert_eq!(probe.sync_read_register("torque_enable").unwrap(), [1; 6]);
+        b.step(0.5).unwrap();
+        assert!((arm.joint_deg(0) - before).abs() < 0.2);
     }
 
     // A cap the servos could not take is not kept: the bare backend's and the

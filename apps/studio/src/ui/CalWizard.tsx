@@ -39,11 +39,7 @@ function useConfirm() {
   return { armed, tap };
 }
 
-const HAND_LABEL: Record<HandTo, string> = {
-  low: "low",
-  middle: "mid",
-  high: "high",
-};
+const HAND_LABEL: Record<HandTo, string> = { low: "low", middle: "mid", high: "high" };
 
 function HandButtons({ slot, disabled }: { slot: number; disabled: boolean }) {
   const hand = useStore((s) => s.hwHand);
@@ -76,20 +72,11 @@ function HandButtons({ slot, disabled }: { slot: number; disabled: boolean }) {
 /** The virtual arm's hand for every joint at once. */
 function HandAll({ to, disabled }: { to: HandTo[]; disabled: boolean }) {
   const hand = useStore((s) => s.hwHand);
-  const label = {
-    low: "All low",
-    middle: "All to the middle",
-    high: "All high",
-  };
+  const label = { low: "All low", middle: "All to the middle", high: "All high" };
   return (
     <div className="btn-row cal-all">
       {to.map((t) => (
-        <button
-          key={t}
-          className="btn small ghost"
-          disabled={disabled}
-          onClick={() => void hand("all", t)}
-        >
+        <button key={t} className="btn small ghost" disabled={disabled} onClick={() => void hand("all", t)}>
           {label[t]}
         </button>
       ))}
@@ -100,24 +87,13 @@ function HandAll({ to, disabled }: { to: HandTo[]; disabled: boolean }) {
 function Gauge({ g }: { g: { min: number; present: number; max: number } }) {
   return (
     <span className="cal-gauge" aria-hidden>
-      <i
-        className="band"
-        style={{ left: `${g.min * 100}%`, width: `${(g.max - g.min) * 100}%` }}
-      />
+      <i className="band" style={{ left: `${g.min * 100}%`, width: `${(g.max - g.min) * 100}%` }} />
       <i className="tick" style={{ left: `${g.present * 100}%` }} />
     </span>
   );
 }
 
-function RecordRows({
-  rows,
-  hand,
-  busy,
-}: {
-  rows: HwRangeRow[];
-  hand: boolean;
-  busy: boolean;
-}) {
+function RecordRows({ rows, hand, busy }: { rows: HwRangeRow[]; hand: boolean; busy: boolean }) {
   return (
     <div className="cal-rows">
       {rows.map((r, i) => {
@@ -129,9 +105,7 @@ function RecordRows({
             {v.gauge && <Gauge g={v.gauge} />}
             {/* short: the card is narrow, and the hint above says what to do */}
             <span className="cal-val mono" title={v.label}>
-              {v.travelDeg === null
-                ? "whole turn"
-                : `${Math.round(v.travelDeg)}°`}
+              {v.travelDeg === null ? "whole turn" : `${Math.round(v.travelDeg)}°`}
             </span>
             {hand && <HandButtons slot={i} disabled={busy} />}
           </div>
@@ -141,15 +115,7 @@ function RecordRows({
   );
 }
 
-function CheckRows({
-  check,
-  hand,
-  busy,
-}: {
-  check: HwCheck;
-  hand: boolean;
-  busy: boolean;
-}) {
+function CheckRows({ check, hand, busy }: { check: HwCheck; hand: boolean; busy: boolean }) {
   return (
     <div className="cal-rows">
       {check.rows.map((r, i) => {
@@ -195,10 +161,7 @@ export function CalWizard() {
     <button
       className={`btn${confirm.armed === "cal" ? " danger" : ""}`}
       disabled={busy || !!latched}
-      title={
-        latched ??
-        "LeRobot's steps: the arm goes limp (support it), every joint to its middle, then to both stops"
-      }
+      title={latched ?? "LeRobot's steps: the arm goes limp (support it), every joint to its middle, then to both stops"}
       onClick={() => {
         if (confirm.tap("cal", real)) void start();
       }}
@@ -216,11 +179,7 @@ export function CalWizard() {
             <div className="cal-save">
               {/* caution, not danger: nothing failed, it only is not where the user keeps files */}
               <span className="hint tone-warn">{note}</span>
-              <button
-                className="btn small"
-                disabled={busy}
-                onClick={() => void save()}
-              >
+              <button className="btn small" disabled={busy} onClick={() => void save()}>
                 Save as…
               </button>
             </div>
@@ -230,17 +189,12 @@ export function CalWizard() {
             <button
               className={`btn ghost${confirm.armed === "check" ? " danger" : ""}`}
               disabled={busy || !!latched}
-              title={
-                latched ??
-                "the arm goes limp; take each joint to both stops: each is measured against the calibration"
-              }
+              title={latched ?? "the arm goes limp; take each joint to both stops: each is measured against the calibration"}
               onClick={() => {
                 if (confirm.tap("check", real && hw.holding)) void checkStart();
               }}
             >
-              {confirm.armed === "check"
-                ? "Goes limp: click again"
-                : "Check calibration"}
+              {confirm.armed === "check" ? "Goes limp: click again" : "Check calibration"}
             </button>
           </div>
         </div>
@@ -249,20 +203,13 @@ export function CalWizard() {
     case "uncalibrated":
       return (
         <div className="cal">
-          <p className="hint">
-            Calibrate the arm, or write its saved calibration file to its
-            motors.
-          </p>
+          <p className="hint">Calibrate the arm, or write its saved calibration file to its motors.</p>
           <div className="btn-row">
             {calibrate}
             <button
               className="btn ghost"
               disabled={busy || hw.holding}
-              title={
-                hw.holding
-                  ? "turn the torque off first (support the arm)"
-                  : "write a LeRobot calibration file to the motors"
-              }
+              title={hw.holding ? "turn the torque off first (support the arm)" : "write a LeRobot calibration file to the motors"}
               onClick={() => void write()}
             >
               Write a file…
@@ -275,18 +222,12 @@ export function CalWizard() {
         <div className="cal">
           <ol className="cal-steps">
             <li>The arm is limp: support it.</li>
-            <li>
-              Move every joint to the middle of its travel, then set the middle.
-            </li>
+            <li>Move every joint to the middle of its travel, then set the middle.</li>
           </ol>
           {step.error && <p className="hint warn">{step.error}</p>}
           {hand && <HandAll to={["middle"]} disabled={busy} />}
           <div className="btn-row">
-            <button
-              className="btn primary"
-              disabled={busy}
-              onClick={() => void middle()}
-            >
+            <button className="btn primary" disabled={busy} onClick={() => void middle()}>
               Set the middle
             </button>
             <span className="sp" />
@@ -306,8 +247,7 @@ export function CalWizard() {
       return (
         <div className="cal">
           <p className="hint">
-            Take each joint to both of its stops. The wrist roll needs nothing:
-            it gets the whole turn.
+            Take each joint to both of its stops. The wrist roll needs nothing: it gets the whole turn.
           </p>
           <RecordRows rows={step.rows} hand={hand} busy={busy} />
           {hand && <HandAll to={["low", "high"]} disabled={busy} />}
@@ -354,9 +294,7 @@ export function CalWizard() {
           </p>
           {check.error && <p className="hint warn">{check.error}</p>}
           <CheckRows check={check} hand={hand && !check.final} busy={busy} />
-          {hand && !check.final && (
-            <HandAll to={["low", "high"]} disabled={busy} />
-          )}
+          {hand && !check.final && <HandAll to={["low", "high"]} disabled={busy} />}
           <p className={`cal-verdict tone-${v.tone}`}>{v.label}</p>
           <div className="btn-row">
             {!check.final && !check.error && (

@@ -43,36 +43,14 @@ export interface RecordRowView {
 /** One joint's row. `slot` is the SO-101 slot. */
 export function recordRowView(slot: number, row: HwRangeRow): RecordRowView {
   if (SO101_JOINTS[slot] === "wrist_roll") {
-    return {
-      tone: "idle",
-      label: "whole turn",
-      travelDeg: null,
-      gauge: null,
-      ok: true,
-    };
+    return { tone: "idle", label: "whole turn", travelDeg: null, gauge: null, ok: true };
   }
   const travelDeg = toDeg(row.max - row.min);
-  const gauge = {
-    min: frac(row.min),
-    present: frac(row.present),
-    max: frac(row.max),
-  };
+  const gauge = { min: frac(row.min), present: frac(row.present), max: frac(row.max) };
   if (travelDeg < MIN_TRAVEL_DEG) {
-    return {
-      tone: "idle",
-      label: "move it to both stops",
-      travelDeg,
-      gauge,
-      ok: false,
-    };
+    return { tone: "idle", label: "move it to both stops", travelDeg, gauge, ok: false };
   }
-  return {
-    tone: "ok",
-    label: `${travelDeg.toFixed(0)}° recorded`,
-    travelDeg,
-    gauge,
-    ok: true,
-  };
+  return { tone: "ok", label: `${travelDeg.toFixed(0)}° recorded`, travelDeg, gauge, ok: true };
 }
 
 /** The recording as a whole: finishing is offered once every joint has moved
@@ -84,21 +62,10 @@ export function recordVerdict(rows: readonly HwRangeRow[]): {
   canFinish: boolean;
 } {
   // no rows yet (the first sample is on its way): nothing to finish
-  if (rows.length < SO101_JOINTS.length)
-    return { tone: "idle", label: "recording…", canFinish: false };
-  const todo = rows
-    .map((r, i) => recordRowView(i, r))
-    .filter((v) => !v.ok).length;
+  if (rows.length < SO101_JOINTS.length) return { tone: "idle", label: "recording…", canFinish: false };
+  const todo = rows.map((r, i) => recordRowView(i, r)).filter((v) => !v.ok).length;
   if (todo > 0) {
-    return {
-      tone: "idle",
-      label: `${todo} ${todo === 1 ? "joint" : "joints"} to go`,
-      canFinish: false,
-    };
+    return { tone: "idle", label: `${todo} ${todo === 1 ? "joint" : "joints"} to go`, canFinish: false };
   }
-  return {
-    tone: "ok",
-    label: "finish once each joint has been to both stops",
-    canFinish: true,
-  };
+  return { tone: "ok", label: "finish once each joint has been to both stops", canFinish: true };
 }

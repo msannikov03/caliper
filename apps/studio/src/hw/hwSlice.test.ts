@@ -23,12 +23,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
 import { _flushHw, _resetHw } from "./hwSlice";
-import {
-  SO101_JOINTS,
-  VIRTUAL_PORT,
-  type HwConnectDto,
-  type HwStateEvent,
-} from "./hw";
+import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwStateEvent } from "./hw";
 import wire from "./wire.fixture.json";
 
 const mockInvoke = vi.mocked(invoke);
@@ -85,16 +80,12 @@ const emit = (name: string, payload: unknown) => handlers[name]?.({ payload });
 function deferConnect() {
   let resolve!: (d: HwConnectDto) => void;
   const reply = new Promise<HwConnectDto>((r) => (resolve = r));
-  mockInvoke.mockImplementation(async (cmd: string) =>
-    cmd === "hw_connect" ? reply : undefined,
-  );
+  mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_connect" ? reply : undefined));
   return resolve;
 }
 
 function replyWith(dto: HwConnectDto) {
-  mockInvoke.mockImplementation(async (cmd: string) =>
-    cmd === "hw_connect" ? dto : undefined,
-  );
+  mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_connect" ? dto : undefined));
 }
 
 const ok7: HwConnectDto = { sessionId: 7, error: null, findings: [] };
@@ -123,16 +114,13 @@ beforeEach(() => {
   });
 });
 
-const invoked = (cmd: string) =>
-  mockInvoke.mock.calls.filter(([c]) => c === cmd);
+const invoked = (cmd: string) => mockInvoke.mock.calls.filter(([c]) => c === cmd);
 
 describe("ports", () => {
   it("only the latest refresh lands", async () => {
     const replies: Array<(v: unknown) => void> = [];
     mockInvoke.mockImplementation((cmd: string) =>
-      cmd === "hw_ports"
-        ? new Promise((r) => replies.push(r))
-        : Promise.resolve(undefined),
+      cmd === "hw_ports" ? new Promise((r) => replies.push(r)) : Promise.resolve(undefined),
     );
     const a = useStore.getState().refreshHwPorts();
     const b = useStore.getState().refreshHwPorts();
@@ -143,10 +131,7 @@ describe("ports", () => {
     await b;
     replies[0]([{ name: VIRTUAL_PORT, description: null }]);
     await a;
-    expect(useStore.getState().hwPorts.map((p) => p.name)).toEqual([
-      VIRTUAL_PORT,
-      "/dev/b",
-    ]);
+    expect(useStore.getState().hwPorts.map((p) => p.name)).toEqual([VIRTUAL_PORT, "/dev/b"]);
   });
 
   it("an older refresh failing late does not undo a newer one", async () => {
@@ -180,48 +165,30 @@ describe("connecting", () => {
     replyWith(ok7);
     await useStore.getState().connectHw();
     const listenAt = mockListen.mock.invocationCallOrder[0];
-    const connectAt =
-      mockInvoke.mock.invocationCallOrder[
-        mockInvoke.mock.calls.findIndex(([c]) => c === "hw_connect")
-      ];
+    const connectAt = mockInvoke.mock.invocationCallOrder[
+      mockInvoke.mock.calls.findIndex(([c]) => c === "hw_connect")
+    ];
     expect(listenAt).toBeLessThan(connectAt);
-    expect(invoked("hw_connect")[0][1]).toEqual({
-      req: { port: VIRTUAL_PORT, calibration: null },
-    });
-    expect(useStore.getState().hw).toMatchObject({
-      sessionId: 7,
-      port: VIRTUAL_PORT,
-      seen: false,
-    });
+    expect(invoked("hw_connect")[0][1]).toEqual({ req: { port: VIRTUAL_PORT, calibration: null } });
+    expect(useStore.getState().hw).toMatchObject({ sessionId: 7, port: VIRTUAL_PORT, seen: false });
   });
 
   it("sends a real port's calibration file, as the backend reads it", async () => {
     // wire.connectReq is checked to deserialize in the Rust wire test
-    useStore.setState({
-      hwPort: wire.connectReq.port,
-      hwCalibration: wire.connectReq.calibration,
-    });
+    useStore.setState({ hwPort: wire.connectReq.port, hwCalibration: wire.connectReq.calibration });
     replyWith(ok7);
     await useStore.getState().connectHw();
     expect(invoked("hw_connect")[0][1]).toEqual({ req: wire.connectReq });
   });
 
   it("does not connect a robot other than the SO-101", async () => {
-    useStore.setState({
-      robot: { ...ROBOT, jointNames: ["a", "b"] } as RobotInfo,
-    });
+    useStore.setState({ robot: { ...ROBOT, jointNames: ["a", "b"] } as RobotInfo });
     await useStore.getState().connectHw();
     expect(invoked("hw_connect")).toHaveLength(0);
   });
 
   it("a refused connect shows why and stops listening", async () => {
-    const f = {
-      code: "H001",
-      severity: "error" as const,
-      motor: null,
-      message: "busy",
-      fixHint: null,
-    };
+    const f = { code: "H001", severity: "error" as const, motor: null, message: "busy", fixHint: null };
     replyWith({ sessionId: null, error: "the port is busy", findings: [f] });
     await useStore.getState().connectHw();
     const s = useStore.getState();
@@ -279,9 +246,7 @@ describe("connecting", () => {
         await new Promise<void>((r) => (disconnected = r));
         order.push("hw_disconnect:done");
       }
-      return cmd === "hw_connect"
-        ? { sessionId: 8, error: null, findings: [] }
-        : undefined;
+      return cmd === "hw_connect" ? { sessionId: 8, error: null, findings: [] } : undefined;
     });
     const second = useStore.getState().connectHw();
     expect(useStore.getState().hwConnecting).toBe(true);
@@ -295,11 +260,7 @@ describe("connecting", () => {
     disconnected();
     await first;
     await second;
-    expect(order).toEqual([
-      "hw_disconnect",
-      "hw_disconnect:done",
-      "hw_connect",
-    ]);
+    expect(order).toEqual(["hw_disconnect", "hw_disconnect:done", "hw_connect"]);
     expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
   });
 
@@ -310,11 +271,8 @@ describe("connecting", () => {
     const order: string[] = [];
     mockInvoke.mockImplementation(async (cmd: string) => {
       order.push(cmd);
-      if (cmd === "hw_disconnect")
-        await new Promise<void>((r) => (disconnected = r));
-      return cmd === "hw_connect"
-        ? { sessionId: 8, error: null, findings: [] }
-        : undefined;
+      if (cmd === "hw_disconnect") await new Promise<void>((r) => (disconnected = r));
+      return cmd === "hw_connect" ? { sessionId: 8, error: null, findings: [] } : undefined;
     });
     useStore.getState().setMode("motion");
     useStore.getState().setMode("jog");
@@ -323,9 +281,10 @@ describe("connecting", () => {
     expect(order).not.toContain("hw_connect");
     disconnected();
     await again;
-    expect(
-      order.filter((c) => c.startsWith("hw_c") || c === "hw_disconnect"),
-    ).toEqual(["hw_disconnect", "hw_connect"]);
+    expect(order.filter((c) => c.startsWith("hw_c") || c === "hw_disconnect")).toEqual([
+      "hw_disconnect",
+      "hw_connect",
+    ]);
     expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
   });
 
@@ -366,11 +325,7 @@ describe("connecting", () => {
     const resolve = deferConnect();
     const p = useStore.getState().connectHw();
     await vi.waitFor(() => expect(handlers["hw://ended"]).toBeDefined());
-    emit("hw://ended", {
-      sessionId: 7,
-      reason: "error: motor 3 timed out",
-      findings: [],
-    });
+    emit("hw://ended", { sessionId: 7, reason: "error: motor 3 timed out", findings: [] });
     emit("hw://ended", { sessionId: 6, reason: "stopped", findings: [] });
     resolve(ok7);
     await p;
@@ -382,11 +337,7 @@ describe("connecting", () => {
     const resolve = deferConnect();
     const p = useStore.getState().connectHw();
     await vi.waitFor(() => expect(handlers["hw://ended"]).toBeDefined());
-    emit("hw://ended", {
-      sessionId: 7,
-      reason: "error: motor 3 timed out",
-      findings: [],
-    });
+    emit("hw://ended", { sessionId: 7, reason: "error: motor 3 timed out", findings: [] });
     resolve(ok7);
     await p;
     const s = useStore.getState();
@@ -402,9 +353,7 @@ describe("a connected arm", () => {
   });
 
   it("every request names the session it is for; Stop names none", async () => {
-    mockInvoke.mockImplementation(async (cmd: string) =>
-      cmd === "hw_doctor" ? [] : undefined,
-    );
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_doctor" ? [] : undefined));
     await useStore.getState().hwTorque(true);
     await useStore.getState().hwClearStop();
     await useStore.getState().hwDoctor();
@@ -454,18 +403,8 @@ describe("a connected arm", () => {
   });
 
   it("an error end says so, with the doctor's findings, and stops listening", () => {
-    const f = {
-      code: "H003",
-      severity: "error" as const,
-      motor: "elbow_flex (id 3)",
-      message: "silent",
-      fixHint: null,
-    };
-    emit("hw://ended", {
-      sessionId: 7,
-      reason: "error: timed out",
-      findings: [f],
-    });
+    const f = { code: "H003", severity: "error" as const, motor: "elbow_flex (id 3)", message: "silent", fixHint: null };
+    emit("hw://ended", { sessionId: 7, reason: "error: timed out", findings: [f] });
     const s = useStore.getState();
     expect(s.hw).toBeNull();
     expect(s.hwError).toContain("timed out");
@@ -501,11 +440,7 @@ describe("a connected arm", () => {
       cmd === "hw_doctor" ? new Promise((_, rej) => (fail = rej)) : undefined,
     );
     const doc = useStore.getState().hwDoctor();
-    emit("hw://ended", {
-      sessionId: 7,
-      reason: "error: timed out",
-      findings: [],
-    });
+    emit("hw://ended", { sessionId: 7, reason: "error: timed out", findings: [] });
     fail("the arm is not connected");
     await doc;
     const s = useStore.getState();
@@ -551,9 +486,7 @@ describe("a connected arm", () => {
   });
 
   it("the doctor's clean bill shows as an empty list, not as nothing", async () => {
-    mockInvoke.mockImplementation(async (cmd: string) =>
-      cmd === "hw_doctor" ? [] : undefined,
-    );
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_doctor" ? [] : undefined));
     await useStore.getState().hwDoctor();
     expect(useStore.getState().hwFindings).toEqual([]);
   });
@@ -593,10 +526,7 @@ describe("calibrating and checking", () => {
     expect(invoked("hw_hand")[0][1]).toEqual(wire.handReq);
     expect(invoked("hw_let_go")[0][1]).toEqual({ slot: 2, sessionId: 7 });
     // the file is named with the local time, minutes
-    const fin = invoked("hw_calibrate_finish")[0][1] as {
-      stamp: string;
-      sessionId: number;
-    };
+    const fin = invoked("hw_calibrate_finish")[0][1] as { stamp: string; sessionId: number };
     expect(fin.sessionId).toBe(7);
     expect(fin.stamp).toMatch(/^\d{8}-\d{4}$/);
   });
@@ -604,14 +534,10 @@ describe("calibrating and checking", () => {
   it("every joint by hand goes one at a time, the wrist roll only to its middle", async () => {
     mockInvoke.mockImplementation(async () => null);
     await useStore.getState().hwHand("all", "low");
-    expect(
-      invoked("hw_hand").map(([, a]) => (a as { slot: number }).slot),
-    ).toEqual([0, 1, 2, 3, 5]);
+    expect(invoked("hw_hand").map(([, a]) => (a as { slot: number }).slot)).toEqual([0, 1, 2, 3, 5]);
     mockInvoke.mockClear();
     await useStore.getState().hwHand("all", "middle");
-    expect(
-      invoked("hw_hand").map(([, a]) => (a as { slot: number }).slot),
-    ).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(invoked("hw_hand").map(([, a]) => (a as { slot: number }).slot)).toEqual([0, 1, 2, 3, 4, 5]);
   });
 
   it("a command that answers nothing counts as done, whatever the bridge hands back for it", async () => {
@@ -622,8 +548,7 @@ describe("calibrating and checking", () => {
 
   it("every joint by hand stops at the first refusal, and shows it", async () => {
     mockInvoke.mockImplementation(async (cmd: string, a?: unknown) => {
-      if (cmd === "hw_hand" && (a as { slot: number }).slot === 1)
-        throw "that arm session has ended";
+      if (cmd === "hw_hand" && (a as { slot: number }).slot === 1) throw "that arm session has ended";
       return null;
     });
     await useStore.getState().hwHand("all", "high");
@@ -632,24 +557,13 @@ describe("calibrating and checking", () => {
   });
 
   it("saves where the user chooses, offering the kept file's name", async () => {
-    emit(
-      "hw://state",
-      state({
-        file: "/data/calibrations/so101-20261207-2300.json",
-        unsaved: true,
-      }),
-    );
+    emit("hw://state", state({ file: "/data/calibrations/so101-20261207-2300.json", unsaved: true }));
     flush();
     vi.mocked(save).mockResolvedValueOnce("/arms/left.json");
     mockInvoke.mockImplementation(async () => null);
     await useStore.getState().hwSaveCalibration();
-    expect(vi.mocked(save).mock.calls[0][0]).toMatchObject({
-      defaultPath: "so101-20261207-2300.json",
-    });
-    expect(invoked("hw_calibration_save")[0][1]).toEqual({
-      path: "/arms/left.json",
-      sessionId: 7,
-    });
+    expect(vi.mocked(save).mock.calls[0][0]).toMatchObject({ defaultPath: "so101-20261207-2300.json" });
+    expect(invoked("hw_calibration_save")[0][1]).toEqual({ path: "/arms/left.json", sessionId: 7 });
     // cancelled: nothing is sent
     vi.mocked(save).mockResolvedValueOnce(null);
     await useStore.getState().hwSaveCalibration();
@@ -660,9 +574,7 @@ describe("calibrating and checking", () => {
     vi.mocked(save).mockClear();
     vi.mocked(open).mockClear();
     let choose: (p: string | null) => void = () => {};
-    vi.mocked(save).mockImplementationOnce(
-      () => new Promise((r) => (choose = r)),
-    );
+    vi.mocked(save).mockImplementationOnce(() => new Promise((r) => (choose = r)));
     mockInvoke.mockImplementation(async () => null);
     const first = useStore.getState().hwSaveCalibration();
     expect(useStore.getState().hwBusy).toBe(true);
@@ -681,9 +593,7 @@ describe("calibrating and checking", () => {
 
   it("a dialog that fails lets go of the busy flag", async () => {
     vi.mocked(open).mockRejectedValueOnce(new Error("no portal"));
-    await expect(useStore.getState().hwWriteCalibration()).rejects.toThrow(
-      "no portal",
-    );
+    await expect(useStore.getState().hwWriteCalibration()).rejects.toThrow("no portal");
     expect(useStore.getState().hwBusy).toBe(false);
   });
 
@@ -691,17 +601,11 @@ describe("calibrating and checking", () => {
     vi.mocked(open).mockResolvedValueOnce("/arms/left.json");
     mockInvoke.mockImplementation(async () => null);
     await useStore.getState().hwWriteCalibration();
-    expect(invoked("hw_calibration_write")[0][1]).toEqual({
-      path: "/arms/left.json",
-      sessionId: 7,
-    });
+    expect(invoked("hw_calibration_write")[0][1]).toEqual({ path: "/arms/left.json", sessionId: 7 });
   });
 
   it("no pose without a calibration: the model keeps where it was", () => {
-    emit(
-      "hw://state",
-      state({ link: "calibrating", q: null, qd: null, frames: null }),
-    );
+    emit("hw://state", state({ link: "calibrating", q: null, qd: null, frames: null }));
     flush();
     const s = useStore.getState();
     expect(s.q).toEqual(state().q);
@@ -726,14 +630,9 @@ describe("a real arm's calibration file", () => {
     emit("hw://state", state({ file: "/c/old.json" }));
     flush();
     expect(useStore.getState().hwCalibration).toBe("/c/old.json");
-    emit(
-      "hw://state",
-      state({ file: "/data/calibrations/so101-x.json", unsaved: true }),
-    );
+    emit("hw://state", state({ file: "/data/calibrations/so101-x.json", unsaved: true }));
     flush();
-    expect(useStore.getState().hwCalibration).toBe(
-      "/data/calibrations/so101-x.json",
-    );
+    expect(useStore.getState().hwCalibration).toBe("/data/calibrations/so101-x.json");
   });
 });
 
@@ -741,10 +640,7 @@ describe("the virtual arm's calibration", () => {
   it("is never remembered as a file to connect a real arm with", async () => {
     replyWith(ok7);
     await useStore.getState().connectHw();
-    emit(
-      "hw://state",
-      state({ file: "/data/calibrations/so101-x.json", unsaved: true }),
-    );
+    emit("hw://state", state({ file: "/data/calibrations/so101-x.json", unsaved: true }));
     flush();
     expect(useStore.getState().hwCalibration).toBeNull();
   });

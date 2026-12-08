@@ -12,10 +12,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import {
-  open as openDialog,
-  save as saveDialog,
-} from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { StudioState } from "../store";
 import { baseName } from "../commands";
 import { calStamp, handTargets, type HandTo } from "./calflow";
@@ -101,9 +98,7 @@ export interface HwSlice {
   hwLetGo: (slot: number) => Promise<void>;
 }
 
-const CAL_FILTER = [
-  { name: "LeRobot calibration (*.json)", extensions: ["json"] },
-];
+const CAL_FILTER = [{ name: "LeRobot calibration (*.json)", extensions: ["json"] }];
 
 // ---- module state (one Studio window, one session) ----
 let rafId = 0;
@@ -151,20 +146,14 @@ function remember(key: string, v: string | null): void {
 /** Listen to the session's two channels. False if the connect was abandoned
  *  while a listener registered: that handle is dropped at once (the forced end
  *  already dropped the others), so nothing outlives the connect. */
-async function subscribe(
-  get: Get,
-  set: Set,
-  myEpoch: number,
-): Promise<boolean> {
+async function subscribe(get: Get, set: Set, myEpoch: number): Promise<boolean> {
   if (subscribed) return true;
   subscribed = true;
   try {
     // one at a time, each handle banked as it resolves (see subscribeLive)
     const channels = [
-      () =>
-        listen<HwStateEvent>("hw://state", (e) => onState(e.payload, get, set)),
-      () =>
-        listen<HwEndedEvent>("hw://ended", (e) => onEnded(e.payload, get, set)),
+      () => listen<HwStateEvent>("hw://state", (e) => onState(e.payload, get, set)),
+      () => listen<HwEndedEvent>("hw://ended", (e) => onEnded(e.payload, get, set)),
     ];
     for (const open of channels) {
       const un = await open();
@@ -194,8 +183,7 @@ function stopStream(): void {
 
 function onState(ev: HwStateEvent, get: Get, set: Set): void {
   const s = get();
-  if (classifyHwEvent(s.hw, ev.sessionId, s.hwConnecting ? 1 : 0) === "drop")
-    return;
+  if (classifyHwEvent(s.hw, ev.sessionId, s.hwConnecting ? 1 : 0) === "drop") return;
   latest = ev;
   scheduleFlush(get, set);
 }
@@ -232,8 +220,7 @@ function flush(get: Get, set: Set): void {
       // a real arm's calibration in a file of its own (finished, saved,
       // written): the next connect uses it, not the one the motors no longer hold
       const file = ev!.file;
-      const adopt =
-        !!file && cur!.port !== VIRTUAL_PORT && file !== get().hwCalibration;
+      const adopt = !!file && cur!.port !== VIRTUAL_PORT && file !== get().hwCalibration;
       if (adopt) remember(CAL_KEY, file);
       // bump _reqId as playback does: an in-flight get_frames / solve_ik reply
       // must not paint over the arm
@@ -307,11 +294,7 @@ async function request<T>(
  *  time (a second click, or Enter on the focused button, opens no other), and
  *  no request goes out from under it. Stop does not use the flag. Undefined
  *  when a request or dialog is already out. */
-async function whileBusy<T>(
-  get: Get,
-  set: Set,
-  open: () => Promise<T>,
-): Promise<T | undefined> {
+async function whileBusy<T>(get: Get, set: Set, open: () => Promise<T>): Promise<T | undefined> {
   const s = get();
   if (!s.hw || s.hwBusy) return undefined;
   const sid = s.hw.sessionId;
@@ -347,8 +330,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         set({ hwPorts, hwPort });
       } catch (e) {
         const s = get();
-        if (mine === portsSeq && !s.hw && !s.hwConnecting)
-          set({ hwError: String(e) });
+        if (mine === portsSeq && !s.hw && !s.hwConnecting) set({ hwError: String(e) });
       }
     },
 
@@ -360,9 +342,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     async pickHwCalibration() {
       const picked = await openDialog({
         multiple: false,
-        filters: [
-          { name: "LeRobot calibration (*.json)", extensions: ["json"] },
-        ],
+        filters: [{ name: "LeRobot calibration (*.json)", extensions: ["json"] }],
       });
       if (typeof picked !== "string") return; // cancelled
       remember(CAL_KEY, picked);
@@ -398,16 +378,12 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         // listen first: the session's first events can beat the reply
         if (!(await subscribe(get, set, myEpoch))) return;
         const dto = await invoke<HwConnectDto>("hw_connect", {
-          req: {
-            port,
-            calibration: port === VIRTUAL_PORT ? null : s.hwCalibration,
-          },
+          req: { port, calibration: port === VIRTUAL_PORT ? null : s.hwCalibration },
         });
         if (abandoned()) {
           // the robot or the mode changed while connecting: not this robot's
           // arm. Awaited, so no newer connect can reach the backend first.
-          if (dto.sessionId !== null)
-            await invoke("hw_disconnect").catch(() => {});
+          if (dto.sessionId !== null) await invoke("hw_disconnect").catch(() => {});
           return;
         }
         if (dto.sessionId === null) {
@@ -505,9 +481,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     },
 
     async hwCalibrateFinish() {
-      await request(get, set, "hw_calibrate_finish", {
-        stamp: calStamp(new Date()),
-      });
+      await request(get, set, "hw_calibrate_finish", { stamp: calStamp(new Date()) });
     },
 
     async hwCalibrateCancel() {
@@ -518,10 +492,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       const hw = get().hw;
       if (!hw) return;
       const path = await whileBusy(get, set, () =>
-        saveDialog({
-          defaultPath: hw.file ? baseName(hw.file) : "so101.json",
-          filters: CAL_FILTER,
-        }),
+        saveDialog({ defaultPath: hw.file ? baseName(hw.file) : "so101.json", filters: CAL_FILTER }),
       );
       if (typeof path !== "string" || !still(get, hw.sessionId)) return; // cancelled, busy, or gone
       await request(get, set, "hw_calibration_save", { path });
@@ -530,9 +501,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     async hwWriteCalibration() {
       const hw = get().hw;
       if (!hw) return;
-      const picked = await whileBusy(get, set, () =>
-        openDialog({ multiple: false, filters: CAL_FILTER }),
-      );
+      const picked = await whileBusy(get, set, () => openDialog({ multiple: false, filters: CAL_FILTER }));
       if (typeof picked !== "string" || !still(get, hw.sessionId)) return;
       await request(get, set, "hw_calibration_write", { path: picked });
     },
@@ -550,14 +519,10 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     },
 
     async hwHand(slot, to) {
-      const slots =
-        slot === "all"
-          ? [0, 1, 2, 3, 4, 5].filter((i) => handTargets(i).includes(to))
-          : [slot];
+      const slots = slot === "all" ? [0, 1, 2, 3, 4, 5].filter((i) => handTargets(i).includes(to)) : [slot];
       for (const i of slots) {
         // refused, busy or gone: the rest are not sent
-        if ((await request(get, set, "hw_hand", { slot: i, to })) === undefined)
-          return;
+        if ((await request(get, set, "hw_hand", { slot: i, to })) === undefined) return;
       }
     },
 

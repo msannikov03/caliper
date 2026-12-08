@@ -1,31 +1,19 @@
 import { describe, expect, it } from "vitest";
-import {
-  MIN_TRAVEL_DEG,
-  recordRowView,
-  recordVerdict,
-  type HwRangeRow,
-} from "./calrecord";
+import { MIN_TRAVEL_DEG, recordRowView, recordVerdict, type HwRangeRow } from "./calrecord";
 
 const MID = 2047;
 const STEPS_PER_DEG = 4096 / 360;
 const span = (deg: number, lowDeg = deg / 2): HwRangeRow => ({
   min: Math.round(MID - lowDeg * STEPS_PER_DEG),
   present: MID,
-  max:
-    Math.round(MID - lowDeg * STEPS_PER_DEG) + Math.round(deg * STEPS_PER_DEG),
+  max: Math.round(MID - lowDeg * STEPS_PER_DEG) + Math.round(deg * STEPS_PER_DEG),
 });
 const still: HwRangeRow = { min: MID, present: MID, max: MID };
 
 describe("recordRowView", () => {
   it("the wrist roll is not recorded and never holds finishing up", () => {
     const v = recordRowView(4, still);
-    expect(v).toEqual({
-      tone: "idle",
-      label: "whole turn",
-      travelDeg: null,
-      gauge: null,
-      ok: true,
-    });
+    expect(v).toEqual({ tone: "idle", label: "whole turn", travelDeg: null, gauge: null, ok: true });
   });
 
   it("a joint not yet moved asks to be taken to both stops", () => {
@@ -53,11 +41,7 @@ describe("recordRowView", () => {
   });
 
   it("travel to one side only counts too", () => {
-    const v = recordRowView(3, {
-      min: MID,
-      present: MID + 1500,
-      max: MID + 1500,
-    });
+    const v = recordRowView(3, { min: MID, present: MID + 1500, max: MID + 1500 });
     expect(v.ok).toBe(true);
     expect(v.travelDeg!).toBeCloseTo((1500 * 360) / 4096, 6);
   });
@@ -75,20 +59,12 @@ describe("recordVerdict", () => {
   const moved = [span(180), span(190), span(170), span(200), still, span(100)];
 
   it("offers finishing once every recorded joint moved, the wrist roll aside", () => {
-    expect(recordVerdict(moved)).toEqual({
-      tone: "ok",
-      label: "finish once each joint has been to both stops",
-      canFinish: true,
-    });
+    expect(recordVerdict(moved)).toEqual({ tone: "ok", label: "finish once each joint has been to both stops", canFinish: true });
   });
 
   it("counts the joints still to move", () => {
     const one = moved.map((r, i) => (i === 1 ? still : r));
-    expect(recordVerdict(one)).toEqual({
-      tone: "idle",
-      label: "1 joint to go",
-      canFinish: false,
-    });
+    expect(recordVerdict(one)).toEqual({ tone: "idle", label: "1 joint to go", canFinish: false });
     const two = one.map((r, i) => (i === 5 ? still : r));
     expect(recordVerdict(two).label).toBe("2 joints to go");
   });
@@ -100,10 +76,6 @@ describe("recordVerdict", () => {
   });
 
   it("with no rows yet (the first sample on its way) nothing is ready", () => {
-    expect(recordVerdict([])).toEqual({
-      tone: "idle",
-      label: "recording…",
-      canFinish: false,
-    });
+    expect(recordVerdict([])).toEqual({ tone: "idle", label: "recording…", canFinish: false });
   });
 });

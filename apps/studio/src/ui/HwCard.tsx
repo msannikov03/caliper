@@ -255,7 +255,7 @@ function Connected() {
           className={`btn small ${leaving ? "danger" : "ghost"}`}
           title={
             hw.link === "calibrating"
-              ? "the calibration under way is undone: the motors get back what they held"
+              ? "the calibration under way is undone: a calibrated arm gets its calibration back, an uncalibrated one stays uncalibrated"
               : "the arm is left as it is: holding if the torque is on"
           }
           onClick={onDisconnect}

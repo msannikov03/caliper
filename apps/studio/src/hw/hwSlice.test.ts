@@ -449,6 +449,87 @@ describe("a connected arm", () => {
     expect(s.hwBusy).toBe(false);
   });
 
+  // An event and a command's reply are not ordered: the end can land after
+  // the disconnect's reply, and it may say the arm is left uncalibrated.
+  it("a disconnect's end that lands after its reply still says what it says", async () => {
+    vi.useFakeTimers();
+    try {
+      let done = false;
+      const d = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done = true));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useStore.getState().hw).not.toBeNull();
+      emit("hw://ended", {
+        sessionId: 7,
+        reason: "error: the arm is left uncalibrated: write a saved file to its motors",
+        findings: [],
+      });
+      // the end ends the wait: no time passes
+      await vi.advanceTimersByTimeAsync(0);
+      expect(done).toBe(true);
+      await d;
+      const s = useStore.getState();
+      expect(s.hw).toBeNull();
+      expect(s.hwError).toContain("left uncalibrated");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("two disconnects in one wait share it: the end lets both go at once", async () => {
+    vi.useFakeTimers();
+    try {
+      const done = [false, false];
+      const d1 = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done[0] = true));
+      await vi.advanceTimersByTimeAsync(0);
+      const d2 = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done[1] = true));
+      await vi.advanceTimersByTimeAsync(0);
+      emit("hw://ended", { sessionId: 7, reason: "stopped", findings: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(done).toEqual([true, true]);
+      await Promise.all([d1, d2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // a wait cut short by a reset (between tests) tears nothing down: the
+  // session there may be a new one under the same id
+  it("a wait ended by a reset tears nothing down", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = useStore.getState().disconnectHw();
+      await vi.advanceTimersByTimeAsync(0);
+      const hw = useStore.getState().hw;
+      _resetHw();
+      useStore.setState({ hw });
+      await d;
+      expect(useStore.getState().hw).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a disconnect whose end never lands tears down by itself", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = useStore.getState().disconnectHw();
+      await vi.advanceTimersByTimeAsync(600);
+      await d;
+      expect(useStore.getState().hw).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a disconnect clears the old session's findings and error", async () => {
     useStore.setState({ hwFindings: [], hwError: "stale" });
     await useStore.getState().disconnectHw();

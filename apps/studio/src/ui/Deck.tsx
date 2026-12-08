@@ -10,6 +10,7 @@ import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
 import { kbd } from "../keys";
+import { hwOwnsPose } from "../hw/hwSlice";
 import { Icon } from "./icons";
 import {
   STEPS,
@@ -43,11 +44,13 @@ function useJointSource() {
   return { robot, q, driving, locked, liveTarget, live, mode, playing, armOwns };
 }
 
-/** Set joint `i`, clamped into its range, on whichever thing the bars edit. */
+/** Set joint `i`, clamped into its range, on whichever thing the bars edit.
+ *  Never while an arm owns the pose: the deck locks then, and this is the
+ *  floor under every way in (bars, typed values, Home, keys, a held nudge). */
 export function setJointValue(i: number, v: number): void {
   const st = useStore.getState();
   const r = st.robot;
-  if (!r || i < 0 || i >= r.ndof) return;
+  if (!r || i < 0 || i >= r.ndof || hwOwnsPose(st)) return;
   const c = clampJoint(v, r.limits[i], r.jointKinds[i]);
   const driving = !!st.live && st.mode === "simulate" && st.liveTarget.length === r.ndof;
   if (driving) st.setLiveTargetJoint(i, c);

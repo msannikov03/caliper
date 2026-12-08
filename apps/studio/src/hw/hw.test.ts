@@ -44,6 +44,7 @@ const event = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
   link: "arm",
   calib: null,
   check: null,
+  jog: null,
   file: null,
   unsaved: false,
   notice: null,

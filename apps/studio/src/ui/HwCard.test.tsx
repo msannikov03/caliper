@@ -28,6 +28,7 @@ const connected = (p: Partial<HwInfo> = {}): HwInfo => ({
   link: "arm",
   calib: null,
   check: null,
+  jog: null,
   file: null,
   unsaved: false,
   notice: null,

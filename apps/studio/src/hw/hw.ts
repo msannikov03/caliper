@@ -112,6 +112,17 @@ export interface HwStateEvent {
   unsaved: boolean;
   /** something to know beyond the last request's error */
   notice: string | null;
+  /** the jog, once a calibrated arm has been read */
+  jog: HwJog | null;
+}
+
+/** Camel-case mirror of `JogDto`. */
+export interface HwJog {
+  speedDeg: number;
+  /** why jogging stopped and the arm is held where it is: Clear to go on */
+  latched: string | null;
+  /** the joint being jogged, if one is */
+  joint: number | null;
 }
 
 /** Camel-case mirror of `HwEndedEvent` ("hw://ended"). */
@@ -142,6 +153,7 @@ export interface HwInfo {
   file: string | null;
   unsaved: boolean;
   notice: string | null;
+  jog: HwJog | null;
 }
 
 export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
@@ -161,6 +173,7 @@ export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
     file: null,
     unsaved: false,
     notice: null,
+    jog: null,
   };
 }
 
@@ -213,6 +226,7 @@ export function hwStatePatch(
       file: ev.file,
       unsaved: ev.unsaved,
       notice: ev.notice,
+      jog: ev.jog,
     },
   };
 }

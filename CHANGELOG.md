@@ -122,8 +122,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   uncalibrated and the session says so, and a saved file can be written to its
   motors. The calibration check runs on a limp arm, with live and final rows.
   On the virtual arm a hand takes a joint to either stop or its middle. The Stop
-  latch belongs to the session and holds across all of it. **Tested against the
-  virtual arm only.**
+  latch belongs to the session and holds across all of it. An arm lost
+  mid-calibration ends the session saying it is left uncalibrated. **Tested
+  against the virtual arm only.**
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds
   to its status line and gauge (plus the way-out note near a singularity),
   so it covers less of the 3D view; the chevron unfolds the full card.

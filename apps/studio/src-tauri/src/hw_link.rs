@@ -34,6 +34,11 @@ const HAND_PAST_DEG: f64 = 150.0;
 const HAND_DEG_PER_S: f64 = 150.0;
 
 /// Said when a calibration cut off part-way could not be undone.
+/// The virtual arm and the calibration its motors hold, as the app keeps them
+/// across sessions.
+pub(crate) type VirtualCache =
+    std::sync::Arc<std::sync::Mutex<Option<(VirtualArm, So101Calibration)>>>;
+
 pub(crate) const LEFT_UNCALIBRATED: &str =
     "the arm is left uncalibrated: calibrate it again, or write its file to the motors";
 
@@ -168,9 +173,10 @@ pub(crate) struct LinkState {
     unsaved: bool,
     /// Something the user should know that is not an error of the last request.
     notice: Option<String>,
-    /// A calibration just finished, for the app to take note of (the virtual
-    /// arm's is kept across reconnects).
-    finished: Option<So101Calibration>,
+    /// The app's record of what the virtual arm's motors hold: kept true on
+    /// every calibration the session connects to, so the next connect checks
+    /// the motors against what they hold now.
+    virtual_cache: Option<VirtualCache>,
     /// The virtual arm behind a virtual bus.
     arm: Option<VirtualArm>,
     /// Where finished calibrations are kept; `None` keeps them nowhere.
@@ -199,11 +205,17 @@ impl LinkState {
             file,
             unsaved: false,
             notice: None,
-            finished: None,
+            virtual_cache: None,
             arm,
             calib_dir,
             tick: 0,
         }
+    }
+
+    /// The virtual arm's: keep `cache` true to its motors.
+    pub(crate) fn keeping(mut self, cache: VirtualCache) -> Self {
+        self.virtual_cache = Some(cache);
+        self
     }
 
     fn link(&mut self) -> &mut Link {
@@ -246,14 +258,6 @@ impl LinkState {
 
     pub(crate) fn notice(&self) -> Option<String> {
         self.notice.clone()
-    }
-
-    pub(crate) fn take_finished(&mut self) -> Option<So101Calibration> {
-        self.finished.take()
-    }
-
-    pub(crate) fn is_virtual(&self) -> bool {
-        self.arm.is_some()
     }
 
     pub(crate) fn calib(&self) -> Option<CalibDto> {
@@ -601,7 +605,6 @@ impl LinkState {
         };
         self.calib_rows = None;
         self.calib_error = None;
-        self.finished = Some(new);
         // kept at once in a file of its own: nothing after this can lose it
         match &self.calib_dir {
             Some(dir) => match crate::calib_files::autosave(dir, stamp, &new) {
@@ -690,7 +693,16 @@ impl LinkState {
     fn attach(&mut self, bus: FeetechBus, cal: So101Calibration) {
         match FeetechBackend::on_bus(bus, cal, self.arm.as_ref()) {
             // latched only inside `stop`, which latches the new backend itself
-            Ok(b) => self.link = Some(Link::Arm(b)),
+            Ok(b) => {
+                if let Some(slot) = &self.virtual_cache {
+                    if let Ok(mut slot) = slot.lock() {
+                        if let Some((_, held)) = slot.as_mut() {
+                            *held = cal;
+                        }
+                    }
+                }
+                self.link = Some(Link::Arm(b));
+            }
             Err((e, bus)) => {
                 self.link = Some(Link::Uncalibrated(*bus));
                 self.notice = Some(format!("{LEFT_UNCALIBRATED} ({e})"));
@@ -789,6 +801,14 @@ mod tests {
         cal.differences(&mut bus).unwrap().is_empty()
     }
 
+    /// The calibration the link's arm is connected with.
+    fn held(l: &LinkState) -> So101Calibration {
+        match &l.link {
+            Some(Link::Arm(b)) => *b.calibration(),
+            _ => panic!("not an arm: {}", l.link_name()),
+        }
+    }
+
     fn limp(arm: &VirtualArm) -> bool {
         (0..6).all(|i| !arm.snapshot(i).torque_on)
     }
@@ -802,7 +822,10 @@ mod tests {
     #[test]
     fn a_calibration_runs_through_and_is_kept_in_a_file_at_once() {
         let dir = temp_dir("finish");
-        let (arm, _, mut l) = arm_link(Some(dir.clone()));
+        let (arm, old, l) = arm_link(Some(dir.clone()));
+        let cache: VirtualCache =
+            std::sync::Arc::new(std::sync::Mutex::new(Some((arm.clone(), old))));
+        let mut l = l.keeping(cache.clone());
         ok(&mut l, HwRequest::CalibrateStart);
         assert_eq!(l.link_name(), "calibrating");
         assert!(limp(&arm));
@@ -830,9 +853,13 @@ mod tests {
         assert!(l.unsaved());
         let file = PathBuf::from(l.file().unwrap());
         assert_eq!(file, dir.join("so101-20261207-2300.json"));
-        let new = l.take_finished().unwrap();
-        assert!(l.take_finished().is_none(), "told once");
+        let new = held(&l);
         assert!(holds(&arm, &new));
+        assert_eq!(
+            cache.lock().unwrap().as_ref().unwrap().1,
+            new,
+            "the app knows"
+        );
         assert_eq!(load(&file).unwrap(), new);
         // the arm it became holds
         ok(&mut l, HwRequest::TorqueOn);
@@ -914,7 +941,7 @@ mod tests {
             }
             assert!(holds(&arm, &old), "cancel: {cancel}");
             assert!(limp(&arm));
-            assert!(l.take_finished().is_none());
+            assert_eq!(held(&l), old);
         }
     }
 
@@ -939,8 +966,19 @@ mod tests {
             .serve(HwRequest::CalibrationWrite { path: file.clone() }, true)
             .unwrap_err();
         assert!(e.contains("torque off"), "{e}");
+        let cache: VirtualCache =
+            std::sync::Arc::new(std::sync::Mutex::new(Some((arm.clone(), old))));
+        // what the app held before is long gone from the motors
+        let mut l = l.keeping(cache.clone());
+        cache.lock().unwrap().as_mut().unwrap().1 =
+            calibrate_virtual(&VirtualArm::so101()).unwrap();
         ok(&mut l, HwRequest::CalibrationWrite { path: file.clone() });
         assert_eq!(l.link_name(), "arm");
+        assert_eq!(
+            cache.lock().unwrap().as_ref().unwrap().1,
+            old,
+            "the app knows"
+        );
         assert!(holds(&arm, &old));
         assert_eq!(l.file().unwrap(), file.display().to_string());
         assert!(!l.unsaved());

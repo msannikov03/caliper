@@ -63,7 +63,7 @@ struct AppState {
     hw: Mutex<Option<hw::HwSession>>,
     /// The virtual SO-101 and its calibration, made on first connect and kept, so
     /// it is the same arm across reconnects.
-    hw_virtual: Mutex<Option<(caliper::hal::VirtualArm, caliper::hal::So101Calibration)>>,
+    hw_virtual: crate::hw_link::VirtualCache,
     /// Held for the length of a connect, so connects come one at a time without
     /// holding `hw` (which Stop and quitting need) while a port opens.
     hw_gate: Mutex<()>,

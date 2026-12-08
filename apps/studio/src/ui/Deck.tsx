@@ -158,10 +158,12 @@ function HwNudge({ dir, i, label }: { dir: -1 | 1; i: number; label: string }) {
     };
     window.addEventListener("blur", stop);
     window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
     document.addEventListener("visibilitychange", hidden);
     return () => {
       window.removeEventListener("blur", stop);
       window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
       document.removeEventListener("visibilitychange", hidden);
       hold.stop();
     };
@@ -174,7 +176,11 @@ function HwNudge({ dir, i, label }: { dir: -1 | 1; i: number; label: string }) {
       aria-label={label}
       title={`${label} (hold)`}
       onPointerDown={(e: PointerEvent) => {
-        if (e.button !== 0) return;
+        // another button (a context menu can swallow the main one's release)
+        if (e.button !== 0) {
+          hold.stop();
+          return;
+        }
         e.preventDefault();
         hold.start();
       }}
@@ -182,6 +188,10 @@ function HwNudge({ dir, i, label }: { dir: -1 | 1; i: number; label: string }) {
       onPointerLeave={stop}
       onPointerCancel={stop}
       onBlur={stop}
+      onContextMenu={(e: MouseEvent) => {
+        e.preventDefault();
+        hold.stop();
+      }}
       // the app keymap must not see Space/Enter (Space would toggle playback)
       onKeyDown={(e: KeyboardEvent) => {
         if (!isKey(e)) return;
@@ -202,16 +212,42 @@ function HwNudge({ dir, i, label }: { dir: -1 | 1; i: number; label: string }) {
 }
 
 /** How fast a held − / + turns its joint. The slider's value goes to the
- *  session when it is let go; the speed shown is then the session's. */
+ *  session when it is let go, wherever the pointer is then; the speed shown is
+ *  otherwise always the session's (a drag the slider was disabled in is
+ *  dropped, never left on screen unsent). */
 function JogSpeed() {
   const speed = useStore((s) => s.hwJogSpeed);
   const busy = useStore((s) => s.hwBusy);
   const [draft, setDraft] = useState<number | null>(null);
-  const commit = async () => {
-    if (draft === null) return;
-    await useStore.getState().hwSetJogSpeed(draft);
-    setDraft(null);
-  };
+  const draftRef = useRef<number | null>(null);
+  draftRef.current = draft;
+  const committing = useRef(false);
+  const commit = useCallback(async () => {
+    const v = draftRef.current;
+    if (v === null || committing.current) return;
+    committing.current = true;
+    try {
+      await useStore.getState().hwSetJogSpeed(v);
+    } finally {
+      committing.current = false;
+      setDraft((cur) => (cur === v ? null : cur));
+    }
+  }, []);
+  const dragging = draft !== null;
+  // let go anywhere, on the slider or off it
+  useEffect(() => {
+    if (!dragging) return;
+    const up = () => void commit();
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    return () => {
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+    };
+  }, [dragging, commit]);
+  useEffect(() => {
+    if (busy && !committing.current) setDraft(null);
+  }, [busy]);
   const shown = draft ?? speed;
   return (
     <label className="deck-speed" title="how fast a held − / + turns its joint">
@@ -225,7 +261,6 @@ function JogSpeed() {
         disabled={busy}
         aria-label="jog speed, degrees per second"
         onChange={(e) => setDraft(Number(e.target.value))}
-        onPointerUp={() => void commit()}
         onKeyUp={() => void commit()}
         onBlur={() => void commit()}
       />

@@ -235,4 +235,50 @@ describe("jogging a real arm (hold-to-run)", () => {
     fire(slider, "pointerup");
     expect(setSpeed).toHaveBeenCalledWith(45);
   });
+
+  const drag = (to: string) => {
+    const slider = host.querySelector<HTMLInputElement>('.deck-speed input[type="range"]')!;
+    act(() => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(slider, to);
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    return slider;
+  };
+
+  it("a slider let go off itself is sent too, once, however many ways it ends", async () => {
+    render();
+    const slider = drag("10");
+    act(() => void window.dispatchEvent(new MouseEvent("pointerup")));
+    act(() => void slider.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    await act(async () => {});
+    act(() => void window.dispatchEvent(new MouseEvent("pointerup")));
+    expect(setSpeed).toHaveBeenCalledTimes(1);
+    expect(setSpeed).toHaveBeenCalledWith(10);
+  });
+
+  it("a drag the slider was disabled in is dropped: the session's speed shows, nothing is sent", () => {
+    render();
+    drag("80");
+    expect(host.querySelector(".deck-speed")?.textContent).toContain("80°/s");
+    S.hwBusy = true;
+    render();
+    expect(host.querySelector(".deck-speed")?.textContent).toContain("30°/s");
+    act(() => void window.dispatchEvent(new MouseEvent("pointerup")));
+    expect(setSpeed).not.toHaveBeenCalled();
+  });
+
+  it("a context menu, another button or a cancelled pointer anywhere ends the hold", () => {
+    render();
+    const ends: (() => void)[] = [
+      () => fire(ups()[0], "contextmenu"),
+      () => fire(ups()[0], "pointerdown", { button: 2 }),
+      () => act(() => void window.dispatchEvent(new MouseEvent("pointercancel"))),
+    ];
+    for (const [k, end] of ends.entries()) {
+      fire(ups()[0], "pointerdown");
+      end();
+      expect(release, `way ${k}`).toHaveBeenCalledTimes(k + 1);
+    }
+  });
 });

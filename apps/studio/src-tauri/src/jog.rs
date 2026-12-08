@@ -119,6 +119,9 @@ impl Jog {
             return Ok(false);
         }
         if let Some(why) = &self.latched {
+            // refused, so this hold is over: a heartbeat of it that comes in
+            // after the latch is cleared does not start it
+            self.over = self.over.max(hold);
             return Err(format!("{why}; clear it first"));
         }
         if joint >= self.hard.len() {
@@ -182,7 +185,15 @@ impl Jog {
             self.latched = Some(why.clone());
             return JogStep::Latch(why);
         }
-        let dt = if dt.is_finite() {
+        // the heartbeat runs on the time that really passed (one that is not a
+        // time ends the press); the step on at most max_dt of it, so a stalled
+        // loop does not turn into a jump
+        let elapsed = if dt.is_finite() {
+            dt.max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        let step = if dt.is_finite() {
             dt.clamp(0.0, self.params.max_dt)
         } else {
             0.0
@@ -190,13 +201,13 @@ impl Jog {
         let Some(p) = self.press.as_mut() else {
             return JogStep::Idle;
         };
-        p.age += dt;
+        p.age += elapsed;
         if p.age > self.params.heartbeat {
             self.end_press();
             return JogStep::Idle;
         }
         let mut goal = last.to_vec();
-        goal[p.joint] += f64::from(p.dir) * self.speed * dt;
+        goal[p.joint] += f64::from(p.dir) * self.speed * step;
         JogStep::Goal(goal)
     }
 
@@ -335,17 +346,28 @@ mod tests {
         }
     }
 
-    // A stalled loop counts as max_dt, not as a jump; a dt that is not one
-    // moves nothing.
+    // A slow tick steps at most max_dt (no jump), but its whole time counts
+    // toward the heartbeat: a stall longer than it ends the press, as does a
+    // dt that is not a time; a negative one moves nothing.
     #[test]
-    fn a_long_or_bad_tick_is_clamped() {
+    fn a_long_or_bad_tick_steps_little_and_ages_the_press_fully() {
         let mut j = jog();
         let last = [0.0; 6];
         j.press(1, 0, 1).unwrap();
-        let g = goal(j.tick(5.0, &last, &last));
-        assert!((g[0] - 0.5 * 0.05).abs() < 1e-12, "{g:?}");
-        j.press(1, 0, 1).unwrap();
-        assert_eq!(goal(j.tick(f64::NAN, &last, &last)), last.to_vec());
+        let g = goal(j.tick(0.1, &last, &last));
+        assert!((g[0] - 0.5 * 0.05).abs() < 1e-12, "clamped step: {g:?}");
+        assert_eq!(goal(j.tick(0.1, &last, &last))[0], 0.5 * 0.05);
+        // 0.3 s have passed, past the 0.25 s heartbeat
+        assert_eq!(j.tick(0.1, &last, &last), JogStep::Idle);
+        j.press(2, 0, 1).unwrap();
+        assert_eq!(j.tick(5.0, &last, &last), JogStep::Idle, "a 5 s stall");
+        assert_eq!(j.press(2, 0, 1), Ok(false));
+        for bad in [f64::NAN, f64::INFINITY] {
+            j.press(3, 0, 1).unwrap();
+            assert_eq!(j.tick(bad, &last, &last), JogStep::Idle, "{bad}");
+            j.release(3);
+        }
+        j.press(4, 0, 1).unwrap();
         assert_eq!(goal(j.tick(-1.0, &last, &last)), last.to_vec());
     }
 
@@ -388,6 +410,11 @@ mod tests {
         assert!(j.press(2, 1, 1).unwrap_err().contains("clear it first"));
         j.clear();
         assert_eq!(j.latched(), None);
+        assert_eq!(
+            j.press(2, 1, 1),
+            Ok(false),
+            "a hold refused while latched is over"
+        );
         assert_eq!(j.press(1, 1, 1), Ok(false), "the hold that latched is over");
         assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle, "nothing resumes");
         j.press(3, 1, 1).unwrap();

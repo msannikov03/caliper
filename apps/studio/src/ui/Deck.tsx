@@ -3,14 +3,26 @@
 //   Jog / Simulate: one jog bar per joint (− / + nudges, a long track over
 //     the joint's range, a typed value). In a live session the bars edit the
 //     PD hold target: the thumb is the target, ▲ is the measured joint.
+//     A real arm that holds is moved only by holding − / + (hold-to-run): the
+//     track and the typed value stay locked.
 //   Motion: saved poses and the last plan's report.
 // ============================================================
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+} from "react";
 import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
 import { kbd } from "../keys";
-import { hwOwnsPose } from "../hw/hwSlice";
+import { JOG_SPEED, hwCanJog, hwOwnsPose } from "../hw/hwSlice";
+import { holdToRun } from "../hw/holdToRun";
 import { Icon } from "./icons";
 import {
   STEPS,
@@ -126,6 +138,102 @@ function Nudge({ dir, i, disabled, label }: { dir: -1 | 1; i: number; disabled: 
   );
 }
 
+/** Hold-to-run on the real arm: pressed, joint `i` turns while the button is
+ *  held and stops when it is let go, the pointer leaves it, the window loses
+ *  focus or the tab is hidden, or the button goes away (Stop, torque off).
+ *  Space or Enter held does the same. */
+function HwNudge({ dir, i, label }: { dir: -1 | 1; i: number; label: string }) {
+  const hold = useMemo(
+    () =>
+      holdToRun(
+        (h) => useStore.getState().hwJogPress(h, i, dir),
+        (h) => useStore.getState().hwJogRelease(h),
+      ),
+    [i, dir],
+  );
+  useEffect(() => {
+    const stop = () => hold.stop();
+    const hidden = () => {
+      if (document.hidden) hold.stop();
+    };
+    window.addEventListener("blur", stop);
+    window.addEventListener("pointerup", stop);
+    document.addEventListener("visibilitychange", hidden);
+    return () => {
+      window.removeEventListener("blur", stop);
+      window.removeEventListener("pointerup", stop);
+      document.removeEventListener("visibilitychange", hidden);
+      hold.stop();
+    };
+  }, [hold]);
+  const stop = () => hold.stop();
+  const isKey = (e: KeyboardEvent) => e.key === " " || e.key === "Enter";
+  return (
+    <button
+      className="jb-nudge"
+      aria-label={label}
+      title={`${label} (hold)`}
+      onPointerDown={(e: PointerEvent) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        hold.start();
+      }}
+      onPointerUp={stop}
+      onPointerLeave={stop}
+      onPointerCancel={stop}
+      onBlur={stop}
+      // the app keymap must not see Space/Enter (Space would toggle playback)
+      onKeyDown={(e: KeyboardEvent) => {
+        if (!isKey(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) hold.start();
+      }}
+      onKeyUp={(e: KeyboardEvent) => {
+        if (!isKey(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        hold.stop();
+      }}
+    >
+      <Icon name={dir < 0 ? "minus" : "plus"} size={15} stroke={2.1} />
+    </button>
+  );
+}
+
+/** How fast a held − / + turns its joint. The slider's value goes to the
+ *  session when it is let go; the speed shown is then the session's. */
+function JogSpeed() {
+  const speed = useStore((s) => s.hwJogSpeed);
+  const busy = useStore((s) => s.hwBusy);
+  const [draft, setDraft] = useState<number | null>(null);
+  const commit = async () => {
+    if (draft === null) return;
+    await useStore.getState().hwSetJogSpeed(draft);
+    setDraft(null);
+  };
+  const shown = draft ?? speed;
+  return (
+    <label className="deck-speed" title="how fast a held − / + turns its joint">
+      <span className="deck-label">Speed</span>
+      <input
+        type="range"
+        min={JOG_SPEED.min}
+        max={JOG_SPEED.max}
+        step={JOG_SPEED.step}
+        value={shown}
+        disabled={busy}
+        aria-label="jog speed, degrees per second"
+        onChange={(e) => setDraft(Number(e.target.value))}
+        onPointerUp={() => void commit()}
+        onKeyUp={() => void commit()}
+        onBlur={() => void commit()}
+      />
+      <span className="mono">{shown}°/s</span>
+    </label>
+  );
+}
+
 /** The typed value: Enter (or leaving the field) commits, Esc reverts. Takes
  *  a unit too: 45° / 45 deg on a revolute joint, 12 mm on a prismatic one. */
 function ValueField({
@@ -206,6 +314,7 @@ function JogBar({
   measured,
   selected,
   locked,
+  jogs,
 }: {
   i: number;
   name: string;
@@ -215,6 +324,8 @@ function JogBar({
   measured: number | null;
   selected: boolean;
   locked: boolean;
+  /** a real arm moved by holding − / + */
+  jogs: boolean;
 }) {
   const [lo, hi] = jointRange(lim, kind);
   const g = trackGeometry(v, lo, hi);
@@ -241,7 +352,11 @@ function JogBar({
         </div>
         <small className="mono">{side}</small>
       </div>
-      <Nudge dir={-1} i={i} disabled={locked} label={`${name}: step down`} />
+      {jogs ? (
+        <HwNudge dir={-1} i={i} label={`${name}: turn down`} />
+      ) : (
+        <Nudge dir={-1} i={i} disabled={locked} label={`${name}: step down`} />
+      )}
       <div className="jb-track">
         <span className="jb-lim mono" title={limTitle}>
           {signed(lo, 2)}
@@ -272,7 +387,11 @@ function JogBar({
           {signed(hi, 2)}
         </span>
       </div>
-      <Nudge dir={1} i={i} disabled={locked} label={`${name}: step up`} />
+      {jogs ? (
+        <HwNudge dir={1} i={i} label={`${name}: turn up`} />
+      ) : (
+        <Nudge dir={1} i={i} disabled={locked} label={`${name}: step up`} />
+      )}
       <ValueField i={i} v={v} kind={kind} disabled={locked} name={name} />
     </div>
   );
@@ -342,6 +461,7 @@ function JointDeck() {
   const { robot, q, driving, locked, liveTarget, live, mode, playing, armOwns } = useJointSource();
   const liveJoint = useStore((s) => s.liveJoint);
   const toggleGripper = useStore((s) => s.toggleGripper);
+  const jogs = useStore((s) => hwCanJog(s.hw));
   if (!robot) return null;
   const n = robot.ndof;
   const home = () => robot.jointNames.forEach((_, i) => setJointValue(i, 0));
@@ -364,6 +484,9 @@ function JointDeck() {
         <Kbd k="=" /> jog · <Kbd k="G" /> gripper · <Kbd k="Space" /> freeze
       </>
     );
+  } else if (jogs) {
+    title = "Jogging the arm";
+    hint = "hold − or + to turn a joint · let go to stop";
   } else if (playing) {
     hint = "playing back · pause the transport to edit";
   } else if (mode === "simulate") {
@@ -379,6 +502,7 @@ function JointDeck() {
         </span>
         <span className="deck-hint">{hint}</span>
         <span className="sp" />
+        {jogs && <JogSpeed />}
         {!locked && (
           <>
             <span className="deck-label">Step</span>
@@ -424,6 +548,7 @@ function JointDeck() {
               measured={driving ? measured : null}
               selected={!locked && liveJoint === i}
               locked={locked}
+              jogs={jogs}
             />
           );
         })}

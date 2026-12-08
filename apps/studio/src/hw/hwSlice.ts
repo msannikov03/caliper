@@ -96,6 +96,27 @@ export interface HwSlice {
    *  turn (a request out holds the next back, so each is awaited). */
   hwHand: (slot: number | "all", to: HandTo) => Promise<void>;
   hwLetGo: (slot: number) => Promise<void>;
+  /** How fast a held jog control turns its joint, °/s: what the session
+   *  accepted, JOG_SPEED.default at every connect. */
+  hwJogSpeed: number;
+  /** One press of a held jog control (holdToRun's heartbeat): never waits for
+   *  the busy flag, never sets it. Resolves whether the hold is still on. */
+  hwJogPress: (hold: number, joint: number, dir: 1 | -1) => Promise<boolean>;
+  /** The jog control let go: hold `hold`, and every one before it, is over. */
+  hwJogRelease: (hold: number) => void;
+  /** A new jog speed, °/s (clamped to JOG_SPEED); kept once the session took it. */
+  hwSetJogSpeed: (degPerS: number) => Promise<void>;
+  /** Clear a jog latch (a joint that did not follow). Nothing resumes. */
+  hwJogClear: () => Promise<void>;
+}
+
+/** The jog speed, °/s: 30 to start with (decision 6), up to 90. */
+export const JOG_SPEED = { min: 5, default: 30, max: 90, step: 5 } as const;
+
+export function clampJogSpeed(degPerS: number): number {
+  if (!Number.isFinite(degPerS)) return JOG_SPEED.default;
+  const stepped = Math.round(degPerS / JOG_SPEED.step) * JOG_SPEED.step;
+  return Math.min(JOG_SPEED.max, Math.max(JOG_SPEED.min, stepped));
 }
 
 const CAL_FILTER = [{ name: "LeRobot calibration (*.json)", extensions: ["json"] }];
@@ -121,6 +142,12 @@ const endedEarly = new Map<number, HwEndedEvent>();
 let lastAnalyze = 0;
 
 /** The arm owns the pose: a session is up, or one is being connected. */
+/** A held − / + may move the arm: calibrated, holding, not stopped, no check
+ *  running. The session refuses a press otherwise anyway. */
+export function hwCanJog(hw: HwInfo | null): boolean {
+  return !!hw && hw.seen && hw.link === "arm" && hw.holding && !hw.estopped && !hw.check;
+}
+
 export function hwOwnsPose(s: StudioState): boolean {
   // hwConnecting is the live connect only: a forced end clears it at once
   return s.hw !== null || s.hwConnecting;
@@ -399,7 +426,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
           teardown(hwEndedPatch(early), set);
           return;
         }
-        set({ hw: hwInfoFromConnect(dto.sessionId, port!) });
+        set({ hw: hwInfoFromConnect(dto.sessionId, port!), hwJogSpeed: JOG_SPEED.default });
         scheduleFlush(get, set);
       } catch (e) {
         if (!abandoned()) {
@@ -528,6 +555,40 @@ export function hwSlice(set: Set, get: Get): HwSlice {
 
     async hwLetGo(slot) {
       await request(get, set, "hw_let_go", { slot });
+    },
+
+    hwJogSpeed: JOG_SPEED.default,
+
+    async hwJogPress(hold, joint, dir) {
+      const sid = get().hw?.sessionId;
+      if (sid === undefined) return false;
+      try {
+        const on = await invoke<boolean>("hw_jog", { sessionId: sid, hold, joint, dir });
+        return still(get, sid) && on === true;
+      } catch (e) {
+        if (still(get, sid)) set({ hwError: String(e) });
+        return false;
+      }
+    },
+
+    hwJogRelease(hold) {
+      const sid = get().hw?.sessionId;
+      if (sid === undefined) return;
+      // a release lost on the way is covered by the heartbeat: the press dies
+      invoke("hw_jog_release", { sessionId: sid, hold }).catch(() => {});
+    },
+
+    async hwSetJogSpeed(degPerS) {
+      const v = clampJogSpeed(degPerS);
+      if (!get().hw || v === get().hwJogSpeed) return;
+      const sid = get().hw!.sessionId;
+      if ((await request(get, set, "hw_jog_speed", { degPerS: v })) !== undefined && still(get, sid)) {
+        set({ hwJogSpeed: v });
+      }
+    },
+
+    async hwJogClear() {
+      await request(get, set, "hw_jog_clear");
     },
   };
 }

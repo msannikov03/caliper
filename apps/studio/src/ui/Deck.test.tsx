@@ -97,3 +97,142 @@ describe("the deck with an arm connected", () => {
     expect(setJoint).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("jogging a real arm (hold-to-run)", () => {
+  const press = vi.fn(async (_h: number, _i: number, _d: number) => true);
+  const release = vi.fn((_h: number) => {});
+  const setSpeed = vi.fn(async (_v: number) => {});
+  const holdingArm = { sessionId: 1, seen: true, link: "arm", holding: true, estopped: false, check: null };
+  beforeEach(() => {
+    press.mockClear();
+    press.mockImplementation(async () => true);
+    release.mockClear();
+    setSpeed.mockClear();
+    Object.assign(S, {
+      hw: { ...holdingArm },
+      hwBusy: false,
+      hwJogSpeed: 30,
+      hwJogPress: press,
+      hwJogRelease: release,
+      hwSetJogSpeed: setSpeed,
+    });
+  });
+  const ups = () => [...host.querySelectorAll<HTMLButtonElement>('button[aria-label$=": turn up"]')];
+  const fire = (el: Element, type: string, init: MouseEventInit = {}) =>
+    act(() => {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, ...init }));
+    });
+  const key = (el: Element, type: string, k: string, repeat = false) =>
+    act(() => {
+      el.dispatchEvent(new KeyboardEvent(type, { bubbles: true, key: k, repeat }));
+    });
+
+  it("held, a joint turns; let go, the same hold is released; the track stays locked", () => {
+    render();
+    expect(ups()).toHaveLength(6);
+    expect(nudges()).toHaveLength(0);
+    fire(ups()[2], "pointerdown");
+    expect(press).toHaveBeenCalledTimes(1);
+    const [hold, joint, dir] = press.mock.calls[0];
+    expect([joint, dir]).toEqual([2, 1]);
+    fire(ups()[2], "pointerup");
+    expect(release).toHaveBeenCalledWith(hold);
+    expect(host.querySelector(".deck-bars [data-locked]")).not.toBeNull();
+    expect(host.querySelector('[aria-label$="value in rad"]')).toHaveProperty("disabled", true);
+  });
+
+  it("leaving the button, a pointer let go anywhere, the window's focus or a hidden tab end the hold", () => {
+    render();
+    const ends: (() => void)[] = [
+      // React's onPointerLeave comes from a pointerout to outside the button
+      () => fire(ups()[0], "pointerout", { relatedTarget: document.body }),
+      () => act(() => void window.dispatchEvent(new MouseEvent("pointerup"))),
+      () => act(() => void window.dispatchEvent(new Event("blur"))),
+      () => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+        act(() => void document.dispatchEvent(new Event("visibilitychange")));
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      },
+    ];
+    for (const [k, end] of ends.entries()) {
+      fire(ups()[0], "pointerdown");
+      end();
+      expect(release, `way ${k}`).toHaveBeenCalledTimes(k + 1);
+    }
+  });
+
+  it("the buttons going away (Stop) end the hold", () => {
+    render();
+    fire(ups()[4], "pointerdown");
+    S.hw = { ...holdingArm, estopped: true };
+    render();
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(ups()).toHaveLength(0);
+  });
+
+  it("a press the session refuses ends the hold", async () => {
+    press.mockImplementation(async () => false);
+    render();
+    fire(ups()[1], "pointerdown");
+    await act(async () => {});
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("Space held turns the joint once per hold (auto-repeat is not a new hold); let go, it stops", () => {
+    render();
+    key(ups()[3], "keydown", " ");
+    key(ups()[3], "keydown", " ", true);
+    expect(press).toHaveBeenCalledTimes(1);
+    key(ups()[3], "keyup", " ");
+    expect(release).toHaveBeenCalledTimes(1);
+    key(ups()[3], "keydown", "a");
+    expect(press).toHaveBeenCalledTimes(1);
+  });
+
+  it("a key still held after the session refused it starts no new hold; only a new press does", async () => {
+    press.mockImplementation(async () => false);
+    render();
+    key(ups()[3], "keydown", " ");
+    await act(async () => {});
+    expect(release).toHaveBeenCalledTimes(1);
+    key(ups()[3], "keydown", " ", true);
+    expect(press).toHaveBeenCalledTimes(1);
+  });
+
+  it("only the main button holds", () => {
+    render();
+    fire(ups()[0], "pointerdown", { button: 2 });
+    expect(press).not.toHaveBeenCalled();
+  });
+
+  it("only a calibrated arm that holds, not stopped and not checking, is jogged", () => {
+    for (const hw of [
+      { ...holdingArm, holding: false },
+      { ...holdingArm, estopped: true },
+      { ...holdingArm, check: { final: false } },
+      { ...holdingArm, link: "uncalibrated" },
+      { ...holdingArm, seen: false },
+    ]) {
+      S.hw = hw;
+      render();
+      expect(ups()).toHaveLength(0);
+      expect(nudges().every((b) => b.disabled)).toBe(true);
+      expect(host.querySelector(".deck-speed")).toBeNull();
+    }
+  });
+
+  it("the speed goes to the session when the slider is let go", () => {
+    render();
+    const slider = host.querySelector<HTMLInputElement>('.deck-speed input[type="range"]')!;
+    expect(host.querySelector(".deck-speed")?.textContent).toContain("30°/s");
+    act(() => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(slider, "45");
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(host.querySelector(".deck-speed")?.textContent).toContain("45°/s");
+    expect(setSpeed).not.toHaveBeenCalled();
+    fire(slider, "pointerup");
+    expect(setSpeed).toHaveBeenCalledWith(45);
+  });
+});

@@ -492,6 +492,105 @@ describe("a connected arm", () => {
   });
 });
 
+describe("jogging", () => {
+  beforeEach(async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+  });
+
+  it("a press names its session and hold, goes out while a request is, and leaves busy alone", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_jog" ? true : undefined));
+    useStore.setState({ hwBusy: true });
+    expect(await useStore.getState().hwJogPress(3, 2, -1)).toBe(true);
+    expect(invoked("hw_jog")[0][1]).toEqual({ sessionId: 7, hold: 3, joint: 2, dir: -1 });
+    expect(useStore.getState().hwBusy).toBe(true);
+    useStore.getState().hwJogRelease(3);
+    expect(invoked("hw_jog_release")[0][1]).toEqual({ sessionId: 7, hold: 3 });
+  });
+
+  it("a press answered false, refused, or for a session that ended is not on", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_jog" ? false : undefined));
+    expect(await useStore.getState().hwJogPress(1, 0, 1)).toBe(false);
+    expect(useStore.getState().hwError).toBeNull();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_jog") throw "joint 2 is 8.6° from where it was sent; clear it first";
+      return undefined;
+    });
+    expect(await useStore.getState().hwJogPress(2, 0, 1)).toBe(false);
+    expect(useStore.getState().hwError).toContain("clear it first");
+    // the session ends while the press is out: not on, and no error for whatever comes next
+    let answer!: (on: boolean) => void;
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === "hw_jog" ? new Promise((r) => (answer = r as (on: boolean) => void)) : Promise.resolve(undefined),
+    );
+    useStore.setState({ hwError: null });
+    const out = useStore.getState().hwJogPress(4, 0, 1);
+    useStore.setState({ hw: null });
+    answer(true);
+    expect(await out).toBe(false);
+  });
+
+  it("without a session nothing is sent", async () => {
+    useStore.setState({ hw: null });
+    expect(await useStore.getState().hwJogPress(1, 0, 1)).toBe(false);
+    useStore.getState().hwJogRelease(1);
+    await useStore.getState().hwSetJogSpeed(60);
+    expect(mockInvoke.mock.calls.filter(([c]) => String(c).startsWith("hw_jog"))).toHaveLength(0);
+  });
+
+  it("a release lost on the way is no error", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_jog_release") throw "gone";
+      return undefined;
+    });
+    useStore.getState().hwJogRelease(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("the speed is clamped and stepped, and kept only once the session took it", async () => {
+    expect(useStore.getState().hwJogSpeed).toBe(30);
+    // not a speed: the default, which it already is, so nothing goes out
+    await useStore.getState().hwSetJogSpeed(Number.NaN);
+    expect(invoked("hw_jog_speed")).toHaveLength(0);
+    await useStore.getState().hwSetJogSpeed(47);
+    expect(invoked("hw_jog_speed")[0][1]).toEqual({ sessionId: 7, degPerS: 45 });
+    expect(useStore.getState().hwJogSpeed).toBe(45);
+    await useStore.getState().hwSetJogSpeed(1000);
+    expect(useStore.getState().hwJogSpeed).toBe(90);
+    await useStore.getState().hwSetJogSpeed(1);
+    expect(useStore.getState().hwJogSpeed).toBe(5);
+    // the same speed again: not sent
+    await useStore.getState().hwSetJogSpeed(5);
+    expect(invoked("hw_jog_speed")).toHaveLength(3);
+    // refused, or busy: the speed on screen stays the session's
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_jog_speed") throw "not while calibrating";
+      return undefined;
+    });
+    await useStore.getState().hwSetJogSpeed(60);
+    expect(useStore.getState().hwJogSpeed).toBe(5);
+    useStore.setState({ hwBusy: true });
+    await useStore.getState().hwSetJogSpeed(70);
+    expect(useStore.getState().hwJogSpeed).toBe(5);
+    expect(invoked("hw_jog_speed")).toHaveLength(4);
+  });
+
+  it("a new connect starts at the default speed", async () => {
+    useStore.setState({ hwJogSpeed: 80 });
+    await useStore.getState().disconnectHw();
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    expect(useStore.getState().hwJogSpeed).toBe(30);
+  });
+
+  it("clearing a jog latch names the session", async () => {
+    await useStore.getState().hwJogClear();
+    expect(invoked("hw_jog_clear")[0][1]).toEqual({ sessionId: 7 });
+  });
+});
+
 describe("calibrating and checking", () => {
   beforeEach(async () => {
     replyWith(ok7);

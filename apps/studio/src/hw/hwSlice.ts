@@ -86,6 +86,8 @@ let epoch = 0;
  *  connect sent while a disconnect is still on its way could be overtaken by it,
  *  and that disconnect would end the newer session. */
 let settling: Promise<void> | null = null;
+/** bumped by every port refresh: only the latest one's reply lands */
+let portsSeq = 0;
 /** ends that beat their connect reply, by session, for that reply to apply */
 const endedEarly = new Map<number, HwEndedEvent>();
 let lastAnalyze = 0;
@@ -238,7 +240,8 @@ async function request<T>(
   const sid = s.hw.sessionId;
   set({ hwBusy: true, hwError: null });
   try {
-    const r = await invoke<T>(cmd, args);
+    // named, so the backend refuses it on any later session
+    const r = await invoke<T>(cmd, { ...args, sessionId: sid });
     return still(get, sid) ? r : undefined;
   } catch (e) {
     if (still(get, sid)) set({ hwError: String(e) });
@@ -260,14 +263,19 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     hwFindings: null,
 
     async refreshHwPorts() {
+      // only the latest refresh lands; its error only on the connect form (a
+      // connected or connecting arm's error is its own)
+      const mine = ++portsSeq;
       try {
         const hwPorts = await invoke<HwPort[]>("hw_ports");
+        if (mine !== portsSeq) return;
         const cur = get().hwPort;
         // a remembered port that is not plugged in now is not offered
         const hwPort = cur && hwPorts.some((p) => p.name === cur) ? cur : null;
         set({ hwPorts, hwPort });
       } catch (e) {
-        set({ hwError: String(e) });
+        const s = get();
+        if (mine === portsSeq && !s.hw && !s.hwConnecting) set({ hwError: String(e) });
       }
     },
 

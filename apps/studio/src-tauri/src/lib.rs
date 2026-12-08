@@ -62,6 +62,11 @@ struct AppState {
     /// The virtual SO-101 and its calibration, made on first connect and kept, so
     /// it is the same arm across reconnects.
     hw_virtual: Mutex<Option<(caliper::hal::VirtualArm, caliper::hal::So101Calibration)>>,
+    /// Held for the length of a connect, so connects come one at a time without
+    /// holding `hw` (which Stop and quitting need) while a port opens.
+    hw_gate: Mutex<()>,
+    /// A connect is under way: the live simulation counts it as connected.
+    hw_connecting: std::sync::atomic::AtomicBool,
 }
 
 // ===== wire types (serde-facing; all kinematics live in the engine) =====

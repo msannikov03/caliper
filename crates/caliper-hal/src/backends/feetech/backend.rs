@@ -81,39 +81,41 @@ impl FeetechBackend {
         Self::connect(FeetechBus::virtual_so101(arm), cal, Some(arm.clone()))
     }
 
+    /// The SO-101 on a bus already open: one a calibration just finished on, say,
+    /// so that the port is not let go of between the two. `arm` is the virtual
+    /// arm behind a virtual bus (its time advances with
+    /// [`step`](RobotBackend::step)), `None` for a real one. Checks the motors as
+    /// [`open`](Self::open) does. Refused, the bus comes back with the reason,
+    /// still open: the port is not let go of then either.
+    pub fn on_bus(
+        bus: FeetechBus,
+        cal: So101Calibration,
+        arm: Option<&VirtualArm>,
+    ) -> Result<Self, (Error, Box<FeetechBus>)> {
+        Self::connect_on(bus, cal, arm.cloned())
+    }
+
+    /// The bus back, to calibrate again, say. The motors are left as they are:
+    /// holding, if the torque is on.
+    pub fn into_bus(self) -> FeetechBus {
+        self.bus
+    }
+
     fn connect(
-        mut bus: FeetechBus,
+        bus: FeetechBus,
         cal: So101Calibration,
         arm: Option<VirtualArm>,
     ) -> Result<Self, Error> {
-        if bus.ids() != SO101_IDS {
-            return Err(Error::Backend(format!(
-                "the bus holds motors {:?}, not the SO-101's 1-6",
-                bus.ids()
-            )));
-        }
-        let found = bus.scan(&SO101_IDS)?;
-        let mut problems = Vec::new();
-        for (id, name) in SO101_IDS.into_iter().zip(SO101_MOTORS) {
-            match found.get(&id) {
-                None => problems.push(format!("{name} (id {id}) did not answer")),
-                Some(&m) if m != STS3215_MODEL => problems.push(format!(
-                    "{name} (id {id}) is model {m}, not an STS3215 ({STS3215_MODEL})"
-                )),
-                Some(_) => {}
-            }
-        }
-        if !problems.is_empty() {
-            return Err(Error::Backend(problems.join("; ")));
-        }
-        check_position_mode(&mut bus)?;
-        let differ = cal.differences(&mut bus)?;
-        if !differ.is_empty() {
-            return Err(Error::Calibration(format!(
-                "the motors hold a different calibration ({}). Calibrate, or load the file \
-                 made for this arm",
-                differ.join("; ")
-            )));
+        Self::connect_on(bus, cal, arm).map_err(|(e, _)| e)
+    }
+
+    fn connect_on(
+        mut bus: FeetechBus,
+        cal: So101Calibration,
+        arm: Option<VirtualArm>,
+    ) -> Result<Self, (Error, Box<FeetechBus>)> {
+        if let Err(e) = check_motors(&mut bus, &cal) {
+            return Err((e, Box::new(bus)));
         }
         let mut b = FeetechBackend {
             bus,
@@ -127,8 +129,10 @@ impl FeetechBackend {
             t: 0.0,
             tick: 0,
         };
-        b.read_raw()?;
-        Ok(b)
+        match b.read_raw() {
+            Ok(_) => Ok(b),
+            Err(e) => Err((e, Box::new(b.bus))),
+        }
     }
 
     pub fn calibration(&self) -> &So101Calibration {
@@ -350,6 +354,41 @@ pub fn check_so101_model(joint_names: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The SO-101's six motors on `bus`, each an STS3215 in position mode, holding
+/// `cal`: what connecting checks. Reads only.
+fn check_motors(bus: &mut FeetechBus, cal: &So101Calibration) -> Result<(), Error> {
+    if bus.ids() != SO101_IDS {
+        return Err(Error::Backend(format!(
+            "the bus holds motors {:?}, not the SO-101's 1-6",
+            bus.ids()
+        )));
+    }
+    let found = bus.scan(&SO101_IDS)?;
+    let mut problems = Vec::new();
+    for (id, name) in SO101_IDS.into_iter().zip(SO101_MOTORS) {
+        match found.get(&id) {
+            None => problems.push(format!("{name} (id {id}) did not answer")),
+            Some(&m) if m != STS3215_MODEL => problems.push(format!(
+                "{name} (id {id}) is model {m}, not an STS3215 ({STS3215_MODEL})"
+            )),
+            Some(_) => {}
+        }
+    }
+    if !problems.is_empty() {
+        return Err(Error::Backend(problems.join("; ")));
+    }
+    check_position_mode(bus)?;
+    let differ = cal.differences(bus)?;
+    if !differ.is_empty() {
+        return Err(Error::Calibration(format!(
+            "the motors hold a different calibration ({}). Calibrate, or load the file \
+                 made for this arm",
+            differ.join("; ")
+        )));
+    }
+    Ok(())
+}
+
 impl RobotBackend for FeetechBackend {
     fn dof(&self) -> usize {
         6
@@ -566,6 +605,68 @@ mod tests {
         // torque and lock off (12), the goal sync write (1), torque and lock on
         // (12): nothing for the acceleration
         assert_eq!(arm.stats().writes - before, 25);
+    }
+
+    // the Studio's calibration: the bus the calibration ran on becomes the
+    // backend, and goes back to a bus to calibrate again, the port never let go
+    #[test]
+    fn a_bus_a_calibration_finished_on_becomes_the_backend_and_back() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let cal = calibrate(&arm, &mut bus);
+        let mut b = FeetechBackend::on_bus(bus, cal, Some(&arm)).unwrap();
+        pose(&arm, [25.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        arm.let_go(0);
+        b.read_state().unwrap();
+        assert!((deg(&b)[0] - 25.0).abs() < 0.3, "{:?}", deg(&b));
+        // stepping the backend steps the virtual arm behind it: a hand on the
+        // elbow gets there only in the arm's time
+        arm.hand_to(2, 30.0, 120.0);
+        b.step(1.0).unwrap();
+        assert!(
+            (arm.joint_deg(2) - 30.0).abs() < 0.5,
+            "{}",
+            arm.joint_deg(2)
+        );
+        arm.let_go(2);
+        b.enable().unwrap();
+        assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+        // back to a bus: the motors still hold, and a calibration starts on it
+        let mut bus = b.into_bus();
+        assert_eq!(bus.sync_read_register("torque_enable").unwrap(), vec![1; 6]);
+        super::super::Calibrator::start(&mut bus).unwrap();
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+    }
+
+    #[test]
+    fn on_bus_checks_the_motors_as_open_does() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let cal = calibrate(&arm, &mut bus);
+        arm.set_plugged(2, false);
+        let (e, bus) = FeetechBackend::on_bus(bus, cal, Some(&arm)).unwrap_err();
+        assert!(
+            e.to_string().contains("elbow_flex (id 3) did not answer"),
+            "{e}"
+        );
+        // refused, the bus comes back still open: the port is not let go of, and
+        // with the motor back it connects
+        arm.set_plugged(2, true);
+        let mut b = FeetechBackend::on_bus(*bus, cal, Some(&arm)).unwrap();
+        b.read_state().unwrap();
+    }
+
+    #[test]
+    fn on_bus_refusing_a_calibration_gives_the_bus_back() {
+        let (_, b) = arm();
+        let cal = *b.calibration();
+        // another arm's calibration, on a fresh arm's bus
+        let fresh = VirtualArm::so101();
+        let bus = FeetechBus::virtual_so101(&fresh);
+        let (e, mut bus) = FeetechBackend::on_bus(bus, cal, Some(&fresh)).unwrap_err();
+        assert!(e.to_string().contains("different calibration"), "{e}");
+        // the bus that came back still answers
+        assert_eq!(bus.sync_read_register("torque_enable").unwrap(), vec![0; 6]);
     }
 
     #[test]

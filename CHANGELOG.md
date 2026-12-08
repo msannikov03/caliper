@@ -139,6 +139,22 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   app's data folder at once; the card asks to save it elsewhere, and asks
   twice before disconnecting from one that is in no file. The doctor's button
   is now "Doctor" (the check is the calibration's).
+- Studio: moving the real arm, safely (in progress: built and tested against
+  the virtual arm, not yet wired into the arm session). A holding, calibrated
+  arm is moved by holding a joint's − or + in the deck; letting go stops it,
+  as do the pointer leaving the button, the window losing focus, a hidden
+  tab, Stop and torque off. Speed 30°/s to start, 5 to 90°/s on a slider; the
+  servos themselves are capped. No goal goes within 3° of a joint's recorded
+  stops or past the model's limits; a joint resting on a stop may stay or
+  come in, never go further out. A joint that stops following stops the jog
+  and is held where it is until cleared. Torque off puts the servos back to
+  their top speed, for whatever drives them next.
+- `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;
+  `OutsideLimits::HoldOrInward` on `SafetyConfig` (a field: struct literals
+  need it); `SafetyMonitor::lag` and `set_ceiling`;
+  `FeetechBackend::set_speed_cap` / `release_speed_cap` (the servos' goal
+  speed); `SafetyBackend::into_inner`, and `set_speed_cap` on a gated SO-101
+  (one cap for the gate and the servos).
 
 ## [0.4.1] — 2026-12-07
 

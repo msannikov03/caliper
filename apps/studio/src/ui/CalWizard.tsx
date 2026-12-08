@@ -21,11 +21,18 @@ import type { HwCheck } from "../hw/hw";
 /** How long a two-click action waits for its second click. */
 export const CONFIRM_MS = 3000;
 
-/** Two-click confirms: `tap(key, ask)` is true when the action runs now. */
-function useConfirm() {
+/** Two-click confirms: `tap(key, ask)` is true when the action runs now. An
+ *  armed confirm is withdrawn when anything in `reset` changes: a first click
+ *  made in another state does not stand for a second one made in this one. */
+function useConfirm(reset: readonly unknown[]) {
   const [armed, setArmed] = useState<string | null>(null);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(() => {
+    window.clearTimeout(timer.current);
+    setArmed(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, reset);
   const tap = (key: string, ask: boolean): boolean => {
     window.clearTimeout(timer.current);
     if (!ask || armed === key) {
@@ -148,8 +155,9 @@ export function CalWizard() {
   const checkStart = useStore((s) => s.hwCheckStart);
   const checkDone = useStore((s) => s.hwCheckDone);
   const checkEnd = useStore((s) => s.hwCheckEnd);
-  const confirm = useConfirm();
   const step = calStep(hw);
+  // what the confirms ask about: the step, the latch, the arm holding
+  const confirm = useConfirm([step?.kind, hw.estopped, hw.holding]);
   if (!step) return null;
   const real = hw.port !== VIRTUAL_PORT;
   const hand = !real;
@@ -208,8 +216,11 @@ export function CalWizard() {
             {calibrate}
             <button
               className="btn ghost"
-              disabled={busy || hw.holding}
-              title={hw.holding ? "turn the torque off first (support the arm)" : "write a LeRobot calibration file to the motors"}
+              disabled={busy || !!latched || hw.holding}
+              title={
+                latched ??
+                (hw.holding ? "turn the torque off first (support the arm)" : "write a LeRobot calibration file to the motors")
+              }
               onClick={() => void write()}
             >
               Write a file…
@@ -284,20 +295,25 @@ export function CalWizard() {
     }
     case "check": {
       const { check } = step;
+      // failed part-way: the rows stopped where it failed, they measure
+      // nothing more, and ending it is all that is left
+      const live = !check.final && !check.error;
       const v = checkVerdict(check.rows);
       return (
         <div className="cal">
           <p className="hint">
             {check.final
               ? "Measured at both stops, against the calibration:"
-              : "Take each joint to both of its stops; each is measured against the calibration."}
+              : check.error
+                ? "The check stopped part-way; its last readings:"
+                : "Take each joint to both of its stops; each is measured against the calibration."}
           </p>
           {check.error && <p className="hint warn">{check.error}</p>}
-          <CheckRows check={check} hand={hand && !check.final} busy={busy} />
-          {hand && !check.final && <HandAll to={["low", "high"]} disabled={busy} />}
-          <p className={`cal-verdict tone-${v.tone}`}>{v.label}</p>
+          <CheckRows check={check} hand={hand && live} busy={busy} />
+          {hand && live && <HandAll to={["low", "high"]} disabled={busy} />}
+          {!check.error && <p className={`cal-verdict tone-${v.tone}`}>{v.label}</p>}
           <div className="btn-row">
-            {!check.final && !check.error && (
+            {live && (
               <button
                 className="btn primary"
                 disabled={busy}
@@ -309,8 +325,8 @@ export function CalWizard() {
             )}
             <span className="sp" />
             <button
-              // once measured, ending it is what is left to do
-              className={`btn ${check.final ? "primary" : "ghost"}`}
+              // once measured, or failed, ending it is what is left to do
+              className={`btn ${live ? "ghost" : "primary"}`}
               disabled={busy}
               onClick={() => void checkEnd()}
             >

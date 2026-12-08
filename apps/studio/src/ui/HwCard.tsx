@@ -166,6 +166,12 @@ function Connected() {
   const leaveTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
   const unsavedNowhere = hw.unsaved && !hw.file;
+  // saved meanwhile: nothing left to ask about
+  useEffect(() => {
+    if (unsavedNowhere) return;
+    window.clearTimeout(leaveTimer.current);
+    setLeaving(false);
+  }, [unsavedNowhere]);
   const onDisconnect = () => {
     if (unsavedNowhere && !leaving) {
       setLeaving(true);

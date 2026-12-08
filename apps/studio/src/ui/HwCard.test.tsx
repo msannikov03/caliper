@@ -370,6 +370,11 @@ describe("the calibration wizard", () => {
     expect(button("Torque on").disabled).toBe(true);
     act(() => button("Write a file").click());
     expect(S.hwWriteCalibration).toHaveBeenCalled();
+    // latched: the backend refuses a write, so it is not offered
+    S.hw = connected({ ...limp, link: "uncalibrated", estopped: true });
+    render(<HwCard />);
+    expect(button("Write a file").disabled).toBe(true);
+    expect(button("Write a file").title).toContain("clear the stop");
   });
 
   it("asks to save a calibration kept only in the app's folder, and before losing one in no file", () => {
@@ -417,12 +422,59 @@ describe("the calibration wizard", () => {
   });
 
   it("a check that failed part-way offers only to end it", () => {
+    // every stop reached before it failed: its frozen rows must not pass
     const rows = Array.from({ length: 6 }, () => ({ low: reached, high: reached, shiftDeg: null }));
-    S.hw = connected({ ...limp, check: { final: false, rows, error: "a reading failed: start the check again" } });
+    S.hw = connected({
+      port: VIRTUAL_PORT,
+      ...limp,
+      check: { final: false, rows, error: "a reading failed: start the check again" },
+    });
     render(<HwCard />);
     expect(host.textContent).toContain("start the check again");
+    expect(host.textContent).toContain("stopped part-way");
+    expect(host.textContent).not.toContain("checks out");
     expect(host.textContent).not.toContain("Done");
-    expect(button("End check")).toBeTruthy();
+    // nothing more to measure: no hands, and ending it is the action
+    expect(button("All low")).toBeUndefined();
+    expect(host.querySelector('[aria-label="shoulder_pan low"]')).toBeNull();
+    expect(button("End check").className).toContain("primary");
+  });
+
+  it("a first click made in another state does not count as the second", () => {
+    vi.useFakeTimers();
+    // armed on a holding arm, then Stop: cleared, the check asks twice again
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Check calibration").click());
+    expect(button("Goes limp")).toBeTruthy();
+    S.hw = connected({ estopped: true });
+    render(<HwCard />);
+    expect(button("Goes limp")).toBeUndefined();
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Check calibration").click());
+    expect(S.hwCheckStart).not.toHaveBeenCalled();
+    // armed to calibrate an uncalibrated arm, which a written file calibrates
+    S.hw = connected({ ...limp, link: "uncalibrated" });
+    render(<HwCard />);
+    act(() => button("Calibrate").click());
+    expect(button("Goes limp")).toBeTruthy();
+    S.hw = connected(limp);
+    render(<HwCard />);
+    act(() => button("Calibrate").click());
+    expect(S.hwCalibrateStart).not.toHaveBeenCalled();
+  });
+
+  it("a disconnect that asked about an unsaved calibration stops asking once it is saved", () => {
+    vi.useFakeTimers();
+    S.hw = connected({ unsaved: true, file: null });
+    render(<HwCard />);
+    act(() => button("Disconnect").click());
+    expect(button("Not saved")).toBeTruthy();
+    S.hw = connected({ unsaved: true, file: "/arms/left.json" });
+    render(<HwCard />);
+    expect(button("Not saved")).toBeUndefined();
+    expect(button("Disconnect").className).not.toContain("danger");
   });
 
   it("on a real arm that holds, the check asks twice; limp, it starts at once", () => {

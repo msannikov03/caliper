@@ -83,6 +83,28 @@ describe("holdToRun", () => {
     h.stop();
   });
 
+  // a press that throws instead of answering is a refusal: the hold ends,
+  // nothing is left waiting on it
+  it("a press that throws ends the hold", async () => {
+    let n = 0;
+    const press = vi.fn((_h: number): Promise<boolean> => {
+      n += 1;
+      if (n === 2) throw new Error("no session");
+      return Promise.resolve(true);
+    });
+    const release = vi.fn();
+    const h = holdToRun(press, release, 100);
+    h.start();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.holding).toBe(false);
+    expect(release).toHaveBeenCalledTimes(1);
+    const again = holdToRun(press, release, 100);
+    again.start();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(press).toHaveBeenCalledTimes(5);
+    again.stop();
+  });
+
   it("a new hold does not wait on an earlier hold's press", async () => {
     const press = vi
       .fn<(h: number) => Promise<boolean>>()

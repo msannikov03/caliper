@@ -4,7 +4,9 @@
 //
 // One press of a hold is out at a time: two would race on their way, and the
 // older one (an older target) could land last. A press due while one is out
-// goes as soon as that one is answered.
+// goes as soon as that one is answered. So a press that takes longer than the
+// backend's heartbeat to go and come back ends the hold (the arm stops): a link
+// that slow is what the heartbeat is there to stop on.
 //
 // Each hold has its own id, rising for the app's life: requests can overtake
 // each other on the way, and the backend ignores a press of a hold that is
@@ -65,8 +67,15 @@ export function holdToRun(
     }
     out = h;
     due = false;
+    let sent: Promise<boolean>;
+    try {
+      sent = press(h);
+    } catch (e) {
+      // thrown, not answered: a refusal
+      sent = Promise.reject(e);
+    }
     // an answer for a hold that is no longer on changes nothing
-    press(h).then(
+    sent.then(
       (on) => {
         if (out === h) out = 0;
         if (hold !== h) return;

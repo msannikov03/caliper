@@ -14,6 +14,10 @@
 //!   its calibrated range (all its servo can reach), past its limit. The session
 //!   then holds the arm where it is. Clearing the latch never resumes a jog; a
 //!   new press does.
+//! - Each hold of a button has its own id, rising. However a press ends (let
+//!   go, Stop, a latch, a lost heartbeat), its hold is over: a press of it that
+//!   arrives late (requests can overtake each other on the way) is ignored, and
+//!   answered `false` so the UI stops sending it.
 
 /// The tuning of a [`Jog`].
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +45,7 @@ pub enum JogStep {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Press {
+    hold: u64,
     joint: usize,
     dir: i8,
     /// Time since the press was last renewed, s.
@@ -55,6 +60,8 @@ pub struct Jog {
     /// rad/s
     speed: f64,
     press: Option<Press>,
+    /// Every hold up to this one is over.
+    over: u64,
     latched: Option<String>,
 }
 
@@ -87,6 +94,7 @@ impl Jog {
             hard,
             speed: 0.0,
             press: None,
+            over: 0,
             latched: None,
         };
         jog.set_speed(speed)?;
@@ -102,10 +110,14 @@ impl Jog {
         Ok(())
     }
 
-    /// Press (or keep pressing) joint `joint`'s button, `dir` +1 or -1. A press
-    /// of another joint or direction replaces the one held. Refused while
-    /// latched.
-    pub fn press(&mut self, joint: usize, dir: i8) -> Result<(), String> {
+    /// Press (or keep pressing) joint `joint`'s button, `dir` +1 or -1, as
+    /// part of hold `hold`. A newer hold replaces the one held; a press of a
+    /// hold that is over, or older than the one held, is ignored: `Ok(false)`.
+    /// Refused while latched.
+    pub fn press(&mut self, hold: u64, joint: usize, dir: i8) -> Result<bool, String> {
+        if hold <= self.over || self.press.is_some_and(|p| hold < p.hold) {
+            return Ok(false);
+        }
         if let Some(why) = &self.latched {
             return Err(format!("{why}; clear it first"));
         }
@@ -116,21 +128,32 @@ impl Jog {
             return Err(format!("a jog goes +1 or -1, not {dir}"));
         }
         self.press = Some(Press {
+            hold,
             joint,
             dir,
             age: 0.0,
         });
-        Ok(())
+        Ok(true)
     }
 
-    /// The button let go.
-    pub fn release(&mut self) {
-        self.press = None;
+    /// Hold `hold` let go: it, and every hold before it, is over.
+    pub fn release(&mut self, hold: u64) {
+        self.over = self.over.max(hold);
+        if self.press.is_some_and(|p| p.hold <= hold) {
+            self.press = None;
+        }
     }
 
     /// Any press dies: Stop, torque off, a link change.
     pub fn stop(&mut self) {
-        self.press = None;
+        self.end_press();
+    }
+
+    /// The press held, if any, ends, and its hold is over.
+    fn end_press(&mut self) {
+        if let Some(p) = self.press.take() {
+            self.over = self.over.max(p.hold);
+        }
     }
 
     /// The joint and direction held, if any.
@@ -155,7 +178,7 @@ impl Jog {
             return JogStep::Idle;
         }
         if let Some(why) = self.following_error(last, measured) {
-            self.press = None;
+            self.end_press();
             self.latched = Some(why.clone());
             return JogStep::Latch(why);
         }
@@ -169,7 +192,7 @@ impl Jog {
         };
         p.age += dt;
         if p.age > self.params.heartbeat {
-            self.press = None;
+            self.end_press();
             return JogStep::Idle;
         }
         let mut goal = last.to_vec();
@@ -235,35 +258,61 @@ mod tests {
         let mut j = jog();
         let last = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
         let sagged = [0.15, 0.17, 0.3, 0.38, 0.5, 0.6];
-        j.press(2, 1).unwrap();
+        assert_eq!(j.press(1, 2, 1), Ok(true));
         let g = goal(j.tick(0.01, &last, &sagged));
         assert!((g[2] - (0.3 + 0.5 * 0.01)).abs() < 1e-12);
         for i in [0, 1, 3, 4, 5] {
             assert_eq!(g[i], last[i], "joint {i}");
         }
-        j.press(2, -1).unwrap();
+        j.press(2, 2, -1).unwrap();
         let g = goal(j.tick(0.02, &last, &last));
         assert!((g[2] - (0.3 - 0.5 * 0.02)).abs() < 1e-12);
         assert_eq!(j.jogging(), Some((2, -1)));
     }
 
     #[test]
-    fn another_press_replaces_the_held_one() {
+    fn a_newer_hold_replaces_the_held_one() {
         let mut j = jog();
         let last = [0.0; 6];
-        j.press(0, 1).unwrap();
-        j.press(4, -1).unwrap();
+        j.press(1, 0, 1).unwrap();
+        j.press(2, 4, -1).unwrap();
         let g = goal(j.tick(0.01, &last, &last));
         assert_eq!(g[0], 0.0);
         assert!(g[4] < 0.0);
     }
 
-    // A press not renewed dies after the heartbeat; renewed, it carries on.
+    // Requests can overtake each other: a press of a hold let go, or older
+    // than the one held, is ignored and answered false.
+    #[test]
+    fn a_late_press_is_ignored() {
+        let mut j = jog();
+        let last = [0.0; 6];
+        j.press(1, 0, 1).unwrap();
+        j.release(1);
+        assert_eq!(j.press(1, 0, 1), Ok(false), "its release came first");
+        assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
+        j.press(3, 4, 1).unwrap();
+        assert_eq!(j.press(2, 0, 1), Ok(false), "older than the one held");
+        assert_eq!(j.jogging(), Some((4, 1)));
+        // a release of an older hold leaves the newer one
+        j.release(2);
+        assert_eq!(j.jogging(), Some((4, 1)));
+        j.release(3);
+        assert_eq!(j.jogging(), None);
+        // a release that overtook its own press
+        j.release(5);
+        assert_eq!(j.press(5, 0, 1), Ok(false));
+        assert_eq!(j.press(4, 0, 1), Ok(false));
+        assert_eq!(j.press(6, 0, 1), Ok(true));
+    }
+
+    // A press not renewed dies after the heartbeat, and its hold is over;
+    // renewed, it carries on.
     #[test]
     fn a_press_dies_without_a_heartbeat() {
         let mut j = jog();
         let last = [0.0; 6];
-        j.press(1, 1).unwrap();
+        j.press(1, 1, 1).unwrap();
         // ticks of 0.05 s: alive through 0.25 s, gone after
         for k in 1..=5 {
             assert!(
@@ -273,12 +322,16 @@ mod tests {
         }
         assert_eq!(j.tick(0.05, &last, &last), JogStep::Idle);
         assert_eq!(j.jogging(), None);
-        assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
+        assert_eq!(
+            j.press(1, 1, 1),
+            Ok(false),
+            "a heartbeat that came back late"
+        );
         // renewed every tick, it never dies
-        j.press(1, 1).unwrap();
+        j.press(2, 1, 1).unwrap();
         for _ in 0..50 {
             assert!(matches!(j.tick(0.05, &last, &last), JogStep::Goal(_)));
-            j.press(1, 1).unwrap();
+            assert_eq!(j.press(2, 1, 1), Ok(true));
         }
     }
 
@@ -288,35 +341,39 @@ mod tests {
     fn a_long_or_bad_tick_is_clamped() {
         let mut j = jog();
         let last = [0.0; 6];
-        j.press(0, 1).unwrap();
+        j.press(1, 0, 1).unwrap();
         let g = goal(j.tick(5.0, &last, &last));
         assert!((g[0] - 0.5 * 0.05).abs() < 1e-12, "{g:?}");
-        j.press(0, 1).unwrap();
+        j.press(1, 0, 1).unwrap();
         assert_eq!(goal(j.tick(f64::NAN, &last, &last)), last.to_vec());
         assert_eq!(goal(j.tick(-1.0, &last, &last)), last.to_vec());
     }
 
+    // Stop ends the hold for good: its heartbeats, still coming, do not
+    // restart it.
     #[test]
     fn release_and_stop_end_the_jog() {
         let mut j = jog();
         let last = [0.0; 6];
-        j.press(3, 1).unwrap();
-        j.release();
+        j.press(1, 3, 1).unwrap();
+        j.release(1);
         assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
-        j.press(3, 1).unwrap();
+        j.press(2, 3, 1).unwrap();
         j.stop();
         assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
         assert_eq!(j.jogging(), None);
+        assert_eq!(j.press(2, 3, 1), Ok(false));
+        assert_eq!(j.press(3, 3, 1), Ok(true));
     }
 
     // A joint that does not follow latches once; presses are refused until
-    // cleared, and clearing resumes nothing.
+    // cleared, and clearing resumes nothing, not even the hold that was on.
     #[test]
     fn a_joint_that_does_not_follow_latches() {
         let mut j = jog();
         let last = [0.0, 0.5, 0.0, 0.0, 0.0, 0.0];
         let blocked = [0.0, 0.35, 0.0, 0.0, 0.0, 0.0];
-        j.press(1, 1).unwrap();
+        j.press(1, 1, 1).unwrap();
         let JogStep::Latch(why) = j.tick(0.01, &last, &blocked) else {
             panic!("no latch");
         };
@@ -328,11 +385,12 @@ mod tests {
             JogStep::Idle,
             "reported once"
         );
-        assert!(j.press(1, 1).unwrap_err().contains("clear it first"));
+        assert!(j.press(2, 1, 1).unwrap_err().contains("clear it first"));
         j.clear();
         assert_eq!(j.latched(), None);
+        assert_eq!(j.press(1, 1, 1), Ok(false), "the hold that latched is over");
         assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle, "nothing resumes");
-        j.press(1, 1).unwrap();
+        j.press(3, 1, 1).unwrap();
         assert!(matches!(j.tick(0.01, &last, &last), JogStep::Goal(_)));
     }
 
@@ -370,9 +428,9 @@ mod tests {
     #[test]
     fn refuses_what_is_not_a_jog() {
         let mut j = jog();
-        assert!(j.press(6, 1).is_err());
-        assert!(j.press(0, 0).is_err());
-        assert!(j.press(0, 2).is_err());
+        assert!(j.press(1, 6, 1).is_err());
+        assert!(j.press(2, 0, 0).is_err());
+        assert!(j.press(3, 0, 2).is_err());
         for bad in [0.0, -0.5, f64::NAN, f64::INFINITY] {
             assert!(j.set_speed(bad).is_err(), "{bad}");
         }

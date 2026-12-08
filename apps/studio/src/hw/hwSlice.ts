@@ -12,8 +12,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { StudioState } from "../store";
+import { baseName } from "../commands";
+import { calStamp, handTargets, type HandTo } from "./calflow";
 import {
   classifyHwEvent,
   connectBlocker,
@@ -70,7 +72,33 @@ export interface HwSlice {
   /** Run the hardware doctor (a limp arm only). */
   hwDoctor: () => Promise<void>;
   dismissHwFindings: () => void;
+  /** Forget the remembered calibration file: a real arm then connects
+   *  uncalibrated, to calibrate it or write a file to it. */
+  clearHwCalibration: () => void;
+  /** Calibrate: the arm goes limp; its motors' calibration is kept, and
+   *  written back on every way out but finishing. */
+  hwCalibrateStart: () => Promise<void>;
+  /** Every joint held in the middle of its travel: recording starts (again). */
+  hwCalibrateMiddle: () => Promise<void>;
+  /** Write the recording to the motors; the backend keeps it in a new file. */
+  hwCalibrateFinish: () => Promise<void>;
+  hwCalibrateCancel: () => Promise<void>;
+  /** Save the session's calibration where the user chooses. */
+  hwSaveCalibration: () => Promise<void>;
+  /** Write a calibration file to an uncalibrated arm's motors. */
+  hwWriteCalibration: () => Promise<void>;
+  /** The calibration check: the arm goes limp; each joint to both stops. */
+  hwCheckStart: () => Promise<void>;
+  /** Every joint has been to both stops: the rows become final. */
+  hwCheckDone: () => Promise<void>;
+  hwCheckEnd: () => Promise<void>;
+  /** The virtual arm's hand: one joint, or every joint that can go there, in
+   *  turn (a request out holds the next back, so each is awaited). */
+  hwHand: (slot: number | "all", to: HandTo) => Promise<void>;
+  hwLetGo: (slot: number) => Promise<void>;
 }
+
+const CAL_FILTER = [{ name: "LeRobot calibration (*.json)", extensions: ["json"] }];
 
 // ---- module state (one Studio window, one session) ----
 let rafId = 0;
@@ -189,9 +217,18 @@ function flush(get: Get, set: Set): void {
   switch (hwFlushFate(cur, ev)) {
     case "apply": {
       latest = null;
+      // a real arm's calibration in a file of its own (finished, saved,
+      // written): the next connect uses it, not the one the motors no longer hold
+      const file = ev!.file;
+      const adopt = !!file && cur!.port !== VIRTUAL_PORT && file !== get().hwCalibration;
+      if (adopt) remember(CAL_KEY, file);
       // bump _reqId as playback does: an in-flight get_frames / solve_ik reply
       // must not paint over the arm
-      set({ ...hwStatePatch(cur!, ev!), _reqId: get()._reqId + 1 });
+      set({
+        ...hwStatePatch(cur!, ev!),
+        ...(adopt ? { hwCalibration: file } : {}),
+        _reqId: get()._reqId + 1,
+      });
       const now = performance.now();
       if (now - lastAnalyze >= ANALYZE_EVERY_MS) {
         lastAnalyze = now;
@@ -228,7 +265,9 @@ const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
 
 /** A request to the session thread, one at a time, with the busy flag around
  *  it. Its reply lands only on the session that asked: an arm lost or
- *  disconnected meanwhile keeps the message it ended with. */
+ *  disconnected meanwhile keeps the message it ended with. `undefined` = not
+ *  sent (busy), refused, or no longer this session's; a command that answers
+ *  nothing gives `null` when it went through. */
 async function request<T>(
   get: Get,
   set: Set,
@@ -242,7 +281,7 @@ async function request<T>(
   try {
     // named, so the backend refuses it on any later session
     const r = await invoke<T>(cmd, { ...args, sessionId: sid });
-    return still(get, sid) ? r : undefined;
+    return still(get, sid) ? (r ?? (null as T)) : undefined;
   } catch (e) {
     if (still(get, sid)) set({ hwError: String(e) });
     return undefined;
@@ -299,7 +338,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       const port = s.hwPort;
       // in Jog, onto a robot that has finished loading
       if (s.hw || s.hwConnecting || s.mode !== "jog" || s.loading) return;
-      if (connectBlocker(port, s.hwCalibration, isSo101(s.robot?.jointNames))) return;
+      if (connectBlocker(port, isSo101(s.robot?.jointNames))) return;
       const myEpoch = epoch;
       const prev = settling;
       let settled!: () => void;
@@ -410,6 +449,70 @@ export function hwSlice(set: Set, get: Get): HwSlice {
 
     dismissHwFindings() {
       set({ hwFindings: null, hwError: null });
+    },
+
+    clearHwCalibration() {
+      remember(CAL_KEY, null);
+      set({ hwCalibration: null, hwError: null, hwFindings: null });
+    },
+
+    async hwCalibrateStart() {
+      await request(get, set, "hw_calibrate_start");
+    },
+
+    async hwCalibrateMiddle() {
+      await request(get, set, "hw_calibrate_middle");
+    },
+
+    async hwCalibrateFinish() {
+      await request(get, set, "hw_calibrate_finish", { stamp: calStamp(new Date()) });
+    },
+
+    async hwCalibrateCancel() {
+      await request(get, set, "hw_calibrate_cancel");
+    },
+
+    async hwSaveCalibration() {
+      const hw = get().hw;
+      if (!hw) return;
+      const path = await saveDialog({
+        defaultPath: hw.file ? baseName(hw.file) : "so101.json",
+        filters: CAL_FILTER,
+      });
+      if (typeof path !== "string" || !still(get, hw.sessionId)) return; // cancelled, or gone
+      await request(get, set, "hw_calibration_save", { path });
+    },
+
+    async hwWriteCalibration() {
+      const hw = get().hw;
+      if (!hw) return;
+      const picked = await openDialog({ multiple: false, filters: CAL_FILTER });
+      if (typeof picked !== "string" || !still(get, hw.sessionId)) return;
+      await request(get, set, "hw_calibration_write", { path: picked });
+    },
+
+    async hwCheckStart() {
+      await request(get, set, "hw_check_start");
+    },
+
+    async hwCheckDone() {
+      await request(get, set, "hw_check_done");
+    },
+
+    async hwCheckEnd() {
+      await request(get, set, "hw_check_end");
+    },
+
+    async hwHand(slot, to) {
+      const slots = slot === "all" ? [0, 1, 2, 3, 4, 5].filter((i) => handTargets(i).includes(to)) : [slot];
+      for (const i of slots) {
+        // refused, busy or gone: the rest are not sent
+        if ((await request(get, set, "hw_hand", { slot: i, to })) === undefined) return;
+      }
+    },
+
+    async hwLetGo(slot) {
+      await request(get, set, "hw_let_go", { slot });
     },
   };
 }

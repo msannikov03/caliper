@@ -106,6 +106,7 @@ export function checkVerdict(
   rows: readonly HwJointCheck[],
   tol: number = CHECK_TOLERANCE_DEG,
 ): { tone: HwTone; label: string; passed: boolean } {
+  if (rows.length < SO101_JOINTS.length) return { tone: "idle", label: "starting…", passed: false };
   const views = rows.map((r, i) => checkRowView(i, r, tol));
   const off = views.filter((v) => v.tone === "danger" || v.tone === "warn").length;
   const todo = views.filter((v) => v.tone === "idle" && !v.ok).length;

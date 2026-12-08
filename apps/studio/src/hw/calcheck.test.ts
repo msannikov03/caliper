@@ -82,6 +82,10 @@ describe("checkVerdict", () => {
     expect(checkVerdict(clean())).toEqual({ tone: "ok", label: "checks out", passed: true });
   });
 
+  it("does not pass with no rows", () => {
+    expect(checkVerdict([]).passed).toBe(false);
+  });
+
   it("counts the joints still to take to their stops", () => {
     const rows = clean();
     rows[0] = short(30, null);

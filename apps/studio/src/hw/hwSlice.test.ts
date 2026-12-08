@@ -19,6 +19,7 @@ vi.mock("@xyflow/react", () => ({
 }));
 
 import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
 import { _flushHw, _resetHw } from "./hwSlice";
@@ -488,5 +489,132 @@ describe("a connected arm", () => {
     mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_doctor" ? [] : undefined));
     await useStore.getState().hwDoctor();
     expect(useStore.getState().hwFindings).toEqual([]);
+  });
+});
+
+describe("calibrating and checking", () => {
+  beforeEach(async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    emit("hw://state", state());
+    flush();
+  });
+
+  it("every wizard request names the session, with what the backend reads", async () => {
+    mockInvoke.mockImplementation(async () => null);
+    const s = useStore.getState();
+    await s.hwCalibrateStart();
+    await s.hwCalibrateMiddle();
+    await s.hwCalibrateFinish();
+    await s.hwCalibrateCancel();
+    await s.hwCheckStart();
+    await s.hwCheckDone();
+    await s.hwCheckEnd();
+    await s.hwHand(2, "low");
+    await s.hwLetGo(2);
+    for (const cmd of [
+      "hw_calibrate_start",
+      "hw_calibrate_middle",
+      "hw_calibrate_cancel",
+      "hw_check_start",
+      "hw_check_done",
+      "hw_check_end",
+    ]) {
+      expect(invoked(cmd)[0][1]).toEqual({ sessionId: 7 });
+    }
+    // as the backend reads it (pinned in the wire fixture)
+    expect(invoked("hw_hand")[0][1]).toEqual(wire.handReq);
+    expect(invoked("hw_let_go")[0][1]).toEqual({ slot: 2, sessionId: 7 });
+    // the file is named with the local time, minutes
+    const fin = invoked("hw_calibrate_finish")[0][1] as { stamp: string; sessionId: number };
+    expect(fin.sessionId).toBe(7);
+    expect(fin.stamp).toMatch(/^\d{8}-\d{4}$/);
+  });
+
+  it("every joint by hand goes one at a time, the wrist roll only to its middle", async () => {
+    mockInvoke.mockImplementation(async () => null);
+    await useStore.getState().hwHand("all", "low");
+    expect(invoked("hw_hand").map(([, a]) => (a as { slot: number }).slot)).toEqual([0, 1, 2, 3, 5]);
+    mockInvoke.mockClear();
+    await useStore.getState().hwHand("all", "middle");
+    expect(invoked("hw_hand").map(([, a]) => (a as { slot: number }).slot)).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it("a command that answers nothing counts as done, whatever the bridge hands back for it", async () => {
+    mockInvoke.mockImplementation(async () => undefined);
+    await useStore.getState().hwHand("all", "high");
+    expect(invoked("hw_hand")).toHaveLength(5);
+  });
+
+  it("every joint by hand stops at the first refusal, and shows it", async () => {
+    mockInvoke.mockImplementation(async (cmd: string, a?: unknown) => {
+      if (cmd === "hw_hand" && (a as { slot: number }).slot === 1) throw "that arm session has ended";
+      return null;
+    });
+    await useStore.getState().hwHand("all", "high");
+    expect(invoked("hw_hand")).toHaveLength(2);
+    expect(useStore.getState().hwError).toContain("ended");
+  });
+
+  it("saves where the user chooses, offering the kept file's name", async () => {
+    emit("hw://state", state({ file: "/data/calibrations/so101-20261207-2300.json", unsaved: true }));
+    flush();
+    vi.mocked(save).mockResolvedValueOnce("/arms/left.json");
+    mockInvoke.mockImplementation(async () => null);
+    await useStore.getState().hwSaveCalibration();
+    expect(vi.mocked(save).mock.calls[0][0]).toMatchObject({ defaultPath: "so101-20261207-2300.json" });
+    expect(invoked("hw_calibration_save")[0][1]).toEqual({ path: "/arms/left.json", sessionId: 7 });
+    // cancelled: nothing is sent
+    vi.mocked(save).mockResolvedValueOnce(null);
+    await useStore.getState().hwSaveCalibration();
+    expect(invoked("hw_calibration_save")).toHaveLength(1);
+  });
+
+  it("writes a chosen file to an uncalibrated arm", async () => {
+    vi.mocked(open).mockResolvedValueOnce("/arms/left.json");
+    mockInvoke.mockImplementation(async () => null);
+    await useStore.getState().hwWriteCalibration();
+    expect(invoked("hw_calibration_write")[0][1]).toEqual({ path: "/arms/left.json", sessionId: 7 });
+  });
+
+  it("no pose without a calibration: the model keeps where it was", () => {
+    emit("hw://state", state({ link: "calibrating", q: null, qd: null, frames: null }));
+    flush();
+    const s = useStore.getState();
+    expect(s.q).toEqual(state().q);
+    expect(s.hw?.link).toBe("calibrating");
+  });
+
+  it("forgets a remembered file", () => {
+    useStore.setState({ hwCalibration: "/c/arm.json" });
+    useStore.getState().clearHwCalibration();
+    expect(useStore.getState().hwCalibration).toBeNull();
+  });
+});
+
+describe("a real arm's calibration file", () => {
+  beforeEach(async () => {
+    useStore.setState({ hwPort: "/dev/ttyACM0", hwCalibration: "/c/old.json" });
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+  });
+
+  it("is the new one once the session keeps it in a file: the next connect uses it", () => {
+    emit("hw://state", state({ file: "/c/old.json" }));
+    flush();
+    expect(useStore.getState().hwCalibration).toBe("/c/old.json");
+    emit("hw://state", state({ file: "/data/calibrations/so101-x.json", unsaved: true }));
+    flush();
+    expect(useStore.getState().hwCalibration).toBe("/data/calibrations/so101-x.json");
+  });
+});
+
+describe("the virtual arm's calibration", () => {
+  it("is never remembered as a file to connect a real arm with", async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    emit("hw://state", state({ file: "/data/calibrations/so101-x.json", unsaved: true }));
+    flush();
+    expect(useStore.getState().hwCalibration).toBeNull();
   });
 });

@@ -227,9 +227,13 @@ export function hwEndedPatch(ev: HwEndedEvent): {
   if (ev.reason === "stopped" || ev.reason === "superseded")
     return { hw: null, hwError: null, hwFindings: null };
   const detail = ev.reason.replace(/^error:\s*/, "");
+  // a calibration that could not be undone: the motors are not as they were
+  const left = /left uncalibrated/.test(detail);
   return {
     hw: null,
-    hwError: `The arm was lost: ${detail}. It is left as it was.`,
+    hwError: left
+      ? `The session ended: ${detail}.`
+      : `The arm was lost: ${detail}. It is left as it was.`,
     hwFindings: ev.findings.length ? ev.findings : null,
   };
 }
@@ -266,6 +270,15 @@ export function hwControls(hw: HwInfo): HwControls {
     // the latch outranks everything: it is what refuses Torque on
     label = unread ? "Stopped · torque unknown" : hw.holding ? "Stopped · holding" : "Stopped · limp";
     tone = "danger";
+  } else if (hw.link === "calibrating") {
+    label = "Calibrating";
+    tone = "warn";
+  } else if (hw.link === "uncalibrated") {
+    label = "Uncalibrated";
+    tone = "warn";
+  } else if (hw.check) {
+    label = "Checking";
+    tone = "warn";
   } else if (unread) {
     // a torque read failed: the flags are unknown until the next one lands
     label = "Torque unknown";
@@ -280,9 +293,21 @@ export function hwControls(hw: HwInfo): HwControls {
     label = "Limp";
     tone = "idle";
   }
+  // what keeps the torque off, besides the latch: the arm is being calibrated
+  // or checked by hand, or has no calibration to hold with
+  const busyLink =
+    hw.link === "calibrating"
+      ? "finish or cancel the calibration first"
+      : hw.link === "uncalibrated"
+        ? "calibrate the arm first, or write its file to it"
+        : hw.check
+          ? "end the check first"
+          : null;
   const detail = hw.estopped
     ? "Stop latched: Torque on is refused until it is cleared."
-    : partly
+    : hw.link === "uncalibrated" || hw.link === "calibrating"
+      ? "No pose without a calibration: the model on screen is not the arm."
+      : partly
       ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
       : null;
   // holding (or partly) → offer to let go; limp → offer to hold
@@ -297,14 +322,16 @@ export function hwControls(hw: HwInfo): HwControls {
     : {
         label: "Torque on",
         on: true,
-        disabled: hw.estopped || unread,
+        disabled: hw.estopped || unread || busyLink !== null,
         title: hw.estopped
           ? "clear the stop first"
-          : unread
-            ? "reading the motors' torque…"
-            : "hold the arm where it is (nothing moves)",
+          : busyLink
+            ? busyLink
+            : unread
+              ? "reading the motors' torque…"
+              : "hold the arm where it is (nothing moves)",
       };
-  const doctorBlocked = hw.holding || unread;
+  const doctorBlocked = hw.holding || unread || hw.link === "calibrating";
   return {
     label,
     tone,
@@ -313,9 +340,12 @@ export function hwControls(hw: HwInfo): HwControls {
     stop: hw.estopped ? { label: "Clear stop", clear: true } : { label: "Stop", clear: false },
     doctor: {
       disabled: doctorBlocked,
-      title: doctorBlocked
-        ? "turn the torque off first: the doctor checks a limp arm"
-        : "check every motor: wiring, ids, voltage, temperature, calibration, settings",
+      title:
+        hw.link === "calibrating"
+          ? "finish or cancel the calibration first"
+          : doctorBlocked
+            ? "turn the torque off first: the doctor checks a limp arm"
+            : "check every motor: wiring, ids, voltage, temperature, calibration, settings",
     },
   };
 }
@@ -348,16 +378,16 @@ export function portLabel(p: HwPort): string {
 
 /** Why Connect cannot go yet, or null. A real port needs the arm's LeRobot
  *  calibration file; the virtual arm brings its own. */
-export function connectBlocker(
-  port: string | null,
-  calibration: string | null,
-  robotIsSo101: boolean,
-): string | null {
+export function connectBlocker(port: string | null, robotIsSo101: boolean): string | null {
   if (!robotIsSo101) return "load the SO-101 first: the arm is mirrored on it";
   if (!port) return "pick a port";
-  if (port !== VIRTUAL_PORT && !calibration)
-    return "pick the arm's LeRobot calibration file (it is what turns encoder steps into angles)";
   return null;
+}
+
+/** What connecting a real arm without its calibration file gets you. */
+export function connectNote(port: string | null, calibration: string | null): string | null {
+  if (!port || port === VIRTUAL_PORT || calibration) return null;
+  return "no calibration file: the arm connects uncalibrated (readings, no pose), to calibrate it or write its file to it";
 }
 
 /** The SO-101's joints, in order: what the backend's model check expects. */

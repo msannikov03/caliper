@@ -70,6 +70,18 @@ function reset() {
     hwClearStop: vi.fn(async () => {}),
     hwDoctor: vi.fn(async () => {}),
     dismissHwFindings: vi.fn(),
+    clearHwCalibration: vi.fn(),
+    hwCalibrateStart: vi.fn(async () => {}),
+    hwCalibrateMiddle: vi.fn(async () => {}),
+    hwCalibrateFinish: vi.fn(async () => {}),
+    hwCalibrateCancel: vi.fn(async () => {}),
+    hwSaveCalibration: vi.fn(async () => {}),
+    hwWriteCalibration: vi.fn(async () => {}),
+    hwCheckStart: vi.fn(async () => {}),
+    hwCheckDone: vi.fn(async () => {}),
+    hwCheckEnd: vi.fn(async () => {}),
+    hwHand: vi.fn(async () => {}),
+    hwLetGo: vi.fn(async () => {}),
   });
 }
 
@@ -114,13 +126,24 @@ describe("the connect card", () => {
     expect(S.connectHw).toHaveBeenCalled();
   });
 
-  it("asks a real port for its calibration file first", () => {
+  it("connects a real port without its file too, saying it comes uncalibrated", () => {
     S.hwPort = "/dev/ttyACM0";
     render(<HwCard />);
-    expect(button("Connect").disabled).toBe(true);
-    expect(host.textContent).toContain("calibration file");
+    expect(button("Connect").disabled).toBe(false);
+    expect(host.textContent).toContain("connects uncalibrated");
     act(() => button("Choose").click());
     expect(S.pickHwCalibration).toHaveBeenCalled();
+    // no file to forget
+    expect(host.querySelector('[aria-label="Forget the calibration file"]')).toBeNull();
+  });
+
+  it("forgets a remembered file, to connect uncalibrated", () => {
+    S.hwPort = "/dev/ttyACM0";
+    S.hwCalibration = "/c/arm.json";
+    render(<HwCard />);
+    expect(host.textContent).not.toContain("connects uncalibrated");
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Forget the calibration file"]')!.click());
+    expect(S.clearHwCalibration).toHaveBeenCalled();
   });
 
   it("shows a refusal and the doctor's findings", () => {
@@ -202,14 +225,14 @@ describe("a connected arm", () => {
     expect(S.hwClearStop).toHaveBeenCalled();
   });
 
-  it("offers the check only on a limp arm", () => {
+  it("offers the doctor only on a limp arm", () => {
     S.hw = connected();
     render(<HwCard />);
-    expect(button("Check").disabled).toBe(true);
+    expect(button("Doctor").disabled).toBe(true);
     S.hw = connected({ holding: false, enabled: false, motors: motors(false) });
     render(<HwCard />);
-    expect(button("Check").disabled).toBe(false);
-    act(() => button("Check").click());
+    expect(button("Doctor").disabled).toBe(false);
+    act(() => button("Doctor").click());
     expect(S.hwDoctor).toHaveBeenCalled();
   });
 
@@ -249,5 +272,155 @@ describe("the motors card", () => {
     S.hw = connected({ seen: false });
     render(<HwMotorsCard />);
     expect(host.querySelector(".hw-motors")).toBeNull();
+  });
+});
+
+const limp = { holding: false, enabled: false, motors: motors(false) };
+const still = { min: 2047, present: 2047, max: 2047 };
+const swept = { min: 800, present: 3200, max: 3300 };
+const reached = { reached: true as const, errorDeg: 0.4 };
+
+describe("the calibration wizard", () => {
+  it("on a real arm, calibrating asks twice (the arm goes limp)", () => {
+    vi.useFakeTimers();
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Calibrate").click());
+    expect(S.hwCalibrateStart).not.toHaveBeenCalled();
+    expect(button("Goes limp")).toBeTruthy();
+    // the question lapses
+    act(() => vi.advanceTimersByTime(3100));
+    expect(host.textContent).not.toContain("Goes limp");
+    act(() => button("Calibrate").click());
+    act(() => button("Goes limp").click());
+    expect(S.hwCalibrateStart).toHaveBeenCalledTimes(1);
+  });
+
+  it("on the virtual arm, calibrating starts at once; Stop latched refuses it", () => {
+    S.hw = connected({ port: VIRTUAL_PORT, ...limp });
+    render(<HwCard />);
+    act(() => button("Calibrate").click());
+    expect(S.hwCalibrateStart).toHaveBeenCalledTimes(1);
+    S.hw = connected({ port: VIRTUAL_PORT, ...limp, estopped: true });
+    render(<HwCard />);
+    expect(button("Calibrate").disabled).toBe(true);
+    expect(button("Check calibration").disabled).toBe(true);
+  });
+
+  it("asks for the middle first, with the error that sent it back there", () => {
+    S.hw = connected({
+      ...limp,
+      link: "calibrating",
+      calib: { middleSet: false, rows: null, error: "elbow_flex jumped: set the middle again" },
+    });
+    render(<HwCard />);
+    expect(host.textContent).toContain("middle of its travel");
+    expect(host.textContent).toContain("elbow_flex jumped");
+    // a real arm has no hand
+    expect(host.textContent).not.toContain("All to the middle");
+    // calibrating: the torque stays off, and the doctor waits
+    expect(button("Torque on").disabled).toBe(true);
+    expect(button("Doctor").disabled).toBe(true);
+    act(() => button("Set the middle").click());
+    expect(S.hwCalibrateMiddle).toHaveBeenCalled();
+    act(() => button("Cancel").click());
+    expect(S.hwCalibrateCancel).toHaveBeenCalled();
+  });
+
+  it("records each joint's stops, and offers finishing once every joint moved", () => {
+    const rows = [swept, still, swept, swept, still, swept];
+    S.hw = connected({ ...limp, link: "calibrating", calib: { middleSet: true, rows, error: null } });
+    render(<HwCard />);
+    expect(host.querySelectorAll(".cal-row")).toHaveLength(6);
+    expect(host.textContent).toContain("1 joint to go");
+    expect(host.textContent).toContain("whole turn");
+    expect(button("Finish").disabled).toBe(true);
+    S.hw = connected({
+      ...limp,
+      link: "calibrating",
+      calib: { middleSet: true, rows: rows.map((_, i) => (i === 4 ? still : swept)), error: null },
+    });
+    render(<HwCard />);
+    expect(button("Finish").disabled).toBe(false);
+    act(() => button("Finish").click());
+    expect(S.hwCalibrateFinish).toHaveBeenCalled();
+  });
+
+  it("gives the virtual arm a hand: low, mid, high per joint, none at the wrist roll's stops", () => {
+    S.hw = connected({
+      port: VIRTUAL_PORT,
+      ...limp,
+      link: "calibrating",
+      calib: { middleSet: true, rows: Array(6).fill(still), error: null },
+    });
+    render(<HwCard />);
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="elbow_flex low"]')!.click());
+    expect(S.hwHand).toHaveBeenCalledWith(2, "low");
+    expect(host.querySelector('[aria-label="wrist_roll low"]')).toBeNull();
+    expect(host.querySelector('[aria-label="wrist_roll mid"]')).not.toBeNull();
+    act(() => button("All high").click());
+    expect(S.hwHand).toHaveBeenCalledWith("all", "high");
+  });
+
+  it("an uncalibrated arm offers calibrating or writing its file, and holds nothing", () => {
+    S.hw = connected({ ...limp, link: "uncalibrated", notice: "the arm is left uncalibrated: calibrate it again" });
+    render(<HwCard />);
+    expect(host.textContent).toContain("left uncalibrated");
+    expect(host.textContent).toContain("No pose without a calibration");
+    expect(button("Torque on").disabled).toBe(true);
+    act(() => button("Write a file").click());
+    expect(S.hwWriteCalibration).toHaveBeenCalled();
+  });
+
+  it("asks to save a calibration kept only in the app's folder, and before losing one in no file", () => {
+    vi.useFakeTimers();
+    S.hw = connected({ unsaved: true, file: "/data/calibrations/so101-20261207-2300.json" });
+    render(<HwCard />);
+    expect(host.textContent).toContain("app's data folder");
+    act(() => button("Save as").click());
+    expect(S.hwSaveCalibration).toHaveBeenCalled();
+    // in a file: disconnecting asks nothing
+    act(() => button("Disconnect").click());
+    expect(S.disconnectHw).toHaveBeenCalledTimes(1);
+    S.hw = connected({ unsaved: true, file: null });
+    render(<HwCard />);
+    act(() => button("Disconnect").click());
+    expect(S.disconnectHw).toHaveBeenCalledTimes(1);
+    act(() => button("Not saved").click());
+    expect(S.disconnectHw).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks the calibration: live rows, then the final ones", () => {
+    const row = (high: { reached: true; errorDeg: number } | { reached: false; shortDeg: number }) => ({
+      low: reached,
+      high,
+      shiftDeg: null,
+    });
+    const rows = Array.from({ length: 6 }, (_, i) => row(i === 2 ? { reached: false, shortDeg: 30 } : reached));
+    S.hw = connected({ ...limp, check: { final: false, rows, error: null } });
+    render(<HwCard />);
+    expect(host.textContent).toContain("1 joint to go");
+    expect(button("Torque on").disabled).toBe(true);
+    act(() => button("Done").click());
+    expect(S.hwCheckDone).toHaveBeenCalled();
+    S.hw = connected({ ...limp, check: { final: true, rows: rows.map(() => row(reached)), error: null } });
+    render(<HwCard />);
+    expect(host.textContent).toContain("checks out");
+    expect(host.textContent).not.toContain("Done");
+    act(() => button("End check").click());
+    expect(S.hwCheckEnd).toHaveBeenCalled();
+  });
+
+  it("on a real arm that holds, the check asks twice; limp, it starts at once", () => {
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Check calibration").click());
+    expect(S.hwCheckStart).not.toHaveBeenCalled();
+    act(() => button("Goes limp").click());
+    expect(S.hwCheckStart).toHaveBeenCalledTimes(1);
+    S.hw = connected(limp);
+    render(<HwCard />);
+    act(() => button("Check calibration").click());
+    expect(S.hwCheckStart).toHaveBeenCalledTimes(2);
   });
 });

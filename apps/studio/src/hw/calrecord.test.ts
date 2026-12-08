@@ -74,4 +74,8 @@ describe("recordVerdict", () => {
     expect(v.canFinish).toBe(false);
     expect(v.label).toBe("5 joints to go");
   });
+
+  it("with no rows yet (the first sample on its way) nothing is ready", () => {
+    expect(recordVerdict([])).toEqual({ tone: "idle", label: "recording…", canFinish: false });
+  });
 });

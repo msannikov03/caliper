@@ -61,6 +61,8 @@ export function recordVerdict(rows: readonly HwRangeRow[]): {
   label: string;
   canFinish: boolean;
 } {
+  // no rows yet (the first sample is on its way): nothing to finish
+  if (rows.length < SO101_JOINTS.length) return { tone: "idle", label: "recording…", canFinish: false };
   const todo = rows.map((r, i) => recordRowView(i, r)).filter((v) => !v.ok).length;
   if (todo > 0) {
     return { tone: "idle", label: `${todo} ${todo === 1 ? "joint" : "joints"} to go`, canFinish: false };

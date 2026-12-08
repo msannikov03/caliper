@@ -157,3 +157,117 @@
   align-items: center;
   gap: 5px;
 }
+
+/* --- calibration wizard + check (CalWizard.tsx) --- */
+.cal {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+.cal .btn-row .sp {
+  flex: 1;
+}
+.cal-steps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.cal-save {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cal-save .hint {
+  flex: 1;
+  min-width: 0;
+}
+.cal-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cal-row {
+  display: grid;
+  grid-template-columns: 92px minmax(40px, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  min-height: 22px;
+}
+.cal-name {
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cal-val {
+  text-align: right;
+  white-space: nowrap;
+}
+/* the check's rows have no gauge: the label takes its column */
+.cal-row:not(:has(.cal-gauge)) .cal-val {
+  grid-column: 2 / 4;
+  text-align: left;
+  white-space: normal;
+}
+.cal-val small {
+  display: block;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.cal-row.tone-ok .cal-val,
+.cal-row.tone-idle .cal-val {
+  color: var(--text-2);
+}
+.cal-row.tone-ok .cal-val {
+  color: var(--good);
+}
+.cal-gauge {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--field);
+  border: 1px solid var(--border);
+}
+.cal-gauge.none {
+  background: none;
+  border-color: transparent;
+}
+.cal-gauge .band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 2px;
+  background: rgba(var(--accent-rgb), 0.45);
+}
+.cal-row.tone-ok .cal-gauge .band {
+  background: var(--good);
+  opacity: 0.6;
+}
+.cal-gauge .tick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+}
+.cal-hand {
+  display: inline-flex;
+  gap: 2px;
+}
+.cal-hand .btn.small {
+  padding: 1px 6px;
+  font-size: 10.5px;
+}
+.cal-verdict {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}

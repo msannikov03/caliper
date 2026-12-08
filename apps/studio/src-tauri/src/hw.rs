@@ -1704,6 +1704,8 @@ mod tests {
         // what the UI's connectHw sends, as its test checks
         let connect_req =
             serde_json::json!({ "port": "/dev/ttyACM0", "calibration": "/c/arm.json" });
+        // what the UI's hwHand sends (hw_hand's arguments), as its test checks
+        let hand_req = serde_json::json!({ "slot": 2, "to": "low", "sessionId": 7 });
         let wire = serde_json::json!({
             "state": state,
             "calibrating": calibrating,
@@ -1715,6 +1717,7 @@ mod tests {
             "ports": ports,
             "doctor": [finding],
             "connectReq": connect_req,
+            "handReq": hand_req,
         });
         let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
         if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {
@@ -1728,6 +1731,14 @@ mod tests {
         let req: HwConnectReq = serde_json::from_value(connect_req).unwrap();
         assert_eq!(req.port, "/dev/ttyACM0");
         assert_eq!(req.calibration.as_deref(), Some("/c/arm.json"));
+        let to: crate::hw_link::HandTo = serde_json::from_value(hand_req["to"].clone()).unwrap();
+        assert_eq!(to, crate::hw_link::HandTo::Low);
+        for to in ["low", "middle", "high"] {
+            assert!(
+                serde_json::from_value::<crate::hw_link::HandTo>(to.into()).is_ok(),
+                "{to}"
+            );
+        }
     }
 
     // ===== calibrating through the session thread =====

@@ -163,6 +163,19 @@ export function hwCanJog(hw: HwInfo | null): boolean {
   );
 }
 
+/** Why the arm cannot be moved now (null: it can), first reason first, as
+ *  the session would refuse a press. */
+export function hwMoveBlocked(hw: HwInfo | null): string | null {
+  if (hwCanJog(hw)) return null;
+  if (!hw || !hw.seen) return "the arm is not read yet";
+  if (hw.estopped) return "Stop is latched: clear it first";
+  if (hw.check) return "end the calibration check first";
+  if (hw.link !== "arm") return "calibrate the arm first";
+  if (hw.jog?.latched) return `${hw.jog.latched}: Clear it in Jog first`;
+  if (!hw.holding || !hw.enabled) return "turn the torque on to move the arm";
+  return hw.notice ?? "the arm cannot be moved yet: see the Arm card";
+}
+
 /** The "go to" held, if one is: arrived or not, and the joints that stop short. */
 export function hwTarget(hw: HwInfo | null): HwTarget | null {
   return hw?.jog?.target ?? null;

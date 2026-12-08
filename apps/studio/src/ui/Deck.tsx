@@ -23,7 +23,7 @@ import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
 import { kbd } from "../keys";
-import { JOG_SPEED, goToNote, hwCanJog, hwJogLatch, hwOwnsPose, hwTarget } from "../hw/hwSlice";
+import { JOG_SPEED, goToNote, hwCanJog, hwJogLatch, hwMoveBlocked, hwOwnsPose, hwTarget } from "../hw/hwSlice";
 import { holdToRun } from "../hw/holdToRun";
 import { Icon } from "./icons";
 import {
@@ -700,7 +700,8 @@ function MotionDeck() {
   const planMoveJ = useStore((s) => s.planMoveJ);
   // a connected arm owns the pose: Go buttons move it, hold-to-run
   const arm = useStore((s) => hwOwnsPose(s));
-  const moves = useStore((s) => hwCanJog(s.hw));
+  const blocked = useStore((s) => hwMoveBlocked(s.hw));
+  const moves = blocked === null;
   const target = useStore((s) => hwTarget(s.hw));
   if (!robot) return null;
   const go = (q: number[]) => (h: number) => useStore.getState().hwMovePress(h, q);
@@ -711,7 +712,7 @@ function MotionDeck() {
   } else if (arm && moves) {
     hint = "hold Go to move the arm there · let go to stop · a straight line, not checked for collisions · the gripper stays";
   } else if (arm) {
-    hint = "turn the torque on to move the arm to a pose";
+    hint = blocked;
   }
   return (
     <section className="deck" aria-label="Poses">

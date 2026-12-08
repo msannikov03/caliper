@@ -61,6 +61,41 @@ describe("holdToRun", () => {
     }
   });
 
+  // two presses of one hold out at once could land in either order, and the
+  // older (an older target) last: one is out at a time, and a press that fell
+  // due meanwhile goes as soon as it is answered
+  it("never has two presses of a hold out at once", async () => {
+    const answers: Array<(on: boolean) => void> = [];
+    const press = vi.fn((_h: number) => new Promise<boolean>((r) => answers.push(r)));
+    const h = holdToRun(press, () => {}, 100);
+    h.start();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(press).toHaveBeenCalledTimes(1);
+    answers[0](true);
+    await settle();
+    expect(press).toHaveBeenCalledTimes(2);
+    // answered before the next is due: it waits for its time
+    answers[1](true);
+    await settle();
+    expect(press).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(press).toHaveBeenCalledTimes(3);
+    h.stop();
+  });
+
+  it("a new hold does not wait on an earlier hold's press", async () => {
+    const press = vi
+      .fn<(h: number) => Promise<boolean>>()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockImplementation(async () => true);
+    const h = holdToRun(press, () => {}, 100);
+    h.start();
+    h.stop();
+    h.start();
+    expect(press).toHaveBeenCalledTimes(2);
+    h.stop();
+  });
+
   it("a late answer for an earlier hold leaves the new hold alone", async () => {
     let answerFirst: (on: boolean) => void = () => {};
     const press = vi

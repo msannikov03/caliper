@@ -1606,6 +1606,11 @@ pub(crate) fn live_start_on<E: LiveEmitter>(
     let actual_hz = 1.0 / (every as f64 * h);
 
     let mut slot = state.live.lock().map_err(|_| "state lock poisoned")?;
+    // again, holding the live slot: a connect installs its session holding
+    // this slot too, so one of the two always sees the other
+    if crate::hw::is_connected(state) {
+        return Err("disconnect the arm first: it drives the same arm on screen".into());
+    }
     stop_in_slot(&mut slot, true); // an existing session ends as "superseded"
 
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);

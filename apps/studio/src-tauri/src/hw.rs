@@ -21,7 +21,8 @@
 //! recorded range, as radians), fed to the model unchanged, as LeRobot feeds them
 //! to its URDF kinematics. Each joint's sign on a real arm is a bring-up check.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ use caliper::hal::{
 };
 use caliper::model::Model;
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 
 use crate::AppState;
 
@@ -226,7 +228,33 @@ pub(crate) enum HwRequest {
 }
 
 type Reply = Result<Vec<HwFindingDto>, String>;
-type Mailbox = mpsc::Sender<(HwRequest, mpsc::Sender<Reply>)>;
+type Mailbox = mpsc::Sender<Envelope>;
+
+/// A request on its way to the thread. Until the thread takes it the caller can
+/// withdraw it, so a request whose caller gave up is never carried out late.
+pub(crate) struct Envelope {
+    req: HwRequest,
+    /// QUEUED, then TAKEN by the thread or WITHDRAWN by the caller, never both
+    state: Arc<AtomicU8>,
+    reply: mpsc::Sender<Reply>,
+}
+
+const QUEUED: u8 = 0;
+const TAKEN: u8 = 1;
+const WITHDRAWN: u8 = 2;
+
+impl Envelope {
+    /// The thread's claim: false if the caller withdrew it first.
+    fn take(&self) -> bool {
+        self.state
+            .compare_exchange(QUEUED, TAKEN, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+fn not_connected() -> String {
+    "the arm is not connected".to_string()
+}
 
 pub(crate) struct HwSession {
     pub(crate) id: u64,
@@ -267,7 +295,7 @@ impl HwSession {
     }
 
     pub(crate) fn is_alive(&self) -> bool {
-        !self.dead.load(Ordering::Relaxed)
+        !self.dead.load(Ordering::Acquire)
     }
 
     /// A handle for sending requests without holding the session.
@@ -278,7 +306,8 @@ impl HwSession {
     /// End the session; the arm is left as it is.
     pub(crate) fn end(mut self, superseded: bool) {
         self.superseded.store(superseded, Ordering::Relaxed);
-        self.stop.store(true, Ordering::Relaxed);
+        // Release: the thread that sees `stop` sees `superseded` too
+        self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -287,7 +316,7 @@ impl HwSession {
 
 impl Drop for HwSession {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -300,12 +329,40 @@ pub(crate) struct Requester(Mailbox);
 
 impl Requester {
     pub(crate) fn ask(&self, req: HwRequest) -> Reply {
-        let (tx, rx) = mpsc::channel();
+        self.ask_within(req, REQUEST_TIMEOUT)
+    }
+
+    fn ask_within(&self, req: HwRequest, timeout: Duration) -> Reply {
+        let (reply, rx) = mpsc::channel();
+        let state = Arc::new(AtomicU8::new(QUEUED));
         self.0
-            .send((req, tx))
-            .map_err(|_| "the arm is not connected".to_string())?;
-        rx.recv_timeout(REQUEST_TIMEOUT)
-            .map_err(|_| "the arm did not answer in time".to_string())?
+            .send(Envelope {
+                req,
+                state: state.clone(),
+                reply,
+            })
+            .map_err(|_| not_connected())?;
+        match rx.recv_timeout(timeout) {
+            Ok(r) => r,
+            // the session ended with the request still queued
+            Err(RecvTimeoutError::Disconnected) => Err(not_connected()),
+            // a late Stop still holds the arm, as asked: it stays queued
+            Err(RecvTimeoutError::Timeout) if req == HwRequest::Stop => Err(
+                "the arm did not answer in time; the Stop stays queued and holds the arm \
+                 when it gets through"
+                    .into(),
+            ),
+            Err(RecvTimeoutError::Timeout) => {
+                let withdrawn = state
+                    .compare_exchange(QUEUED, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+                if withdrawn {
+                    return Err("the arm did not answer in time; nothing was done".into());
+                }
+                // the thread has it: wait for what it did
+                rx.recv().unwrap_or_else(|_| Err(not_connected()))
+            }
+        }
     }
 }
 
@@ -336,20 +393,20 @@ fn run<E: HwEmitter>(
     mut backend: FeetechBackend,
     model: Arc<Model>,
     session_id: u64,
-    inbox: mpsc::Receiver<(HwRequest, mpsc::Sender<Reply>)>,
+    inbox: mpsc::Receiver<Envelope>,
     (stop, superseded, dead): (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>),
     emitter: E,
 ) {
-    let mut last = Instant::now();
+    let origin = Instant::now();
+    let mut last = origin;
     let mut rate = RateMeter(Default::default());
     let mut reads = 0u64;
     let mut failed = 0u32;
     let mut read_errors = 0u64;
     let mut torque: Vec<Option<bool>> = vec![None; 6];
-    read_torque(&mut backend, &mut torque);
-    let mut torque_due = Instant::now() + TORQUE_EVERY;
+    let mut torque_due = Instant::now(); // read at once
     let reason = loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break if superseded.load(Ordering::Relaxed) {
                 "superseded".to_string()
             } else {
@@ -357,14 +414,19 @@ fn run<E: HwEmitter>(
             };
         }
         let started = Instant::now();
-        while let Ok((req, reply)) = inbox.try_recv() {
-            let holding = torque.iter().any(|t| *t != Some(false));
-            let _ = reply.send(serve(&mut backend, req, holding));
-            torque_due = started; // what the request did, read back now
-        }
         if started >= torque_due {
-            read_torque(&mut backend, &mut torque);
-            torque_due = started + TORQUE_EVERY;
+            torque_due = next_torque_read(&mut backend, &mut torque);
+        }
+        while let Ok(env) = inbox.try_recv() {
+            if !env.take() {
+                continue; // its caller gave up on it: not done late
+            }
+            let holding = torque.iter().any(|t| *t != Some(false));
+            let r = serve(&mut backend, env.req, holding);
+            // what it did, read back before the answer: the next request (a
+            // doctor right behind a torque on) and the next state both see it
+            torque_due = next_torque_read(&mut backend, &mut torque);
+            let _ = env.reply.send(r);
         }
         // the virtual arm: as much of its time as of ours
         let now = Instant::now();
@@ -383,7 +445,12 @@ fn run<E: HwEmitter>(
                     emitter.state(&HwStateEvent {
                         session_id,
                         tick: st.tick,
-                        t: st.t,
+                        // a real arm's backend keeps no clock of its own
+                        t: if backend.real_time() {
+                            origin.elapsed().as_secs_f64()
+                        } else {
+                            st.t
+                        },
                         frames: crate::frames_at(&model, &st.q),
                         qd: st.qd.unwrap_or_else(|| vec![0.0; st.q.len()]),
                         q: st.q,
@@ -415,13 +482,16 @@ fn run<E: HwEmitter>(
         }
         std::thread::sleep(PERIOD.saturating_sub(started.elapsed()));
     };
+    // gone for the commands now, not after the doctor: what is queued is
+    // answered "not connected" at once, and nothing more can queue
+    dead.store(true, Ordering::Release);
+    drop(inbox);
     // a session that failed says why, as the doctor sees it
     let findings = if reason.starts_with("error") {
         doctor(&mut backend)
     } else {
         Vec::new()
     };
-    dead.store(true, Ordering::Relaxed);
     emitter.ended(&HwEndedEvent {
         session_id,
         reason,
@@ -429,11 +499,21 @@ fn run<E: HwEmitter>(
     });
 }
 
-/// Read the motors' torque flags. A failed read keeps the last answer: the state
-/// read that follows says what is wrong.
-fn read_torque(b: &mut FeetechBackend, torque: &mut Vec<Option<bool>>) {
-    if let Ok(t) = b.read_torque() {
-        *torque = t.into_iter().map(Some).collect();
+/// Read the motors' torque flags; say when to read them next. A failed read
+/// leaves them unknown (which the doctor treats as holding) and is tried again
+/// at the next tick, so a glitch never leaves a stale "limp" standing.
+fn next_torque_read(b: &mut FeetechBackend, torque: &mut [Option<bool>]) -> Instant {
+    match b.read_torque() {
+        Ok(t) => {
+            for (slot, on) in torque.iter_mut().zip(t) {
+                *slot = Some(on);
+            }
+            Instant::now() + TORQUE_EVERY
+        }
+        Err(_) => {
+            torque.fill(None);
+            Instant::now()
+        }
     }
 }
 
@@ -483,9 +563,19 @@ fn virtual_arm(state: &AppState) -> Result<(VirtualArm, So101Calibration), Strin
     Ok((arm, cal))
 }
 
-/// Open the backend `req` names, or say why not with the doctor's findings.
+/// The arm's calibration file, checked. Read before anything is ended: a bad file
+/// leaves a running session running.
+fn load_calibration(path: &str) -> Result<So101Calibration, String> {
+    Calibration::load(std::path::Path::new(path))
+        .and_then(|c| So101Calibration::new(&c))
+        .map_err(|e| format!("the calibration file {path}: {e}"))
+}
+
+/// Open the backend `req` names (a real port with `cal`), or say why not with
+/// the doctor's findings.
 fn open(
     req: &HwConnectReq,
+    cal: Option<So101Calibration>,
     state: &AppState,
 ) -> Result<Result<FeetechBackend, HwConnectDto>, String> {
     let refused = |error: String, findings: Vec<HwFindingDto>| {
@@ -508,7 +598,7 @@ fn open(
             }
         };
     }
-    let Some(path) = req.calibration.as_deref() else {
+    let Some(cal) = cal else {
         return refused(
             "no calibration given: load the arm's LeRobot calibration file to connect; \
              the doctor ran without it"
@@ -516,9 +606,6 @@ fn open(
             findings_dto(diagnose_port(&req.port, None)),
         );
     };
-    let cal = Calibration::load(std::path::Path::new(path))
-        .and_then(|c| So101Calibration::new(&c))
-        .map_err(|e| format!("the calibration file {path}: {e}"))?;
     match FeetechBackend::open(&req.port, cal) {
         Ok(b) => Ok(Ok(b)),
         Err(e) => refused(
@@ -528,13 +615,37 @@ fn open(
     }
 }
 
+/// Raised for the length of a connect: the live simulation counts a connecting
+/// arm as connected.
+struct Connecting<'a>(&'a AtomicBool);
+
+impl<'a> Connecting<'a> {
+    fn raise(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Connecting(flag)
+    }
+}
+
+impl Drop for Connecting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Connect to the arm `req` names, ending any session before it. Refused while the
 /// live simulation runs: both would drive the arm on screen.
+///
+/// Connects queue on their own gate, not on the session slot, which is only
+/// locked for a moment to swap: opening a port, or the doctor after a refusal,
+/// can take seconds, and Stop, the live simulation's check and quitting must not
+/// wait for them.
 pub(crate) fn connect_on<E: HwEmitter>(
     state: &AppState,
     req: HwConnectReq,
     emitter: E,
 ) -> Result<HwConnectDto, String> {
+    let _gate = state.hw_gate.lock().map_err(|_| "state lock poisoned")?;
+    let _connecting = Connecting::raise(&state.hw_connecting);
     if crate::live::is_running(state) {
         return Err("stop the live simulation first: it drives the same arm on screen".into());
     }
@@ -543,19 +654,31 @@ pub(crate) fn connect_on<E: HwEmitter>(
         Arc::new(guard.as_ref().ok_or("no robot loaded")?.clone())
     };
     check_model(&model)?;
-    // held to the end, so connects come one at a time
-    let mut slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
+    let cal = match req.calibration.as_deref() {
+        Some(path) if req.port != VIRTUAL => Some(load_calibration(path)?),
+        _ => None,
+    };
     // the port is free before the next one opens
-    if let Some(old) = slot.take() {
+    let old = state.hw.lock().map_err(|_| "state lock poisoned")?.take();
+    if let Some(old) = old {
         old.end(true);
     }
-    let backend = match open(&req, state)? {
+    let backend = match open(&req, cal, state)? {
         Ok(b) => b,
         Err(refused) => return Ok(refused),
     };
     let session = HwSession::start(backend, model, emitter)?;
     let id = session.id;
-    *slot = Some(session);
+    // installed holding both slots, in the order live_start takes them, so a live
+    // simulation cannot have started unseen while this one connected
+    let live = state.live.lock().map_err(|_| "state lock poisoned")?;
+    if live.as_ref().is_some_and(|l| !l.is_dead()) {
+        drop(live);
+        session.end(false);
+        return Err("the live simulation started while the arm connected: stop it first".into());
+    }
+    *state.hw.lock().map_err(|_| "state lock poisoned")? = Some(session);
+    drop(live);
     Ok(HwConnectDto {
         session_id: Some(id),
         error: None,
@@ -563,13 +686,15 @@ pub(crate) fn connect_on<E: HwEmitter>(
     })
 }
 
-/// Whether an arm is connected (a session that failed is not).
+/// Whether an arm is connected, or being connected (a session that failed is
+/// not).
 pub(crate) fn is_connected(state: &AppState) -> bool {
-    state
-        .hw
-        .lock()
-        .map(|s| s.as_ref().is_some_and(HwSession::is_alive))
-        .unwrap_or(false)
+    state.hw_connecting.load(Ordering::Acquire)
+        || state
+            .hw
+            .lock()
+            .map(|s| s.as_ref().is_some_and(HwSession::is_alive))
+            .unwrap_or(false)
 }
 
 fn ask(state: &AppState, req: HwRequest) -> Reply {
@@ -578,17 +703,38 @@ fn ask(state: &AppState, req: HwRequest) -> Reply {
         let slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
         match slot.as_ref() {
             Some(s) if s.is_alive() => s.requester(),
-            _ => return Err("the arm is not connected".into()),
+            _ => return Err(not_connected()),
         }
     };
     requester.ask(req)
 }
 
+/// End the session in the slot, if any. The arm is left as it is.
+fn disconnect(state: &AppState) -> Result<(), String> {
+    let old = state.hw.lock().map_err(|_| "state lock poisoned")?.take();
+    if let Some(s) = old {
+        s.end(false);
+    }
+    Ok(())
+}
+
 // ===== commands =====
+//
+// Each waits on the arm (a port, a thread, a doctor), so each runs on a
+// blocking thread: an `async` command's body would otherwise hold one of the
+// runtime's few workers for as long as it waits.
+
+async fn blocking<T: Send + 'static>(
+    app: tauri::AppHandle,
+    f: impl FnOnce(&AppState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || f(&app.state::<AppState>()))
+        .await
+        .map_err(|e| format!("the hardware command did not finish: {e}"))?
+}
 
 /// The serial ports present, after the virtual SO-101.
-#[tauri::command(async)]
-pub fn hw_ports() -> Result<Vec<HwPortDto>, String> {
+fn ports() -> Result<Vec<HwPortDto>, String> {
     let mut ports = vec![HwPortDto {
         name: VIRTUAL.into(),
         description: Some("Virtual SO-101".into()),
@@ -601,51 +747,64 @@ pub fn hw_ports() -> Result<Vec<HwPortDto>, String> {
     Ok(ports)
 }
 
-#[tauri::command(async)]
-pub fn hw_connect(
-    req: HwConnectReq,
-    state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
-) -> Result<HwConnectDto, String> {
-    crate::logged("hw_connect", connect_on(&state, req, TauriEmitter(app)))
+#[tauri::command]
+pub async fn hw_ports(app: tauri::AppHandle) -> Result<Vec<HwPortDto>, String> {
+    blocking(app, |_| crate::logged("hw_ports", ports())).await
+}
+
+#[tauri::command]
+pub async fn hw_connect(req: HwConnectReq, app: tauri::AppHandle) -> Result<HwConnectDto, String> {
+    let emitter = TauriEmitter(app.clone());
+    blocking(app, move |st| {
+        crate::logged("hw_connect", connect_on(st, req, emitter))
+    })
+    .await
 }
 
 /// End the session. The arm is left as it is: holding if the torque is on.
-#[tauri::command(async)]
-pub fn hw_disconnect(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let old = state.hw.lock().map_err(|_| "state lock poisoned")?.take();
-    if let Some(s) = old {
-        s.end(false);
-    }
-    Ok(())
+#[tauri::command]
+pub async fn hw_disconnect(app: tauri::AppHandle) -> Result<(), String> {
+    blocking(app, |st| crate::logged("hw_disconnect", disconnect(st))).await
 }
 
 /// Torque on: the arm holds where it is. Off: it goes limp.
-#[tauri::command(async)]
-pub fn hw_torque(on: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
+#[tauri::command]
+pub async fn hw_torque(on: bool, app: tauri::AppHandle) -> Result<(), String> {
     let req = if on {
         HwRequest::TorqueOn
     } else {
         HwRequest::TorqueOff
     };
-    crate::logged("hw_torque", ask(&state, req).map(drop))
+    blocking(app, move |st| {
+        crate::logged("hw_torque", ask(st, req).map(drop))
+    })
+    .await
 }
 
 /// Stop: hold and latch until cleared.
-#[tauri::command(async)]
-pub fn hw_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    crate::logged("hw_stop", ask(&state, HwRequest::Stop).map(drop))
+#[tauri::command]
+pub async fn hw_stop(app: tauri::AppHandle) -> Result<(), String> {
+    blocking(app, |st| {
+        crate::logged("hw_stop", ask(st, HwRequest::Stop).map(drop))
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn hw_clear_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    crate::logged("hw_clear_stop", ask(&state, HwRequest::ClearStop).map(drop))
+#[tauri::command]
+pub async fn hw_clear_stop(app: tauri::AppHandle) -> Result<(), String> {
+    blocking(app, |st| {
+        crate::logged("hw_clear_stop", ask(st, HwRequest::ClearStop).map(drop))
+    })
+    .await
 }
 
 /// Run the hardware doctor on the connected arm (the torque must be off).
-#[tauri::command(async)]
-pub fn hw_doctor(state: tauri::State<'_, AppState>) -> Result<Vec<HwFindingDto>, String> {
-    crate::logged("hw_doctor", ask(&state, HwRequest::Doctor))
+#[tauri::command]
+pub async fn hw_doctor(app: tauri::AppHandle) -> Result<Vec<HwFindingDto>, String> {
+    blocking(app, |st| {
+        crate::logged("hw_doctor", ask(st, HwRequest::Doctor))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -749,8 +908,9 @@ mod tests {
         assert_eq!(st.motors.len(), 6);
         assert_eq!(st.motors[5].name, "gripper");
         assert!(!st.enabled && !st.estopped);
-        let st = out.until("a second of reads", |s| s.read_hz > 50.0);
-        assert!(st.read_hz <= 110.0, "{}", st.read_hz);
+        // paced, never faster than 100 Hz (how much slower is the machine's business)
+        let st = out.last();
+        assert!(st.read_hz > 0.0 && st.read_hz <= 101.0, "{}", st.read_hz);
         s.end(false);
         assert_eq!(out.ended_with().reason, "stopped");
     }
@@ -858,7 +1018,107 @@ mod tests {
             ended.findings
         );
         assert!(!s.is_alive());
-        assert!(s.requester().ask(HwRequest::TorqueOn).is_err());
+        assert_eq!(
+            s.requester().ask(HwRequest::TorqueOn).unwrap_err(),
+            "the arm is not connected"
+        );
+    }
+
+    // A doctor queued right behind a torque on sees the arm hold: each request's
+    // effect is read back before the next is served.
+    #[test]
+    fn a_doctor_right_behind_a_torque_on_sees_the_arm_hold() {
+        let (_arm, s, _out) = session();
+        let envelope = |req, reply| Envelope {
+            req,
+            state: Arc::new(AtomicU8::new(QUEUED)),
+            reply,
+        };
+        let (on_tx, on_rx) = mpsc::channel();
+        let (doc_tx, doc_rx) = mpsc::channel();
+        s.mailbox
+            .send(envelope(HwRequest::TorqueOn, on_tx))
+            .unwrap();
+        s.mailbox.send(envelope(HwRequest::Doctor, doc_tx)).unwrap();
+        on_rx.recv().unwrap().unwrap();
+        let e = doc_rx.recv().unwrap().unwrap_err();
+        assert!(e.contains("torque off"), "{e}");
+        s.end(false);
+    }
+
+    // A request whose caller gave up is withdrawn, never carried out late; a Stop
+    // is the exception, as a late hold is still the hold asked for.
+    #[test]
+    fn a_request_its_caller_gave_up_on_is_not_carried_out() {
+        let (tx, rx) = mpsc::channel();
+        let r = Requester(tx);
+        let e = r
+            .ask_within(HwRequest::TorqueOn, Duration::from_millis(20))
+            .unwrap_err();
+        assert!(e.contains("nothing was done"), "{e}");
+        assert!(!rx.try_recv().unwrap().take());
+        let e = r
+            .ask_within(HwRequest::Stop, Duration::from_millis(20))
+            .unwrap_err();
+        assert!(e.contains("stays queued"), "{e}");
+        assert!(rx.try_recv().unwrap().take());
+    }
+
+    // ...and the session thread passes a withdrawn request over.
+    #[test]
+    fn the_session_passes_a_withdrawn_request_over() {
+        let (arm, s, _out) = session();
+        let (tx, _rx) = mpsc::channel();
+        s.mailbox
+            .send(Envelope {
+                req: HwRequest::TorqueOn,
+                state: Arc::new(AtomicU8::new(WITHDRAWN)),
+                reply: tx,
+            })
+            .unwrap();
+        // served after it, so the withdrawn one has been passed over by now
+        s.requester().ask(HwRequest::ClearStop).unwrap();
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+        s.end(false);
+    }
+
+    #[test]
+    fn a_request_queued_when_the_session_ends_is_told_so() {
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        let r = Requester(tx);
+        let gone = std::thread::spawn(move || drop(rx.recv().unwrap()));
+        let e = r
+            .ask_within(HwRequest::TorqueOn, Duration::from_secs(5))
+            .unwrap_err();
+        gone.join().unwrap();
+        assert_eq!(e, "the arm is not connected");
+    }
+
+    // A torque read that fails leaves the flags unknown, not stale, and is due
+    // again at once.
+    #[test]
+    fn a_failed_torque_read_leaves_the_flags_unknown_and_due() {
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let mut b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut t = vec![None; 6];
+        assert!(next_torque_read(&mut b, &mut t) > Instant::now());
+        assert_eq!(t, vec![Some(false); 6]);
+        arm.corrupt_next(100);
+        let due = next_torque_read(&mut b, &mut t);
+        assert_eq!(t, vec![None; 6]);
+        assert!(due <= Instant::now());
+    }
+
+    #[test]
+    fn the_rate_meter_counts_the_last_second() {
+        let t0 = Instant::now();
+        let mut m = RateMeter(Default::default());
+        let mut hz = 0.0;
+        for k in 0..=150 {
+            hz = m.tick(t0 + Duration::from_millis(10 * k));
+        }
+        assert_eq!(hz, 101.0); // 0.5 s to 1.5 s, both ends
     }
 
     // A few failed reads are a glitch, not the end; the state counts them.

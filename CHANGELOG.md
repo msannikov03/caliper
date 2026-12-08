@@ -108,8 +108,6 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   loading another robot disconnects, leaving the arm as it is. **Tested
   against the virtual arm only.**
 
-## [0.4.1] — 2026-12-07
-
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the
   arm. A real arm connects without a calibration file too (its motors scanned:
@@ -127,6 +125,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   latch belongs to the session and holds across all of it. An arm lost
   mid-calibration ends the session saying it is left uncalibrated. **Tested
   against the virtual arm only.**
+
+## [0.4.1] — 2026-12-07
+
+### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds
   to its status line and gauge (plus the way-out note near a singularity),
   so it covers less of the 3D view; the chevron unfolds the full card.

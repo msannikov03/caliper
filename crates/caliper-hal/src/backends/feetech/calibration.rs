@@ -440,6 +440,13 @@ impl So101Calibration {
             // an inverted motor (drive mode) maps its range the other way round
             let (mut lo, mut hi) = (lows[i].min(highs[i]), lows[i].max(highs[i]));
             if let Some((mlo, mhi)) = model[i] {
+                // f64::max and min drop a NaN: refuse it here instead
+                if mlo.is_nan() || mhi.is_nan() {
+                    return Err(calib_err(format!(
+                        "{}: the model's limits [{mlo}, {mhi}] are not a range",
+                        SO101_MOTORS[i]
+                    )));
+                }
                 lo = lo.max(mlo);
                 hi = hi.min(mhi);
             }
@@ -1971,5 +1978,11 @@ mod tests {
         assert!(cal.soft_limits(&SO101_MODEL_LIMITS, f64::NAN).is_err());
         assert!(cal.soft_limits(&SO101_MODEL_LIMITS, -0.1).is_err());
         assert!(cal.soft_limits(&SO101_MODEL_LIMITS[..5], 0.0).is_err());
+        for bad in [(f64::NAN, 1.0), (-1.0, f64::NAN)] {
+            let mut model = SO101_MODEL_LIMITS;
+            model[2] = Some(bad);
+            let e = cal.soft_limits(&model, 0.0).unwrap_err().to_string();
+            assert!(e.contains("not a range"), "{e}");
+        }
     }
 }

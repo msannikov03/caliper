@@ -875,6 +875,13 @@ impl LinkState {
             self.end_hold(hold);
             return Err(why);
         }
+        // every value, the gripper's too, and before the clamp (which turns
+        // an infinity into a limit)
+        if !target.iter().all(|t| t.is_finite()) {
+            let why = format!("not a pose: {target:?}");
+            self.end_hold(hold);
+            return Err(why);
+        }
         let mut short = Vec::new();
         let aim = target
             .iter()
@@ -884,7 +891,6 @@ impl LinkState {
                 if i == GRIPPER {
                     return None;
                 }
-                // NaN stays NaN: the jog refuses it
                 let held = t.clamp(lo, hi);
                 if (held - t).abs() > SHORT_RAD {
                     short.push(i);
@@ -1704,7 +1710,16 @@ mod tests {
         assert_eq!(move_to(&mut l, 2, &target).unwrap_err(), HOLD_OVER);
         move_to(&mut l, 3, &[f64::NAN; 6]).unwrap_err();
         assert_eq!(move_to(&mut l, 3, &target).unwrap_err(), HOLD_OVER);
-        move_to(&mut l, 4, &target).unwrap();
+        // an infinity (the clamp would make it a limit), a NaN the gripper
+        // would never use: not poses either
+        let mut inf = target.clone();
+        inf[0] = f64::INFINITY;
+        move_to(&mut l, 4, &inf).unwrap_err();
+        let mut nan = target.clone();
+        nan[5] = f64::NAN;
+        move_to(&mut l, 5, &nan).unwrap_err();
+        assert_eq!(l.jog().unwrap().target, None, "nothing held");
+        move_to(&mut l, 6, &target).unwrap();
     }
 
     // A joint that does not follow latches a go-to as it does a jog: held

@@ -162,12 +162,22 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
   });
 
   it("an arm that cannot move now: Go is there but off, and the deck says why", () => {
-    for (const p of [{ enabled: false }, { estopped: true }, { check: { final: false } }, { jog: null }]) {
+    const cases: [Record<string, unknown>, RegExp][] = [
+      [{ enabled: false }, /turn the torque on/],
+      [{ holding: false }, /turn the torque on/],
+      [{ estopped: true, enabled: false }, /Stop is latched/],
+      [{ check: { final: false }, enabled: false }, /calibration check/],
+      [{ link: "uncalibrated", jog: null }, /calibrate the arm/],
+      [{ jog: { ...arm.jog, latched: "joint 3 is 12.0° from where it was sent" }, enabled: false }, /^joint 3 is 12\.0°.*Clear it in Jog/],
+      [{ jog: null, notice: "jogging is off: no range" }, /^jogging is off/],
+      [{ seen: false }, /not read yet/],
+    ];
+    for (const [p, why] of cases) {
       S.hw = { ...arm, ...p };
       render();
       expect(btn("go to pick"), JSON.stringify(p)).toHaveProperty("disabled", true);
       expect(btn("go home")).toHaveProperty("disabled", true);
-      expect(hint()).toMatch(/turn the torque on/);
+      expect(hint(), JSON.stringify(p)).toMatch(why);
     }
   });
 

@@ -35,7 +35,7 @@ use caliper::hal::{
 use caliper::model::Model;
 use std::path::PathBuf;
 
-use crate::hw_link::{CalibDto, CheckDto, HandTo, Link, LinkState};
+use crate::hw_link::{CalibDto, CheckDto, HandTo, JogDto, Link, LinkState};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -188,6 +188,8 @@ pub struct HwStateEvent {
     /// Something to know that is not the last request's error (the arm left
     /// uncalibrated, an autosave that failed).
     notice: Option<String>,
+    /// The jog, once a calibrated arm has been read.
+    jog: Option<JogDto>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -246,7 +248,7 @@ impl HwEmitter for TauriEmitter {
 }
 
 /// What a command asks of the session thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HwRequest {
     /// Hold where the arm is.
     TorqueOn,
@@ -289,6 +291,24 @@ pub(crate) enum HwRequest {
     LetGo {
         slot: usize,
     },
+    /// Hold-to-run: joint `joint` turns `dir` (±1) while presses of `hold`
+    /// keep coming (a press not renewed within the heartbeat ends). Holds are
+    /// numbered upward by the UI; one let go of, or ended, stays over.
+    Jog {
+        hold: u64,
+        joint: usize,
+        dir: i8,
+    },
+    /// Hold `hold` let go of: never refused.
+    JogRelease {
+        hold: u64,
+    },
+    /// The jog speed, °/s (the slider's range).
+    JogSpeed {
+        deg_per_s: f64,
+    },
+    /// A joint that stopped following latched the jog: go on.
+    JogClear,
 }
 
 pub(crate) type Reply = Result<Vec<HwFindingDto>, String>;
@@ -492,6 +512,9 @@ fn run<E: HwEmitter>(
     let mut read_errors = 0u64;
     let mut torque: Vec<Option<bool>> = vec![None; 6];
     let mut torque_due = Instant::now(); // read at once
+                                         // the jog's clock: the time between two of its ticks, stalls and all
+    let mut jog_at = Instant::now();
+    link.set_model_limits(model.limits.clone());
     let reason = loop {
         if stop.load(Ordering::Acquire) {
             break if superseded.load(Ordering::Relaxed) {
@@ -530,6 +553,11 @@ fn run<E: HwEmitter>(
         match link.read() {
             Ok(st) => {
                 failed = 0;
+                if let Some(q) = &st.q {
+                    let now = Instant::now();
+                    link.jog_tick(now.duration_since(jog_at).as_secs_f64(), q);
+                    jog_at = now;
+                }
                 let hz = rate.tick(Instant::now());
                 if reads.is_multiple_of(SAMPLE_EVERY) {
                     link.sample();
@@ -566,6 +594,7 @@ fn run<E: HwEmitter>(
                         file: link.file(),
                         unsaved: link.unsaved(),
                         notice: link.notice(),
+                        jog: link.jog(),
                     });
                 }
                 reads += 1;
@@ -1113,6 +1142,64 @@ pub async fn hw_let_go(session_id: u64, slot: usize, app: tauri::AppHandle) -> R
     send(app, "hw_let_go", session_id, HwRequest::LetGo { slot }).await
 }
 
+/// A press of a hold-to-run jog, sent again every 0.1 s while held: true while
+/// it jogs; false once that hold is over (let go of, timed out, stopped).
+#[tauri::command]
+pub async fn hw_jog(
+    session_id: u64,
+    hold: u64,
+    joint: usize,
+    dir: i8,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
+    blocking(app, move |st| {
+        let r = ask(st, Some(session_id), HwRequest::Jog { hold, joint, dir });
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if e == crate::hw_link::HOLD_OVER => Ok(false),
+            Err(e) => crate::logged("hw_jog", Err(e)),
+        }
+    })
+    .await
+}
+
+/// A hold let go of.
+#[tauri::command]
+pub async fn hw_jog_release(
+    session_id: u64,
+    hold: u64,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    send(
+        app,
+        "hw_jog_release",
+        session_id,
+        HwRequest::JogRelease { hold },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn hw_jog_speed(
+    session_id: u64,
+    deg_per_s: f64,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    send(
+        app,
+        "hw_jog_speed",
+        session_id,
+        HwRequest::JogSpeed { deg_per_s },
+    )
+    .await
+}
+
+/// Go on after a joint stopped following.
+#[tauri::command]
+pub async fn hw_jog_clear(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    send(app, "hw_jog_clear", session_id, HwRequest::JogClear).await
+}
+
 /// Run the hardware doctor on the connected arm (the torque must be off).
 #[tauri::command]
 pub async fn hw_doctor(
@@ -1606,6 +1693,12 @@ mod tests {
             file: Some("/c/arm.json".into()),
             unsaved: false,
             notice: None,
+            // jogging the elbow
+            jog: Some(JogDto {
+                speed_deg: 30.0,
+                latched: None,
+                joint: Some(2),
+            }),
         };
         // calibrating: no pose, the recording's rows
         use crate::hw_link::{CalibDto, CheckDto, JointCheckDto, RangeRowDto, StopDto};
@@ -1632,9 +1725,10 @@ mod tests {
             file: None,
             unsaved: false,
             motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            jog: None,
             ..state.clone()
         };
-        // the check: one stop reached, one still to go
+        // the check: one stop reached, one still to go; a jog latched before it
         let stop = |reached: bool, deg: f64| StopDto {
             reached,
             error_deg: reached.then_some(deg),
@@ -1662,6 +1756,11 @@ mod tests {
                 error: None,
             }),
             motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            jog: Some(JogDto {
+                speed_deg: 45.0,
+                latched: Some("joint 2 is 12.0° from where it was sent".into()),
+                joint: None,
+            }),
             ..state.clone()
         };
         let uncalibrated = HwStateEvent {
@@ -1674,6 +1773,7 @@ mod tests {
             holding: false,
             enabled: false,
             motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            jog: None,
             ..state.clone()
         };
         let ended = HwEndedEvent {
@@ -1706,6 +1806,9 @@ mod tests {
             serde_json::json!({ "port": "/dev/ttyACM0", "calibration": "/c/arm.json" });
         // what the UI's hwHand sends (hw_hand's arguments), as its test checks
         let hand_req = serde_json::json!({ "slot": 2, "to": "low", "sessionId": 7 });
+        // what the UI's hwJogPress and hwSetJogSpeed send, as their tests check
+        let jog_req = serde_json::json!({ "sessionId": 7, "hold": 3, "joint": 2, "dir": -1 });
+        let jog_speed_req = serde_json::json!({ "sessionId": 7, "degPerS": 45 });
         let wire = serde_json::json!({
             "state": state,
             "calibrating": calibrating,
@@ -1718,6 +1821,8 @@ mod tests {
             "doctor": [finding],
             "connectReq": connect_req,
             "handReq": hand_req,
+            "jogReq": jog_req,
+            "jogSpeedReq": jog_speed_req,
         });
         let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
         if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {
@@ -1763,6 +1868,39 @@ mod tests {
         let s = HwSession::start_watched(link, so101(), None, out.clone()).unwrap();
         out.until("a first state", |_| true);
         (arm, cal, s, out)
+    }
+
+    // The jog through the session thread, on its own clock: held (pressed
+    // every 0.1 s, as the UI does), the arm turns and the state says which
+    // joint, at what speed; let go, it stops.
+    #[test]
+    fn a_jog_runs_through_the_session_thread() {
+        let (arm, _, s, out) = cal_session(None);
+        let ask = |r| s.requester().ask(r);
+        ask(HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |st| {
+            st.enabled && st.jog.as_ref().is_some_and(|j| j.speed_deg == 30.0)
+        });
+        let d0 = arm.joint_deg(0);
+        for _ in 0..5 {
+            ask(HwRequest::Jog {
+                hold: 1,
+                joint: 0,
+                dir: 1,
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        out.until("jogging the pan", |st| {
+            st.jog.as_ref().is_some_and(|j| j.joint == Some(0))
+        });
+        ask(HwRequest::JogRelease { hold: 1 }).unwrap();
+        out.until("let go", |st| {
+            st.jog.as_ref().is_some_and(|j| j.joint.is_none())
+        });
+        let moved = arm.joint_deg(0) - d0;
+        assert!((8.0..20.0).contains(&moved), "{moved}°");
+        s.end(false);
     }
 
     fn rows(st: &HwStateEvent) -> Option<&Vec<crate::hw_link::RangeRowDto>> {

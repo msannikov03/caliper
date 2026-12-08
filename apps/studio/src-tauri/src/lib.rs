@@ -39,7 +39,6 @@ mod calib_files;
 mod hw;
 mod hw_link;
 // wired into the session thread in PR5's hw_link step
-#[cfg_attr(not(test), allow(dead_code))]
 mod jog;
 mod live;
 mod policy;
@@ -3929,6 +3928,10 @@ pub fn run() {
             policy::live_policy_stop,
             policy::live_policy_status,
             hw::hw_ports,
+            hw::hw_jog,
+            hw::hw_jog_release,
+            hw::hw_jog_speed,
+            hw::hw_jog_clear,
             hw::hw_connect,
             hw::hw_disconnect,
             hw::hw_torque,

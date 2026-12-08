@@ -461,3 +461,8 @@
 .deck-speed .mono {
   min-width: 4.5em;
 }
+
+/* the jog latched: why, while the arm holds where it is */
+.deck-latch {
+  color: var(--danger);
+}

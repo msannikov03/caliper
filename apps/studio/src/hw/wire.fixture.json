@@ -42,6 +42,7 @@
     "file": null,
     "frames": null,
     "holding": false,
+    "jog": null,
     "link": "calibrating",
     "motors": [
       {
@@ -215,6 +216,11 @@
       ]
     ],
     "holding": false,
+    "jog": {
+      "joint": null,
+      "latched": "joint 2 is 12.0° from where it was sent",
+      "speedDeg": 45.0
+    },
     "link": "arm",
     "motors": [
       {
@@ -340,6 +346,16 @@
     "slot": 2,
     "to": "low"
   },
+  "jogReq": {
+    "dir": -1,
+    "hold": 3,
+    "joint": 2,
+    "sessionId": 7
+  },
+  "jogSpeedReq": {
+    "degPerS": 45,
+    "sessionId": 7
+  },
   "ports": [
     {
       "description": "Virtual SO-101",
@@ -390,6 +406,11 @@
       ]
     ],
     "holding": true,
+    "jog": {
+      "joint": 2,
+      "latched": null,
+      "speedDeg": 30.0
+    },
     "link": "arm",
     "motors": [
       {
@@ -487,6 +508,7 @@
     "file": null,
     "frames": null,
     "holding": false,
+    "jog": null,
     "link": "uncalibrated",
     "motors": [
       {

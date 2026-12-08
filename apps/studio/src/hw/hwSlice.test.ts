@@ -46,6 +46,7 @@ const state = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
   link: "arm",
   calib: null,
   check: null,
+  jog: null,
   file: null,
   unsaved: false,
   notice: null,
@@ -502,7 +503,8 @@ describe("jogging", () => {
     mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_jog" ? true : undefined));
     useStore.setState({ hwBusy: true });
     expect(await useStore.getState().hwJogPress(3, 2, -1)).toBe(true);
-    expect(invoked("hw_jog")[0][1]).toEqual({ sessionId: 7, hold: 3, joint: 2, dir: -1 });
+    // as the backend reads it (pinned in the wire fixture)
+    expect(invoked("hw_jog")[0][1]).toEqual(wire.jogReq);
     expect(useStore.getState().hwBusy).toBe(true);
     useStore.getState().hwJogRelease(3);
     expect(invoked("hw_jog_release")[0][1]).toEqual({ sessionId: 7, hold: 3 });
@@ -555,7 +557,7 @@ describe("jogging", () => {
     await useStore.getState().hwSetJogSpeed(Number.NaN);
     expect(invoked("hw_jog_speed")).toHaveLength(0);
     await useStore.getState().hwSetJogSpeed(47);
-    expect(invoked("hw_jog_speed")[0][1]).toEqual({ sessionId: 7, degPerS: 45 });
+    expect(invoked("hw_jog_speed")[0][1]).toEqual(wire.jogSpeedReq);
     expect(useStore.getState().hwJogSpeed).toBe(45);
     await useStore.getState().hwSetJogSpeed(1000);
     expect(useStore.getState().hwJogSpeed).toBe(90);

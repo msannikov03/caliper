@@ -174,6 +174,13 @@ impl Jog {
         self.latched = None;
     }
 
+    /// Latch from outside, as a following error does (a goal that could not be
+    /// written): the press ends, and nothing moves until cleared.
+    pub fn fault(&mut self, why: String) {
+        self.end_press();
+        self.latched = Some(why);
+    }
+
     /// One loop: `dt` since the last tick, `last` the gate's last goal,
     /// `measured` the pose just read.
     pub fn tick(&mut self, dt: f64, last: &[f64], measured: &[f64]) -> JogStep {

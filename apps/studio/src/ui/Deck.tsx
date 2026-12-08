@@ -21,7 +21,7 @@ import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
 import { kbd } from "../keys";
-import { JOG_SPEED, hwCanJog, hwOwnsPose } from "../hw/hwSlice";
+import { JOG_SPEED, hwCanJog, hwJogLatch, hwOwnsPose } from "../hw/hwSlice";
 import { holdToRun } from "../hw/holdToRun";
 import { Icon } from "./icons";
 import {
@@ -497,6 +497,8 @@ function JointDeck() {
   const liveJoint = useStore((s) => s.liveJoint);
   const toggleGripper = useStore((s) => s.toggleGripper);
   const jogs = useStore((s) => hwCanJog(s.hw));
+  const latch = useStore((s) => hwJogLatch(s.hw));
+  const busy = useStore((s) => s.hwBusy);
   if (!robot) return null;
   const n = robot.ndof;
   const home = () => robot.jointNames.forEach((_, i) => setJointValue(i, 0));
@@ -519,6 +521,9 @@ function JointDeck() {
         <Kbd k="=" /> jog · <Kbd k="G" /> gripper · <Kbd k="Space" /> freeze
       </>
     );
+  } else if (latch) {
+    title = "Jogging stopped";
+    hint = <span className="deck-latch">{latch} · held where it is</span>;
   } else if (jogs) {
     title = "Jogging the arm";
     hint = "hold − or + to turn a joint · let go to stop";
@@ -538,6 +543,16 @@ function JointDeck() {
         <span className="deck-hint">{hint}</span>
         <span className="sp" />
         {jogs && <JogSpeed />}
+        {latch && (
+          <button
+            className="btn"
+            disabled={busy}
+            title="go on jogging from where the arm is held now"
+            onClick={() => void useStore.getState().hwJogClear()}
+          >
+            Clear
+          </button>
+        )}
         {!locked && (
           <>
             <span className="deck-label">Step</span>

@@ -102,7 +102,16 @@ describe("jogging a real arm (hold-to-run)", () => {
   const press = vi.fn(async (_h: number, _i: number, _d: number) => true);
   const release = vi.fn((_h: number) => {});
   const setSpeed = vi.fn(async (_v: number) => {});
-  const holdingArm = { sessionId: 1, seen: true, link: "arm", holding: true, estopped: false, check: null };
+  const holdingArm = {
+    sessionId: 1,
+    seen: true,
+    link: "arm",
+    holding: true,
+    enabled: true,
+    estopped: false,
+    check: null,
+    jog: null as null | { speedDeg: number; latched: string | null; joint: number | null },
+  };
   beforeEach(() => {
     press.mockClear();
     press.mockImplementation(async () => true);
@@ -126,6 +135,43 @@ describe("jogging a real arm (hold-to-run)", () => {
     act(() => {
       el.dispatchEvent(new KeyboardEvent(type, { bubbles: true, key: k, repeat }));
     });
+
+  it("a latched jog says why and offers Clear instead of jogging", () => {
+    const clear = vi.fn(async () => {});
+    Object.assign(S, {
+      hwJogClear: clear,
+      hw: { ...holdingArm, enabled: false, jog: { speedDeg: 30, latched: "joint 3 is 12.0° from where it was sent", joint: null } },
+    });
+    render();
+    expect(host.querySelector(".deck-title")?.textContent).toBe("Jogging stopped");
+    expect(host.querySelector(".deck-latch")?.textContent).toContain("joint 3 is 12.0°");
+    expect(host.querySelector(".deck-speed")).toBeNull();
+    fire(ups()[0] ?? host, "pointerdown");
+    expect(press).not.toHaveBeenCalled();
+    const btn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Clear")!;
+    fire(btn, "click");
+    expect(clear).toHaveBeenCalledTimes(1);
+  });
+
+  it("jogs only under this session's torque on, with nothing stopping it", () => {
+    const off: object[] = [
+      { enabled: false },
+      { holding: false },
+      { estopped: true },
+      { check: { final: false, rows: [], error: null } },
+      { link: "uncalibrated" },
+      { seen: false },
+      { jog: { speedDeg: 30, latched: "x", joint: null } },
+    ];
+    for (const p of off) {
+      S.hw = { ...holdingArm, ...p };
+      render();
+      expect(host.querySelector(".deck-speed"), JSON.stringify(p)).toBeNull();
+    }
+    S.hw = { ...holdingArm, jog: { speedDeg: 30, latched: null, joint: 2 } };
+    render();
+    expect(host.querySelector(".deck-speed")).not.toBeNull();
+  });
 
   it("held, a joint turns; let go, the same hold is released; the track stays locked", () => {
     render();

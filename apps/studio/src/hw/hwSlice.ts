@@ -141,12 +141,29 @@ let portsSeq = 0;
 const endedEarly = new Map<number, HwEndedEvent>();
 let lastAnalyze = 0;
 
-/** The arm owns the pose: a session is up, or one is being connected. */
-/** A held − / + may move the arm: calibrated, holding, not stopped, no check
- *  running. The session refuses a press otherwise anyway. */
+/** A held − / + may move the arm: calibrated, under this session's torque on,
+ *  not stopped, no check running, the jog not latched. The session refuses a
+ *  press otherwise anyway. */
 export function hwCanJog(hw: HwInfo | null): boolean {
-  return !!hw && hw.seen && hw.link === "arm" && hw.holding && !hw.estopped && !hw.check;
+  return (
+    !!hw &&
+    hw.seen &&
+    hw.link === "arm" &&
+    hw.holding &&
+    hw.enabled &&
+    !hw.estopped &&
+    !hw.check &&
+    !hw.jog?.latched
+  );
 }
+
+/** Why the jog latched (a joint stopped following; the arm is held where it
+ *  is), while it stays latched. Only a calibrated arm has a jog. */
+export function hwJogLatch(hw: HwInfo | null): string | null {
+  return hw?.jog?.latched ?? null;
+}
+
+/** The arm owns the pose: a session is up, or one is being connected. */
 
 export function hwOwnsPose(s: StudioState): boolean {
   // hwConnecting is the live connect only: a forced end clears it at once

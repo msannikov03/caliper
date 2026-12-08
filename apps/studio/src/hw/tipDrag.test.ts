@@ -217,6 +217,33 @@ describe("tipDrag", () => {
     drag.end();
   });
 
+  // A, solving, is overtaken by a newer frame B; A then lands past the leash.
+  // B is the drag now: A must not wait on the leash and be solved again at a
+  // heartbeat after B (the arm would head back to where the handle was).
+  it("a frame overtaken while it solved never waits on the leash", async () => {
+    const far = START.slice();
+    far[2] += deg(19);
+    let answerA!: (q: number[]) => void;
+    const { d, solved, arm } = deps();
+    arm.q = START.map((x, i) => (i === 2 ? x - deg(15) : x)); // the arm lags 15° behind
+    d.solve.mockImplementation(async (target: number[], seed: number[]) => {
+      solved.push({ target, seed });
+      if (target[0] === 1) return new Promise<number[]>((r) => (answerA = r));
+      return seed;
+    });
+    const drag = tipDrag(d, START, 100);
+    drag.to([1]);
+    drag.to([2]);
+    answerA(far); // 34° ahead of the arm: past the leash
+    await settle();
+    expect(solved.map((x) => x.target[0])).toEqual([1, 2]);
+    arm.q = START; // the arm caught up: a waiting frame would now go
+    await vi.advanceTimersByTimeAsync(300);
+    expect(solved.map((x) => x.target[0])).toEqual([1, 2]);
+    expect(drag.q).toEqual(START);
+    drag.end();
+  });
+
   it("a hold that dies on its own (a heartbeat answered false) ends the drag: no more solves, no message over the real one", async () => {
     const { d } = deps([START, START]);
     let on = true;

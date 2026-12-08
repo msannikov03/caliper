@@ -117,7 +117,8 @@ export function tipDrag(
       const next = sol.slice();
       next[GRIPPER] = seed[GRIPPER];
       if (armJumpDeg(deps.armQ(), next) > MAX_LEAD_DEG) {
-        waiting = target;
+        // a newer frame asked meanwhile is the drag now: this one is dropped
+        if (!pending) waiting = target;
         return;
       }
       q = next;

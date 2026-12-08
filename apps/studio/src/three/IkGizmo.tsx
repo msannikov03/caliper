@@ -103,13 +103,15 @@ export function IkGizmo() {
     else void solveIkGoverned(m, snap);
   };
 
-  const queue = (w: THREE.Matrix4) => {
+  // one send a frame, of the frame's last matrix (onDrag keeps it in
+  // lastWorld): the first one's would leave the arm behind the handle once the
+  // pointer stops
+  const queue = () => {
     if (raf.current) return;
-    const world = w.clone();
     raf.current = requestAnimationFrame(() => {
       raf.current = 0;
       // URDF-world target = DISPLAY_UP⁻¹ · (three-world gizmo matrix)
-      tmp.copy(DISPLAY_UP_INV).multiply(world);
+      tmp.copy(DISPLAY_UP_INV).multiply(lastWorld.current);
       send(tmp.toArray(), false); // damped live-follow, no snap
     });
   };
@@ -142,7 +144,7 @@ export function IkGizmo() {
         }}
         onDrag={(_l, _dl, w) => {
           lastWorld.current.copy(w);
-          queue(w);
+          queue();
         }}
         onDragEnd={() => {
           releaseDrag(refs, controls);

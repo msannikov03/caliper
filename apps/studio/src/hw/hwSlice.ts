@@ -13,7 +13,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { StudioState } from "../store";
+import type { IkSolution, StudioState } from "../store";
+import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
 import { baseName } from "../commands";
 import { calStamp, handTargets, type HandTo } from "./calflow";
 import {
@@ -113,6 +114,17 @@ export interface HwSlice {
   hwSetJogSpeed: (degPerS: number) => Promise<void>;
   /** Clear a jog latch (a joint that did not follow). Nothing resumes. */
   hwJogClear: () => Promise<void>;
+  /** Start dragging the arm's tip (hold-to-run), from where the arm is: it
+   *  follows each dragged pose (hwDragTo) at the jog speed until hwDragEnd, a
+   *  pointer let go anywhere, the window losing focus, a hidden tab, the hold
+   *  dying (Stop, a latch, a lost heartbeat) or the session ending. `onEnd`
+   *  runs once when it ends, however it ends. Nothing unless the arm can move
+   *  now. */
+  hwDragStart: (onEnd?: () => void) => void;
+  /** A new dragged tip pose (column-major 4×4, URDF world). */
+  hwDragTo: (target: number[]) => void;
+  /** Let go of the tip: the arm stops where it is. */
+  hwDragEnd: () => void;
 }
 
 /** The jog speed, °/s: 30 to start with (decision 6), up to 90. */
@@ -128,6 +140,22 @@ const CAL_FILTER = [{ name: "LeRobot calibration (*.json)", extensions: ["json"]
 
 // ---- module state (one Studio window, one session) ----
 let rafId = 0;
+/** the tip drag on, if one is (tipDrag.ts), and how to stop listening for its end */
+let drag: TipDrag | null = null;
+let dragOff: (() => void) | null = null;
+let dragEnded: (() => void) | null = null;
+
+/** End the tip drag, if one is on: the arm stops where it is. Once: what it
+ *  ends is taken first, so the hold's release coming back here is nothing. */
+function endDrag(): void {
+  const [off, d, ended] = [dragOff, drag, dragEnded];
+  dragOff = null;
+  drag = null;
+  dragEnded = null;
+  off?.();
+  d?.end();
+  ended?.();
+}
 /** the newest un-applied "hw://state" payload; replaced, never queued */
 let latest: HwStateEvent | null = null;
 let unlisten: UnlistenFn[] = [];
@@ -259,6 +287,7 @@ async function subscribe(get: Get, set: Set, myEpoch: number): Promise<boolean> 
 }
 
 function stopStream(): void {
+  endDrag(); // the session is going: so is any drag of it
   if (rafId) {
     cancelAnimationFrame(rafId);
     rafId = 0;
@@ -694,6 +723,63 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     async hwJogClear() {
       await request(get, set, "hw_jog_clear");
     },
+
+    hwDragStart(onEnd) {
+      endDrag();
+      const { robot, q, hw } = get();
+      if (!robot || !hwCanJog(hw) || q.length !== robot.ndof) {
+        onEnd?.();
+        return;
+      }
+      const frame = robot.frames[robot.tip].name;
+      drag = tipDrag(
+        {
+          solve: async (target, seed) => {
+            const res = await invoke<IkSolution>("solve_ik_governed", {
+              // position first: 5 joints cannot hold a 6-D pose while
+              // the tip moves sideways (lib.rs governed_ik)
+              req: { target, seed, frame, locked: [GRIPPER], positionFirst: true },
+            });
+            return res.q;
+          },
+          press: (h, at) => get().hwMovePress(h, at),
+          release: (h) => {
+            void get().hwJogRelease(h);
+            // the hold may have died on its own: the drag goes with it
+            endDrag();
+          },
+          refuse: (why) => set({ hwError: why }),
+          armQ: () => get().q,
+        },
+        q,
+      );
+      dragEnded = onEnd ?? null;
+      // the handle may never see its release (let go off the canvas, the
+      // window losing focus): any of these ends the drag
+      const end = () => endDrag();
+      const hidden = () => {
+        if (document.hidden) endDrag();
+      };
+      // capture: no handler below can stop a let go from reaching us
+      window.addEventListener("pointerup", end, true);
+      window.addEventListener("pointercancel", end, true);
+      window.addEventListener("blur", end);
+      document.addEventListener("visibilitychange", hidden);
+      dragOff = () => {
+        window.removeEventListener("pointerup", end, true);
+        window.removeEventListener("pointercancel", end, true);
+        window.removeEventListener("blur", end);
+        document.removeEventListener("visibilitychange", hidden);
+      };
+    },
+
+    hwDragTo(target) {
+      drag?.to(target);
+    },
+
+    hwDragEnd() {
+      endDrag();
+    },
   };
 }
 
@@ -706,6 +792,7 @@ export function _flushHw(get: Get, set: Set): void {
 
 /** Drop all module-level stream state (test helper only). */
 export function _resetHw(): void {
+  endDrag();
   stopStream();
   settling = null;
   endedEarly.clear();

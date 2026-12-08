@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -584,6 +584,196 @@ describe("what a held go-to says", () => {
       "shoulder_pan, elbow_flex stop short: past the arm's range · there",
     );
     expect(goToNote({ arrived: false, short: [7] }, names)).toMatch(/^joint 8 stops short/);
+  });
+});
+
+describe("dragging the tip of a real arm", () => {
+  const AT = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+  const POSE = Array.from({ length: 16 }, (_, i) => (i % 5 === 0 ? 1 : 0));
+  let solution = AT;
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    solution = AT;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_move_to") return true;
+      if (cmd === "solve_ik_governed") return { q: solution, success: true, residual: 0 };
+      return undefined;
+    });
+    useStore.setState((st) => ({
+      robot: { ...ROBOT, frames: [{ name: "moving_jaw" }], tip: 0 } as unknown as RobotInfo,
+      q: AT,
+      hw: {
+        ...st.hw!,
+        seen: true,
+        link: "arm",
+        holding: true,
+        enabled: true,
+        estopped: false,
+        check: null,
+        jog: { speedDeg: 30, latched: null, joint: null, target: null },
+      },
+    }));
+  });
+  afterEach(() => {
+    useStore.getState().hwDragEnd();
+    vi.useRealTimers();
+  });
+  const moves = () => invoked("hw_move_to").map(([, a]) => a as { hold: number; target: number[] });
+
+  it("starts only when the arm can move now", () => {
+    useStore.setState((st) => ({ hw: { ...st.hw!, enabled: false } }));
+    useStore.getState().hwDragStart();
+    expect(moves()).toHaveLength(0);
+  });
+
+  it("holds where the arm is, solves with the gripper locked off the last target, then follows", async () => {
+    useStore.getState().hwDragStart();
+    expect(moves()[0]).toEqual({ sessionId: 7, hold: moves()[0].hold, target: AT });
+    solution = AT.map((x, i) => (i === 5 ? 1.2 : x + 0.05));
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invoked("solve_ik_governed")[0][1]).toEqual({
+      req: { target: POSE, seed: AT, frame: "moving_jaw", locked: [5], positionFirst: true },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    const last = moves()[moves().length - 1];
+    expect(last.target).toEqual(AT.map((x, i) => (i === 5 ? x : x + 0.05)));
+    expect(new Set(moves().map((m) => m.hold)).size).toBe(1);
+    useStore.getState().hwDragEnd();
+    expect(invoked("hw_jog_release")).toEqual([["hw_jog_release", { sessionId: 7, hold: last.hold }]]);
+    const n = moves().length;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(moves()).toHaveLength(n);
+  });
+
+  it("a pointer let go anywhere, the window's focus or a hidden tab end the drag", () => {
+    const ends: (() => void)[] = [
+      () => window.dispatchEvent(new Event("pointerup")),
+      () => window.dispatchEvent(new Event("pointercancel")),
+      () => window.dispatchEvent(new Event("blur")),
+      () => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      },
+    ];
+    for (const [k, end] of ends.entries()) {
+      useStore.getState().hwDragStart();
+      end();
+      expect(invoked("hw_jog_release"), `way ${k}`).toHaveLength(k + 1);
+    }
+  });
+
+  it("listens for a let go in the capture phase, and takes every listener away when it ends", () => {
+    const on = vi.spyOn(window, "addEventListener");
+    const off = vi.spyOn(window, "removeEventListener");
+    const docOff = vi.spyOn(document, "removeEventListener");
+    useStore.getState().hwDragStart();
+    const up = on.mock.calls.find(([t]) => t === "pointerup")!;
+    expect(up[2]).toBe(true);
+    expect(on.mock.calls.find(([t]) => t === "pointercancel")![2]).toBe(true);
+    useStore.getState().hwDragEnd();
+    // removed as added: the same function, the same phase
+    expect(off.mock.calls).toContainEqual(["pointerup", up[1], true]);
+    expect(docOff.mock.calls.map(([t]) => t)).toContain("visibilitychange");
+    on.mockRestore();
+    off.mockRestore();
+    docOff.mockRestore();
+  });
+
+  it("onEnd runs once, however the drag ends: let go, blur, the session ending, the hold dying; at once if it cannot start", async () => {
+    const ends: [string, () => Promise<unknown> | void][] = [
+      ["drag end", () => useStore.getState().hwDragEnd()],
+      ["blur", () => void window.dispatchEvent(new Event("blur"))],
+      ["a second start", () => useStore.getState().hwDragStart()],
+      [
+        "the hold dying",
+        () => {
+          mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? false : undefined));
+          return vi.advanceTimersByTimeAsync(100);
+        },
+      ],
+    ];
+    for (const [way, end] of ends) {
+      const onEnd = vi.fn();
+      useStore.getState().hwDragStart(onEnd);
+      await end();
+      expect(onEnd, way).toHaveBeenCalledTimes(1);
+      useStore.getState().hwDragEnd();
+      window.dispatchEvent(new Event("pointerup"));
+      expect(onEnd, way).toHaveBeenCalledTimes(1);
+      useStore.getState().hwDragEnd();
+    }
+    const onEnd = vi.fn();
+    useStore.setState((st) => ({ hw: { ...st.hw!, enabled: false } }));
+    useStore.getState().hwDragStart(onEnd);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("the hold dying on its own takes the listeners away (no let go needed)", async () => {
+    const off = vi.spyOn(window, "removeEventListener");
+    useStore.getState().hwDragStart();
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? false : undefined));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(off.mock.calls.map(([t]) => t)).toEqual(expect.arrayContaining(["pointerup", "pointercancel", "blur"]));
+    expect(invoked("hw_jog_release")).toHaveLength(1);
+    off.mockRestore();
+  });
+
+  it("the leash is against the arm as it is now: a frame held back goes once the arm has caught up", async () => {
+    const d = (x: number) => (x * Math.PI) / 180;
+    const s1 = AT.map((x, i) => (i === 1 ? x + d(15) : x));
+    const s2 = s1.map((x, i) => (i === 1 ? x + d(18) : x)); // 33° ahead of AT
+    useStore.getState().hwDragStart();
+    solution = s1;
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(0);
+    solution = s2;
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(moves()[moves().length - 1].target).toEqual(s1);
+    useStore.setState({ q: s1 }); // the arm read where s1 is
+    await vi.advanceTimersByTimeAsync(200);
+    expect(moves()[moves().length - 1].target).toEqual(s2);
+  });
+
+  it("the session ending ends the drag", async () => {
+    const onEnd = vi.fn();
+    useStore.getState().hwDragStart(onEnd);
+    // no end event here: the disconnect tears down once its wait for one runs out
+    const d = useStore.getState().disconnectHw();
+    await vi.advanceTimersByTimeAsync(600);
+    await d;
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    useStore.getState().hwDragTo([1]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invoked("solve_ik_governed")).toHaveLength(0);
+  });
+
+  it("a second start lets the first drag go; an end takes its listeners away", async () => {
+    const off = vi.spyOn(window, "removeEventListener");
+    useStore.getState().hwDragStart();
+    const first = moves()[0].hold;
+    useStore.getState().hwDragStart();
+    expect(invoked("hw_jog_release")).toEqual([["hw_jog_release", { sessionId: 7, hold: first }]]);
+    expect(off.mock.calls.map(([t]) => t)).toEqual(expect.arrayContaining(["pointerup", "pointercancel", "blur"]));
+    const n = moves().length;
+    await vi.advanceTimersByTimeAsync(300);
+    // only the second hold presses on
+    expect(new Set(moves().slice(n).map((m) => m.hold))).toEqual(new Set([moves()[n - 1].hold]));
+    expect(moves()[n - 1].hold).not.toBe(first);
+    off.mockRestore();
+  });
+
+  it("a frame that would swing the arm far is not followed, and says why", async () => {
+    useStore.getState().hwDragStart();
+    solution = AT.map((x, i) => (i === 1 ? x + 1.0 : x));
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(useStore.getState().hwError).toMatch(/big swing/);
+    expect(moves()[moves().length - 1].target).toEqual(AT);
   });
 });
 

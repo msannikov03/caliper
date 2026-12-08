@@ -167,6 +167,27 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   gripper stays as it is. A joint the pose takes past its soft limits stops at
   them, and the deck names it. The move is not checked for collisions. **Tested
   against the virtual arm only.**
+- Studio: dragging the real arm's tip. In Jog, with the arm under torque on,
+  the tip handle shows again, and dragging it moves the arm, hold-to-run: from
+  drag start to drag end the arm follows the dragged pose at the jog speed,
+  through the same limits as a jog, and stops where it is let go (or when the
+  pointer is let go anywhere, the window loses focus or the tab is hidden).
+  Each drag frame is solved by the governed IK, seeded off the last solution,
+  with the gripper locked: a drag never opens or closes it. With five joints
+  left, the tip goes where it is dragged and turns only as the arm must
+  (position first: `solve_ik_governed` takes `positionFirst`; a sideways drag
+  turns the tip with the pan). A frame that would swing an arm joint more than
+  20° (IK flipping to another branch near a singularity) is not followed, and
+  the Arm card says so; and the target never leads the arm itself by more than
+  30° on a joint (frames that add up, a drag faster than the arm, a joint held
+  at its limit wait until the arm catches up), so a let-go arm goes at most
+  that far on its own. The arm follows the moving target at the target's own
+  pace (each new target paced to arrive after the next one is due, never
+  faster than the jog speed), not in bursts of the full speed with stops
+  between. **Tested in parts:** the IK on the SO-101 model, one
+  hold retargeted on the virtual arm, the drag logic and its wiring in unit
+  tests, and the drag driven in the running app (Linux, virtual arm); not on
+  a real arm.
 - `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;
   `OutsideLimits::HoldOrInward` on `SafetyConfig`; `SafetyMonitor::lag` and
   `set_ceiling`;

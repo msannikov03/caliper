@@ -51,6 +51,14 @@ pub enum JogStep {
 /// Within this of its target a joint has arrived, rad.
 const ARRIVED: f64 = 1e-9;
 
+/// A target that a renewed press moves (a drag, a Cartesian jog) is paced to
+/// arrive after the next renewal is due: over this many times the time
+/// between the last two changes, so a renewal up to half again as late as the
+/// last still finds the goal moving. Unpaced (or paced to arrive just as it is
+/// due), a stream of targets slower than the jog speed would go at the speed
+/// and stop, again and again.
+const PACE_SLACK: f64 = 1.5;
+
 #[derive(Clone, Debug, PartialEq)]
 enum Motion {
     /// One joint's button, +1 or -1.
@@ -65,6 +73,13 @@ struct Press {
     motion: Motion,
     /// Time since the press was last renewed, s.
     age: f64,
+    /// Time since the target last changed, s.
+    since: f64,
+    /// A moved target: the time to pace its segment over, s (`None`: the
+    /// first target of the hold, at the jog speed).
+    pace: Option<f64>,
+    /// The speed of the paced segment, set at its first tick, rad/s.
+    seg: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -160,7 +175,25 @@ impl Jog {
         if target.iter().all(Option::is_none) {
             return Err("a pose with no joint to move".into());
         }
+        // the same hold renewed: the same target keeps its segment; a moved
+        // one starts a new segment, paced (never faster than the jog speed)
+        let (since, pace, seg) = match &self.press {
+            Some(p) if p.hold == hold => match &p.motion {
+                Motion::Target(t) if *t == target => (p.since, p.pace, p.seg),
+                // two changes with no tick between: the first one's pace
+                Motion::Target(_) if p.since <= 0.0 => (0.0, p.pace, None),
+                Motion::Target(_) => {
+                    let w = p.since.min(self.params.heartbeat) * PACE_SLACK;
+                    (0.0, Some(w), None)
+                }
+                Motion::Joint { .. } => (0.0, None, None),
+            },
+            _ => (0.0, None, None),
+        };
         self.hold(hold, Motion::Target(target));
+        if let Some(p) = self.press.as_mut() {
+            (p.since, p.pace, p.seg) = (since, pace, seg);
+        }
         Ok(true)
     }
 
@@ -184,6 +217,9 @@ impl Jog {
             hold,
             motion,
             age: 0.0,
+            since: 0.0,
+            pace: None,
+            seg: None,
         });
     }
 
@@ -280,21 +316,33 @@ impl Jog {
             return JogStep::Idle;
         };
         p.age += elapsed;
+        p.since += elapsed;
         if p.age > self.params.heartbeat {
             self.end_press();
             return JogStep::Idle;
         }
-        let reach = self.speed * step;
         let mut goal = last.to_vec();
         match &p.motion {
-            Motion::Joint { joint, dir } => goal[*joint] += f64::from(*dir) * reach,
+            Motion::Joint { joint, dir } => goal[*joint] += f64::from(*dir) * self.speed * step,
             Motion::Target(t) => {
                 // one straight line: the joint farthest off moves at the
-                // speed, the others in proportion
+                // speed (a moved target: its segment's pace), the others in
+                // proportion
                 let far = far(t, last);
                 if far <= ARRIVED {
                     return JogStep::Idle;
                 }
+                // (a speed lowered mid-segment holds at once)
+                let speed = match (p.seg, p.pace) {
+                    (Some(v), _) => v.min(self.speed),
+                    (None, Some(w)) if w > 0.0 => {
+                        let v = (far / w).min(self.speed);
+                        p.seg = Some(v);
+                        v
+                    }
+                    _ => self.speed,
+                };
+                let reach = speed * step;
                 for (g, t) in goal.iter_mut().zip(t) {
                     if let Some(t) = *t {
                         *g = if far <= reach {
@@ -412,6 +460,124 @@ mod tests {
             }
         }
         panic!("never arrived");
+    }
+
+    fn on0(t: f64) -> Vec<Option<f64>> {
+        vec![Some(t), None, None, None, None, None]
+    }
+
+    // A target that renewed presses keep moving (a tip drag, a Cartesian
+    // jog), slower than the jog speed and renewed on an uneven beat (100 to
+    // 150 ms): the goal follows at the target's own pace and never stops; it
+    // is never faster than the jog speed.
+    #[test]
+    fn a_moving_target_is_followed_without_stopping() {
+        let mut j = jog(); // 0.5 rad/s
+        let v = 0.5 * 0.7;
+        let beats = [10, 12, 15, 11, 13, 10, 14, 12, 15, 10, 11, 13];
+        let mut last = vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (mut next, mut b) = (0, 0);
+        let mut speeds = Vec::new();
+        for k in 0..400 {
+            if k == next {
+                let t = -1.0 + v * f64::from(k) * 0.01;
+                assert!(j.press_target(1, on0(t)).unwrap());
+                next += beats[b % beats.len()];
+                b += 1;
+            }
+            match j.tick(0.01, &last, &last) {
+                JogStep::Goal(g) => {
+                    if k >= 100 {
+                        speeds.push((g[0] - last[0]) / 0.01);
+                    }
+                    last = g;
+                }
+                JogStep::Idle => assert!(k < 100, "the goal stopped at tick {k}"),
+                JogStep::Latch(why) => panic!("latched: {why}"),
+            }
+        }
+        let (lo, hi) = speeds
+            .iter()
+            .fold((f64::INFINITY, 0.0_f64), |(l, h), &u| (l.min(u), h.max(u)));
+        let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
+        assert!(hi <= 0.5 + 1e-12, "faster than the jog speed: {hi}");
+        assert!(lo > 0.5 * v, "a near stop: {lo} against {v}");
+        assert!((mean - v).abs() < 0.05 * v, "mean {mean} against {v}");
+    }
+
+    // A renewal with the same target is a heartbeat: the segment keeps its
+    // pace (it does not start over at the jog speed); a "go to" that is never
+    // moved goes at the jog speed (a_target_is_reached_on_one_straight_line).
+    #[test]
+    fn a_heartbeat_keeps_the_segments_pace() {
+        let mut j = jog();
+        let mut last = vec![0.0; 6];
+        assert!(j.press_target(1, on0(0.0)).unwrap());
+        for _ in 0..10 {
+            assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
+        }
+        // moved 0.02 rad after 0.1 s: paced over 0.15 s, 0.1333 rad/s
+        assert!(j.press_target(1, on0(0.02)).unwrap());
+        let g = goal(j.tick(0.01, &last, &last));
+        let step = g[0] - last[0];
+        assert!((step - 0.02 / 0.15 * 0.01).abs() < 1e-12, "{step}");
+        last = g;
+        for _ in 0..5 {
+            assert!(j.press_target(1, on0(0.02)).unwrap());
+            let g = goal(j.tick(0.01, &last, &last));
+            assert!((g[0] - last[0] - step).abs() < 1e-12, "{g:?}");
+            last = g;
+        }
+        // the jog speed lowered mid-segment: at once, never above it
+        j.set_speed(0.05).unwrap();
+        assert!(j.press_target(1, on0(0.02)).unwrap());
+        let g = goal(j.tick(0.01, &last, &last));
+        assert!((g[0] - last[0] - 0.0005).abs() < 1e-12, "{g:?}");
+        last = g;
+        j.set_speed(0.5).unwrap();
+        // a new hold's first target, even a near one: the jog speed again
+        assert!(j.press_target(2, on0(0.02)).unwrap());
+        let g = goal(j.tick(0.01, &last, &last));
+        assert!((g[0] - last[0] - 0.005).abs() < 1e-12, "{g:?}");
+    }
+
+    // Two moves with no tick between (a batch of requests): paced as the
+    // first, not at the jog speed.
+    #[test]
+    fn two_moves_between_ticks_keep_the_pace() {
+        let mut j = jog();
+        let last = vec![0.0; 6];
+        assert!(j.press_target(1, on0(0.0)).unwrap());
+        for _ in 0..10 {
+            assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
+        }
+        assert!(j.press_target(1, on0(0.01)).unwrap());
+        assert!(j.press_target(1, on0(0.015)).unwrap());
+        let g = goal(j.tick(0.01, &last, &last));
+        assert!((g[0] - 0.015 / 0.15 * 0.01).abs() < 1e-12, "{g:?}");
+    }
+
+    // A target moved after a pause is paced over at most the heartbeat (it
+    // does not crawl for having waited); one moved far is never faster than
+    // the jog speed.
+    #[test]
+    fn a_moved_target_after_a_pause_or_far_away() {
+        let mut j = jog();
+        let mut last = vec![0.0; 6];
+        for k in 0..100 {
+            if k % 10 == 0 {
+                assert!(j.press_target(1, on0(0.0)).unwrap());
+            }
+            assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
+        }
+        // 1 s still; paced over 0.25 s × 1.5
+        assert!(j.press_target(1, on0(0.03)).unwrap());
+        let g = goal(j.tick(0.01, &last, &last));
+        assert!((g[0] - 0.03 / 0.375 * 0.01).abs() < 1e-12, "{g:?}");
+        last = g;
+        assert!(j.press_target(1, on0(1.0)).unwrap());
+        let g = goal(j.tick(0.01, &last, &last));
+        assert!((g[0] - last[0] - 0.005).abs() < 1e-12, "{g:?}");
     }
 
     // Every joint named heads for its target on one straight line: the one

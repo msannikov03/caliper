@@ -85,6 +85,9 @@ pub(crate) mod reg {
     pub const STATUS: usize = 65;
     pub const MOVING: usize = 66;
     pub const CURRENT: usize = 69;
+    /// Written by LeRobot at every connect; what the firmware does with it is
+    /// unverified, so here it is only kept, in RAM.
+    pub const MAX_ACCEL: usize = 85;
 }
 
 /// Baud rate by `Baud_Rate` register value.
@@ -422,7 +425,7 @@ impl Servo {
                     self.at_cap_s = 0.0;
                 }
             }
-            41..=reg::LOCK => self.mem[addr] = b,
+            41..=reg::LOCK | reg::MAX_ACCEL => self.mem[addr] = b,
             // present values and unused addresses: ignored
             _ => {}
         }
@@ -599,6 +602,8 @@ pub struct WireStats {
     pub corrupted: u64,
     /// Instruction packets dropped for a bad checksum.
     pub dropped: u64,
+    /// Write and sync-write packets received, whoever they reached.
+    pub writes: u64,
 }
 
 #[derive(Debug)]
@@ -651,6 +656,9 @@ impl World {
             return out;
         }
         let (id, ins, params) = (pkt[2], pkt[4], &pkt[5..n - 1]);
+        if matches!(ins, WRITE | SYNC_WRITE) {
+            self.stats.writes += 1;
+        }
         match ins {
             SYNC_READ => {
                 let [addr, len, ids @ ..] = params else {

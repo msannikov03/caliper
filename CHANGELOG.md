@@ -53,6 +53,17 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   backend now also refuses motors reporting multi-turn positions. The virtual
   SO-101 now carries the settings LeRobot writes. **Tested against the virtual
   arm only.**
+- `caliper-hal` (`feetech`): motor setup and configure, the only parts that
+  write EEPROM. `setup_motor` makes the one motor on the bus a joint's (its id
+  at 1 Mbaud): it searches every baud rate and refuses unless exactly one
+  STS3215 answers cleanly (several motors sharing any of ids 1-6 are seen and
+  refused), and a second run finishes a setup cut off part-way or leaves a set-up
+  motor alone. `configure` writes LeRobot's settings to the six motors (position
+  mode, one-turn positions, return delay, PID, the gripper's caps), only those
+  that differ, each read back, nothing unless all six answer; the torque stays
+  off and every EEPROM lock is closed again. `FeetechBackend`
+  sets LeRobot's acceleration, which lives in RAM, at every enable. **Tested
+  against the virtual arm only.**
 
 ### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds

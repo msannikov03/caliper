@@ -8,6 +8,8 @@
 //!
 //! - [`FeetechBackend`]: the SO-101 as a [`RobotBackend`](crate::RobotBackend):
 //!   connecting only reads, enabling clears the turn counts and holds, stop holds.
+//! - [`setup_motor`] / [`configure`]: motor setup and LeRobot's settings, the only
+//!   parts that write EEPROM.
 //! - [`diagnose`] / [`diagnose_port`]: the hardware doctor, read-only, with stable
 //!   codes H001-H013 for what is wrong and how to fix it.
 //! - [`FeetechBus`]: the bus. Scan, read every servo's state in one transaction,
@@ -23,6 +25,7 @@ mod backend;
 mod bus;
 mod calibration;
 mod doctor;
+mod setup;
 mod virtual_arm;
 
 pub use backend::{FeetechBackend, SO101_BAUD, check_so101_model};
@@ -32,4 +35,5 @@ pub use calibration::{
     SO101_GRIPPER_LIMITS_RAD, SO101_MOTORS, So101Calibration,
 };
 pub use doctor::{HwFinding, HwReport, HwSeverity, diagnose, diagnose_port, hw_codes};
+pub use setup::{MotorSetup, configure, setup_motor};
 pub use virtual_arm::{ServoSnapshot, VirtualArm, VirtualPort, WireStats};

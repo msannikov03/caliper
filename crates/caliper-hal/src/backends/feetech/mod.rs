@@ -33,8 +33,9 @@ pub use bus::{
     Alarms, FeetechBus, PortInfo, Probe, SO101_IDS, STS3215_MODEL, ServoReading, serial_ports,
 };
 pub use calibration::{
-    Calibration, Calibrator, MAX_HOMING, MAX_RAW, MotorCalibration, NormMode, RangeRow,
-    SO101_GRIPPER_LIMITS_RAD, SO101_MOTORS, So101Calibration, calibrate_virtual,
+    Calibration, CalibrationCheck, Calibrator, JointCheck, MAX_HOMING, MAX_RAW, MotorCalibration,
+    NormMode, RangeRow, SO101_GRIPPER_LIMITS_RAD, SO101_MOTORS, STOP_REACHED_DEG, So101Calibration,
+    StopCheck, calibrate_virtual,
 };
 pub use doctor::{HwFinding, HwReport, HwSeverity, diagnose, diagnose_port, hw_codes};
 pub use setup::{MotorSetup, configure, setup_motor};

@@ -81,6 +81,25 @@ impl FeetechBackend {
         Self::connect(FeetechBus::virtual_so101(arm), cal, Some(arm.clone()))
     }
 
+    /// The SO-101 on a bus already open: one a calibration just finished on, say,
+    /// so that the port is not let go of between the two. `arm` is the virtual
+    /// arm behind a virtual bus (its time advances with
+    /// [`step`](RobotBackend::step)), `None` for a real one. Checks the motors as
+    /// [`open`](Self::open) does.
+    pub fn on_bus(
+        bus: FeetechBus,
+        cal: So101Calibration,
+        arm: Option<&VirtualArm>,
+    ) -> Result<Self, Error> {
+        Self::connect(bus, cal, arm.cloned())
+    }
+
+    /// The bus back, to calibrate again, say. The motors are left as they are:
+    /// holding, if the torque is on.
+    pub fn into_bus(self) -> FeetechBus {
+        self.bus
+    }
+
     fn connect(
         mut bus: FeetechBus,
         cal: So101Calibration,
@@ -566,6 +585,49 @@ mod tests {
         // torque and lock off (12), the goal sync write (1), torque and lock on
         // (12): nothing for the acceleration
         assert_eq!(arm.stats().writes - before, 25);
+    }
+
+    // the Studio's calibration: the bus the calibration ran on becomes the
+    // backend, and goes back to a bus to calibrate again, the port never let go
+    #[test]
+    fn a_bus_a_calibration_finished_on_becomes_the_backend_and_back() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let cal = calibrate(&arm, &mut bus);
+        let mut b = FeetechBackend::on_bus(bus, cal, Some(&arm)).unwrap();
+        pose(&arm, [25.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        arm.let_go(0);
+        b.read_state().unwrap();
+        assert!((deg(&b)[0] - 25.0).abs() < 0.3, "{:?}", deg(&b));
+        // stepping the backend steps the virtual arm behind it: a hand on the
+        // elbow gets there only in the arm's time
+        arm.hand_to(2, 30.0, 120.0);
+        b.step(1.0).unwrap();
+        assert!(
+            (arm.joint_deg(2) - 30.0).abs() < 0.5,
+            "{}",
+            arm.joint_deg(2)
+        );
+        arm.let_go(2);
+        b.enable().unwrap();
+        assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+        // back to a bus: the motors still hold, and a calibration starts on it
+        let mut bus = b.into_bus();
+        assert_eq!(bus.sync_read_register("torque_enable").unwrap(), vec![1; 6]);
+        super::super::Calibrator::start(&mut bus).unwrap();
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+    }
+
+    #[test]
+    fn on_bus_checks_the_motors_as_open_does() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let cal = calibrate(&arm, &mut bus);
+        arm.set_plugged(2, false);
+        let e = FeetechBackend::on_bus(bus, cal, Some(&arm))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("elbow_flex (id 3) did not answer"), "{e}");
     }
 
     #[test]

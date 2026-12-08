@@ -26,6 +26,8 @@ import { hasContactEngine, withProp } from "./sim/props";
 import type { PropKind, PropTrack, SimProp } from "./sim/props";
 import { taskInfoFromDto, taskLiveStartFields } from "./sim/task";
 import type { TaskInfo, TaskSpecDto } from "./sim/task";
+import { endHwNow, hwOwnsPose, hwSlice } from "./hw/hwSlice";
+import type { HwSlice } from "./hw/hwSlice";
 import {
   classifyLiveState,
   classifyPolicyEvent,
@@ -283,7 +285,7 @@ export const REC_FPS_CHOICES = [25, 50, 100] as const;
 /** Default of those (and of `live_record_start` itself). */
 export const DEFAULT_REC_FPS = 50;
 
-export interface StudioState {
+export interface StudioState extends HwSlice {
   // robot + configuration
   robot: RobotInfo | null;
   q: number[]; // length ndof — the single source of truth for configuration
@@ -643,6 +645,7 @@ export function freeSpot(
 }
 
 export const useStore = create<StudioState>((set, get) => ({
+  ...hwSlice(set, get),
   robot: null,
   q: [],
   frames: [],
@@ -808,6 +811,8 @@ export const useStore = create<StudioState>((set, get) => ({
     // or the drive loop would spend those frames pairing the old session with
     // the new robot
     endLiveNow(get, set);
+    // so does a connected arm: it is mirrored on the model it connected with
+    endHwNow(get, set);
     // urdfPath is set up-front so Reload can re-attempt a failed load; any
     // doctor verdict describes a previous file, so it clears with the error
     set({
@@ -848,6 +853,7 @@ export const useStore = create<StudioState>((set, get) => ({
     // a live session belongs to the robot + scene it started on, exactly like a
     // plain robot load — and ends just as synchronously
     endLiveNow(get, set);
+    endHwNow(get, set);
     set({ loading: true, error: null });
     try {
       const dto = await invoke<TaskDto>("task_open", { path: file });
@@ -932,6 +938,7 @@ export const useStore = create<StudioState>((set, get) => ({
   },
 
   setJoint(i, v) {
+    if (hwOwnsPose(get())) return; // a connected arm owns the pose
     const m = get().mode;
     if (get().playing || m === "simulate" || m === "graph" || m === "data") return; // sim/playback/graph/data own the pose
     const q = get().q.slice();
@@ -944,6 +951,8 @@ export const useStore = create<StudioState>((set, get) => ({
   async refreshFrames() {
     const { q, robot } = get();
     if (!robot) return;
+    // a connected arm streams its own frames (and the HUD's analysis with them)
+    if (hwOwnsPose(get())) return;
     const reqId = get()._reqId + 1;
     set({ _reqId: reqId });
     try {
@@ -974,6 +983,7 @@ export const useStore = create<StudioState>((set, get) => ({
     const { q, robot } = get();
     const m = get().mode;
     if (!robot || get().playing || m === "simulate" || m === "graph" || m === "data") return; // gizmo inert
+    if (hwOwnsPose(get())) return; // the arm owns the pose
     const frameName = robot.frames[robot.tip].name;
     const reqId = get()._reqId + 1;
     set({ _reqId: reqId });
@@ -998,9 +1008,10 @@ export const useStore = create<StudioState>((set, get) => ({
   // ---- motion (Phase 3) ----
   async planMoveJ(qGoal) {
     const { q, robot } = get();
-    if (!robot) return;
+    if (!robot || hwOwnsPose(get())) return; // a connected arm is not planned for (yet)
     try {
       const traj = await invoke<TrajectoryDto>("plan_move_j", { req: { qStart: q, qGoal } });
+      if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
       set({ traj, playhead: 0, playing: false });
       get()._applyTrajAt(0);
     } catch (e) {
@@ -1009,12 +1020,13 @@ export const useStore = create<StudioState>((set, get) => ({
   },
   async planMoveL(targetColMajor, frame) {
     const { q, robot } = get();
-    if (!robot) return;
+    if (!robot || hwOwnsPose(get())) return;
     const frameName = frame ?? robot.frames[robot.tip].name;
     try {
       const traj = await invoke<TrajectoryDto>("plan_move_l", {
         req: { qStart: q, target: targetColMajor, frame: frameName },
       });
+      if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
       set({ traj, playhead: 0, playing: false });
       get()._applyTrajAt(0);
     } catch (e) {
@@ -1024,8 +1036,10 @@ export const useStore = create<StudioState>((set, get) => ({
   async planMoveToPose(name) {
     const { q, robot } = get();
     if (!robot || get().mode === "simulate") return; // motion-only; sim owns the pose
+    if (hwOwnsPose(get())) return;
     try {
       const traj = await invoke<TrajectoryDto>("plan_move_to_pose", { req: { qStart: q, name } });
+      if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
       set({ traj, playhead: 0, playing: false });
       get()._applyTrajAt(0);
       get().play();
@@ -1038,6 +1052,7 @@ export const useStore = create<StudioState>((set, get) => ({
     set({ traj: null, simTraj: null, playing: false, playhead: 0 });
   },
   play() {
+    if (hwOwnsPose(get())) return; // the 3D arm is the real one: nothing to play
     const traj = activeClip(get());
     if (!traj) return;
     base = get().playhead >= traj.duration ? 0 : get().playhead;
@@ -1085,6 +1100,7 @@ export const useStore = create<StudioState>((set, get) => ({
     }
   },
   _applyTrajAt(t) {
+    if (hwOwnsPose(get())) return;
     const traj = activeClip(get());
     if (!traj) return;
     // pick the nearest baked frame row (render-only; no engine round-trip)
@@ -1107,6 +1123,8 @@ export const useStore = create<StudioState>((set, get) => ({
     // a live session is simulate-mode-only: leaving the mode ends it, and the
     // slice goes with it now rather than on the backend's reply
     if (m !== "simulate") endLiveNow(get, set);
+    // a connected arm is Jog's, the same way (the arm is left as it is)
+    if (m !== "jog") endHwNow(get, set);
     set({ mode: m, traj: null, simTraj: null, playing: false, playhead: 0 });
     void get().refreshFrames();
   },
@@ -1129,6 +1147,7 @@ export const useStore = create<StudioState>((set, get) => ({
           settle: true,
         },
       });
+      if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
       set({ simTraj, traj: null, playhead: 0, playing: false });
       get()._applyTrajAt(0);
       get().play();
@@ -1179,6 +1198,7 @@ export const useStore = create<StudioState>((set, get) => ({
       });
       // same adoption as every other rollout: the baked clip owns playback,
       // prop tracks + contact counts ride on the DTO itself.
+      if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
       set({ simTraj, traj: null, playhead: 0, playing: false });
       get()._applyTrajAt(0);
       get().play();
@@ -1546,6 +1566,7 @@ export const useStore = create<StudioState>((set, get) => ({
       const simTraj = await invoke<SimTrajectoryDto>("control_run", {
         req: { qStart: q, goal, duration: 4.0 },
       });
+      if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
       set({ simTraj, traj: null, playhead: 0, playing: false });
       get()._applyTrajAt(0);
       get().play();
@@ -1564,6 +1585,7 @@ export const useStore = create<StudioState>((set, get) => ({
       const simTraj = await invoke<SimTrajectoryDto>("plan_run", {
         req: { qStart: q, goal },
       });
+      if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
       set({ simTraj, traj: null, playhead: 0, playing: false });
       get()._applyTrajAt(0);
       get().play();
@@ -1723,8 +1745,9 @@ export const useStore = create<StudioState>((set, get) => ({
         })),
       });
       const traj = res.trajectory ?? null;
-      if (traj) {
+      if (traj && !hwOwnsPose(get())) {
         // the View sink drives the persistent GL preview via the playback clock
+        // (unless an arm connected meanwhile: it owns the pose)
         set({ traj, simTraj: null, playhead: 0, playing: false });
         get()._applyTrajAt(0);
         get().play();
@@ -1877,6 +1900,7 @@ export const useStore = create<StudioState>((set, get) => ({
       // baked from bytes that may not live at `episode` any more — drop it
       // silently, the user asked for a dataset that is no longer open
       if (get().dataset !== ds) return;
+      if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
       // adopted exactly like every other rollout — one playback path
       stopClock();
       set({
@@ -2030,6 +2054,7 @@ async function adoptRobot(
   get: () => StudioState,
   set: (p: Partial<StudioState>) => void,
 ): Promise<void> {
+  endHwNow(get, set); // a session belongs to the robot it connected on
   stopClock();
   set({
     robot,

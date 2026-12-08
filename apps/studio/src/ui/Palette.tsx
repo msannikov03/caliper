@@ -36,6 +36,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
   const urdfPath = useStore((s) => s.urdfPath);
   const datasetLoaded = useStore((s) => s.dataset !== null);
   const contactEngine = useStore((s) => hasContactEngine(s.simEngines));
+  const armConnected = useStore((s) => s.hw !== null || s.hwConnecting);
 
   const commands = useMemo(() => {
     // every action wraps an existing store/toolbar operation — no new backend calls
@@ -50,6 +51,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
       urdfPath,
       datasetLoaded,
       contactEngine,
+      armConnected,
       themePref,
       theme,
       actions: {
@@ -90,6 +92,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
     urdfPath,
     datasetLoaded,
     contactEngine,
+    armConnected,
     themePref,
     theme,
   ]);

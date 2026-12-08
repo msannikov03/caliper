@@ -217,6 +217,7 @@ describe("palette — dataset command gating", () => {
     urdfPath: null,
     datasetLoaded: false,
     contactEngine: false,
+    armConnected: false,
     themePref: "system",
     theme: "dark",
     actions: {

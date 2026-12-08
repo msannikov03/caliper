@@ -1,0 +1,327 @@
+// ============================================================
+// hw/hw.ts — pure helpers for the hardware session (0.5): one SO-101, real
+// or virtual, read by a backend thread (src-tauri/src/hw.rs). PURE and
+// headless: no React, no Tauri, no store, so vitest drives every function.
+//
+// Wire discipline, as for the live sim: "hw://state" arrives ~33 times a
+// second; the store stashes only the latest event and one rAF flush turns it
+// into a single set(). Nothing here moves the arm: the session only reads it,
+// holds it, lets it go, and stops it.
+// ============================================================
+
+/** The port name that stands for the virtual SO-101. */
+export const VIRTUAL_PORT = "virtual";
+
+export type HwSeverity = "error" | "warn" | "info";
+
+/** Camel-case mirror of `HwPortDto`. */
+export interface HwPort {
+  /** the path to connect to, or "virtual" */
+  name: string;
+  /** the USB adapter's product or maker, when known */
+  description: string | null;
+}
+
+/** Camel-case mirror of `HwFindingDto`: one hardware-doctor finding. */
+export interface HwFinding {
+  /** stable code, H001-H013 */
+  code: string;
+  severity: HwSeverity;
+  /** "elbow_flex (id 3)", or null for the bus as a whole */
+  motor: string | null;
+  message: string;
+  fixHint: string | null;
+}
+
+/** Camel-case mirror of `HwConnectDto`. A refused connect is not an error: it
+ *  carries what the doctor found. */
+export interface HwConnectDto {
+  sessionId: number | null;
+  error: string | null;
+  findings: HwFinding[];
+}
+
+/** Camel-case mirror of `MotorDto`. */
+export interface HwMotor {
+  id: number;
+  name: string;
+  /** raw encoder steps */
+  position: number;
+  /** servo units, ±1000 = its torque limit */
+  load: number;
+  /** V */
+  voltage: number;
+  temperatureC: number;
+  /** "voltage" | "encoder" | "overheating" | "overload" */
+  alarms: string[];
+  /** the motor's own torque flag, as last read; null until read */
+  torqueOn: boolean | null;
+}
+
+/** Camel-case mirror of `HwStateEvent` ("hw://state"). */
+export interface HwStateEvent {
+  sessionId: number;
+  tick: number;
+  t: number;
+  q: number[];
+  qd: number[];
+  /** column-major world matrices of the model's frames at `q`, unclamped */
+  frames: number[][];
+  motors: HwMotor[];
+  /** some motor's torque is on, as the motors said */
+  holding: boolean;
+  /** torque on went through and Stop has not latched since */
+  enabled: boolean;
+  estopped: boolean;
+  /** reads per second over the last second */
+  readHz: number;
+  /** state reads that failed this session */
+  readErrors: number;
+}
+
+/** Camel-case mirror of `HwEndedEvent` ("hw://ended"). */
+export interface HwEndedEvent {
+  sessionId: number;
+  /** "stopped" | "superseded" | "error: <detail>" */
+  reason: string;
+  findings: HwFinding[];
+}
+
+/** The store's view of a connected arm. */
+export interface HwInfo {
+  sessionId: number;
+  /** what it was connected as: a port path, or VIRTUAL_PORT */
+  port: string;
+  /** false until the first state event lands */
+  seen: boolean;
+  holding: boolean;
+  enabled: boolean;
+  estopped: boolean;
+  motors: HwMotor[];
+  readHz: number;
+  readErrors: number;
+}
+
+export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
+  return {
+    sessionId,
+    port,
+    seen: false,
+    holding: false,
+    enabled: false,
+    estopped: false,
+    motors: [],
+    readHz: 0,
+    readErrors: 0,
+  };
+}
+
+/** What the "hw://state" handler does with an event: stash it if it is of the
+ *  current session, or of a newer one while a connect is in flight (its events
+ *  can beat the hw_connect reply); drop anything else. */
+export type HwEventFate = "stash" | "drop";
+export function classifyHwEvent(
+  cur: HwInfo | null,
+  evSessionId: number,
+  connectsInFlight: number,
+): HwEventFate {
+  if (cur && evSessionId === cur.sessionId) return "stash";
+  if (connectsInFlight > 0 && (!cur || evSessionId > cur.sessionId)) return "stash";
+  return "drop";
+}
+
+/** What the rAF flush does with the stashed event: apply it (current session),
+ *  keep it (a session not adopted yet: the connect reply is in flight), or
+ *  drop it (nothing stashed, or an older session). */
+export type HwFlushFate = "apply" | "keep" | "drop";
+export function hwFlushFate(cur: HwInfo | null, ev: HwStateEvent | null): HwFlushFate {
+  if (!ev) return "drop";
+  if (!cur) return "keep";
+  if (ev.sessionId === cur.sessionId) return "apply";
+  return ev.sessionId > cur.sessionId ? "keep" : "drop";
+}
+
+/** The single per-frame store patch for one state event: the pose and frames
+ *  go through the fields every other pose source uses. */
+export function hwStatePatch(
+  prev: HwInfo,
+  ev: HwStateEvent,
+): { q: number[]; frames: number[][]; hw: HwInfo } {
+  return {
+    q: ev.q,
+    frames: ev.frames,
+    hw: {
+      ...prev,
+      seen: true,
+      holding: ev.holding,
+      enabled: ev.enabled,
+      estopped: ev.estopped,
+      motors: ev.motors,
+      readHz: ev.readHz,
+      readErrors: ev.readErrors,
+    },
+  };
+}
+
+/** Store patch for "hw://ended": the session is gone either way. Only an
+ *  error end says anything, with the doctor's findings on the way out. */
+export function hwEndedPatch(ev: HwEndedEvent): {
+  hw: null;
+  hwError: string | null;
+  hwFindings: HwFinding[] | null;
+} {
+  if (ev.reason === "stopped" || ev.reason === "superseded")
+    return { hw: null, hwError: null, hwFindings: null };
+  const detail = ev.reason.replace(/^error:\s*/, "");
+  return {
+    hw: null,
+    hwError: `The arm was lost: ${detail}. It is left as it was.`,
+    hwFindings: ev.findings.length ? ev.findings : null,
+  };
+}
+
+export type HwTone = "ok" | "warn" | "danger" | "idle";
+
+/** What the connect card shows and offers for the arm's state. The torque
+ *  button follows what the motors DO (`holding`), not `enabled`: after Stop and
+ *  Clear stop the arm still holds while `enabled` is false. */
+export interface HwControls {
+  /** the status pill */
+  label: string;
+  tone: HwTone;
+  /** one line under the pill, or null */
+  detail: string | null;
+  torque: { label: string; on: boolean; disabled: boolean; title: string };
+  stop: { label: string; clear: boolean };
+  doctor: { disabled: boolean; title: string };
+}
+
+export function hwControls(hw: HwInfo): HwControls {
+  const known = hw.motors.filter((m) => m.torqueOn !== null);
+  const on = known.filter((m) => m.torqueOn).length;
+  const unread = !hw.seen || known.length < hw.motors.length;
+  // some motors hold and some let go: only when every flag is known (an
+  // unread one is not a motor that let go)
+  const partly = !unread && on > 0 && on < hw.motors.length;
+  let label: string;
+  let tone: HwTone;
+  if (!hw.seen) {
+    label = "Connecting";
+    tone = "idle";
+  } else if (hw.estopped) {
+    // the latch outranks everything: it is what refuses Torque on
+    label = unread ? "Stopped · torque unknown" : hw.holding ? "Stopped · holding" : "Stopped · limp";
+    tone = "danger";
+  } else if (unread) {
+    // a torque read failed: the flags are unknown until the next one lands
+    label = "Torque unknown";
+    tone = "warn";
+  } else if (partly) {
+    label = `Holding ${on} of ${hw.motors.length}`;
+    tone = "warn";
+  } else if (hw.holding) {
+    label = "Holding";
+    tone = "ok";
+  } else {
+    label = "Limp";
+    tone = "idle";
+  }
+  const detail = hw.estopped
+    ? "Stop latched: Torque on is refused until it is cleared."
+    : partly
+      ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
+      : null;
+  // holding (or partly) → offer to let go; limp → offer to hold
+  const letGo = hw.holding;
+  const torque = letGo
+    ? {
+        label: "Torque off",
+        on: false,
+        disabled: false,
+        title: "the arm goes limp: support it first",
+      }
+    : {
+        label: "Torque on",
+        on: true,
+        disabled: hw.estopped || unread,
+        title: hw.estopped
+          ? "clear the stop first"
+          : unread
+            ? "reading the motors' torque…"
+            : "hold the arm where it is (nothing moves)",
+      };
+  const doctorBlocked = hw.holding || unread;
+  return {
+    label,
+    tone,
+    detail,
+    torque,
+    stop: hw.estopped ? { label: "Clear stop", clear: true } : { label: "Stop", clear: false },
+    doctor: {
+      disabled: doctorBlocked,
+      title: doctorBlocked
+        ? "turn the torque off first: the doctor checks a limp arm"
+        : "check every motor: wiring, ids, voltage, temperature, calibration, settings",
+    },
+  };
+}
+
+/** Motor readings worth a colour: alarms, heat, a sagging supply. Thresholds
+ *  are the STS3215's: it trips at 70 °C by default and runs on 6-8.4 V (the
+ *  doctor checks each servo's own limits; this is only the glance). */
+export function motorTone(m: HwMotor): HwTone {
+  if (m.alarms.length > 0 || m.temperatureC >= 65) return "danger";
+  if (m.temperatureC >= 55 || m.voltage < 6.0) return "warn";
+  return "ok";
+}
+
+/** The six motors in one line, for the folded motors card: the hottest and
+ *  the lowest supply, coloured by the worst motor. */
+export function motorsSummary(motors: HwMotor[]): { label: string; tone: HwTone } {
+  if (motors.length === 0) return { label: "", tone: "idle" };
+  const hot = Math.max(...motors.map((m) => m.temperatureC));
+  const low = Math.min(...motors.map((m) => m.voltage));
+  const rank: Record<HwTone, number> = { idle: 0, ok: 1, warn: 2, danger: 3 };
+  const tone = motors.map(motorTone).reduce((a, b) => (rank[b] > rank[a] ? b : a), "ok" as HwTone);
+  return { label: `${hot} °C · ${low.toFixed(1)} V`, tone };
+}
+
+/** A port as the picker lists it. */
+export function portLabel(p: HwPort): string {
+  if (p.name === VIRTUAL_PORT) return p.description ?? "Virtual SO-101";
+  return p.description ? `${p.name} — ${p.description}` : p.name;
+}
+
+/** Why Connect cannot go yet, or null. A real port needs the arm's LeRobot
+ *  calibration file; the virtual arm brings its own. */
+export function connectBlocker(
+  port: string | null,
+  calibration: string | null,
+  robotIsSo101: boolean,
+): string | null {
+  if (!robotIsSo101) return "load the SO-101 first: the arm is mirrored on it";
+  if (!port) return "pick a port";
+  if (port !== VIRTUAL_PORT && !calibration)
+    return "pick the arm's LeRobot calibration file (it is what turns encoder steps into angles)";
+  return null;
+}
+
+/** The SO-101's joints, in order: what the backend's model check expects. */
+export const SO101_JOINTS = [
+  "shoulder_pan",
+  "shoulder_lift",
+  "elbow_flex",
+  "wrist_flex",
+  "wrist_roll",
+  "gripper",
+];
+
+/** The backend's `check_so101_model`, mirrored: six joints, each named as the
+ *  SO-101's or by its servo id ("1".."6"). */
+export function isSo101(jointNames: readonly string[] | null | undefined): boolean {
+  return (
+    !!jointNames &&
+    jointNames.length === SO101_JOINTS.length &&
+    jointNames.every((n, i) => n === SO101_JOINTS[i] || n === String(i + 1))
+  );
+}

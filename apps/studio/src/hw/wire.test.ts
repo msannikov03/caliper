@@ -1,0 +1,82 @@
+import { describe, expect, it } from "vitest";
+import wire from "./wire.fixture.json";
+import {
+  hwControls,
+  hwEndedPatch,
+  hwInfoFromConnect,
+  hwStatePatch,
+  type HwConnectDto,
+  type HwEndedEvent,
+  type HwFinding,
+  type HwMotor,
+  type HwPort,
+  type HwStateEvent,
+} from "./hw";
+
+// wire.fixture.json is what the backend's DTOs serialize to (pinned by the Rust
+// test the_wire_shapes_are_the_ones_the_ui_reads in src-tauri/src/hw.rs). These
+// key lists are checked complete against the TS types by the compiler, and
+// against the fixture here: a field renamed on either side fails one of them.
+const STATE = {
+  sessionId: 1,
+  tick: 1,
+  t: 1,
+  q: 1,
+  qd: 1,
+  frames: 1,
+  motors: 1,
+  holding: 1,
+  enabled: 1,
+  estopped: 1,
+  readHz: 1,
+  readErrors: 1,
+} satisfies Record<keyof HwStateEvent, 1>;
+const MOTOR = {
+  id: 1,
+  name: 1,
+  position: 1,
+  load: 1,
+  voltage: 1,
+  temperatureC: 1,
+  alarms: 1,
+  torqueOn: 1,
+} satisfies Record<keyof HwMotor, 1>;
+const FINDING = { code: 1, severity: 1, motor: 1, message: 1, fixHint: 1 } satisfies Record<
+  keyof HwFinding,
+  1
+>;
+const ENDED = { sessionId: 1, reason: 1, findings: 1 } satisfies Record<keyof HwEndedEvent, 1>;
+const CONNECT = { sessionId: 1, error: 1, findings: 1 } satisfies Record<keyof HwConnectDto, 1>;
+const PORT = { name: 1, description: 1 } satisfies Record<keyof HwPort, 1>;
+
+const keys = (o: object) => Object.keys(o).sort();
+
+describe("the backend's wire shapes", () => {
+  it("carry exactly the fields the UI types name", () => {
+    expect(keys(wire.state)).toEqual(keys(STATE));
+    for (const m of wire.state.motors) expect(keys(m)).toEqual(keys(MOTOR));
+    for (const f of [...wire.doctor, ...wire.ended.findings, ...wire.refused.findings]) {
+      expect(keys(f)).toEqual(keys(FINDING));
+    }
+    expect(keys(wire.ended)).toEqual(keys(ENDED));
+    expect(keys(wire.refused)).toEqual(keys(CONNECT));
+    expect(keys(wire.connected)).toEqual(keys(CONNECT));
+    for (const p of wire.ports) expect(keys(p)).toEqual(keys(PORT));
+  });
+
+  it("go through the UI's handlers as the UI means them", () => {
+    const ev = wire.state as HwStateEvent;
+    const hw = hwInfoFromConnect((wire.connected as HwConnectDto).sessionId!, "/dev/ttyACM0");
+    const p = hwStatePatch(hw, ev);
+    expect(p.q).toEqual(wire.state.q);
+    expect(p.frames).toEqual(wire.state.frames);
+    expect(p.hw.motors[2]).toMatchObject({ temperatureC: 31, voltage: 7.4, alarms: ["overload"] });
+    expect(p.hw.readHz).toBe(99.5);
+    // the sixth motor's torque flag is unread (null on the wire)
+    expect(hwControls(p.hw).label).toBe("Torque unknown");
+
+    const end = hwEndedPatch(wire.ended as HwEndedEvent);
+    expect(end.hwError).toContain("did not answer");
+    expect(end.hwFindings?.[0].fixHint).toBe("check its cable");
+  });
+});

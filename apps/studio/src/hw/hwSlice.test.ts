@@ -1,0 +1,486 @@
+import { vi, describe, it, expect, beforeEach } from "vitest";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+const { handlers } = vi.hoisted(() => ({
+  handlers: {} as Record<string, (e: { payload: unknown }) => void>,
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, cb: (e: { payload: unknown }) => void) => {
+    handlers[name] = cb;
+    return () => delete handlers[name];
+  }),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn() }));
+vi.mock("@xyflow/react", () => ({
+  applyNodeChanges: (_c: unknown, n: unknown[]) => n,
+  applyEdgeChanges: (_c: unknown, e: unknown[]) => e,
+  addEdge: (e: unknown, es: unknown[]) => [...es, e],
+}));
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { useStore, type RobotInfo } from "../store";
+import { _flushHw, _resetHw } from "./hwSlice";
+import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwStateEvent } from "./hw";
+import wire from "./wire.fixture.json";
+
+const mockInvoke = vi.mocked(invoke);
+const mockListen = vi.mocked(listen);
+
+const ROBOT = {
+  name: "so101",
+  ndof: 6,
+  jointNames: SO101_JOINTS,
+  jointKinds: Array(6).fill("revolute"),
+  limits: Array(6).fill([-2, 2]),
+  frames: [],
+  tip: 0,
+  hasInertia: true,
+} as unknown as RobotInfo;
+
+const Q0 = [0, 0, 0, 0, 0, 0];
+
+const state = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
+  sessionId: 7,
+  tick: 1,
+  t: 0.01,
+  q: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+  qd: Q0,
+  frames: [[1, 0, 0, 0]],
+  motors: SO101_JOINTS.map((name, i) => ({
+    id: i + 1,
+    name,
+    position: 2048,
+    load: 0,
+    voltage: 7.4,
+    temperatureC: 30,
+    alarms: [],
+    torqueOn: false,
+  })),
+  holding: false,
+  enabled: false,
+  estopped: false,
+  readHz: 99,
+  readErrors: 0,
+  ...p,
+});
+
+const flush = () => _flushHw(useStore.getState, useStore.setState);
+const emit = (name: string, payload: unknown) => handlers[name]?.({ payload });
+
+/** A deferred hw_connect reply, so a test can act while the connect is in flight. */
+function deferConnect() {
+  let resolve!: (d: HwConnectDto) => void;
+  const reply = new Promise<HwConnectDto>((r) => (resolve = r));
+  mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_connect" ? reply : undefined));
+  return resolve;
+}
+
+function replyWith(dto: HwConnectDto) {
+  mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_connect" ? dto : undefined));
+}
+
+const ok7: HwConnectDto = { sessionId: 7, error: null, findings: [] };
+
+beforeEach(() => {
+  _resetHw();
+  mockInvoke.mockReset();
+  mockListen.mockClear();
+  for (const k of Object.keys(handlers)) delete handlers[k];
+  useStore.setState({
+    robot: ROBOT,
+    mode: "jog",
+    q: Q0,
+    frames: [],
+    hw: null,
+    hwPort: VIRTUAL_PORT,
+    hwCalibration: null,
+    hwConnecting: false,
+    hwBusy: false,
+    hwError: null,
+    hwFindings: null,
+    playing: false,
+    loading: false,
+    traj: null,
+    simTraj: null,
+  });
+});
+
+const invoked = (cmd: string) => mockInvoke.mock.calls.filter(([c]) => c === cmd);
+
+describe("ports", () => {
+  it("only the latest refresh lands", async () => {
+    const replies: Array<(v: unknown) => void> = [];
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === "hw_ports" ? new Promise((r) => replies.push(r)) : Promise.resolve(undefined),
+    );
+    const a = useStore.getState().refreshHwPorts();
+    const b = useStore.getState().refreshHwPorts();
+    replies[1]([
+      { name: VIRTUAL_PORT, description: null },
+      { name: "/dev/b", description: null },
+    ]);
+    await b;
+    replies[0]([{ name: VIRTUAL_PORT, description: null }]);
+    await a;
+    expect(useStore.getState().hwPorts.map((p) => p.name)).toEqual([VIRTUAL_PORT, "/dev/b"]);
+  });
+
+  it("an older refresh failing late does not undo a newer one", async () => {
+    const replies: Array<[(v: unknown) => void, (e: unknown) => void]> = [];
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === "hw_ports"
+        ? new Promise((res, rej) => replies.push([res, rej]))
+        : Promise.resolve(undefined),
+    );
+    const a = useStore.getState().refreshHwPorts();
+    const b = useStore.getState().refreshHwPorts();
+    replies[1][0]([{ name: VIRTUAL_PORT, description: null }]);
+    await b;
+    replies[0][1]("the ports could not be listed");
+    await a;
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("a failed refresh shows on the connect form", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_ports") throw "the ports could not be listed";
+      return undefined;
+    });
+    await useStore.getState().refreshHwPorts();
+    expect(useStore.getState().hwError).toContain("could not be listed");
+  });
+});
+
+describe("connecting", () => {
+  it("listens before it connects: the first events can beat the reply", async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    const listenAt = mockListen.mock.invocationCallOrder[0];
+    const connectAt = mockInvoke.mock.invocationCallOrder[
+      mockInvoke.mock.calls.findIndex(([c]) => c === "hw_connect")
+    ];
+    expect(listenAt).toBeLessThan(connectAt);
+    expect(invoked("hw_connect")[0][1]).toEqual({ req: { port: VIRTUAL_PORT, calibration: null } });
+    expect(useStore.getState().hw).toMatchObject({ sessionId: 7, port: VIRTUAL_PORT, seen: false });
+  });
+
+  it("sends a real port's calibration file, as the backend reads it", async () => {
+    // wire.connectReq is checked to deserialize in the Rust wire test
+    useStore.setState({ hwPort: wire.connectReq.port, hwCalibration: wire.connectReq.calibration });
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    expect(invoked("hw_connect")[0][1]).toEqual({ req: wire.connectReq });
+  });
+
+  it("does not connect a robot other than the SO-101", async () => {
+    useStore.setState({ robot: { ...ROBOT, jointNames: ["a", "b"] } as RobotInfo });
+    await useStore.getState().connectHw();
+    expect(invoked("hw_connect")).toHaveLength(0);
+  });
+
+  it("a refused connect shows why and stops listening", async () => {
+    const f = { code: "H001", severity: "error" as const, motor: null, message: "busy", fixHint: null };
+    replyWith({ sessionId: null, error: "the port is busy", findings: [f] });
+    await useStore.getState().connectHw();
+    const s = useStore.getState();
+    expect(s.hw).toBeNull();
+    expect(s.hwError).toBe("the port is busy");
+    expect(s.hwFindings).toEqual([f]);
+    expect(handlers["hw://state"]).toBeUndefined();
+  });
+
+  it("a connect overtaken by leaving Jog is not adopted, and disconnects what it opened", async () => {
+    const resolve = deferConnect();
+    const p = useStore.getState().connectHw();
+    await vi.waitFor(() => expect(invoked("hw_connect")).toHaveLength(1));
+    useStore.getState().setMode("motion");
+    // the pose is free at once: the abandoned connect owns nothing
+    expect(useStore.getState().hwConnecting).toBe(false);
+    mockInvoke.mockClear();
+    resolve(ok7);
+    await p;
+    expect(useStore.getState().hw).toBeNull();
+    expect(invoked("hw_disconnect")).toHaveLength(1);
+    expect(handlers["hw://state"]).toBeUndefined();
+    expect(handlers["hw://ended"]).toBeUndefined();
+  });
+
+  it("a connect overtaken while it registers its listeners leaves none behind", async () => {
+    let releaseListen!: () => void;
+    const gate = new Promise<void>((r) => (releaseListen = r));
+    mockListen.mockImplementationOnce(async (name, cb) => {
+      await gate;
+      handlers[name as string] = cb as (e: { payload: unknown }) => void;
+      return () => delete handlers[name as string];
+    });
+    replyWith(ok7);
+    const p = useStore.getState().connectHw();
+    useStore.getState().setMode("motion");
+    releaseListen();
+    await p;
+    expect(handlers["hw://state"]).toBeUndefined();
+    expect(handlers["hw://ended"]).toBeUndefined();
+    expect(invoked("hw_connect")).toHaveLength(0);
+  });
+
+  it("a new connect waits for an abandoned one to disconnect first", async () => {
+    const resolveFirst = deferConnect();
+    const first = useStore.getState().connectHw();
+    await vi.waitFor(() => expect(invoked("hw_connect")).toHaveLength(1));
+    useStore.getState().setMode("motion");
+    useStore.getState().setMode("jog");
+    const order: string[] = [];
+    let disconnected!: () => void;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      order.push(cmd);
+      if (cmd === "hw_disconnect") {
+        await new Promise<void>((r) => (disconnected = r));
+        order.push("hw_disconnect:done");
+      }
+      return cmd === "hw_connect" ? { sessionId: 8, error: null, findings: [] } : undefined;
+    });
+    const second = useStore.getState().connectHw();
+    expect(useStore.getState().hwConnecting).toBe(true);
+    // give the second every chance to run ahead before the first's reply
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).not.toContain("hw_connect");
+    resolveFirst(ok7);
+    // the first disconnects what it opened; the second still waits for that
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual(["hw_disconnect"]);
+    disconnected();
+    await first;
+    await second;
+    expect(order).toEqual(["hw_disconnect", "hw_disconnect:done", "hw_connect"]);
+    expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
+  });
+
+  it("a connect right after a forced end waits for its disconnect", async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    let disconnected!: () => void;
+    const order: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      order.push(cmd);
+      if (cmd === "hw_disconnect") await new Promise<void>((r) => (disconnected = r));
+      return cmd === "hw_connect" ? { sessionId: 8, error: null, findings: [] } : undefined;
+    });
+    useStore.getState().setMode("motion");
+    useStore.getState().setMode("jog");
+    const again = useStore.getState().connectHw();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).not.toContain("hw_connect");
+    disconnected();
+    await again;
+    expect(order.filter((c) => c.startsWith("hw_c") || c === "hw_disconnect")).toEqual([
+      "hw_disconnect",
+      "hw_connect",
+    ]);
+    expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
+  });
+
+  it("does not connect while a robot loads", async () => {
+    useStore.setState({ loading: true });
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    expect(invoked("hw_connect")).toHaveLength(0);
+  });
+
+  it("stops a clip and supersedes replies in flight when it starts", async () => {
+    const resolve = deferConnect();
+    useStore.setState({ playing: true, _reqId: 4 });
+    const p = useStore.getState().connectHw();
+    expect(useStore.getState().playing).toBe(false);
+    expect(useStore.getState()._reqId).toBeGreaterThan(4);
+    resolve(ok7);
+    await p;
+  });
+
+  it("a plan that lands after the connect started is dropped", async () => {
+    let planReply!: (t: unknown) => void;
+    const connectReply = new Promise<HwConnectDto>(() => {}); // stays connecting
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_move_j") return new Promise((r) => (planReply = r));
+      if (cmd === "hw_connect") return connectReply;
+      return undefined;
+    });
+    const plan = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    await vi.waitFor(() => expect(invoked("plan_move_j")).toHaveLength(1));
+    void useStore.getState().connectHw();
+    planReply({ t: [0], q: [Q0], frames: [[]] });
+    await plan;
+    expect(useStore.getState().traj).toBeNull();
+  });
+
+  it("an earlier session's end does not hide this one's", async () => {
+    const resolve = deferConnect();
+    const p = useStore.getState().connectHw();
+    await vi.waitFor(() => expect(handlers["hw://ended"]).toBeDefined());
+    emit("hw://ended", { sessionId: 7, reason: "error: motor 3 timed out", findings: [] });
+    emit("hw://ended", { sessionId: 6, reason: "stopped", findings: [] });
+    resolve(ok7);
+    await p;
+    expect(useStore.getState().hw).toBeNull();
+    expect(useStore.getState().hwError).toContain("motor 3 timed out");
+  });
+
+  it("an end that beats the connect reply is applied to it", async () => {
+    const resolve = deferConnect();
+    const p = useStore.getState().connectHw();
+    await vi.waitFor(() => expect(handlers["hw://ended"]).toBeDefined());
+    emit("hw://ended", { sessionId: 7, reason: "error: motor 3 timed out", findings: [] });
+    resolve(ok7);
+    await p;
+    const s = useStore.getState();
+    expect(s.hw).toBeNull();
+    expect(s.hwError).toContain("motor 3 timed out");
+  });
+});
+
+describe("a connected arm", () => {
+  beforeEach(async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+  });
+
+  it("every request names the session it is for; Stop names none", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_doctor" ? [] : undefined));
+    await useStore.getState().hwTorque(true);
+    await useStore.getState().hwClearStop();
+    await useStore.getState().hwDoctor();
+    await useStore.getState().hwStop();
+    expect(invoked("hw_torque")[0][1]).toEqual({ on: true, sessionId: 7 });
+    expect(invoked("hw_clear_stop")[0][1]).toEqual({ sessionId: 7 });
+    expect(invoked("hw_doctor")[0][1]).toEqual({ sessionId: 7 });
+    expect(invoked("hw_stop")[0][1]).toBeUndefined();
+  });
+
+  it("a port refresh that fails leaves the session's error alone", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_ports") throw "the ports could not be listed";
+      return undefined;
+    });
+    await useStore.getState().refreshHwPorts();
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("is mirrored: its q and frames land, once per frame", () => {
+    const ev = state();
+    emit("hw://state", ev);
+    flush();
+    const s = useStore.getState();
+    expect(s.q).toEqual(ev.q);
+    expect(s.frames).toEqual(ev.frames);
+    expect(s.hw).toMatchObject({ seen: true, readHz: 99 });
+  });
+
+  it("drops another session's events", () => {
+    emit("hw://state", state({ sessionId: 6, q: [9, 9, 9, 9, 9, 9] }));
+    flush();
+    expect(useStore.getState().q).toEqual(Q0);
+  });
+
+  it("owns the pose: joint edits, frame refreshes and playback stand down", async () => {
+    emit("hw://state", state());
+    flush();
+    const q = useStore.getState().q;
+    useStore.getState().setJoint(0, 1.5);
+    expect(useStore.getState().q).toEqual(q);
+    mockInvoke.mockClear();
+    await useStore.getState().refreshFrames();
+    await useStore.getState().planMoveJ(Q0);
+    expect(invoked("get_frames")).toHaveLength(0);
+    expect(invoked("plan_move_j")).toHaveLength(0);
+  });
+
+  it("an error end says so, with the doctor's findings, and stops listening", () => {
+    const f = { code: "H003", severity: "error" as const, motor: "elbow_flex (id 3)", message: "silent", fixHint: null };
+    emit("hw://ended", { sessionId: 7, reason: "error: timed out", findings: [f] });
+    const s = useStore.getState();
+    expect(s.hw).toBeNull();
+    expect(s.hwError).toContain("timed out");
+    expect(s.hwFindings).toEqual([f]);
+    expect(handlers["hw://state"]).toBeUndefined();
+  });
+
+  it("leaving Jog ends it (the arm is left as it is)", () => {
+    useStore.getState().setMode("simulate");
+    expect(useStore.getState().hw).toBeNull();
+    expect(invoked("hw_disconnect").length).toBeGreaterThan(0);
+  });
+
+  it("Stop goes out while another request waits, and leaves its busy flag alone", async () => {
+    let release!: () => void;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_torque") await new Promise<void>((r) => (release = r));
+      return undefined;
+    });
+    const torque = useStore.getState().hwTorque(true);
+    expect(useStore.getState().hwBusy).toBe(true);
+    await useStore.getState().hwStop();
+    expect(invoked("hw_stop")).toHaveLength(1);
+    expect(useStore.getState().hwBusy).toBe(true);
+    release();
+    await torque;
+    expect(useStore.getState().hwBusy).toBe(false);
+  });
+
+  it("a reply that comes back after the arm was lost keeps the loss on screen", async () => {
+    let fail!: (e: unknown) => void;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "hw_doctor" ? new Promise((_, rej) => (fail = rej)) : undefined,
+    );
+    const doc = useStore.getState().hwDoctor();
+    emit("hw://ended", { sessionId: 7, reason: "error: timed out", findings: [] });
+    fail("the arm is not connected");
+    await doc;
+    const s = useStore.getState();
+    expect(s.hwError).toContain("The arm was lost");
+    expect(s.hwBusy).toBe(false);
+  });
+
+  it("a disconnect clears the old session's findings and error", async () => {
+    useStore.setState({ hwFindings: [], hwError: "stale" });
+    await useStore.getState().disconnectHw();
+    const s = useStore.getState();
+    expect(s.hw).toBeNull();
+    expect(s.hwFindings).toBeNull();
+    expect(s.hwError).toBeNull();
+  });
+
+  it("a doctor asked for while a request is out is not sent and clears nothing", async () => {
+    let release!: () => void;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_torque") await new Promise<void>((r) => (release = r));
+      return undefined;
+    });
+    useStore.setState({ hwFindings: [] });
+    const t = useStore.getState().hwTorque(false);
+    await useStore.getState().hwDoctor();
+    expect(invoked("hw_doctor")).toHaveLength(0);
+    expect(useStore.getState().hwFindings).toEqual([]);
+    release();
+    await t;
+  });
+
+  it("one request at a time", async () => {
+    let release!: () => void;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_torque") await new Promise<void>((r) => (release = r));
+      return undefined;
+    });
+    const a = useStore.getState().hwTorque(true);
+    await useStore.getState().hwTorque(false);
+    expect(invoked("hw_torque")).toHaveLength(1);
+    release();
+    await a;
+  });
+
+  it("the doctor's clean bill shows as an empty list, not as nothing", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_doctor" ? [] : undefined));
+    await useStore.getState().hwDoctor();
+    expect(useStore.getState().hwFindings).toEqual([]);
+  });
+});

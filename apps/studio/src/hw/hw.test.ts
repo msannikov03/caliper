@@ -40,6 +40,12 @@ const info = (p: Partial<HwInfo> = {}): HwInfo => ({
 });
 
 const event = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
+  link: "arm",
+  calib: null,
+  check: null,
+  file: null,
+  unsaved: false,
+  notice: null,
   sessionId: 3,
   tick: 10,
   t: 0.1,

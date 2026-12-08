@@ -1,4 +1,309 @@
 {
+  "calibrating": {
+    "calib": {
+      "error": null,
+      "middleSet": true,
+      "rows": [
+        {
+          "max": 3100,
+          "min": 1020,
+          "present": 2047
+        },
+        {
+          "max": 2047,
+          "min": 2000,
+          "present": 2047
+        },
+        {
+          "max": 3000,
+          "min": 900,
+          "present": 1500
+        },
+        {
+          "max": 2047,
+          "min": 2047,
+          "present": 2047
+        },
+        {
+          "max": 4095,
+          "min": 0,
+          "present": 2047
+        },
+        {
+          "max": 2047,
+          "min": 2047,
+          "present": 2047
+        }
+      ]
+    },
+    "check": null,
+    "enabled": false,
+    "estopped": false,
+    "file": null,
+    "frames": null,
+    "holding": false,
+    "link": "calibrating",
+    "motors": [
+      {
+        "alarms": [],
+        "id": 1,
+        "load": -120,
+        "name": "shoulder_pan",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 2,
+        "load": -120,
+        "name": "shoulder_lift",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [
+          "overload"
+        ],
+        "id": 3,
+        "load": -120,
+        "name": "elbow_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 4,
+        "load": -120,
+        "name": "wrist_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 5,
+        "load": -120,
+        "name": "wrist_roll",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 6,
+        "load": -120,
+        "name": "gripper",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      }
+    ],
+    "notice": null,
+    "q": null,
+    "qd": null,
+    "readErrors": 1,
+    "readHz": 99.5,
+    "sessionId": 7,
+    "t": 0.03,
+    "tick": 3,
+    "unsaved": false
+  },
+  "checking": {
+    "calib": null,
+    "check": {
+      "error": null,
+      "final": false,
+      "rows": [
+        {
+          "high": {
+            "errorDeg": 0.2,
+            "reached": true
+          },
+          "low": {
+            "errorDeg": 0.4,
+            "reached": true
+          },
+          "shiftDeg": null
+        },
+        {
+          "high": {
+            "errorDeg": 14.2,
+            "reached": true
+          },
+          "low": {
+            "errorDeg": 14.6,
+            "reached": true
+          },
+          "shiftDeg": 14.4
+        },
+        {
+          "high": {
+            "reached": false,
+            "shortDeg": 35.0
+          },
+          "low": {
+            "errorDeg": 0.4,
+            "reached": true
+          },
+          "shiftDeg": null
+        },
+        {
+          "high": {
+            "errorDeg": 0.2,
+            "reached": true
+          },
+          "low": {
+            "errorDeg": 0.4,
+            "reached": true
+          },
+          "shiftDeg": null
+        },
+        {
+          "high": {
+            "errorDeg": 0.2,
+            "reached": true
+          },
+          "low": {
+            "errorDeg": 0.4,
+            "reached": true
+          },
+          "shiftDeg": null
+        },
+        {
+          "high": {
+            "errorDeg": 0.2,
+            "reached": true
+          },
+          "low": {
+            "errorDeg": 0.4,
+            "reached": true
+          },
+          "shiftDeg": null
+        }
+      ]
+    },
+    "enabled": false,
+    "estopped": false,
+    "file": "/c/arm.json",
+    "frames": [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "holding": false,
+    "link": "arm",
+    "motors": [
+      {
+        "alarms": [],
+        "id": 1,
+        "load": -120,
+        "name": "shoulder_pan",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 2,
+        "load": -120,
+        "name": "shoulder_lift",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [
+          "overload"
+        ],
+        "id": 3,
+        "load": -120,
+        "name": "elbow_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 4,
+        "load": -120,
+        "name": "wrist_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 5,
+        "load": -120,
+        "name": "wrist_roll",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 6,
+        "load": -120,
+        "name": "gripper",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      }
+    ],
+    "notice": null,
+    "q": [
+      0.1,
+      -0.2,
+      0.3,
+      -0.4,
+      0.5,
+      0.6
+    ],
+    "qd": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "readErrors": 1,
+    "readHz": 99.5,
+    "sessionId": 7,
+    "t": 0.03,
+    "tick": 3,
+    "unsaved": false
+  },
   "connectReq": {
     "calibration": "/c/arm.json",
     "port": "/dev/ttyACM0"
@@ -54,8 +359,11 @@
     "sessionId": null
   },
   "state": {
+    "calib": null,
+    "check": null,
     "enabled": true,
     "estopped": false,
+    "file": "/c/arm.json",
     "frames": [
       [
         1.0,
@@ -77,6 +385,7 @@
       ]
     ],
     "holding": true,
+    "link": "arm",
     "motors": [
       {
         "alarms": [],
@@ -141,6 +450,7 @@
         "voltage": 7.4
       }
     ],
+    "notice": null,
     "q": [
       0.1,
       -0.2,
@@ -161,6 +471,90 @@
     "readHz": 99.5,
     "sessionId": 7,
     "t": 0.03,
-    "tick": 3
+    "tick": 3,
+    "unsaved": false
+  },
+  "uncalibrated": {
+    "calib": null,
+    "check": null,
+    "enabled": false,
+    "estopped": false,
+    "file": null,
+    "frames": null,
+    "holding": false,
+    "link": "uncalibrated",
+    "motors": [
+      {
+        "alarms": [],
+        "id": 1,
+        "load": -120,
+        "name": "shoulder_pan",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 2,
+        "load": -120,
+        "name": "shoulder_lift",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [
+          "overload"
+        ],
+        "id": 3,
+        "load": -120,
+        "name": "elbow_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 4,
+        "load": -120,
+        "name": "wrist_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 5,
+        "load": -120,
+        "name": "wrist_roll",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 6,
+        "load": -120,
+        "name": "gripper",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": false,
+        "voltage": 7.4
+      }
+    ],
+    "notice": "the arm is left uncalibrated: calibrate it again, or write its file to the motors",
+    "q": null,
+    "qd": null,
+    "readErrors": 1,
+    "readHz": 99.5,
+    "sessionId": 7,
+    "t": 0.03,
+    "tick": 3,
+    "unsaved": false
   }
 }

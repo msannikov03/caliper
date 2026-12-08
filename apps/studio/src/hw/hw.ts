@@ -9,6 +9,9 @@
 // holds it, lets it go, and stops it.
 // ============================================================
 
+import type { HwJointCheck } from "./calcheck";
+import type { HwRangeRow } from "./calrecord";
+
 /** The port name that stands for the virtual SO-101. */
 export const VIRTUAL_PORT = "virtual";
 
@@ -59,14 +62,38 @@ export interface HwMotor {
 }
 
 /** Camel-case mirror of `HwStateEvent` ("hw://state"). */
+/** What the session holds: only a calibrated arm has a pose. */
+export type HwLink = "arm" | "uncalibrated" | "calibrating";
+
+/** Camel-case mirror of `CalibDto`: the recording, while calibrating. */
+export interface HwCalib {
+  middleSet: boolean;
+  /** each motor's lowest, present and highest position so far; null until
+   *  the middle is set */
+  rows: HwRangeRow[] | null;
+  /** why the recording stopped (a joint wrapped): set the middle again */
+  error: string | null;
+}
+
+/** Camel-case mirror of `CheckDto`: the calibration check. */
+export interface HwCheck {
+  /** every joint has been to both stops: the rows are the final ones */
+  final: boolean;
+  rows: HwJointCheck[];
+  /** why the check ended (a reading jumped or failed): start it again */
+  error: string | null;
+}
+
 export interface HwStateEvent {
   sessionId: number;
   tick: number;
   t: number;
-  q: number[];
-  qd: number[];
+  link: HwLink;
+  /** null without a calibration (uncalibrated, calibrating) */
+  q: number[] | null;
+  qd: number[] | null;
   /** column-major world matrices of the model's frames at `q`, unclamped */
-  frames: number[][];
+  frames: number[][] | null;
   motors: HwMotor[];
   /** some motor's torque is on, as the motors said */
   holding: boolean;
@@ -77,6 +104,14 @@ export interface HwStateEvent {
   readHz: number;
   /** state reads that failed this session */
   readErrors: number;
+  calib: HwCalib | null;
+  check: HwCheck | null;
+  /** the file the session's calibration is in, once it is in one */
+  file: string | null;
+  /** the calibration is only in its autosave, not where the user chose */
+  unsaved: boolean;
+  /** something to know beyond the last request's error */
+  notice: string | null;
 }
 
 /** Camel-case mirror of `HwEndedEvent` ("hw://ended"). */
@@ -100,6 +135,13 @@ export interface HwInfo {
   motors: HwMotor[];
   readHz: number;
   readErrors: number;
+  /** null until the first state event lands */
+  link: HwLink | null;
+  calib: HwCalib | null;
+  check: HwCheck | null;
+  file: string | null;
+  unsaved: boolean;
+  notice: string | null;
 }
 
 export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
@@ -113,6 +155,12 @@ export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
     motors: [],
     readHz: 0,
     readErrors: 0,
+    link: null,
+    calib: null,
+    check: null,
+    file: null,
+    unsaved: false,
+    notice: null,
   };
 }
 
@@ -146,10 +194,10 @@ export function hwFlushFate(cur: HwInfo | null, ev: HwStateEvent | null): HwFlus
 export function hwStatePatch(
   prev: HwInfo,
   ev: HwStateEvent,
-): { q: number[]; frames: number[][]; hw: HwInfo } {
+): { q?: number[]; frames?: number[][]; hw: HwInfo } {
   return {
-    q: ev.q,
-    frames: ev.frames,
+    // no pose without a calibration: the model stays where it was
+    ...(ev.q && ev.frames ? { q: ev.q, frames: ev.frames } : {}),
     hw: {
       ...prev,
       seen: true,
@@ -159,6 +207,12 @@ export function hwStatePatch(
       motors: ev.motors,
       readHz: ev.readHz,
       readErrors: ev.readErrors,
+      link: ev.link,
+      calib: ev.calib,
+      check: ev.check,
+      file: ev.file,
+      unsaved: ev.unsaved,
+      notice: ev.notice,
     },
   };
 }

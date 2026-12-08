@@ -1759,9 +1759,15 @@ mod tests {
             session_id: 7,
             tick: 3,
             t: 0.03,
-            q: vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.6],
-            qd: vec![0.0; 6],
-            frames: vec![std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 })],
+            q: Some(vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.6]),
+            qd: Some(vec![0.0; 6]),
+            frames: Some(vec![std::array::from_fn(|i| {
+                if i % 5 == 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })]),
             motors: (1..=6)
                 .map(|id| motor(id, if id == 6 { None } else { Some(true) }))
                 .collect(),
@@ -1770,6 +1776,81 @@ mod tests {
             estopped: false,
             read_hz: 99.5,
             read_errors: 1,
+            link: "arm",
+            calib: None,
+            check: None,
+            file: Some("/c/arm.json".into()),
+            unsaved: false,
+            notice: None,
+        };
+        // calibrating: no pose, the recording's rows
+        use crate::hw_link::{CalibDto, CheckDto, JointCheckDto, RangeRowDto, StopDto};
+        let row = |min, present, max| RangeRowDto { min, present, max };
+        let calibrating = HwStateEvent {
+            link: "calibrating",
+            q: None,
+            qd: None,
+            frames: None,
+            holding: false,
+            enabled: false,
+            calib: Some(CalibDto {
+                middle_set: true,
+                rows: Some(vec![
+                    row(1020, 2047, 3100),
+                    row(2000, 2047, 2047),
+                    row(900, 1500, 3000),
+                    row(2047, 2047, 2047),
+                    row(0, 2047, 4095),
+                    row(2047, 2047, 2047),
+                ]),
+                error: None,
+            }),
+            file: None,
+            unsaved: false,
+            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            ..state.clone()
+        };
+        // the check: one stop reached, one still to go
+        let stop = |reached: bool, deg: f64| StopDto {
+            reached,
+            error_deg: reached.then_some(deg),
+            short_deg: (!reached).then_some(deg),
+        };
+        let checking = HwStateEvent {
+            holding: false,
+            enabled: false,
+            check: Some(CheckDto {
+                final_: false,
+                rows: (0..6)
+                    .map(|i| JointCheckDto {
+                        low: stop(true, if i == 1 { 14.6 } else { 0.4 }),
+                        high: stop(
+                            i != 2,
+                            match i {
+                                1 => 14.2,
+                                2 => 35.0,
+                                _ => 0.2,
+                            },
+                        ),
+                        shift_deg: (i == 1).then_some(14.4),
+                    })
+                    .collect(),
+                error: None,
+            }),
+            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            ..state.clone()
+        };
+        let uncalibrated = HwStateEvent {
+            link: "uncalibrated",
+            q: None,
+            qd: None,
+            frames: None,
+            file: None,
+            notice: Some(crate::hw_link::LEFT_UNCALIBRATED.into()),
+            holding: false,
+            enabled: false,
+            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            ..state.clone()
         };
         let ended = HwEndedEvent {
             session_id: 7,
@@ -1801,6 +1882,9 @@ mod tests {
             serde_json::json!({ "port": "/dev/ttyACM0", "calibration": "/c/arm.json" });
         let wire = serde_json::json!({
             "state": state,
+            "calibrating": calibrating,
+            "checking": checking,
+            "uncalibrated": uncalibrated,
             "ended": ended,
             "refused": refused,
             "connected": connected,

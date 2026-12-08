@@ -42,6 +42,12 @@ const ROBOT = {
 const Q0 = [0, 0, 0, 0, 0, 0];
 
 const state = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
+  link: "arm",
+  calib: null,
+  check: null,
+  file: null,
+  unsaved: false,
+  notice: null,
   sessionId: 7,
   tick: 1,
   t: 0.01,

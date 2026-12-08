@@ -25,6 +25,12 @@ const motors = (on: boolean, extra: Partial<HwMotor> = {}): HwMotor[] =>
   }));
 
 const connected = (p: Partial<HwInfo> = {}): HwInfo => ({
+  link: "arm",
+  calib: null,
+  check: null,
+  file: null,
+  unsaved: false,
+  notice: null,
   sessionId: 1,
   port: "/dev/ttyACM0",
   seen: true,

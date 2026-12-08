@@ -801,6 +801,22 @@ impl CalibrationCheck {
     /// it first**.
     pub fn start(bus: &mut FeetechBus, cal: &So101Calibration) -> Result<Self, Error> {
         check_bus(bus)?;
+        // a file can hold a joint jostled rather than taken to its stops (the
+        // calibration here refuses one; LeRobot's does not)
+        let short: Vec<String> = (0..6)
+            .filter(|&i| i != WRIST_ROLL)
+            .filter_map(|i| {
+                let m = &cal.motors()[i];
+                let travel = (m.range_max - m.range_min) as f64 / STEPS_PER_DEG;
+                (travel < MIN_TRAVEL_DEG).then(|| format!("{} ({travel:.1}°)", SO101_MOTORS[i]))
+            })
+            .collect();
+        if !short.is_empty() {
+            return Err(calib_err(format!(
+                "this calibration records almost no travel for {}: calibrate again",
+                short.join(", ")
+            )));
+        }
         let differ = cal.differences(bus)?;
         if !differ.is_empty() {
             return Err(calib_err(format!(
@@ -854,11 +870,15 @@ impl CalibrationCheck {
         Ok(self.rows())
     }
 
-    /// Each joint's two stops so far. The wrist roll's are always
-    /// [`StopCheck::Reached`] with no error: it has none to check. Both stops
-    /// off alike (within 2°, beyond 1°) are both reached, however far: a joint
-    /// shifted by more than the window (two teeth, say) cannot reach
-    /// the stop it was recorded at, and its readings there say so.
+    /// Each joint's two stops so far, while the joints are being moved. A stop
+    /// is reached once the joint has come within the window of it (20°, at most
+    /// a third of the travel), and stays reached. The wrist roll's are always
+    /// [`StopCheck::Reached`] with no error: it has none to check.
+    ///
+    /// A joint shifted by more than the window (two teeth, say) never reaches
+    /// one of its stops here: mid-sweep, it reads the same as a recording that
+    /// fell short of a stop. Once every joint has been to both stops,
+    /// [`final_rows`](Self::final_rows) tells the two apart.
     pub fn rows(&self) -> [JointCheck; 6] {
         std::array::from_fn(|i| {
             if i == WRIST_ROLL {
@@ -875,12 +895,6 @@ impl CalibrationCheck {
             // under a third of the travel, so a joint at rest can never be near
             // both of its stops at once (a calibration records 10° at least)
             let window = STOP_REACHED_DEG.min(deg(m.range_max - m.range_min) / 3.0);
-            if shifted(low, high) {
-                return JointCheck {
-                    low: StopCheck::Reached { error_deg: low },
-                    high: StopCheck::Reached { error_deg: high },
-                };
-            }
             JointCheck {
                 // the low stop lies below: a reading still far above it has not got there
                 low: if low > window {
@@ -892,6 +906,33 @@ impl CalibrationCheck {
                     StopCheck::NotReached { short_deg: -high }
                 } else {
                     StopCheck::Reached { error_deg: high }
+                },
+            }
+        })
+    }
+
+    /// Each joint's two stops, once every joint has been taken to both of them
+    /// (the person checking says so): every stop reached, its error however far.
+    /// A joint shifted wider than the window shows here as both stops off alike
+    /// ([`JointCheck::shift_deg`]); a recording that fell short of a stop shows
+    /// as that stop alone.
+    pub fn final_rows(&self) -> [JointCheck; 6] {
+        std::array::from_fn(|i| {
+            if i == WRIST_ROLL {
+                let none = StopCheck::Reached { error_deg: 0.0 };
+                return JointCheck {
+                    low: none,
+                    high: none,
+                };
+            }
+            let m = &self.cal.motors()[i];
+            let deg = |steps: i64| steps as f64 / STEPS_PER_DEG;
+            JointCheck {
+                low: StopCheck::Reached {
+                    error_deg: deg(self.min[i] - m.range_min),
+                },
+                high: StopCheck::Reached {
+                    error_deg: deg(self.max[i] - m.range_max),
                 },
             }
         })
@@ -1606,11 +1647,59 @@ mod tests {
         let two = 2.0 * 360.0 / 25.0;
         arm.set_stops(3, -100.0 + two, 100.0 + two);
         touch_all(&arm, &mut bus, &mut chk);
+        // while moving, the low stop is never reached: no more is known yet
         let r = chk.rows()[3];
+        assert!(matches!(r.low, StopCheck::NotReached { .. }), "{r:?}");
+        assert!(r.shift_deg().is_none());
+        assert!(!chk.passes(3.0));
+        // every joint taken to both stops: the whole joint shifted
+        let r = chk.final_rows()[3];
         assert!((reached(r.low) - two).abs() < 0.5, "{r:?}");
         assert!((reached(r.high) - two).abs() < 0.5, "{r:?}");
         assert!((r.shift_deg().unwrap() - two).abs() < 0.5, "{r:?}");
-        assert!(!chk.passes(3.0));
+    }
+
+    // the recording fell 35° short of both stops: mid-sweep, the joint passes
+    // where a shifted joint's stop would be, and must not read as one
+    #[test]
+    fn a_recording_short_of_both_stops_never_reads_as_a_shift() {
+        let (arm, mut bus, _cal, mut chk) = checking();
+        arm.set_stops(2, -135.0, 135.0);
+        touch(&arm, &mut bus, &mut chk, 2, 200.0);
+        arm.hand_to(2, -200.0, 150.0);
+        let mut was_reached = false;
+        for _ in 0..150 {
+            arm.step(0.02);
+            let r = chk.sample(&mut bus).unwrap()[2];
+            assert!(r.shift_deg().is_none(), "{r:?}");
+            let now = matches!(r.low, StopCheck::Reached { .. });
+            assert!(now || !was_reached, "reached, then not: {r:?}");
+            was_reached = now;
+        }
+        assert!(was_reached);
+        let r = chk.final_rows()[2];
+        assert!((reached(r.low) + 35.0).abs() < 0.5, "{r:?}");
+        assert!((reached(r.high) - 35.0).abs() < 0.5, "{r:?}");
+        assert!(r.shift_deg().is_none(), "opposite ways: not a shift");
+    }
+
+    #[test]
+    fn a_calibration_with_almost_no_travel_is_not_checked() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let cal = calibrate(&arm, &mut bus);
+        let mut file = cal.to_calibration();
+        let mut g = *file.get("gripper").unwrap();
+        g.range_max = g.range_min + 10;
+        file.insert("gripper", g);
+        let tiny = So101Calibration::new(&file).unwrap();
+        tiny.write_to(&mut bus).unwrap();
+        bus.set_torque(true).unwrap();
+        let e = CalibrationCheck::start(&mut bus, &tiny)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("almost no travel for gripper (0.9°)"), "{e}");
+        assert_eq!(bus.sync_read_register("torque_enable").unwrap(), vec![1; 6]);
     }
 
     #[test]
@@ -1662,6 +1751,8 @@ mod tests {
     #[test]
     fn a_gap_long_enough_to_hide_a_wrap_fails_the_check() {
         let (arm, mut bus, _cal, mut chk) = checking();
+        touch_all(&arm, &mut bus, &mut chk);
+        assert!(chk.passes(1.0));
         touch(&arm, &mut bus, &mut chk, 0, -200.0);
         // the pan crosses its whole travel (230°) between two readings
         arm.hand_to(0, 200.0, 150.0);

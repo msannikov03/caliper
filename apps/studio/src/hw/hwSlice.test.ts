@@ -109,6 +109,50 @@ beforeEach(() => {
 
 const invoked = (cmd: string) => mockInvoke.mock.calls.filter(([c]) => c === cmd);
 
+describe("ports", () => {
+  it("only the latest refresh lands", async () => {
+    const replies: Array<(v: unknown) => void> = [];
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === "hw_ports" ? new Promise((r) => replies.push(r)) : Promise.resolve(undefined),
+    );
+    const a = useStore.getState().refreshHwPorts();
+    const b = useStore.getState().refreshHwPorts();
+    replies[1]([
+      { name: VIRTUAL_PORT, description: null },
+      { name: "/dev/b", description: null },
+    ]);
+    await b;
+    replies[0]([{ name: VIRTUAL_PORT, description: null }]);
+    await a;
+    expect(useStore.getState().hwPorts.map((p) => p.name)).toEqual([VIRTUAL_PORT, "/dev/b"]);
+  });
+
+  it("an older refresh failing late does not undo a newer one", async () => {
+    const replies: Array<[(v: unknown) => void, (e: unknown) => void]> = [];
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === "hw_ports"
+        ? new Promise((res, rej) => replies.push([res, rej]))
+        : Promise.resolve(undefined),
+    );
+    const a = useStore.getState().refreshHwPorts();
+    const b = useStore.getState().refreshHwPorts();
+    replies[1][0]([{ name: VIRTUAL_PORT, description: null }]);
+    await b;
+    replies[0][1]("the ports could not be listed");
+    await a;
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("a failed refresh shows on the connect form", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_ports") throw "the ports could not be listed";
+      return undefined;
+    });
+    await useStore.getState().refreshHwPorts();
+    expect(useStore.getState().hwError).toContain("could not be listed");
+  });
+});
+
 describe("connecting", () => {
   it("listens before it connects: the first events can beat the reply", async () => {
     replyWith(ok7);
@@ -299,6 +343,27 @@ describe("a connected arm", () => {
   beforeEach(async () => {
     replyWith(ok7);
     await useStore.getState().connectHw();
+  });
+
+  it("every request names the session it is for; Stop names none", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_doctor" ? [] : undefined));
+    await useStore.getState().hwTorque(true);
+    await useStore.getState().hwClearStop();
+    await useStore.getState().hwDoctor();
+    await useStore.getState().hwStop();
+    expect(invoked("hw_torque")[0][1]).toEqual({ on: true, sessionId: 7 });
+    expect(invoked("hw_clear_stop")[0][1]).toEqual({ sessionId: 7 });
+    expect(invoked("hw_doctor")[0][1]).toEqual({ sessionId: 7 });
+    expect(invoked("hw_stop")[0][1]).toBeUndefined();
+  });
+
+  it("a port refresh that fails leaves the session's error alone", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_ports") throw "the ports could not be listed";
+      return undefined;
+    });
+    await useStore.getState().refreshHwPorts();
+    expect(useStore.getState().hwError).toBeNull();
   });
 
   it("is mirrored: its q and frames land, once per frame", () => {

@@ -90,7 +90,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   session that loses the arm ends with them. The live simulation and a connected
   arm exclude each other; disconnecting or quitting leaves the arm as it is, and
   calls off a connect under way. Loading another robot ends the session: the arm
-  is mirrored onto the robot it connected with. `caliper` gains the opt-in feature `feetech`; `caliper-hal` gains
+  is mirrored onto the robot it connected with. Torque, Clear and the doctor name
+  the session they are for, and are refused on any other; Stop goes to whichever
+  session there is. `caliper` gains the opt-in feature `feetech`; `caliper-hal` gains
   `calibrate_virtual`, `serial_ports` (USB ports first, without Linux's 32
   reserved `/dev/ttyS*` or macOS's `/dev/tty.*` twin of each `/dev/cu.*`) and
   `FeetechBackend::read_torque`. **Tested against the virtual arm only.**

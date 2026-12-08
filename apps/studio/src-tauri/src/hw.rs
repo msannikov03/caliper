@@ -709,13 +709,20 @@ pub(crate) fn connect_on<E: HwEmitter>(
         Some(path) if req.port != VIRTUAL => Some(load_calibration(path)?),
         _ => None,
     };
-    // the port is free before the next one opens
-    let old = state.hw.lock().map_err(|_| "state lock poisoned")?.take();
-    if let Some(old) = old {
-        old.end(true);
+    {
+        // after a disconnect still letting go of the port; and a disconnect
+        // from here on returns only once the old session has let go of it
+        let _ending = state.hw_ending.lock().map_err(|_| "state lock poisoned")?;
+        // the port is free before the next one opens
+        let old = state.hw.lock().map_err(|_| "state lock poisoned")?.take();
+        if let Some(old) = old {
+            old.end(true);
+        }
     }
-    // a disconnect still letting go of the port: after it
-    drop(state.hw_ending.lock().map_err(|_| "state lock poisoned")?);
+    // called off already: the port is not opened at all
+    if state.hw_epoch.load(Ordering::Acquire) != epoch {
+        return Err(called_off());
+    }
     let backend = match open(&req, cal, state)? {
         Ok(b) => b,
         Err(refused) => return Ok(refused),
@@ -736,7 +743,7 @@ pub(crate) fn connect_on<E: HwEmitter>(
         drop(slot);
         drop(live);
         session.end(false);
-        return Err("the arm was disconnected while it connected".into());
+        return Err(called_off());
     }
     *slot = Some(session);
     drop(slot);
@@ -759,13 +766,24 @@ pub(crate) fn is_connected(state: &AppState) -> bool {
             .unwrap_or(false)
 }
 
-fn ask(state: &AppState, req: HwRequest) -> Reply {
+fn called_off() -> String {
+    "the arm was disconnected while it connected".to_string()
+}
+
+/// Send `req` to the session `session_id`: a command sent for a session that
+/// has ended since is not carried out on the one after it. `None` (Stop only):
+/// whichever session there is, so a Stop is never lost.
+fn ask(state: &AppState, session_id: Option<u64>, req: HwRequest) -> Reply {
     // the request is sent with no lock held: the thread may take a while
     let requester = {
         let slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
         match slot.as_ref() {
-            Some(s) if s.is_alive() => s.requester(),
-            _ => return Err(not_connected()),
+            Some(s) if !s.is_alive() => return Err(not_connected()),
+            Some(s) if session_id.is_some_and(|id| id != s.id) => {
+                return Err("that arm session has ended; nothing was done".into())
+            }
+            Some(s) => s.requester(),
+            None => return Err(not_connected()),
         }
     };
     requester.ask(req)
@@ -836,40 +854,48 @@ pub async fn hw_disconnect(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Torque on: the arm holds where it is. Off: it goes limp.
 #[tauri::command]
-pub async fn hw_torque(on: bool, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn hw_torque(session_id: u64, on: bool, app: tauri::AppHandle) -> Result<(), String> {
     let req = if on {
         HwRequest::TorqueOn
     } else {
         HwRequest::TorqueOff
     };
     blocking(app, move |st| {
-        crate::logged("hw_torque", ask(st, req).map(drop))
+        crate::logged("hw_torque", ask(st, Some(session_id), req).map(drop))
     })
     .await
 }
 
-/// Stop: hold and latch until cleared.
+/// Stop: hold and latch until cleared. Not tied to a session id: a Stop goes to
+/// whichever session there is, so none is ever lost (latching a newer session is
+/// safe; dropping a Stop is not).
 #[tauri::command]
 pub async fn hw_stop(app: tauri::AppHandle) -> Result<(), String> {
     blocking(app, |st| {
-        crate::logged("hw_stop", ask(st, HwRequest::Stop).map(drop))
+        crate::logged("hw_stop", ask(st, None, HwRequest::Stop).map(drop))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn hw_clear_stop(app: tauri::AppHandle) -> Result<(), String> {
-    blocking(app, |st| {
-        crate::logged("hw_clear_stop", ask(st, HwRequest::ClearStop).map(drop))
+pub async fn hw_clear_stop(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    blocking(app, move |st| {
+        crate::logged(
+            "hw_clear_stop",
+            ask(st, Some(session_id), HwRequest::ClearStop).map(drop),
+        )
     })
     .await
 }
 
 /// Run the hardware doctor on the connected arm (the torque must be off).
 #[tauri::command]
-pub async fn hw_doctor(app: tauri::AppHandle) -> Result<Vec<HwFindingDto>, String> {
-    blocking(app, |st| {
-        crate::logged("hw_doctor", ask(st, HwRequest::Doctor))
+pub async fn hw_doctor(
+    session_id: u64,
+    app: tauri::AppHandle,
+) -> Result<Vec<HwFindingDto>, String> {
+    blocking(app, move |st| {
+        crate::logged("hw_doctor", ask(st, Some(session_id), HwRequest::Doctor))
     })
     .await
 }
@@ -1425,6 +1451,75 @@ mod tests {
             (0..6).all(|i| arm.snapshot(i).torque_on),
             "the arm is left holding"
         );
+        disconnect(&state).unwrap();
+    }
+
+    // A connect waits out a disconnect before it takes the old session from the
+    // slot: a disconnect returns only once that session has let go of the port.
+    #[test]
+    fn a_connect_takes_the_old_session_only_after_a_disconnect() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        connect_on(&state, virt(), Collect::default()).unwrap();
+        let ending = state.hw_ending.lock().unwrap();
+        std::thread::scope(|sc| {
+            let c = sc.spawn(|| connect_on(&state, virt(), Collect::default()));
+            until_flag(&state.hw_connecting);
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                state.hw.lock().unwrap().is_some(),
+                "the connect took the old session ahead of the disconnect"
+            );
+            drop(ending);
+            assert!(c.join().unwrap().unwrap().session_id.is_some());
+        });
+        disconnect(&state).unwrap();
+    }
+
+    // A connect called off before it opens the port does not open it.
+    #[test]
+    fn a_connect_called_off_early_opens_nothing() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let ending = state.hw_ending.lock().unwrap();
+        std::thread::scope(|sc| {
+            let c = sc.spawn(|| connect_on(&state, virt(), Collect::default()));
+            until_flag(&state.hw_connecting);
+            // as a disconnect does first
+            state.hw_epoch.fetch_add(1, Ordering::AcqRel);
+            drop(ending);
+            let e = c.join().unwrap().unwrap_err();
+            assert!(e.contains("disconnected while it connected"), "{e}");
+        });
+        assert!(
+            state.hw_virtual.lock().unwrap().is_none(),
+            "the virtual arm was opened"
+        );
+    }
+
+    // A command sent for a session that has ended is not carried out on the
+    // next one; a Stop goes to whichever session there is.
+    #[test]
+    fn a_command_for_an_ended_session_is_not_carried_out_on_the_next() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let a = connect_on(&state, virt(), Collect::default())
+            .unwrap()
+            .session_id
+            .unwrap();
+        let b = connect_on(&state, virt(), Collect::default())
+            .unwrap()
+            .session_id
+            .unwrap();
+        let (arm, _) = virtual_arm(&state).unwrap();
+        let e = ask(&state, Some(a), HwRequest::TorqueOn).unwrap_err();
+        assert!(e.contains("has ended"), "{e}");
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+        ask(&state, Some(b), HwRequest::TorqueOn).unwrap();
+        assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+        ask(&state, None, HwRequest::Stop).unwrap();
+        let e = ask(&state, Some(b), HwRequest::TorqueOn).unwrap_err();
+        assert!(e.to_lowercase().contains("stop"), "{e}");
         disconnect(&state).unwrap();
     }
 }

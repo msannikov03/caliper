@@ -448,6 +448,47 @@ describe("a connected arm", () => {
     expect(s.hwBusy).toBe(false);
   });
 
+  // An event and a command's reply are not ordered: the end can land after
+  // the disconnect's reply, and it may say the arm is left uncalibrated.
+  it("a disconnect's end that lands after its reply still says what it says", async () => {
+    vi.useFakeTimers();
+    try {
+      let done = false;
+      const d = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done = true));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useStore.getState().hw).not.toBeNull();
+      emit("hw://ended", {
+        sessionId: 7,
+        reason: "error: the arm is left uncalibrated: write a saved file to its motors",
+        findings: [],
+      });
+      // the end ends the wait: no time passes
+      await vi.advanceTimersByTimeAsync(0);
+      expect(done).toBe(true);
+      await d;
+      const s = useStore.getState();
+      expect(s.hw).toBeNull();
+      expect(s.hwError).toContain("left uncalibrated");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a disconnect whose end never lands tears down by itself", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = useStore.getState().disconnectHw();
+      await vi.advanceTimersByTimeAsync(600);
+      await d;
+      expect(useStore.getState().hw).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a disconnect clears the old session's findings and error", async () => {
     useStore.setState({ hwFindings: [], hwError: "stale" });
     await useStore.getState().disconnectHw();

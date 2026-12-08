@@ -397,6 +397,16 @@ describe("the calibration wizard", () => {
     expect(S.disconnectHw).toHaveBeenCalledTimes(2);
   });
 
+  // a calibration started on an uncalibrated arm has nothing to give back:
+  // the tooltip promises only what a cancel does in both cases
+  it("Disconnect mid-calibration says what is undone, true with or without an old calibration", () => {
+    S.hw = connected({ link: "calibrating" });
+    render(<HwCard />);
+    const t = button("Disconnect").title;
+    expect(t).toContain("an uncalibrated one stays uncalibrated");
+    expect(t).not.toContain("get back what they held");
+  });
+
   it("checks the calibration: live rows, then the final ones", () => {
     const row = (high: { reached: true; errorDeg: number } | { reached: false; shortDeg: number }) => ({
       low: reached,

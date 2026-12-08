@@ -20,7 +20,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   encoder's zero (LeRobot issue #5324), which makes the first goal after
   torque-on drive the joint a full turn into its stop; the bus can clear it
   (RESET) before torque-on. **Tested against the virtual arm only: it has not
-  driven a physical arm yet.** Nothing in the Studio uses it yet.
+  driven a physical arm yet.**
 - `caliper-hal` (`feetech`): LeRobot-compatible SO-101 calibration. It reads and
   writes LeRobot's calibration files, and converts positions to LeRobot's units
   the way LeRobot does: equal to the bit on 468 cases from LeRobot's formulas, and
@@ -64,6 +64,19 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   off and every EEPROM lock is closed again. `FeetechBackend`
   sets LeRobot's acceleration, which lives in RAM, at every enable. **Tested
   against the virtual arm only.**
+- Studio (backend; no UI yet): a hardware session for one SO-101, real or
+  virtual. Commands list the serial ports, connect (a port and the arm's LeRobot
+  calibration file, or the virtual SO-101), disconnect, turn the torque on or
+  off, Stop and clear it, and run the doctor on a limp arm. `hw://state` events
+  (about 33 a second) carry the joint values and the frames to mirror the arm in
+  3D, unclamped, and each motor's readings and torque flag, read from the motors:
+  whether the arm holds is what the motors say, after Stop or a reset too.
+  Nothing moves the arm. A refused connect returns the doctor's findings, and a
+  session that loses the arm ends with them. The live simulation and a connected
+  arm exclude each other; disconnecting or quitting leaves the arm as it is.
+  `caliper` gains the opt-in feature `feetech`; `caliper-hal` gains
+  `calibrate_virtual`, `serial_ports` and `FeetechBackend::read_torque`.
+  **Tested against the virtual arm only.**
 
 ### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds

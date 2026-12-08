@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
+mod hw;
 mod live;
 mod policy;
 
@@ -56,6 +57,11 @@ struct AppState {
     mesh_allowlist: Mutex<HashSet<PathBuf>>,
     /// The live sim session (A1), if one is running. See [`live`].
     live: Mutex<Option<live::LiveSession>>,
+    /// The hardware session (0.5), if an arm is connected. See [`hw`].
+    hw: Mutex<Option<hw::HwSession>>,
+    /// The virtual SO-101 and its calibration, made on first connect and kept, so
+    /// it is the same arm across reconnects.
+    hw_virtual: Mutex<Option<(caliper::hal::VirtualArm, caliper::hal::So101Calibration)>>,
 }
 
 // ===== wire types (serde-facing; all kinematics live in the engine) =====
@@ -3889,7 +3895,14 @@ pub fn run() {
             live::live_record_status,
             policy::live_policy_start,
             policy::live_policy_stop,
-            policy::live_policy_status
+            policy::live_policy_status,
+            hw::hw_ports,
+            hw::hw_connect,
+            hw::hw_disconnect,
+            hw::hw_torque,
+            hw::hw_stop,
+            hw::hw_clear_stop,
+            hw::hw_doctor
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -3902,6 +3915,10 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 if let Err(e) = live::live_stop_impl(&state) {
                     log::error!(target: "studio::live", "stopping the session on exit: {e}");
+                }
+                // the port closes; the arm is left as it is (holding if the torque is on)
+                if let Some(s) = state.hw.lock().ok().and_then(|mut s| s.take()) {
+                    s.end(false);
                 }
             }
         });

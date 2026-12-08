@@ -1519,11 +1519,23 @@ fn stop_in_slot(slot: &mut Option<LiveSession>, superseded: bool) {
     }
 }
 
+/// Whether a live session is running (one that failed is not).
+pub(crate) fn is_running(state: &AppState) -> bool {
+    state
+        .live
+        .lock()
+        .map(|s| s.as_ref().is_some_and(|s| !s.is_dead()))
+        .unwrap_or(false)
+}
+
 pub(crate) fn live_start_on<E: LiveEmitter>(
     state: &AppState,
     req: LiveStartReq,
     emitter: E,
 ) -> Result<LiveStartedDto, String> {
+    if crate::hw::is_connected(state) {
+        return Err("disconnect the arm first: it drives the same arm on screen".into());
+    }
     let guard = state.model.lock().map_err(|_| "state lock poisoned")?;
     let model = guard.as_ref().ok_or("no robot loaded")?;
     let arc = Arc::new(model.clone());

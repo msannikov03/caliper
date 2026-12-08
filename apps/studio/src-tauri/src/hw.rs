@@ -8,7 +8,10 @@
 //!
 //! Nothing here moves the arm. The torque can be turned on (the arm holds where it
 //! is) or off (limp), and Stop holds and latches; motion waits for the safety layer.
-//! Disconnecting leaves the arm as it is: holding if the torque is on.
+//! Disconnecting leaves the arm as it is: holding if the torque is on. Whether it
+//! holds is read from the motors themselves (at connect, after every request, and
+//! twice a second), not inferred: an arm a previous session left holding, an arm
+//! held by Stop, a motor that reset on a voltage dip all show as they are.
 //!
 //! The virtual SO-101 runs in wall-clock time: the thread advances it by the time
 //! that passed, so it takes the same path a real arm does. It lives in the app's
@@ -24,9 +27,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use caliper::hal::{
-    calibrate_virtual, check_so101_model, diagnose, diagnose_port, serial_ports, FeetechBackend,
-    FeetechBus, HwReport, HwSeverity, RobotBackend, ServoReading, So101Calibration, VirtualArm,
-    SO101_MOTORS,
+    calibrate_virtual, check_so101_model, diagnose, diagnose_port, serial_ports, Calibration,
+    FeetechBackend, FeetechBus, HwReport, HwSeverity, RobotBackend, ServoReading, So101Calibration,
+    VirtualArm, SO101_MOTORS,
 };
 use caliper::model::Model;
 use serde::{Deserialize, Serialize};
@@ -43,6 +46,8 @@ const EMIT_EVERY: u64 = 3;
 /// Reads failing in a row before the session gives up: one is a glitch, ten
 /// (about 0.1 s) is a motor gone.
 const MAX_FAILED_READS: u32 = 10;
+/// How often the motors' torque flags are read, besides right after a request.
+const TORQUE_EVERY: Duration = Duration::from_millis(500);
 /// How long a command waits for the thread; a doctor with motors missing searches
 /// every baud rate.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -66,6 +71,8 @@ pub struct MotorDto {
     temperature_c: i64,
     /// The alarms the servo reports: "voltage", "encoder", "overheating", "overload".
     alarms: Vec<&'static str>,
+    /// The motor's torque flag, as last read; `None` until it has been read.
+    torque_on: Option<bool>,
 }
 
 impl From<&ServoReading> for MotorDto {
@@ -90,6 +97,7 @@ impl From<&ServoReading> for MotorDto {
             voltage: r.voltage_dv as f64 / 10.0,
             temperature_c: r.temperature_c,
             alarms,
+            torque_on: None,
         }
     }
 }
@@ -135,11 +143,17 @@ pub struct HwStateEvent {
     /// Column-major world matrices of the model's frames at `q`, unclamped.
     frames: Vec<[f64; 16]>,
     motors: Vec<MotorDto>,
-    /// The torque is on and the arm holds.
+    /// Some motor's torque is on, as the motors last said: the arm (or part of
+    /// it) holds. Stop and an arm left holding by a previous session hold too.
+    holding: bool,
+    /// Torque on went through and Stop has not latched since: the state in which
+    /// motion commands, when there are any, are accepted.
     enabled: bool,
     estopped: bool,
     /// Reads per second achieved over the last second.
     read_hz: f64,
+    /// State reads that failed this session, retries and all: how good the link is.
+    read_errors: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -330,6 +344,10 @@ fn run<E: HwEmitter>(
     let mut rate = RateMeter(Default::default());
     let mut reads = 0u64;
     let mut failed = 0u32;
+    let mut read_errors = 0u64;
+    let mut torque: Vec<Option<bool>> = vec![None; 6];
+    read_torque(&mut backend, &mut torque);
+    let mut torque_due = Instant::now() + TORQUE_EVERY;
     let reason = loop {
         if stop.load(Ordering::Relaxed) {
             break if superseded.load(Ordering::Relaxed) {
@@ -340,7 +358,13 @@ fn run<E: HwEmitter>(
         }
         let started = Instant::now();
         while let Ok((req, reply)) = inbox.try_recv() {
-            let _ = reply.send(serve(&mut backend, req));
+            let holding = torque.iter().any(|t| *t != Some(false));
+            let _ = reply.send(serve(&mut backend, req, holding));
+            torque_due = started; // what the request did, read back now
+        }
+        if started >= torque_due {
+            read_torque(&mut backend, &mut torque);
+            torque_due = started + TORQUE_EVERY;
         }
         // the virtual arm: as much of its time as of ours
         let now = Instant::now();
@@ -355,7 +379,7 @@ fn run<E: HwEmitter>(
             Ok(st) => {
                 failed = 0;
                 let hz = rate.tick(Instant::now());
-                if reads % EMIT_EVERY == 0 {
+                if reads.is_multiple_of(EMIT_EVERY) {
                     emitter.state(&HwStateEvent {
                         session_id,
                         tick: st.tick,
@@ -363,16 +387,27 @@ fn run<E: HwEmitter>(
                         frames: crate::frames_at(&model, &st.q),
                         qd: st.qd.unwrap_or_else(|| vec![0.0; st.q.len()]),
                         q: st.q,
-                        motors: backend.readings().iter().map(MotorDto::from).collect(),
+                        motors: backend
+                            .readings()
+                            .iter()
+                            .zip(&torque)
+                            .map(|(r, &t)| MotorDto {
+                                torque_on: t,
+                                ..MotorDto::from(r)
+                            })
+                            .collect(),
+                        holding: torque.contains(&Some(true)),
                         enabled: backend.is_enabled(),
                         estopped: backend.is_estopped(),
                         read_hz: hz,
+                        read_errors,
                     });
                 }
                 reads += 1;
             }
             Err(e) => {
                 failed += 1;
+                read_errors += 1;
                 if failed >= MAX_FAILED_READS {
                     break format!("error: {e}");
                 }
@@ -394,14 +429,25 @@ fn run<E: HwEmitter>(
     });
 }
 
-fn serve(b: &mut FeetechBackend, req: HwRequest) -> Reply {
-    let done = |r: Result<(), caliper::hal::Error>| r.map(|()| Vec::new()).map_err(|e| e.to_string());
+/// Read the motors' torque flags. A failed read keeps the last answer: the state
+/// read that follows says what is wrong.
+fn read_torque(b: &mut FeetechBackend, torque: &mut Vec<Option<bool>>) {
+    if let Ok(t) = b.read_torque() {
+        *torque = t.into_iter().map(Some).collect();
+    }
+}
+
+/// Serve one request. `holding`: some motor's torque may be on (on, or not yet
+/// read), which the doctor refuses.
+fn serve(b: &mut FeetechBackend, req: HwRequest, holding: bool) -> Reply {
+    let done =
+        |r: Result<(), caliper::hal::Error>| r.map(|()| Vec::new()).map_err(|e| e.to_string());
     match req {
         HwRequest::TorqueOn => done(b.enable()),
         HwRequest::TorqueOff => done(b.release_torque()),
         HwRequest::Stop => done(b.estop()),
         HwRequest::ClearStop => done(b.clear_estop()),
-        HwRequest::Doctor if b.is_enabled() => {
+        HwRequest::Doctor if holding => {
             Err("turn the torque off first: the doctor checks a limp arm".to_string())
         }
         HwRequest::Doctor => Ok(doctor(b)),
@@ -470,7 +516,8 @@ fn open(
             findings_dto(diagnose_port(&req.port, None)),
         );
     };
-    let cal = So101Calibration::load(std::path::Path::new(path))
+    let cal = Calibration::load(std::path::Path::new(path))
+        .and_then(|c| So101Calibration::new(&c))
         .map_err(|e| format!("the calibration file {path}: {e}"))?;
     match FeetechBackend::open(&req.port, cal) {
         Ok(b) => Ok(Ok(b)),
@@ -496,8 +543,10 @@ pub(crate) fn connect_on<E: HwEmitter>(
         Arc::new(guard.as_ref().ok_or("no robot loaded")?.clone())
     };
     check_model(&model)?;
+    // held to the end, so connects come one at a time
+    let mut slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
     // the port is free before the next one opens
-    if let Some(old) = state.hw.lock().map_err(|_| "state lock poisoned")?.take() {
+    if let Some(old) = slot.take() {
         old.end(true);
     }
     let backend = match open(&req, state)? {
@@ -506,7 +555,7 @@ pub(crate) fn connect_on<E: HwEmitter>(
     };
     let session = HwSession::start(backend, model, emitter)?;
     let id = session.id;
-    *state.hw.lock().map_err(|_| "state lock poisoned")? = Some(session);
+    *slot = Some(session);
     Ok(HwConnectDto {
         session_id: Some(id),
         error: None,
@@ -538,7 +587,7 @@ fn ask(state: &AppState, req: HwRequest) -> Reply {
 // ===== commands =====
 
 /// The serial ports present, after the virtual SO-101.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn hw_ports() -> Result<Vec<HwPortDto>, String> {
     let mut ports = vec![HwPortDto {
         name: VIRTUAL.into(),
@@ -621,7 +670,12 @@ mod tests {
     }
     impl Collect {
         fn last(&self) -> HwStateEvent {
-            self.states.lock().unwrap().last().cloned().expect("a state")
+            self.states
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a state")
         }
         /// Wait (up to 5 s) until `f` holds for the latest state.
         fn until(&self, what: &str, f: impl Fn(&HwStateEvent) -> bool) -> HwStateEvent {
@@ -630,7 +684,11 @@ mod tests {
                 if let Some(s) = self.states.lock().unwrap().last().filter(|s| f(s)) {
                     return s.clone();
                 }
-                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                if Instant::now() > deadline {
+                    let last = self.states.lock().unwrap().last().cloned();
+                    let ended = self.ended.lock().unwrap().clone();
+                    panic!("timed out waiting for {what}; last state {last:?}; ended {ended:?}");
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -646,22 +704,35 @@ mod tests {
         }
     }
 
+    /// The SO-101, loaded once: its 34 meshes cost seconds of CPU, which the
+    /// timing-sensitive live tests running alongside would feel.
     fn so101() -> Arc<Model> {
-        let p = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../oracle/fixtures/robots/so101.urdf"
-        ));
-        Arc::new(Model::from_urdf(&p).expect("the SO-101 loads"))
+        static MODEL: std::sync::OnceLock<Arc<Model>> = std::sync::OnceLock::new();
+        MODEL
+            .get_or_init(|| {
+                let p = PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../oracle/fixtures/robots/so101.urdf"
+                ));
+                Arc::new(Model::from_urdf(&p).expect("the SO-101 loads"))
+            })
+            .clone()
+    }
+
+    /// A session reading `arm`, once it has said something.
+    fn session_on(arm: &VirtualArm, cal: So101Calibration) -> (HwSession, Collect) {
+        let backend = FeetechBackend::virtual_so101(arm, cal).unwrap();
+        let out = Collect::default();
+        let s = HwSession::start(backend, so101(), out.clone()).unwrap();
+        out.until("a first state", |_| true);
+        (s, out)
     }
 
     /// A calibrated virtual arm and a session reading it.
     fn session() -> (VirtualArm, HwSession, Collect) {
         let arm = VirtualArm::so101();
         let cal = calibrate_virtual(&arm).unwrap();
-        let backend = FeetechBackend::virtual_so101(&arm, cal).unwrap();
-        let out = Collect::default();
-        let s = HwSession::start(backend, so101(), out.clone()).unwrap();
-        out.until("a first state", |_| true);
+        let (s, out) = session_on(&arm, cal);
         (arm, s, out)
     }
 
@@ -692,37 +763,66 @@ mod tests {
         let model = so101();
         arm.set_stops(2, -150.0, 150.0);
         arm.hand_to(2, 120.0, 300.0);
-        let st2 = out.until("elbow_flex past its limit", |s| s.q[2] > model.q_max()[2] + 0.1);
+        let upper = model.limits[2].expect("elbow_flex has limits").1;
+        let st2 = out.until("elbow_flex past its limit", |s| s.q[2] > upper + 0.1);
         assert!(st2.q[2] > st.q[2]);
+        assert_eq!(st2.frames, crate::frames_at(&model, &st2.q));
         s.end(false);
     }
 
+    fn holds(s: &HwStateEvent) -> bool {
+        s.holding && s.motors.iter().all(|m| m.torque_on == Some(true))
+    }
+
+    // What the screen says is what the motors do: Stop holds (though commands are
+    // refused), clearing it leaves the arm holding, torque off lets it go.
     #[test]
     fn torque_on_holds_and_stop_latches() {
         let (arm, s, out) = session();
         let ask = s.requester();
+        assert!(!out.last().holding);
         ask.ask(HwRequest::TorqueOn).unwrap();
-        out.until("enabled", |s| s.enabled);
+        out.until("holding", |s| s.enabled && holds(s));
         assert!(arm.snapshot(0).torque_on);
         ask.ask(HwRequest::Stop).unwrap();
-        out.until("estopped", |s| s.estopped && !s.enabled);
+        out.until("stopped, holding", |s| s.estopped && !s.enabled && holds(s));
         let e = ask.ask(HwRequest::TorqueOn).unwrap_err();
         assert!(e.to_lowercase().contains("stop"), "{e}");
         ask.ask(HwRequest::ClearStop).unwrap();
-        ask.ask(HwRequest::TorqueOn).unwrap();
+        out.until("cleared, still holding", |s| !s.estopped && holds(s));
         ask.ask(HwRequest::TorqueOff).unwrap();
-        out.until("limp", |s| !s.enabled);
+        out.until("limp", |s| !s.holding && !s.enabled);
         assert!(!arm.snapshot(0).torque_on);
         s.end(false);
     }
 
-    // Disconnecting leaves a holding arm holding.
+    // A motor that loses its torque on its own (a reset on a voltage dip) shows it.
+    #[test]
+    fn a_motor_that_lets_go_on_its_own_shows_it() {
+        let (arm, s, out) = session();
+        s.requester().ask(HwRequest::TorqueOn).unwrap();
+        out.until("holding", holds);
+        arm.power_cycle();
+        out.until("limp after the reset", |s| !s.holding);
+        s.end(false);
+    }
+
+    // Disconnecting leaves a holding arm holding, and the next session says so.
     #[test]
     fn disconnecting_leaves_the_arm_holding() {
-        let (arm, s, _out) = session();
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let (s, _out) = session_on(&arm, cal);
         s.requester().ask(HwRequest::TorqueOn).unwrap();
         s.end(false);
         assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+        let (s, out) = session_on(&arm, cal);
+        let first = out.states.lock().unwrap()[0].clone();
+        assert!(holds(&first) && !first.enabled, "{first:?}");
+        // and the doctor will not run on it
+        let e = s.requester().ask(HwRequest::Doctor).unwrap_err();
+        assert!(e.contains("torque off"), "{e}");
+        s.end(false);
     }
 
     #[test]
@@ -733,6 +833,12 @@ mod tests {
         ask.ask(HwRequest::TorqueOn).unwrap();
         let e = ask.ask(HwRequest::Doctor).unwrap_err();
         assert!(e.contains("torque off"), "{e}");
+        // Stop: commands refused, the arm still holds
+        ask.ask(HwRequest::Stop).unwrap();
+        let e = ask.ask(HwRequest::Doctor).unwrap_err();
+        assert!(e.contains("torque off"), "{e}");
+        ask.ask(HwRequest::TorqueOff).unwrap();
+        assert_eq!(ask.ask(HwRequest::Doctor).unwrap(), Vec::new());
         s.end(false);
     }
 
@@ -755,13 +861,16 @@ mod tests {
         assert!(s.requester().ask(HwRequest::TorqueOn).is_err());
     }
 
-    // One failed read is a glitch, not the end.
+    // A few failed reads are a glitch, not the end; the state counts them.
     #[test]
-    fn one_failed_read_does_not_end_the_session() {
+    fn a_few_failed_reads_do_not_end_the_session() {
         let (arm, s, out) = session();
-        arm.corrupt_next(3); // one state read and its retries
-        let n = out.states.lock().unwrap().len();
-        out.until("more states", |_| out.states.lock().unwrap().len() > n + 5);
+        // a read is 3 tries of 6 answers: 54 bad answers fail 2 or 3 reads in a
+        // row (a torque read may take some), well short of the 10 that end it
+        arm.corrupt_next(54);
+        let st = out.until("failed reads, then reads again", |s| s.read_errors >= 2);
+        out.until("reads going on", |s| s.tick > st.tick + 15);
+        assert!(out.last().read_errors <= 3, "{}", out.last().read_errors);
         assert!(s.is_alive());
         assert!(out.ended.lock().unwrap().is_empty());
         s.end(false);
@@ -777,7 +886,9 @@ mod tests {
             "/../../../oracle/fixtures/robots/dyn_pendulum2.urdf"
         ));
         let other = Arc::new(Model::from_urdf(&p).unwrap());
-        let e = HwSession::start(backend, other, Collect::default()).err().unwrap();
+        let e = HwSession::start(backend, other, Collect::default())
+            .err()
+            .unwrap();
         assert!(e.contains("not the SO-101"), "{e}");
     }
 
@@ -797,6 +908,37 @@ mod tests {
         assert!(!is_connected(&state));
     }
 
+    struct NoLive;
+    impl crate::live::LiveEmitter for NoLive {
+        fn state(&self, _: &crate::live::LiveStateEvent) {}
+        fn ended(&self, _: &crate::live::LiveEndedEvent) {}
+    }
+
+    // The live simulation and the arm both drive the arm on screen: one at a time.
+    #[test]
+    fn the_live_simulation_and_the_arm_exclude_each_other() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let virt = || HwConnectReq {
+            port: VIRTUAL.into(),
+            calibration: None,
+        };
+        crate::live::test_start_builtin(&state, vec![0.0; 6], 20.0, 2.0, NoLive).unwrap();
+        let e = connect_on(&state, virt(), Collect::default()).unwrap_err();
+        assert!(e.contains("live simulation"), "{e}");
+        assert!(!is_connected(&state));
+
+        crate::live::live_stop_impl(&state).unwrap();
+        connect_on(&state, virt(), Collect::default()).unwrap();
+        let Err(e) = crate::live::test_start_builtin(&state, vec![0.0; 6], 20.0, 2.0, NoLive)
+        else {
+            panic!("the live simulation started with the arm connected");
+        };
+        assert!(e.contains("disconnect the arm"), "{e}");
+        let s = state.hw.lock().unwrap().take().unwrap();
+        s.end(false);
+    }
+
     #[test]
     fn the_virtual_arm_connects_and_is_kept_across_reconnects() {
         let state = AppState::default();
@@ -811,7 +953,9 @@ mod tests {
         assert!(is_connected(&state));
         let (arm, _) = virtual_arm(&state).unwrap();
         arm.hand_to(4, -40.0, 200.0);
-        out.until("wrist_roll at -40°", |s| (s.q[4].to_degrees() + 40.0).abs() < 1.0);
+        out.until("wrist_roll at -40°", |s| {
+            (s.q[4].to_degrees() + 40.0).abs() < 1.0
+        });
 
         // connecting again ends the first session and finds the arm where it was
         let out2 = Collect::default();

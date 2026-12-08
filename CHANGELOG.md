@@ -65,6 +65,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sets LeRobot's acceleration, which lives in RAM, at every enable. **Tested
   against the virtual arm only.**
 
+## [0.4.1] — 2026-12-07
+
 ### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds
   to its status line and gauge (plus the way-out note near a singularity),
@@ -729,7 +731,8 @@ from one Rust engine.
 - Full-system multi-agent audit + first-principles math re-derivation; all
   face-reachable findings fixed (see `docs/VERIFICATION_REPORT.md`).
 
-[Unreleased]: https://github.com/msannikov03/caliper/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/msannikov03/caliper/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/msannikov03/caliper/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/msannikov03/caliper/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/msannikov03/caliper/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/msannikov03/caliper/compare/v0.2.2...v0.3.0

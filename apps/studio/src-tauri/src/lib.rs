@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
+mod hw;
 mod live;
 mod policy;
 
@@ -56,6 +57,25 @@ struct AppState {
     mesh_allowlist: Mutex<HashSet<PathBuf>>,
     /// The live sim session (A1), if one is running. See [`live`].
     live: Mutex<Option<live::LiveSession>>,
+    /// The hardware session (0.5), if an arm is connected. See [`hw`].
+    hw: Mutex<Option<hw::HwSession>>,
+    /// The virtual SO-101 and its calibration, made on first connect and kept, so
+    /// it is the same arm across reconnects.
+    hw_virtual: Mutex<Option<(caliper::hal::VirtualArm, caliper::hal::So101Calibration)>>,
+    /// Held for the length of a connect, so connects come one at a time without
+    /// holding `hw` (which Stop and quitting need) while a port opens.
+    hw_gate: Mutex<()>,
+    /// A connect is under way: the live simulation counts it as connected.
+    hw_connecting: std::sync::atomic::AtomicBool,
+    /// Bumped with every robot loaded (under the `model` lock): an arm's session
+    /// ends when the robot it connected with is replaced.
+    model_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Bumped by every disconnect: a connect under way that sees it change ends
+    /// the session it opened instead of installing it.
+    hw_epoch: std::sync::atomic::AtomicU64,
+    /// Held while a disconnect lets go of the port (joins the session's thread):
+    /// a connect waits for it before it opens one.
+    hw_ending: Mutex<()>,
 }
 
 // ===== wire types (serde-facing; all kinematics live in the engine) =====
@@ -620,7 +640,14 @@ fn load_robot_into_state(path: &str, state: &AppState) -> Result<RobotInfo, Stri
         .lock()
         .map_err(|_| "state lock poisoned")? = allowlist;
     *state.robot_path.lock().map_err(|_| "state lock poisoned")? = Some(abs);
-    *state.model.lock().map_err(|_| "state lock poisoned")? = Some(model);
+    let mut slot = state.model.lock().map_err(|_| "state lock poisoned")?;
+    *slot = Some(model);
+    // with the model, under its lock: an arm's session mirrors the robot it
+    // connected with, and ends when that one is replaced
+    state
+        .model_gen
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(slot);
     Ok(info)
 }
 
@@ -3889,7 +3916,14 @@ pub fn run() {
             live::live_record_status,
             policy::live_policy_start,
             policy::live_policy_stop,
-            policy::live_policy_status
+            policy::live_policy_status,
+            hw::hw_ports,
+            hw::hw_connect,
+            hw::hw_disconnect,
+            hw::hw_torque,
+            hw::hw_stop,
+            hw::hw_clear_stop,
+            hw::hw_doctor
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -3902,6 +3936,11 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 if let Err(e) = live::live_stop_impl(&state) {
                     log::error!(target: "studio::live", "stopping the session on exit: {e}");
+                }
+                // the port closes, and a connect under way is called off; the arm
+                // is left as it is (holding if the torque is on)
+                if let Err(e) = hw::disconnect(&state) {
+                    log::error!(target: "studio::hw", "disconnecting on exit: {e}");
                 }
             }
         });

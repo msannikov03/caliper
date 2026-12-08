@@ -79,6 +79,61 @@ pub struct ServoReading {
     pub alarms: Alarms,
 }
 
+/// A serial port present on this machine, as the operating system names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortInfo {
+    /// The path to open (`/dev/ttyACM0`, `/dev/cu.usbmodem…`, `COM3`).
+    pub name: String,
+    /// The USB adapter's product or maker, when the port is a USB one.
+    pub description: Option<String>,
+}
+
+/// The serial ports present on this machine. Each USB one says what it is, so the
+/// arm's controller board can be told from other devices.
+pub fn serial_ports() -> Result<Vec<PortInfo>, Error> {
+    let ports = serialport::available_ports().map_err(|e| Error::Io(e.to_string()))?;
+    Ok(shown_ports(
+        ports
+            .into_iter()
+            .map(|p| match p.port_type {
+                serialport::SerialPortType::UsbPort(u) => {
+                    (p.port_name, true, u.product.or(u.manufacturer))
+                }
+                _ => (p.port_name, false, None),
+            })
+            .collect(),
+    ))
+}
+
+/// The ports worth offering, from (name, is USB, description), USB ones first:
+///
+/// - Linux lists every legacy UART the kernel reserves (`/dev/ttyS0` to
+///   `/dev/ttyS31`, mostly not there at all); an SO-101's board is a USB device
+///   (`/dev/ttyACM*`, `/dev/ttyUSB*`), so a `ttyS` that is not USB is left out.
+/// - macOS lists each device twice, `/dev/cu.X` and `/dev/tty.X`; the `cu` one is
+///   the one to open (the `tty` one is the same device, for dial-in), so its
+///   `tty` twin is left out.
+fn shown_ports(ports: Vec<(String, bool, Option<String>)>) -> Vec<PortInfo> {
+    let names: std::collections::BTreeSet<String> = ports.iter().map(|p| p.0.clone()).collect();
+    let legacy_uart = |name: &str| {
+        name.strip_prefix("/dev/ttyS")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let dial_in_twin = |name: &str| {
+        name.strip_prefix("/dev/tty.")
+            .is_some_and(|rest| names.contains(&format!("/dev/cu.{rest}")))
+    };
+    let mut shown: Vec<(bool, PortInfo)> = ports
+        .into_iter()
+        .filter(|(name, usb, _)| *usb || !legacy_uart(name))
+        .filter(|(name, _, _)| !dial_in_twin(name))
+        .map(|(name, usb, description)| (usb, PortInfo { name, description }))
+        .collect();
+    // stable: USB first, each group in the order the system gave
+    shown.sort_by_key(|(usb, _)| !usb);
+    shown.into_iter().map(|(_, p)| p).collect()
+}
+
 /// A chain of STS3215 servos on one serial port.
 pub struct FeetechBus {
     bus: Bus,
@@ -390,6 +445,41 @@ mod tests {
         let arm = VirtualArm::so101();
         let bus = FeetechBus::virtual_so101(&arm);
         (arm, bus)
+    }
+
+    #[test]
+    fn the_port_list_leaves_out_ghost_uarts_and_dial_in_twins() {
+        let port = |n: &str, usb: bool, d: Option<&str>| (n.to_string(), usb, d.map(String::from));
+        let shown = shown_ports(vec![
+            // Linux: the reserved legacy UARTs, then the arm's board
+            port("/dev/ttyS0", false, None),
+            port("/dev/ttyS31", false, None),
+            port("/dev/ttySAC0", false, None), // not a legacy UART name: kept
+            port("/dev/ttyACM0", true, Some("USB Single Serial")),
+            // macOS: each device twice
+            port("/dev/cu.debug-console", false, None),
+            port("/dev/tty.debug-console", false, None),
+            port("/dev/tty.usbmodem5A7A", true, Some("USB Single Serial")),
+            port("/dev/cu.usbmodem5A7A", true, Some("USB Single Serial")),
+            port("/dev/tty.lonely", false, None), // no cu twin: kept
+            port("COM3", true, None),
+        ]);
+        let names: Vec<&str> = shown.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "/dev/ttyACM0",
+                "/dev/cu.usbmodem5A7A",
+                "COM3",
+                "/dev/ttySAC0",
+                "/dev/cu.debug-console",
+                "/dev/tty.lonely",
+            ]
+        );
+        assert_eq!(shown[0].description.as_deref(), Some("USB Single Serial"));
+        // a ttyS that is USB (some adapters) stays
+        let usb_s = shown_ports(vec![port("/dev/ttyS4", true, None)]);
+        assert_eq!(usb_s.len(), 1);
     }
 
     #[test]

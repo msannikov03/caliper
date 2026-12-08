@@ -29,10 +29,12 @@ mod setup;
 mod virtual_arm;
 
 pub use backend::{FeetechBackend, SO101_BAUD, check_so101_model};
-pub use bus::{Alarms, FeetechBus, Probe, SO101_IDS, STS3215_MODEL, ServoReading};
+pub use bus::{
+    Alarms, FeetechBus, PortInfo, Probe, SO101_IDS, STS3215_MODEL, ServoReading, serial_ports,
+};
 pub use calibration::{
     Calibration, Calibrator, MAX_HOMING, MAX_RAW, MotorCalibration, NormMode, RangeRow,
-    SO101_GRIPPER_LIMITS_RAD, SO101_MOTORS, So101Calibration,
+    SO101_GRIPPER_LIMITS_RAD, SO101_MOTORS, So101Calibration, calibrate_virtual,
 };
 pub use doctor::{HwFinding, HwReport, HwSeverity, diagnose, diagnose_port, hw_codes};
 pub use setup::{MotorSetup, configure, setup_motor};

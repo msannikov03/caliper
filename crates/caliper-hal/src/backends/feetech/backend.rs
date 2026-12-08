@@ -141,6 +141,15 @@ impl FeetechBackend {
         &self.readings
     }
 
+    /// Each motor's torque flag, read from the motors: true where it holds. Unlike
+    /// [`is_enabled`](RobotBackend::is_enabled), which says whether commands are
+    /// accepted, this is what the motors do: Stop holds, and a motor that resets on
+    /// a voltage dip lets go. Read-only, so the backend stays enabled.
+    pub fn read_torque(&mut self) -> Result<Vec<bool>, Error> {
+        let t = self.bus.sync_read_register("torque_enable")?;
+        Ok(t.into_iter().map(|t| t != 0).collect())
+    }
+
     /// The bus, for what the backend does not cover (diagnostics). Writes through
     /// it bypass the backend's state, so the backend counts itself disabled:
     /// commands are refused until [`enable`](RobotBackend::enable).
@@ -526,6 +535,19 @@ mod tests {
 
     // The acceleration lives in RAM: every enable sets it again, as LeRobot's
     // connect does, and writes nothing when it is already set.
+    #[test]
+    fn read_torque_says_what_the_motors_do_and_leaves_the_backend_enabled() {
+        let (arm, mut b) = arm();
+        assert_eq!(b.read_torque().unwrap(), vec![false; 6]);
+        b.enable().unwrap();
+        assert_eq!(b.read_torque().unwrap(), vec![true; 6]);
+        assert!(b.is_enabled());
+        b.estop().unwrap();
+        assert_eq!(b.read_torque().unwrap(), vec![true; 6]); // Stop holds
+        arm.power_cycle();
+        assert_eq!(b.read_torque().unwrap(), vec![false; 6]);
+    }
+
     #[test]
     fn enable_sets_the_acceleration_a_power_cycle_lost() {
         let (arm, mut b) = arm();

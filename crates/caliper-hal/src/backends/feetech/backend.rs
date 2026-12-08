@@ -3,7 +3,7 @@
 use super::{
     FeetechBus, SO101_IDS, SO101_MOTORS, STS3215_MODEL, ServoReading, So101Calibration, VirtualArm,
 };
-use crate::{Error, JointState, RobotBackend, check_finite, check_len};
+use crate::{Error, JointState, RobotBackend, SafetyBackend, check_finite, check_len};
 
 /// The baud rate LeRobot's motor setup leaves an SO-101 at.
 pub const SO101_BAUD: u32 = 1_000_000;
@@ -442,6 +442,25 @@ fn check_motors(bus: &mut FeetechBus, cal: &So101Calibration) -> Result<(), Erro
     Ok(())
 }
 
+impl SafetyBackend<FeetechBackend> {
+    /// One speed cap, rad/s, for both limiters: the servos' own goal speed (a
+    /// ceiling under any goal) and the gate's rate limit (so the commands do not
+    /// run ahead of servos that cannot follow). The gate is lowered first, so a
+    /// failed servo write never leaves it faster than the servos.
+    pub fn set_speed_cap(&mut self, cap: Option<f64>) -> Result<(), Error> {
+        let lower = match (self.monitor().ceiling(), cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, None) => a,
+            (None, b) => b,
+        };
+        // a cap that is not one is refused here or by the servos' own setter,
+        // before anything changes
+        self.monitor_mut().set_ceiling(lower)?;
+        self.inner_mut().set_speed_cap(cap)?;
+        self.monitor_mut().set_ceiling(cap)
+    }
+}
+
 impl RobotBackend for FeetechBackend {
     fn dof(&self) -> usize {
         6
@@ -769,6 +788,190 @@ mod tests {
             "held: {}",
             arm.joint_deg(1)
         );
+    }
+
+    /// The SO-101 model's joint limits.
+    fn so101_limits() -> Vec<Option<(f64, f64)>> {
+        let urdf = format!(
+            "{}/../../oracle/fixtures/robots/so101.urdf",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        caliper_model::Model::from_urdf(Path::new(&urdf))
+            .unwrap()
+            .limits
+    }
+
+    /// The stack a session holds: goals kept 3° clear of the stops and inside
+    /// the model, a joint resting outside free to hold or come in, the gate
+    /// over the servos, one speed cap for both.
+    fn gated(
+        arm: &VirtualArm,
+        cal: So101Calibration,
+        cap_deg: f64,
+    ) -> SafetyBackend<FeetechBackend> {
+        let soft = cal.soft_limits(&so101_limits(), 3f64.to_radians()).unwrap();
+        let mut b = FeetechBackend::virtual_so101(arm, cal).unwrap();
+        let q = b.read_state().unwrap().q;
+        let cfg = crate::SafetyConfig {
+            pos: soft.iter().map(|&p| Some(p)).collect(),
+            vmax: vec![None; 6],
+            effort: vec![None; 6],
+            watchdog_timeout: None,
+            watchdog_action: crate::WatchdogAction::Hold,
+            outside: crate::OutsideLimits::HoldOrInward,
+        };
+        let m = crate::SafetyMonitor::anchored(cfg, &q).unwrap();
+        let mut g = SafetyBackend::new(b, m, 0.02);
+        g.set_speed_cap(Some(cap_deg.to_radians())).unwrap();
+        g
+    }
+
+    fn lag_of(g: &mut SafetyBackend<FeetechBackend>) -> (usize, f64) {
+        let q = g.read_state().unwrap().q;
+        g.monitor().lag(&q).unwrap()
+    }
+
+    /// Jog joint `j` at `deg_per_s` for `secs`, 20 ms ticks, the other joints
+    /// held at their last goals; the largest lag on the way, degrees.
+    fn jog(g: &mut SafetyBackend<FeetechBackend>, j: usize, deg_per_s: f64, secs: f64) -> f64 {
+        let mut worst: f64 = 0.0;
+        for _ in 0..(secs / 0.02).round() as usize {
+            let mut q = g.monitor().last().to_vec();
+            q[j] += deg_per_s.to_radians() * 0.02;
+            g.command_joint_positions(&q).unwrap();
+            g.step(0.02).unwrap();
+            let lag = lag_of(g).1;
+            worst = worst.max(lag.to_degrees());
+        }
+        worst
+    }
+
+    fn calibrated(arm: &VirtualArm) -> So101Calibration {
+        let mut bus = FeetechBus::virtual_so101(arm);
+        calibrate(arm, &mut bus)
+    }
+
+    // The lift resting on its stop (inside the 3° soft margin) while the pan
+    // jogs: the lift's goal does not change, it may come in but not go out.
+    #[test]
+    fn the_gated_arm_holds_a_joint_on_its_stop_while_another_jogs() {
+        let arm = VirtualArm::so101();
+        let cal = calibrated(&arm);
+        arm.hand_to(1, 105.0, 120.0);
+        arm.step(2.0);
+        arm.let_go(1);
+        let mut g = gated(&arm, cal, 30.0);
+        g.enable().unwrap();
+        g.step(0.5).unwrap();
+        assert!(lag_of(&mut g).1 < 1e-3, "holding where it rests");
+        let goal = arm.snapshot(1).goal;
+        let pan = arm.joint_deg(0);
+        let worst = jog(&mut g, 0, 30.0, 1.0);
+        let moved = arm.joint_deg(0) - pan;
+        assert!((25.0..=30.5).contains(&moved), "{moved}° in 1 s at 30°/s");
+        assert!(worst < 1.0, "{worst}°");
+        assert_eq!(arm.snapshot(1).goal, goal, "the lift's goal is left alone");
+        assert!((arm.joint_deg(1) - 105.0).abs() < 0.3);
+        // further out: refused, the goal stays
+        let mut q = g.monitor().last().to_vec();
+        q[1] += 0.05;
+        g.command_joint_positions(&q).unwrap();
+        g.step(0.2).unwrap();
+        assert_eq!(arm.snapshot(1).goal, goal);
+        // inward: it comes in, at the cap
+        jog(&mut g, 1, -30.0, 0.5);
+        assert!(
+            (88.0..92.0).contains(&arm.joint_deg(1)),
+            "{}",
+            arm.joint_deg(1)
+        );
+    }
+
+    // With the gate's limit equal to the servos' cap the servos keep up: the
+    // lag on the way is the controller's own (about v/40 here), and the joint
+    // stops at its soft limit, 3° inside the model's.
+    #[test]
+    fn jogging_at_the_cap_the_servos_keep_up_and_stop_at_the_soft_limit() {
+        let arm = VirtualArm::so101();
+        let mut g = gated(&arm, calibrated(&arm), 30.0);
+        g.enable().unwrap();
+        assert!(jog(&mut g, 2, -30.0, 2.0) < 1.0);
+        g.set_speed_cap(Some(90f64.to_radians())).unwrap();
+        assert!(jog(&mut g, 2, -90.0, 2.0) < 2.5);
+        let soft_lo = (-1.69f64).to_degrees() + 3.0;
+        assert!(
+            (arm.joint_deg(2) - soft_lo).abs() < 0.3,
+            "{}",
+            arm.joint_deg(2)
+        );
+    }
+
+    // A joint that cannot follow (an obstacle at +10°) shows as a lag that
+    // grows at the jog's speed: what a following-error latch watches.
+    #[test]
+    fn a_blocked_joint_shows_as_a_growing_lag() {
+        let arm = VirtualArm::so101();
+        let cal = calibrated(&arm);
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 10.0);
+        let mut g = gated(&arm, cal, 30.0);
+        g.enable().unwrap();
+        assert!(jog(&mut g, 0, 30.0, 0.5) < 6.0, "not blocked yet");
+        let w = jog(&mut g, 0, 30.0, 1.0);
+        assert!(w > 30.0, "{w}°");
+    }
+
+    // A joint resting past its calibrated range (inside the enable slack) is
+    // pulled to the edge by the servo: the raw lag then reads the gap while
+    // only holding, the lag against the command clamped to the calibrated
+    // range does not. A latch must use the latter.
+    #[test]
+    fn a_joint_past_its_range_lags_only_against_the_unclamped_command() {
+        let arm = VirtualArm::so101();
+        let cal = calibrated(&arm);
+        arm.set_stops(1, -108.0, 108.0);
+        arm.hand_to(1, 108.0, 120.0);
+        arm.step(2.0);
+        arm.let_go(1);
+        let hard = cal.soft_limits(&[None; 6], 0.0).unwrap();
+        let mut g = gated(&arm, cal, 30.0);
+        g.enable().unwrap();
+        g.step(1.0).unwrap();
+        let (j, raw) = lag_of(&mut g);
+        assert_eq!(j, 1);
+        assert!(
+            (2.5..4.0).contains(&raw.to_degrees()),
+            "{}",
+            raw.to_degrees()
+        );
+        let q = g.read_state().unwrap().q;
+        let cmd = g.monitor().last()[1].clamp(hard[1].0, hard[1].1);
+        assert!((cmd - q[1]).abs().to_degrees() < 0.1);
+    }
+
+    #[test]
+    fn one_speed_cap_sets_both_limiters() {
+        let arm = VirtualArm::so101();
+        let mut g = gated(&arm, calibrated(&arm), 30.0);
+        assert_eq!(g.monitor().ceiling(), Some(30f64.to_radians()));
+        assert_eq!(g.inner().speed_cap(), Some(30f64.to_radians()));
+        // refused before anything changes
+        assert!(g.set_speed_cap(Some(f64::NAN)).is_err());
+        assert!(g.set_speed_cap(Some(0.0)).is_err());
+        assert_eq!(g.monitor().ceiling(), Some(30f64.to_radians()));
+        assert_eq!(g.inner().speed_cap(), Some(30f64.to_radians()));
+        g.set_speed_cap(None).unwrap();
+        assert_eq!((g.monitor().ceiling(), g.inner().speed_cap()), (None, None));
+    }
+
+    // A tiny cap is the slowest the servo goes, 1 step/s: never 0, which is
+    // its top speed.
+    #[test]
+    fn a_tiny_speed_cap_is_never_the_top_speed() {
+        let (arm, mut b) = arm();
+        b.set_speed_cap(Some(1e-4)).unwrap();
+        b.enable().unwrap();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap(), [1; 6]);
     }
 
     // A speed cap holds under a far goal sent straight to the backend: the

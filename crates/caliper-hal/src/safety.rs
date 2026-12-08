@@ -142,6 +142,8 @@ pub struct SafetyMonitor {
     q_prev: Vec<f64>,
     estopped: bool,
     idle: f64,
+    /// A speed every joint stays under, rad/s, on top of `cfg.vmax`.
+    ceiling: Option<f64>,
     pub warn_count: u64,
 }
 
@@ -172,6 +174,7 @@ impl SafetyMonitor {
             cfg,
             estopped: false,
             idle: 0.0,
+            ceiling: None,
             warn_count: 0,
         }
     }
@@ -190,6 +193,7 @@ impl SafetyMonitor {
             cfg,
             estopped: false,
             idle: 0.0,
+            ceiling: None,
             warn_count: 0,
         })
     }
@@ -220,6 +224,23 @@ impl SafetyMonitor {
     }
     pub fn is_estopped(&self) -> bool {
         self.estopped
+    }
+    /// A speed every joint stays under, rad/s, over each joint's own `vmax`
+    /// (the lower wins); `None` leaves `vmax` alone. The anchor and the latch
+    /// are untouched.
+    pub fn set_ceiling(&mut self, ceiling: Option<f64>) -> Result<(), Error> {
+        if let Some(c) = ceiling
+            && !(c.is_finite() && c > 0.0)
+        {
+            return Err(Error::Backend(format!(
+                "a speed ceiling of {c} rad/s is not one"
+            )));
+        }
+        self.ceiling = ceiling;
+        Ok(())
+    }
+    pub fn ceiling(&self) -> Option<f64> {
+        self.ceiling
     }
     pub fn estop(&mut self) {
         self.estopped = true;
@@ -297,8 +318,13 @@ impl SafetyMonitor {
                 }
                 target = c;
             }
-            // 2) velocity (per-tick step) clamp
-            if let Some(Some(vmax)) = self.cfg.vmax.get(i).copied() {
+            // 2) velocity (per-tick step) clamp, under the ceiling too
+            let vmax = match (self.cfg.vmax.get(i).copied().flatten(), self.ceiling) {
+                (Some(v), Some(c)) if !v.is_nan() => Some(v.abs().min(c)),
+                (None, c) => c,
+                (v, _) => v,
+            };
+            if let Some(vmax) = vmax {
                 // a NaN cap would compare false and disable the limit: freeze
                 let max_step = if vmax.is_nan() {
                     0.0
@@ -422,6 +448,14 @@ impl<B: RobotBackend> SafetyBackend<B> {
     /// calibration takes the bus back through it).
     pub fn into_inner(self) -> B {
         self.inner
+    }
+    /// For configuring the backend from this crate (a speed cap), never for
+    /// commands: a command sent here is not gated.
+    pub(crate) fn inner_mut(&mut self) -> &mut B {
+        &mut self.inner
+    }
+    pub(crate) fn monitor_mut(&mut self) -> &mut SafetyMonitor {
+        &mut self.monitor
     }
 }
 
@@ -595,6 +629,30 @@ mod tests {
         let (q, v) = m.gate(&[1.2, 0.0], 0.01);
         assert!((q[0] - 1.18).abs() < 1e-12);
         assert!(v.clamped_position);
+    }
+
+    // The ceiling holds a far target to it, under a looser vmax and where a
+    // joint has none; the lower of the two wins.
+    #[test]
+    fn a_ceiling_limits_every_joint() {
+        let mut cfg = cfg2();
+        cfg.vmax = vec![Some(2.0), None];
+        let mut m = SafetyMonitor::anchored(cfg, &[0.0, 0.0]).unwrap();
+        m.set_ceiling(Some(0.5)).unwrap();
+        let (q, v) = m.gate(&[1.0, 1.0], 0.1);
+        assert!(
+            (q[0] - 0.05).abs() < 1e-12 && (q[1] - 0.05).abs() < 1e-12,
+            "{q:?}"
+        );
+        assert!(v.limited_velocity);
+        m.set_ceiling(Some(5.0)).unwrap();
+        let (q, _) = m.gate(&[1.0, 1.0], 0.1);
+        assert!((q[0] - 0.25).abs() < 1e-12, "vmax is lower: {q:?}");
+        assert!((q[1] - 0.55).abs() < 1e-12, "{q:?}");
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(m.set_ceiling(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(m.ceiling(), Some(5.0));
     }
 
     #[test]

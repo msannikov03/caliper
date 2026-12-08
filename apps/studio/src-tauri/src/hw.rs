@@ -535,6 +535,7 @@ fn run<E: HwEmitter>(
             torque_due = next_torque_read(&mut link, &mut torque);
         }
         serve_queued(&inbox, &stop, |req| {
+            link.set_all_hold(all_hold(&torque));
             let r = link.serve(req, holding(&torque));
             // what it did, read back before the answer: the next request (a
             // doctor right behind a torque on) and the next state both see it
@@ -557,8 +558,11 @@ fn run<E: HwEmitter>(
                     let now = Instant::now();
                     // a motor known to have let go (an overload trip): no goal
                     // drives it on again
-                    let all_hold = !torque.contains(&Some(false));
-                    link.jog_tick(now.duration_since(jog_at).as_secs_f64(), q, all_hold);
+                    link.jog_tick(
+                        now.duration_since(jog_at).as_secs_f64(),
+                        q,
+                        all_hold(&torque),
+                    );
                     jog_at = now;
                 }
                 let hz = rate.tick(Instant::now());
@@ -660,6 +664,11 @@ fn serve_queued(
 /// the state shows as holding.
 fn holding(torque: &[Option<bool>]) -> bool {
     torque.iter().any(|t| *t != Some(false))
+}
+
+/// No motor's torque known off: none let go by itself (an overload trip).
+fn all_hold(torque: &[Option<bool>]) -> bool {
+    !torque.contains(&Some(false))
 }
 
 /// Read the motors' torque flags; say when to read them next. A failed read

@@ -322,9 +322,10 @@ impl LinkState {
     }
 
     /// A new backend, or none: its gate is made at its first read. The holds
-    /// over stay over.
+    /// over stay over, the one held now with them.
     fn reset_gate(&mut self) {
-        if let Some(g) = self.gate.take() {
+        if let Some(mut g) = self.gate.take() {
+            g.jog.stop();
             self.hold_over = self.hold_over.max(g.jog.over());
         }
         self.gate_error = None;
@@ -494,8 +495,20 @@ impl LinkState {
     /// whenever it cannot; armed, the jog's goal goes through it. A joint
     /// that stops following, or a goal that cannot be written, latches the
     /// jog, and the arm is held where it is.
-    pub(crate) fn jog_tick(&mut self, dt: f64, q: &[f64], all_hold: bool) {
+    /// Whether no motor's torque is known off, read before each request and
+    /// each tick. A motor that let go also ends what the latch held: Clear
+    /// then takes nothing back (the torque on does, asked for).
+    pub(crate) fn set_all_hold(&mut self, all_hold: bool) {
         self.all_hold = all_hold;
+        if !all_hold {
+            if let Some(g) = &mut self.gate {
+                g.latch_held = false;
+            }
+        }
+    }
+
+    pub(crate) fn jog_tick(&mut self, dt: f64, q: &[f64], all_hold: bool) {
+        self.set_all_hold(all_hold);
         let can = !self.latched
             && all_hold
             && self.check.is_none()
@@ -1616,6 +1629,54 @@ mod tests {
         assert_eq!(l.jog().unwrap().joint, None);
         let e = press(&mut l, 2, 0, 1).unwrap_err();
         assert!(e.contains("torque went off"), "{e}");
+    }
+
+    // A press still held when its gate goes (a calibration started, a new
+    // backend) is over with it: its heartbeats move nothing afterwards.
+    #[test]
+    fn a_press_held_when_its_gate_goes_stays_over() {
+        let (_, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 5);
+        ok(&mut l, HwRequest::CalibrateStart);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert_eq!(press(&mut l, 1, 0, 1).unwrap_err(), HOLD_OVER);
+        press(&mut l, 2, 0, 1).unwrap();
+    }
+
+    // The torque flags are read again after every request: a torque on counts
+    // for the press right behind it, before the next tick.
+    #[test]
+    fn a_torque_on_counts_for_the_press_right_behind_it() {
+        let (_, mut l) = jog_link();
+        ok(&mut l, HwRequest::TorqueOff);
+        l.step(0.01).unwrap();
+        let q = l.read().unwrap().q.unwrap();
+        l.jog_tick(0.01, &q, false);
+        ok(&mut l, HwRequest::TorqueOn);
+        l.set_all_hold(true);
+        press(&mut l, 1, 0, 1).unwrap();
+    }
+
+    // A motor that lets go while the jog is latched (an overload trip): Clear
+    // takes nothing back, the tripped motor stays off, the latch goes.
+    #[test]
+    fn clear_does_not_take_back_a_motor_that_let_go() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
+        assert!(l.jog().unwrap().latched.is_some());
+        // motor 4 trips: it boots again with its torque off
+        arm.set_plugged(3, false);
+        arm.set_plugged(3, true);
+        assert!(!arm.snapshot(3).torque_on);
+        l.set_all_hold(false);
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(!arm.snapshot(3).torque_on, "taken back by Clear");
+        assert!(!l.is_enabled());
+        assert_eq!(l.jog().unwrap().latched, None);
     }
 
     // Limits that leave a joint no range: no gate, said in the notice and to

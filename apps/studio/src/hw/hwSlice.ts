@@ -15,6 +15,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { IkSolution, StudioState } from "../store";
 import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
+import { cartSpeed, cartTicker, type Axis, type Dir, type Ticker } from "./cartJog";
 import { baseName } from "../commands";
 import { calStamp, handTargets, type HandTo } from "./calflow";
 import {
@@ -123,6 +124,10 @@ export interface HwSlice {
   hwDragStart: (onEnd?: () => void) => void;
   /** A new dragged tip pose (column-major 4×4, URDF world). */
   hwDragTo: (target: number[]) => void;
+  /** Move the tool along base axis `axis` (hold-to-run) at the jog speed's
+   *  tool speed (cartJog.ts): a tip drag whose frames a timer makes, ended
+   *  as a drag is (hwDragEnd, a let go, …). Nothing unless the arm can move. */
+  hwCartStart: (axis: Axis, dir: Dir, onEnd?: () => void) => void;
   /** Let go of the tip: the arm stops where it is. */
   hwDragEnd: () => void;
 }
@@ -144,14 +149,70 @@ let rafId = 0;
 let drag: TipDrag | null = null;
 let dragOff: (() => void) | null = null;
 let dragEnded: (() => void) | null = null;
+/** the timer of a Cartesian jog (a drag whose frames it makes), if one is on */
+let cart: Ticker | null = null;
+
+/** Start a tip drag (hold-to-run) from where the arm is, with everything that
+ *  ends it; false (and `onEnd` at once) if the arm cannot move now. */
+function beginDrag(get: Get, set: Set, onEnd?: () => void): boolean {
+  endDrag();
+  const { robot, q, hw } = get();
+  if (!robot || !hwCanJog(hw) || q.length !== robot.ndof) {
+    onEnd?.();
+    return false;
+  }
+  const frame = robot.frames[robot.tip].name;
+  drag = tipDrag(
+    {
+      solve: async (target, seed) => {
+        const res = await invoke<IkSolution>("solve_ik_governed", {
+          // position first: 5 joints cannot hold a 6-D pose while
+          // the tip moves sideways (lib.rs governed_ik)
+          req: { target, seed, frame, locked: [GRIPPER], positionFirst: true },
+        });
+        return res.q;
+      },
+      press: (h, at) => get().hwMovePress(h, at),
+      release: (h) => {
+        void get().hwJogRelease(h);
+        // the hold may have died on its own: the drag goes with it
+        endDrag();
+      },
+      refuse: (why) => set({ hwError: why }),
+      armQ: () => get().q,
+    },
+    q,
+  );
+  dragEnded = onEnd ?? null;
+  // the handle may never see its release (let go off the canvas, the
+  // window losing focus): any of these ends the drag
+  const end = () => endDrag();
+  const hidden = () => {
+    if (document.hidden) endDrag();
+  };
+  // capture: no handler below can stop a let go from reaching us
+  window.addEventListener("pointerup", end, true);
+  window.addEventListener("pointercancel", end, true);
+  window.addEventListener("blur", end);
+  document.addEventListener("visibilitychange", hidden);
+  dragOff = () => {
+    window.removeEventListener("pointerup", end, true);
+    window.removeEventListener("pointercancel", end, true);
+    window.removeEventListener("blur", end);
+    document.removeEventListener("visibilitychange", hidden);
+  };
+  return true;
+}
 
 /** End the tip drag, if one is on: the arm stops where it is. Once: what it
  *  ends is taken first, so the hold's release coming back here is nothing. */
 function endDrag(): void {
-  const [off, d, ended] = [dragOff, drag, dragEnded];
+  const [off, d, ended, c] = [dragOff, drag, dragEnded, cart];
   dragOff = null;
   drag = null;
   dragEnded = null;
+  cart = null;
+  c?.stop();
   off?.();
   d?.end();
   ended?.();
@@ -725,52 +786,20 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     },
 
     hwDragStart(onEnd) {
-      endDrag();
-      const { robot, q, hw } = get();
-      if (!robot || !hwCanJog(hw) || q.length !== robot.ndof) {
+      beginDrag(get, set, onEnd);
+    },
+
+    hwCartStart(axis, dir, onEnd) {
+      // the tool where the arm is: what the timer moves
+      const { robot, frames, hwJogSpeed } = get();
+      const from = robot ? frames[robot.tip] : undefined;
+      if (from?.length !== 16) {
+        endDrag();
         onEnd?.();
         return;
       }
-      const frame = robot.frames[robot.tip].name;
-      drag = tipDrag(
-        {
-          solve: async (target, seed) => {
-            const res = await invoke<IkSolution>("solve_ik_governed", {
-              // position first: 5 joints cannot hold a 6-D pose while
-              // the tip moves sideways (lib.rs governed_ik)
-              req: { target, seed, frame, locked: [GRIPPER], positionFirst: true },
-            });
-            return res.q;
-          },
-          press: (h, at) => get().hwMovePress(h, at),
-          release: (h) => {
-            void get().hwJogRelease(h);
-            // the hold may have died on its own: the drag goes with it
-            endDrag();
-          },
-          refuse: (why) => set({ hwError: why }),
-          armQ: () => get().q,
-        },
-        q,
-      );
-      dragEnded = onEnd ?? null;
-      // the handle may never see its release (let go off the canvas, the
-      // window losing focus): any of these ends the drag
-      const end = () => endDrag();
-      const hidden = () => {
-        if (document.hidden) endDrag();
-      };
-      // capture: no handler below can stop a let go from reaching us
-      window.addEventListener("pointerup", end, true);
-      window.addEventListener("pointercancel", end, true);
-      window.addEventListener("blur", end);
-      document.addEventListener("visibilitychange", hidden);
-      dragOff = () => {
-        window.removeEventListener("pointerup", end, true);
-        window.removeEventListener("pointercancel", end, true);
-        window.removeEventListener("blur", end);
-        document.removeEventListener("visibilitychange", hidden);
-      };
+      if (!beginDrag(get, set, onEnd)) return;
+      cart = cartTicker(from, axis, dir, cartSpeed(hwJogSpeed), (t) => drag?.to(t));
     },
 
     hwDragTo(target) {

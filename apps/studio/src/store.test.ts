@@ -601,6 +601,24 @@ describe("refreshFrames — _reqId latest-wins", () => {
   });
 });
 
+describe("solveIkGoverned — the request", () => {
+  it("sends positionFirst only when asked (the Cartesian jog); the gizmo's solve is unchanged", async () => {
+    useStore.setState({ robot: MOCK_ROBOT, q: [0, 0], frames: [], mode: "jog", playing: false, hw: null, hwConnecting: false });
+    mockInvoke.mockReset();
+    mockInvoke.mockResolvedValue({ q: [0, 0], success: true, residual: 0 });
+    const T = Array<number>(16).fill(0);
+    await useStore.getState().solveIkGoverned(T, false);
+    await useStore.getState().solveIkGoverned(T, false, { positionFirst: true });
+    const reqs = mockInvoke.mock.calls
+      .filter(([c]) => c === "solve_ik_governed")
+      .map(([, a]) => (a as { req: Record<string, unknown> }).req);
+    expect(reqs).toHaveLength(2);
+    expect(reqs[0]).not.toHaveProperty("positionFirst");
+    expect(reqs[1].positionFirst).toBe(true);
+    expect(reqs[1].seed).toEqual([0, 0]);
+  });
+});
+
 // ---- onGraphConnect ----
 
 describe("onGraphConnect — wire validation", () => {

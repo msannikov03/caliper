@@ -739,6 +739,79 @@ describe("dragging the tip of a real arm", () => {
     expect(moves()[moves().length - 1].target).toEqual(s2);
   });
 
+  describe("a Cartesian jog (the tool along a base axis, hold-to-run)", () => {
+    const TOOL = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.2, 0, 0.1, 1];
+    const solves = () =>
+      invoked("solve_ik_governed").map(([, a]) => (a as { req: { target: number[] } }).req.target);
+    beforeEach(() => useStore.setState({ frames: [TOOL] }));
+
+    it("holds where the arm is at once, then asks for the tool moved along the axis at the tool speed", async () => {
+      useStore.getState().hwCartStart(2, 1);
+      expect(moves()[0].target).toEqual(AT);
+      expect(solves()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(200);
+      // 30°/s → 50 mm/s: 4 ticks of 50 ms = 10 mm up
+      expect(solves()).toHaveLength(4);
+      expect(solves()[3][14]).toBeCloseTo(0.11, 12);
+      expect(solves()[3].slice(0, 14)).toEqual(TOOL.slice(0, 14));
+      expect(new Set(moves().map((m) => m.hold)).size).toBe(1);
+      useStore.getState().hwDragEnd();
+      expect(invoked("hw_jog_release")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(solves(), "the timer stopped").toHaveLength(4);
+    });
+
+    it("at the jog speed set, the other way", async () => {
+      useStore.setState({ hwJogSpeed: 90 });
+      useStore.getState().hwCartStart(0, -1);
+      await vi.advanceTimersByTimeAsync(100);
+      // 90°/s → 150 mm/s: 2 ticks = 15 mm along −x
+      expect(solves()[1][12]).toBeCloseTo(0.2 - 0.015, 12);
+    });
+
+    it("a let go anywhere stops it, as a drag", async () => {
+      const onEnd = vi.fn();
+      useStore.getState().hwCartStart(1, 1, onEnd);
+      await vi.advanceTimersByTimeAsync(100);
+      window.dispatchEvent(new Event("pointerup"));
+      expect(onEnd).toHaveBeenCalledTimes(1);
+      const n = solves().length;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(solves()).toHaveLength(n);
+    });
+
+    it("ended, its timer is gone: a tip drag started after gets none of its frames", async () => {
+      useStore.getState().hwCartStart(2, 1);
+      await vi.advanceTimersByTimeAsync(100);
+      useStore.getState().hwDragEnd();
+      useStore.getState().hwDragStart();
+      const n = solves().length;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(solves()).toHaveLength(n);
+      // and a second jog's timer replaces the first's
+      useStore.getState().hwCartStart(0, 1);
+      useStore.getState().hwCartStart(1, 1);
+      await vi.advanceTimersByTimeAsync(100);
+      const after = solves().slice(n);
+      expect(after.length).toBeGreaterThan(0);
+      expect(after.every((t) => t[12] === TOOL[12] && t[13] > TOOL[13])).toBe(true);
+    });
+
+    it("nothing without the tool's pose or an arm that can move; onEnd at once", async () => {
+      for (const p of [{ frames: [] }, { hw: { ...useStore.getState().hw!, enabled: false } }]) {
+        const before = useStore.getState();
+        useStore.setState(p as never);
+        const onEnd = vi.fn();
+        useStore.getState().hwCartStart(2, 1, onEnd);
+        expect(onEnd).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(moves()).toHaveLength(0);
+        expect(solves()).toHaveLength(0);
+        useStore.setState({ frames: before.frames, hw: before.hw });
+      }
+    });
+  });
+
   it("the session ending ends the drag", async () => {
     const onEnd = vi.fn();
     useStore.getState().hwDragStart(onEnd);

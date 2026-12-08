@@ -173,6 +173,10 @@ pub(crate) struct LinkState {
     unsaved: bool,
     /// Something the user should know that is not an error of the last request.
     notice: Option<String>,
+    /// This session left the motors without a calibration it connects to (an
+    /// undo that failed, a calibration that would not connect): its end says
+    /// so, whatever ends it.
+    left_uncalibrated: bool,
     /// The app's record of what the virtual arm's motors hold: kept true on
     /// every calibration the session connects to, so the next connect checks
     /// the motors against what they hold now.
@@ -205,6 +209,7 @@ impl LinkState {
             file,
             unsaved: false,
             notice: None,
+            left_uncalibrated: false,
             virtual_cache: None,
             arm,
             calib_dir,
@@ -713,6 +718,7 @@ impl LinkState {
         self.file = None;
         self.unsaved = false;
         self.notice = Some(why);
+        self.left_uncalibrated = true;
     }
 
     /// The bus becomes the arm with `cal`; refused, it stays an uncalibrated
@@ -731,6 +737,7 @@ impl LinkState {
                 self.link = Some(Link::Arm(b));
                 // calibrated: an earlier "left uncalibrated" is over
                 self.notice = None;
+                self.left_uncalibrated = false;
             }
             Err((e, bus)) => self.uncalibrated(*bus, format!("{LEFT_UNCALIBRATED} ({e})")),
         }
@@ -757,9 +764,14 @@ impl LinkState {
     pub(crate) fn close(&mut self) -> Option<String> {
         if matches!(self.link, Some(Link::Calibrating { .. })) {
             self.abort_calibration();
-            return self.notice.clone();
         }
-        None
+        // also when it happened earlier (a cancel, a Stop): the notice said it
+        // then, the end says it again
+        self.left_uncalibrated.then(|| {
+            self.notice
+                .clone()
+                .unwrap_or_else(|| LEFT_UNCALIBRATED.to_string())
+        })
     }
 }
 
@@ -1074,6 +1086,43 @@ mod tests {
     // uncalibrated), or with the give-back failing, still clears the turn a
     // joint kept from crossing its encoder's zero: another tool's first goal
     // would drive it a whole turn (#5324).
+    // An undo that fails mid-session (a cancel here) is said again when the
+    // session ends, whatever ends it; an arm that connected uncalibrated and
+    // stayed so ends plainly; a calibration given back ends plainly.
+    #[test]
+    fn a_failed_undo_is_said_again_at_the_end() {
+        let (arm, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        arm.corrupt_next(100);
+        let _ = l.serve(HwRequest::CalibrateCancel, false);
+        assert_eq!(l.link_name(), "uncalibrated");
+        let end = l.close().expect("said at the end");
+        assert!(end.starts_with(LEFT_UNCALIBRATED), "{end}");
+        // calibrated again in the same session: the end is plain
+        arm.corrupt_next(0);
+        start_recording(&mut l);
+        hand_all(&mut l, HandTo::Low);
+        hand_all(&mut l, HandTo::High);
+        ok(&mut l, HwRequest::CalibrateFinish { stamp: "x".into() });
+        assert_eq!(l.link_name(), "arm");
+        assert_eq!(l.close(), None);
+
+        let arm = VirtualArm::so101();
+        let mut l = LinkState::new(
+            Link::Uncalibrated(FeetechBus::virtual_so101(&arm)),
+            Some(arm.clone()),
+            None,
+            None,
+        );
+        assert_eq!(l.close(), None);
+
+        let (_, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        assert_eq!(l.link_name(), "arm");
+        assert_eq!(l.close(), None);
+    }
+
     #[test]
     fn leaving_a_calibration_clears_the_turns_whatever_else_fails() {
         for mute in [None, Some(3)] {

@@ -145,8 +145,9 @@ pub struct HwStateEvent {
     /// Column-major world matrices of the model's frames at `q`, unclamped.
     frames: Vec<[f64; 16]>,
     motors: Vec<MotorDto>,
-    /// Some motor's torque is on, as the motors last said: the arm (or part of
-    /// it) holds. Stop and an arm left holding by a previous session hold too.
+    /// Some motor's torque is on, as the motors last said, or not known (a
+    /// failed read): the arm (or part of it) holds, or may. Stop and an arm left
+    /// holding by a previous session hold too.
     holding: bool,
     /// Torque on went through and Stop has not latched since: the state in which
     /// motion commands, when there are any, are accepted.
@@ -268,9 +269,22 @@ pub(crate) struct HwSession {
 impl HwSession {
     /// Start reading `backend` on its own thread, mirrored onto `model`, which must
     /// be the SO-101's.
+    #[cfg(test)]
     pub(crate) fn start<E: HwEmitter>(
         backend: FeetechBackend,
         model: Arc<Model>,
+        emitter: E,
+    ) -> Result<Self, String> {
+        Self::start_watched(backend, model, None, emitter)
+    }
+
+    /// As [`start`](Self::start), ending when `robot` (the app's robot
+    /// generation, and the one `model` is) moves on: the arm is mirrored onto
+    /// the robot it connected with, not onto a robot loaded since.
+    pub(crate) fn start_watched<E: HwEmitter>(
+        backend: FeetechBackend,
+        model: Arc<Model>,
+        robot: Option<RobotWatch>,
         emitter: E,
     ) -> Result<Self, String> {
         check_model(&model)?;
@@ -282,7 +296,7 @@ impl HwSession {
         let flags = (stop.clone(), superseded.clone(), dead.clone());
         let join = std::thread::Builder::new()
             .name(format!("hw-{id}"))
-            .spawn(move || run(backend, model, id, inbox, flags, emitter))
+            .spawn(move || run(backend, model, robot, id, inbox, flags, emitter))
             .map_err(|e| format!("failed to start the hardware thread: {e}"))?;
         Ok(HwSession {
             id,
@@ -389,9 +403,13 @@ impl RateMeter {
     }
 }
 
+/// The app's robot generation, and the one a session's model is.
+pub(crate) type RobotWatch = (Arc<std::sync::atomic::AtomicU64>, u64);
+
 fn run<E: HwEmitter>(
     mut backend: FeetechBackend,
     model: Arc<Model>,
+    robot: Option<RobotWatch>,
     session_id: u64,
     inbox: mpsc::Receiver<Envelope>,
     (stop, superseded, dead): (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>),
@@ -413,21 +431,24 @@ fn run<E: HwEmitter>(
                 "stopped".to_string()
             };
         }
+        // another robot was loaded: this arm is not mirrored onto it
+        if robot
+            .as_ref()
+            .is_some_and(|(now, mine)| now.load(Ordering::Acquire) != *mine)
+        {
+            break "superseded".to_string();
+        }
         let started = Instant::now();
         if started >= torque_due {
             torque_due = next_torque_read(&mut backend, &mut torque);
         }
-        while let Ok(env) = inbox.try_recv() {
-            if !env.take() {
-                continue; // its caller gave up on it: not done late
-            }
-            let holding = torque.iter().any(|t| *t != Some(false));
-            let r = serve(&mut backend, env.req, holding);
+        serve_queued(&inbox, &stop, |req| {
+            let r = serve(&mut backend, req, holding(&torque));
             // what it did, read back before the answer: the next request (a
             // doctor right behind a torque on) and the next state both see it
             torque_due = next_torque_read(&mut backend, &mut torque);
-            let _ = env.reply.send(r);
-        }
+            r
+        });
         // the virtual arm: as much of its time as of ours
         let now = Instant::now();
         if !backend.real_time() {
@@ -463,7 +484,7 @@ fn run<E: HwEmitter>(
                                 ..MotorDto::from(r)
                             })
                             .collect(),
-                        holding: torque.contains(&Some(true)),
+                        holding: holding(&torque),
                         enabled: backend.is_enabled(),
                         estopped: backend.is_estopped(),
                         read_hz: hz,
@@ -497,6 +518,32 @@ fn run<E: HwEmitter>(
         reason,
         findings,
     });
+}
+
+/// Serve what is queued. Once the session is ending only a Stop is still carried
+/// out (a late hold is still the hold asked for): the rest are dropped, and
+/// their callers told the arm is not connected. A request its caller withdrew
+/// is passed over.
+fn serve_queued(
+    inbox: &mpsc::Receiver<Envelope>,
+    stop: &AtomicBool,
+    mut serve: impl FnMut(HwRequest) -> Reply,
+) {
+    while let Ok(env) = inbox.try_recv() {
+        if stop.load(Ordering::Acquire) && env.req != HwRequest::Stop {
+            continue;
+        }
+        if !env.take() {
+            continue; // its caller gave up on it: not done late
+        }
+        let _ = env.reply.send(serve(env.req));
+    }
+}
+
+/// Some motor's torque is on, or not known: what the doctor refuses, and what
+/// the state shows as holding.
+fn holding(torque: &[Option<bool>]) -> bool {
+    torque.iter().any(|t| *t != Some(false))
 }
 
 /// Read the motors' torque flags; say when to read them next. A failed read
@@ -645,29 +692,43 @@ pub(crate) fn connect_on<E: HwEmitter>(
     emitter: E,
 ) -> Result<HwConnectDto, String> {
     let _gate = state.hw_gate.lock().map_err(|_| "state lock poisoned")?;
+    // a disconnect from here on calls this connect off
+    let epoch = state.hw_epoch.load(Ordering::Acquire);
     let _connecting = Connecting::raise(&state.hw_connecting);
     if crate::live::is_running(state) {
         return Err("stop the live simulation first: it drives the same arm on screen".into());
     }
-    let model = {
+    // the model and its generation together, under its lock
+    let (model, robot_gen) = {
         let guard = state.model.lock().map_err(|_| "state lock poisoned")?;
-        Arc::new(guard.as_ref().ok_or("no robot loaded")?.clone())
+        let m = Arc::new(guard.as_ref().ok_or("no robot loaded")?.clone());
+        (m, state.model_gen.load(Ordering::Acquire))
     };
     check_model(&model)?;
     let cal = match req.calibration.as_deref() {
         Some(path) if req.port != VIRTUAL => Some(load_calibration(path)?),
         _ => None,
     };
-    // the port is free before the next one opens
-    let old = state.hw.lock().map_err(|_| "state lock poisoned")?.take();
-    if let Some(old) = old {
-        old.end(true);
+    {
+        // after a disconnect still letting go of the port; and a disconnect
+        // from here on returns only once the old session has let go of it
+        let _ending = state.hw_ending.lock().map_err(|_| "state lock poisoned")?;
+        // the port is free before the next one opens
+        let old = state.hw.lock().map_err(|_| "state lock poisoned")?.take();
+        if let Some(old) = old {
+            old.end(true);
+        }
+    }
+    // called off already: the port is not opened at all
+    if state.hw_epoch.load(Ordering::Acquire) != epoch {
+        return Err(called_off());
     }
     let backend = match open(&req, cal, state)? {
         Ok(b) => b,
         Err(refused) => return Ok(refused),
     };
-    let session = HwSession::start(backend, model, emitter)?;
+    let watch = (state.model_gen.clone(), robot_gen);
+    let session = HwSession::start_watched(backend, model, Some(watch), emitter)?;
     let id = session.id;
     // installed holding both slots, in the order live_start takes them, so a live
     // simulation cannot have started unseen while this one connected
@@ -677,7 +738,15 @@ pub(crate) fn connect_on<E: HwEmitter>(
         session.end(false);
         return Err("the live simulation started while the arm connected: stop it first".into());
     }
-    *state.hw.lock().map_err(|_| "state lock poisoned")? = Some(session);
+    let mut slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
+    if state.hw_epoch.load(Ordering::Acquire) != epoch {
+        drop(slot);
+        drop(live);
+        session.end(false);
+        return Err(called_off());
+    }
+    *slot = Some(session);
+    drop(slot);
     drop(live);
     Ok(HwConnectDto {
         session_id: Some(id),
@@ -697,20 +766,36 @@ pub(crate) fn is_connected(state: &AppState) -> bool {
             .unwrap_or(false)
 }
 
-fn ask(state: &AppState, req: HwRequest) -> Reply {
+fn called_off() -> String {
+    "the arm was disconnected while it connected".to_string()
+}
+
+/// Send `req` to the session `session_id`: a command sent for a session that
+/// has ended since is not carried out on the one after it. `None` (Stop only):
+/// whichever session there is, so a Stop is never lost.
+fn ask(state: &AppState, session_id: Option<u64>, req: HwRequest) -> Reply {
     // the request is sent with no lock held: the thread may take a while
     let requester = {
         let slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
         match slot.as_ref() {
-            Some(s) if s.is_alive() => s.requester(),
-            _ => return Err(not_connected()),
+            Some(s) if !s.is_alive() => return Err(not_connected()),
+            Some(s) if session_id.is_some_and(|id| id != s.id) => {
+                return Err("that arm session has ended; nothing was done".into())
+            }
+            Some(s) => s.requester(),
+            None => return Err(not_connected()),
         }
     };
     requester.ask(req)
 }
 
-/// End the session in the slot, if any. The arm is left as it is.
-fn disconnect(state: &AppState) -> Result<(), String> {
+/// End the session in the slot, if any, and call off a connect under way. The
+/// arm is left as it is.
+pub(crate) fn disconnect(state: &AppState) -> Result<(), String> {
+    state.hw_epoch.fetch_add(1, Ordering::AcqRel);
+    // a connect waits for this before it opens a port: the old thread lets go
+    // of this one first
+    let _ending = state.hw_ending.lock().map_err(|_| "state lock poisoned")?;
     let old = state.hw.lock().map_err(|_| "state lock poisoned")?.take();
     if let Some(s) = old {
         s.end(false);
@@ -769,40 +854,48 @@ pub async fn hw_disconnect(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Torque on: the arm holds where it is. Off: it goes limp.
 #[tauri::command]
-pub async fn hw_torque(on: bool, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn hw_torque(session_id: u64, on: bool, app: tauri::AppHandle) -> Result<(), String> {
     let req = if on {
         HwRequest::TorqueOn
     } else {
         HwRequest::TorqueOff
     };
     blocking(app, move |st| {
-        crate::logged("hw_torque", ask(st, req).map(drop))
+        crate::logged("hw_torque", ask(st, Some(session_id), req).map(drop))
     })
     .await
 }
 
-/// Stop: hold and latch until cleared.
+/// Stop: hold and latch until cleared. Not tied to a session id: a Stop goes to
+/// whichever session there is, so none is ever lost (latching a newer session is
+/// safe; dropping a Stop is not).
 #[tauri::command]
 pub async fn hw_stop(app: tauri::AppHandle) -> Result<(), String> {
     blocking(app, |st| {
-        crate::logged("hw_stop", ask(st, HwRequest::Stop).map(drop))
+        crate::logged("hw_stop", ask(st, None, HwRequest::Stop).map(drop))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn hw_clear_stop(app: tauri::AppHandle) -> Result<(), String> {
-    blocking(app, |st| {
-        crate::logged("hw_clear_stop", ask(st, HwRequest::ClearStop).map(drop))
+pub async fn hw_clear_stop(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    blocking(app, move |st| {
+        crate::logged(
+            "hw_clear_stop",
+            ask(st, Some(session_id), HwRequest::ClearStop).map(drop),
+        )
     })
     .await
 }
 
 /// Run the hardware doctor on the connected arm (the torque must be off).
 #[tauri::command]
-pub async fn hw_doctor(app: tauri::AppHandle) -> Result<Vec<HwFindingDto>, String> {
-    blocking(app, |st| {
-        crate::logged("hw_doctor", ask(st, HwRequest::Doctor))
+pub async fn hw_doctor(
+    session_id: u64,
+    app: tauri::AppHandle,
+) -> Result<Vec<HwFindingDto>, String> {
+    blocking(app, move |st| {
+        crate::logged("hw_doctor", ask(st, Some(session_id), HwRequest::Doctor))
     })
     .await
 }
@@ -1318,5 +1411,207 @@ mod tests {
         let req: HwConnectReq = serde_json::from_value(connect_req).unwrap();
         assert_eq!(req.port, "/dev/ttyACM0");
         assert_eq!(req.calibration.as_deref(), Some("/c/arm.json"));
+    }
+
+    // A session that is ending carries out nothing more that is queued but a
+    // Stop: a torque on queued behind a long request is not done late, and its
+    // caller hears the arm is not connected.
+    #[test]
+    fn an_ending_session_serves_only_a_stop() {
+        let (tx, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let mut answers = Vec::new();
+        for req in [HwRequest::Doctor, HwRequest::TorqueOn, HwRequest::Stop] {
+            let (reply, back) = mpsc::channel();
+            tx.send(Envelope {
+                req,
+                state: Arc::new(AtomicU8::new(QUEUED)),
+                reply,
+            })
+            .unwrap();
+            answers.push(back);
+        }
+        let mut served = Vec::new();
+        serve_queued(&rx, &stop, |req| {
+            // told to end while the doctor runs
+            if req == HwRequest::Doctor {
+                stop.store(true, Ordering::Release);
+            }
+            served.push(req);
+            Ok(Vec::new())
+        });
+        assert_eq!(served, [HwRequest::Doctor, HwRequest::Stop]);
+        assert!(answers[1].recv().is_err(), "the torque on was answered");
+        assert!(answers[2].recv().unwrap().is_ok());
+    }
+
+    // A torque flag not known (a failed read) counts as holding, in the state
+    // as for the doctor: a limp arm is shown limp only when every motor says so.
+    #[test]
+    fn a_torque_not_known_counts_as_holding() {
+        assert!(!holding(&[Some(false); 6]));
+        assert!(holding(&[None; 6]));
+        let mut one = [Some(false); 6];
+        one[3] = None;
+        assert!(holding(&one));
+        one[3] = Some(true);
+        assert!(holding(&one));
+    }
+
+    fn virt() -> HwConnectReq {
+        HwConnectReq {
+            port: VIRTUAL.into(),
+            calibration: None,
+        }
+    }
+
+    fn until_flag(flag: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !flag.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the flag never rose");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    // A disconnect while a connect is under way calls the connect off: nothing
+    // is left connected, and the arm is left as it was.
+    #[test]
+    fn a_disconnect_calls_off_a_connect_under_way() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        // made now, so that the connect can be held up on it
+        let (arm, _) = virtual_arm(&state).unwrap();
+        let held = state.hw_virtual.lock().unwrap();
+        std::thread::scope(|sc| {
+            let c = sc.spawn(|| connect_on(&state, virt(), Collect::default()));
+            until_flag(&state.hw_connecting);
+            disconnect(&state).unwrap();
+            drop(held);
+            let e = c.join().unwrap().unwrap_err();
+            assert!(e.contains("disconnected while it connected"), "{e}");
+        });
+        assert!(!is_connected(&state));
+        assert!(state.hw.lock().unwrap().is_none());
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+    }
+
+    // A connect does not open a port a disconnect has not let go of yet.
+    #[test]
+    fn a_connect_waits_for_a_disconnect_letting_go_of_the_port() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        virtual_arm(&state).unwrap();
+        // a disconnect part-way: its session's thread not yet joined
+        let ending = state.hw_ending.lock().unwrap();
+        std::thread::scope(|sc| {
+            let c = sc.spawn(|| connect_on(&state, virt(), Collect::default()));
+            until_flag(&state.hw_connecting);
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!c.is_finished(), "the connect went ahead of the disconnect");
+            drop(ending);
+            assert!(c.join().unwrap().unwrap().session_id.is_some());
+        });
+        disconnect(&state).unwrap();
+    }
+
+    // The arm is mirrored onto the robot it connected with: loading another
+    // one ends the session (the arm left as it is), without waiting on it.
+    #[test]
+    fn another_robot_ends_the_session() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let other = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../oracle/fixtures/robots/dyn_pendulum2.urdf"
+        );
+        let out = Collect::default();
+        connect_on(&state, virt(), out.clone()).unwrap();
+        let (arm, _) = virtual_arm(&state).unwrap();
+        state
+            .hw
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .requester()
+            .ask(HwRequest::TorqueOn)
+            .unwrap();
+        assert!(crate::load_robot_into_state(other, &state).is_ok());
+        assert_eq!(out.ended_with().reason, "superseded");
+        assert!(!is_connected(&state));
+        assert!(
+            (0..6).all(|i| arm.snapshot(i).torque_on),
+            "the arm is left holding"
+        );
+        disconnect(&state).unwrap();
+    }
+
+    // A connect waits out a disconnect before it takes the old session from the
+    // slot: a disconnect returns only once that session has let go of the port.
+    #[test]
+    fn a_connect_takes_the_old_session_only_after_a_disconnect() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        connect_on(&state, virt(), Collect::default()).unwrap();
+        let ending = state.hw_ending.lock().unwrap();
+        std::thread::scope(|sc| {
+            let c = sc.spawn(|| connect_on(&state, virt(), Collect::default()));
+            until_flag(&state.hw_connecting);
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                state.hw.lock().unwrap().is_some(),
+                "the connect took the old session ahead of the disconnect"
+            );
+            drop(ending);
+            assert!(c.join().unwrap().unwrap().session_id.is_some());
+        });
+        disconnect(&state).unwrap();
+    }
+
+    // A connect called off before it opens the port does not open it.
+    #[test]
+    fn a_connect_called_off_early_opens_nothing() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let ending = state.hw_ending.lock().unwrap();
+        std::thread::scope(|sc| {
+            let c = sc.spawn(|| connect_on(&state, virt(), Collect::default()));
+            until_flag(&state.hw_connecting);
+            // as a disconnect does first
+            state.hw_epoch.fetch_add(1, Ordering::AcqRel);
+            drop(ending);
+            let e = c.join().unwrap().unwrap_err();
+            assert!(e.contains("disconnected while it connected"), "{e}");
+        });
+        assert!(
+            state.hw_virtual.lock().unwrap().is_none(),
+            "the virtual arm was opened"
+        );
+    }
+
+    // A command sent for a session that has ended is not carried out on the
+    // next one; a Stop goes to whichever session there is.
+    #[test]
+    fn a_command_for_an_ended_session_is_not_carried_out_on_the_next() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let a = connect_on(&state, virt(), Collect::default())
+            .unwrap()
+            .session_id
+            .unwrap();
+        let b = connect_on(&state, virt(), Collect::default())
+            .unwrap()
+            .session_id
+            .unwrap();
+        let (arm, _) = virtual_arm(&state).unwrap();
+        let e = ask(&state, Some(a), HwRequest::TorqueOn).unwrap_err();
+        assert!(e.contains("has ended"), "{e}");
+        assert!((0..6).all(|i| !arm.snapshot(i).torque_on));
+        ask(&state, Some(b), HwRequest::TorqueOn).unwrap();
+        assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+        ask(&state, None, HwRequest::Stop).unwrap();
+        let e = ask(&state, Some(b), HwRequest::TorqueOn).unwrap_err();
+        assert!(e.to_lowercase().contains("stop"), "{e}");
+        disconnect(&state).unwrap();
     }
 }

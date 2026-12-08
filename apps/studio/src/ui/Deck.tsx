@@ -5,7 +5,8 @@
 //     PD hold target: the thumb is the target, ▲ is the measured joint.
 //     A real arm that holds is moved only by holding − / + (hold-to-run): the
 //     track and the typed value stay locked.
-//   Motion: saved poses and the last plan's report.
+//   Motion: saved poses and the last plan's report. A real arm that can move
+//     goes to a pose (or home) only while its Go button is held.
 // ============================================================
 import {
   useCallback,
@@ -16,12 +17,13 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
+  type ReactNode,
 } from "react";
 import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
 import { kbd } from "../keys";
-import { JOG_SPEED, hwCanJog, hwJogLatch, hwOwnsPose } from "../hw/hwSlice";
+import { JOG_SPEED, goToNote, hwCanJog, hwJogLatch, hwOwnsPose, hwTarget } from "../hw/hwSlice";
 import { holdToRun } from "../hw/holdToRun";
 import { Icon } from "./icons";
 import {
@@ -143,14 +145,46 @@ function Nudge({ dir, i, disabled, label }: { dir: -1 | 1; i: number; disabled: 
  *  focus or the tab is hidden, or the button goes away (Stop, torque off).
  *  Space or Enter held does the same. */
 function HwNudge({ dir, i, label }: { dir: -1 | 1; i: number; label: string }) {
+  return (
+    <HoldButton className="jb-nudge" label={label} press={(h) => useStore.getState().hwJogPress(h, i, dir)}>
+      <Icon name={dir < 0 ? "minus" : "plus"} size={15} stroke={2.1} />
+    </HoldButton>
+  );
+}
+
+/** A hold-to-run control for the real arm: it moves while held (press,
+ *  Space or Enter), and stops on let go, on leaving it, on another button
+ *  (a context menu can swallow the main one's release), on a lost window or
+ *  a hidden tab. `press` sends one heartbeat of hold `h`. */
+function HoldButton({
+  press,
+  label,
+  className,
+  disabled = false,
+  title,
+  children,
+}: {
+  press: (h: number) => Promise<boolean>;
+  label: string;
+  className: string;
+  disabled?: boolean;
+  title?: string;
+  children: ReactNode;
+}) {
+  // the newest press, so a hold keeps one controller while what it sends may change
+  const pressRef = useRef(press);
+  pressRef.current = press;
   const hold = useMemo(
     () =>
       holdToRun(
-        (h) => useStore.getState().hwJogPress(h, i, dir),
+        (h) => pressRef.current(h),
         (h) => useStore.getState().hwJogRelease(h),
       ),
-    [i, dir],
+    [],
   );
+  useEffect(() => {
+    if (disabled) hold.stop();
+  }, [disabled, hold]);
   useEffect(() => {
     const stop = () => hold.stop();
     const hidden = () => {
@@ -172,9 +206,10 @@ function HwNudge({ dir, i, label }: { dir: -1 | 1; i: number; label: string }) {
   const isKey = (e: KeyboardEvent) => e.key === " " || e.key === "Enter";
   return (
     <button
-      className="jb-nudge"
+      className={className}
       aria-label={label}
-      title={`${label} (hold)`}
+      disabled={disabled}
+      title={title ?? `${label} (hold)`}
       onPointerDown={(e: PointerEvent) => {
         // another button (a context menu can swallow the main one's release)
         if (e.button !== 0) {
@@ -206,7 +241,7 @@ function HwNudge({ dir, i, label }: { dir: -1 | 1; i: number; label: string }) {
         hold.stop();
       }}
     >
-      <Icon name={dir < 0 ? "minus" : "plus"} size={15} stroke={2.1} />
+      {children}
     </button>
   );
 }
@@ -663,7 +698,21 @@ function MotionDeck() {
   const deletePose = useStore((s) => s.deletePose);
   const planMoveToPose = useStore((s) => s.planMoveToPose);
   const planMoveJ = useStore((s) => s.planMoveJ);
+  // a connected arm owns the pose: Go buttons move it, hold-to-run
+  const arm = useStore((s) => hwOwnsPose(s));
+  const moves = useStore((s) => hwCanJog(s.hw));
+  const target = useStore((s) => hwTarget(s.hw));
   if (!robot) return null;
+  const go = (q: number[]) => (h: number) => useStore.getState().hwMovePress(h, q);
+  const home = new Array(robot.ndof).fill(0);
+  let hint: ReactNode = <>plan a jerk-limited move to any of them · {kbd("1")} to jog the joints</>;
+  if (arm && target) {
+    hint = goToNote(target, robot.jointNames);
+  } else if (arm && moves) {
+    hint = "hold Go to move the arm there · let go to stop · a straight line, not checked for collisions · the gripper stays";
+  } else if (arm) {
+    hint = "turn the torque on to move the arm to a pose";
+  }
   return (
     <section className="deck" aria-label="Poses">
       <header className="deck-head">
@@ -671,16 +720,23 @@ function MotionDeck() {
         <span className="deck-sub mono">
           {poses.length} saved
         </span>
-        <span className="deck-hint">plan a jerk-limited move to any of them · {kbd("1")} to jog the joints</span>
+        <span className="deck-hint">{hint}</span>
         <span className="sp" />
-        <button
-          className="btn"
-          title="plan a jerk-limited MOVE_J to all-zero"
-          onClick={() => void planMoveJ(new Array(robot.ndof).fill(0))}
-        >
-          <Icon name="home" size={15} />
-          Plan to home
-        </button>
+        {arm ? (
+          <HoldButton className="btn" label="go home" disabled={!moves} press={go(home)}>
+            <Icon name="home" size={15} />
+            Go home
+          </HoldButton>
+        ) : (
+          <button
+            className="btn"
+            title="plan a jerk-limited MOVE_J to all-zero"
+            onClick={() => void planMoveJ(home)}
+          >
+            <Icon name="home" size={15} />
+            Plan to home
+          </button>
+        )}
         <SavePose />
       </header>
       <div className="motion-body">
@@ -693,10 +749,17 @@ function MotionDeck() {
               <span className="pose-name" title={p.name}>
                 {p.name}
               </span>
-              <button className="btn small" onClick={() => void planMoveToPose(p.name)} title={`plan a move to ${p.name}`}>
-                <Icon name="motion" size={14} />
-                Move to
-              </button>
+              {arm ? (
+                <HoldButton className="btn small" label={`go to ${p.name}`} disabled={!moves} press={go(p.q)}>
+                  <Icon name="motion" size={14} />
+                  Go to
+                </HoldButton>
+              ) : (
+                <button className="btn small" onClick={() => void planMoveToPose(p.name)} title={`plan a move to ${p.name}`}>
+                  <Icon name="motion" size={14} />
+                  Move to
+                </button>
+              )}
               <button
                 className="icon-btn small"
                 aria-label={`delete ${p.name}`}

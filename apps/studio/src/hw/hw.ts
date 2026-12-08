@@ -123,6 +123,16 @@ export interface HwJog {
   latched: string | null;
   /** the joint being jogged, if one is */
   joint: number | null;
+  /** the pose a held "go to" heads for, if one is held */
+  target: HwTarget | null;
+}
+
+/** A held "go to" (hold-to-run, a straight line in joint space). */
+export interface HwTarget {
+  /** the arm's goals are at the pose, as far as it reaches */
+  arrived: boolean;
+  /** joints (0-based) the pose takes past their soft limits: they stop short */
+  short: number[];
 }
 
 /** Camel-case mirror of `HwEndedEvent` ("hw://ended"). */

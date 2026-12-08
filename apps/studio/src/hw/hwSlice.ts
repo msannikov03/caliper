@@ -31,6 +31,7 @@ import {
   type HwInfo,
   type HwPort,
   type HwStateEvent,
+  type HwTarget,
 } from "./hw";
 
 type Get = () => StudioState;
@@ -102,6 +103,10 @@ export interface HwSlice {
   /** One press of a held jog control (holdToRun's heartbeat): never waits for
    *  the busy flag, never sets it. Resolves whether the hold is still on. */
   hwJogPress: (hold: number, joint: number, dir: 1 | -1) => Promise<boolean>;
+  /** Press (or keep pressing) a "go to": the arm joints head for `target`
+   *  (rad per joint; the gripper stays) while presses of `hold` keep coming.
+   *  As hwJogPress otherwise; let go with hwJogRelease. */
+  hwMovePress: (hold: number, target: number[]) => Promise<boolean>;
   /** The jog control let go: hold `hold`, and every one before it, is over. */
   hwJogRelease: (hold: number) => void;
   /** A new jog speed, °/s (clamped to JOG_SPEED); kept once the session took it. */
@@ -156,6 +161,21 @@ export function hwCanJog(hw: HwInfo | null): boolean {
     !!hw.jog &&
     !hw.jog.latched
   );
+}
+
+/** The "go to" held, if one is: arrived or not, and the joints that stop short. */
+export function hwTarget(hw: HwInfo | null): HwTarget | null {
+  return hw?.jog?.target ?? null;
+}
+
+/** What the deck says of a held "go to": there, or which joints stop short. */
+export function goToNote(t: HwTarget, names: string[]): string {
+  const short = t.short.map((i) => names[i] ?? `joint ${i + 1}`);
+  if (short.length > 0) {
+    const are = short.length === 1 ? "stops" : "stop";
+    return `${short.join(", ")} ${are} short: past the arm's range${t.arrived ? " · there" : ""}`;
+  }
+  return t.arrived ? "there · let go" : "going…";
 }
 
 /** Why the jog latched (a joint stopped following), while the latch is what
@@ -309,6 +329,26 @@ function afterSettling(p: Promise<unknown>): void {
 
 /** Still the session `sid`: what a reply says belongs on screen. */
 const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
+
+/** A hold-to-run press out to the session: never waits for busy (like Stop)
+ *  and never holds it; on only while the session that took it is still the
+ *  one connected. A refusal is shown, and the press is not on. */
+async function pressOut(
+  get: Get,
+  set: Set,
+  cmd: string,
+  args: Record<string, unknown>,
+): Promise<boolean> {
+  const sid = get().hw?.sessionId;
+  if (sid === undefined) return false;
+  try {
+    const on = await invoke<boolean>(cmd, { sessionId: sid, ...args });
+    return still(get, sid) && on === true;
+  } catch (e) {
+    if (still(get, sid)) set({ hwError: String(e) });
+    return false;
+  }
+}
 
 /** A request to the session thread, one at a time, with the busy flag around
  *  it. Its reply lands only on the session that asked: an arm lost or
@@ -579,16 +619,12 @@ export function hwSlice(set: Set, get: Get): HwSlice {
 
     hwJogSpeed: JOG_SPEED.default,
 
-    async hwJogPress(hold, joint, dir) {
-      const sid = get().hw?.sessionId;
-      if (sid === undefined) return false;
-      try {
-        const on = await invoke<boolean>("hw_jog", { sessionId: sid, hold, joint, dir });
-        return still(get, sid) && on === true;
-      } catch (e) {
-        if (still(get, sid)) set({ hwError: String(e) });
-        return false;
-      }
+    hwJogPress(hold, joint, dir) {
+      return pressOut(get, set, "hw_jog", { hold, joint, dir });
+    },
+
+    hwMovePress(hold, target) {
+      return pressOut(get, set, "hw_move_to", { hold, target });
     },
 
     hwJogRelease(hold) {

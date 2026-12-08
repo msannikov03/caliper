@@ -22,7 +22,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
-import { _flushHw, _resetHw } from "./hwSlice";
+import { _flushHw, _resetHw, goToNote } from "./hwSlice";
 import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwStateEvent } from "./hw";
 import wire from "./wire.fixture.json";
 
@@ -493,6 +493,19 @@ describe("a connected arm", () => {
   });
 });
 
+describe("what a held go-to says", () => {
+  const names = ["shoulder_pan", "shoulder_lift", "elbow_flex"];
+  it("going, there, and the joints that stop short", () => {
+    expect(goToNote({ arrived: false, short: [] }, names)).toBe("going…");
+    expect(goToNote({ arrived: true, short: [] }, names)).toBe("there · let go");
+    expect(goToNote({ arrived: false, short: [1] }, names)).toBe("shoulder_lift stops short: past the arm's range");
+    expect(goToNote({ arrived: true, short: [0, 2] }, names)).toBe(
+      "shoulder_pan, elbow_flex stop short: past the arm's range · there",
+    );
+    expect(goToNote({ arrived: false, short: [7] }, names)).toMatch(/^joint 8 stops short/);
+  });
+});
+
 describe("jogging", () => {
   beforeEach(async () => {
     replyWith(ok7);
@@ -508,6 +521,21 @@ describe("jogging", () => {
     expect(useStore.getState().hwBusy).toBe(true);
     useStore.getState().hwJogRelease(3);
     expect(invoked("hw_jog_release")[0][1]).toEqual({ sessionId: 7, hold: 3 });
+  });
+
+  it("a go-to press names its session, hold and pose, and leaves busy alone; refused, it is not on", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? true : undefined));
+    useStore.setState({ hwBusy: true });
+    expect(await useStore.getState().hwMovePress(4, [0, 0.5, -0.25, 0, 0, 0])).toBe(true);
+    // as the backend reads it (pinned in the wire fixture)
+    expect(invoked("hw_move_to")[0][1]).toEqual(wire.moveReq);
+    expect(useStore.getState().hwBusy).toBe(true);
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_move_to") throw "turn the torque on first";
+      return undefined;
+    });
+    expect(await useStore.getState().hwMovePress(5, [0, 0, 0, 0, 0, 0])).toBe(false);
+    expect(useStore.getState().hwError).toContain("torque on");
   });
 
   it("a press answered false, refused, or for a session that ended is not on", async () => {

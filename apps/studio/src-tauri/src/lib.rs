@@ -3929,6 +3929,7 @@ pub fn run() {
             policy::live_policy_status,
             hw::hw_ports,
             hw::hw_jog,
+            hw::hw_move_to,
             hw::hw_jog_release,
             hw::hw_jog_speed,
             hw::hw_jog_clear,

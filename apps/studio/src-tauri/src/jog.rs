@@ -14,6 +14,11 @@
 //!   its calibrated range (all its servo can reach), past its limit. The session
 //!   then holds the arm where it is. Clearing the latch never resumes a jog; a
 //!   new press does.
+//! - A held "go to" button (a saved pose, home) moves every joint it names
+//!   toward its target on one straight line in joint space: the joint with the
+//!   farthest to go moves at `speed`, the others in proportion, and all arrive
+//!   together. Joints it does not name keep their last goals. Arrived, it sends
+//!   nothing more; let go anywhere on the way, the arm stops there.
 //! - Each hold of a button has its own id, rising. However a press ends (let
 //!   go, Stop, a latch, a lost heartbeat), its hold is over: a press of it that
 //!   arrives late (requests can overtake each other on the way) is ignored, and
@@ -43,11 +48,21 @@ pub enum JogStep {
     Latch(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Within this of its target a joint has arrived, rad.
+const ARRIVED: f64 = 1e-9;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Motion {
+    /// One joint's button, +1 or -1.
+    Joint { joint: usize, dir: i8 },
+    /// Toward a pose: each joint's target, or `None` to keep its last goal.
+    Target(Vec<Option<f64>>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Press {
     hold: u64,
-    joint: usize,
-    dir: i8,
+    motion: Motion,
     /// Time since the press was last renewed, s.
     age: f64,
 }
@@ -115,7 +130,44 @@ impl Jog {
     /// hold that is over, or older than the one held, is ignored: `Ok(false)`.
     /// Refused while latched.
     pub fn press(&mut self, hold: u64, joint: usize, dir: i8) -> Result<bool, String> {
-        if hold <= self.over || self.press.is_some_and(|p| hold < p.hold) {
+        if !self.admit(hold)? {
+            return Ok(false);
+        }
+        if joint >= self.hard.len() {
+            return Err(format!("no joint {joint}"));
+        }
+        if dir != 1 && dir != -1 {
+            return Err(format!("a jog goes +1 or -1, not {dir}"));
+        }
+        self.hold(hold, Motion::Joint { joint, dir });
+        Ok(true)
+    }
+
+    /// Press (or keep pressing) a "go to" button as part of hold `hold`: every
+    /// joint with a target heads for it, the others keep their last goals. A
+    /// renewed press may change the target. As [`press`](Jog::press) otherwise.
+    pub fn press_target(&mut self, hold: u64, target: Vec<Option<f64>>) -> Result<bool, String> {
+        if !self.admit(hold)? {
+            return Ok(false);
+        }
+        let n = self.hard.len();
+        if target.len() != n {
+            return Err(format!("{} targets for {n} joints", target.len()));
+        }
+        if target.iter().flatten().any(|t| !t.is_finite()) {
+            return Err(format!("not a pose: {target:?}"));
+        }
+        if target.iter().all(Option::is_none) {
+            return Err("a pose with no joint to move".into());
+        }
+        self.hold(hold, Motion::Target(target));
+        Ok(true)
+    }
+
+    /// Whether a press of `hold` may go on: `Ok(false)` for a hold that is
+    /// over or older than the one held; refused while latched.
+    fn admit(&mut self, hold: u64) -> Result<bool, String> {
+        if hold <= self.over || self.press.as_ref().is_some_and(|p| hold < p.hold) {
             return Ok(false);
         }
         if let Some(why) = &self.latched {
@@ -124,25 +176,21 @@ impl Jog {
             self.over = self.over.max(hold);
             return Err(format!("{why}; clear it first"));
         }
-        if joint >= self.hard.len() {
-            return Err(format!("no joint {joint}"));
-        }
-        if dir != 1 && dir != -1 {
-            return Err(format!("a jog goes +1 or -1, not {dir}"));
-        }
+        Ok(true)
+    }
+
+    fn hold(&mut self, hold: u64, motion: Motion) {
         self.press = Some(Press {
             hold,
-            joint,
-            dir,
+            motion,
             age: 0.0,
         });
-        Ok(true)
     }
 
     /// Hold `hold` let go: it, and every hold before it, is over.
     pub fn release(&mut self, hold: u64) {
         self.over = self.over.max(hold);
-        if self.press.is_some_and(|p| p.hold <= hold) {
+        if self.press.as_ref().is_some_and(|p| p.hold <= hold) {
             self.press = None;
         }
     }
@@ -166,7 +214,25 @@ impl Jog {
 
     /// The joint and direction held, if any.
     pub fn jogging(&self) -> Option<(usize, i8)> {
-        self.press.map(|p| (p.joint, p.dir))
+        match self.press.as_ref()?.motion {
+            Motion::Joint { joint, dir } => Some((joint, dir)),
+            Motion::Target(_) => None,
+        }
+    }
+
+    /// The pose a held "go to" heads for, if one is held.
+    pub fn target(&self) -> Option<&[Option<f64>]> {
+        match &self.press.as_ref()?.motion {
+            Motion::Target(t) => Some(t),
+            Motion::Joint { .. } => None,
+        }
+    }
+
+    /// Whether the goals `last` are at the target held (`None`: no target
+    /// held).
+    pub fn arrived(&self, last: &[f64]) -> Option<bool> {
+        let t = self.target()?;
+        Some(far(t, last) <= ARRIVED)
     }
 
     pub fn latched(&self) -> Option<&str> {
@@ -218,8 +284,28 @@ impl Jog {
             self.end_press();
             return JogStep::Idle;
         }
+        let reach = self.speed * step;
         let mut goal = last.to_vec();
-        goal[p.joint] += f64::from(p.dir) * self.speed * step;
+        match &p.motion {
+            Motion::Joint { joint, dir } => goal[*joint] += f64::from(*dir) * reach,
+            Motion::Target(t) => {
+                // one straight line: the joint farthest off moves at the
+                // speed, the others in proportion
+                let far = far(t, last);
+                if far <= ARRIVED {
+                    return JogStep::Idle;
+                }
+                for (g, t) in goal.iter_mut().zip(t) {
+                    if let Some(t) = *t {
+                        *g = if far <= reach {
+                            t
+                        } else {
+                            *g + (t - *g) * (reach / far)
+                        };
+                    }
+                }
+            }
+        }
         JogStep::Goal(goal)
     }
 
@@ -250,6 +336,16 @@ impl Jog {
         }
         None
     }
+}
+
+/// How far the goals `last` are from the target, on the joint farthest off,
+/// rad.
+fn far(target: &[Option<f64>], last: &[f64]) -> f64 {
+    target
+        .iter()
+        .zip(last)
+        .filter_map(|(t, l)| t.map(|t| (t - l).abs()))
+        .fold(0.0, f64::max)
 }
 
 #[cfg(test)]
@@ -291,6 +387,132 @@ mod tests {
         let g = goal(j.tick(0.02, &last, &last));
         assert!((g[2] - (0.3 - 0.5 * 0.02)).abs() < 1e-12);
         assert_eq!(j.jogging(), Some((2, -1)));
+    }
+
+    /// Hold a "go to" from `last` until it sends nothing more (renewing the
+    /// press each tick); every goal sent, in order.
+    fn run_to(
+        j: &mut Jog,
+        hold: u64,
+        target: &[Option<f64>],
+        last: &[f64],
+        dt: f64,
+    ) -> Vec<Vec<f64>> {
+        let mut last = last.to_vec();
+        let mut sent = Vec::new();
+        for _ in 0..10_000 {
+            j.press_target(hold, target.to_vec()).unwrap();
+            match j.tick(dt, &last, &last) {
+                JogStep::Goal(g) => {
+                    last = g.clone();
+                    sent.push(g);
+                }
+                JogStep::Idle => return sent,
+                JogStep::Latch(why) => panic!("latched: {why}"),
+            }
+        }
+        panic!("never arrived");
+    }
+
+    // Every joint named heads for its target on one straight line: the one
+    // farthest off at the speed, the others in proportion; all arrive
+    // together, exactly; joints not named keep their last goals.
+    #[test]
+    fn a_target_is_reached_on_one_straight_line() {
+        let mut j = jog();
+        let start = [0.0, 0.0, 0.3, 0.0, 0.0, 0.5];
+        let target = [Some(1.0), Some(-0.5), None, Some(0.0), Some(0.25), None];
+        let sent = run_to(&mut j, 1, &target, &start, 0.05);
+        // 1.0 rad at 0.5 rad/s in 0.05 s steps
+        assert_eq!(sent.len(), 40);
+        for g in &sent {
+            let k = g[0];
+            assert!((g[1] + 0.5 * k).abs() < 1e-12, "{g:?}");
+            assert!((g[4] - 0.25 * k).abs() < 1e-12, "{g:?}");
+            assert_eq!((g[2], g[3], g[5]), (0.3, 0.0, 0.5));
+        }
+        for w in sent.windows(2) {
+            assert!(
+                w[1][0] - w[0][0] <= 0.5 * 0.05 + 1e-12,
+                "faster than the speed"
+            );
+        }
+        assert_eq!(sent.last().unwrap(), &vec![1.0, -0.5, 0.3, 0.0, 0.25, 0.5]);
+        assert_eq!(j.arrived(sent.last().unwrap()), Some(true));
+        assert_eq!(j.arrived(&start), Some(false));
+        assert_eq!(j.jogging(), None);
+    }
+
+    // At the target already: nothing is sent; a joint press has no target.
+    #[test]
+    fn a_target_already_reached_sends_nothing() {
+        let mut j = jog();
+        let at = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let target: Vec<_> = at.iter().map(|&x| Some(x)).collect();
+        assert_eq!(j.press_target(1, target), Ok(true));
+        assert_eq!(j.tick(0.01, &at, &at), JogStep::Idle);
+        j.press(2, 0, 1).unwrap();
+        assert_eq!(j.target(), None);
+        assert_eq!(j.arrived(&at), None);
+    }
+
+    // A "go to" is hold-to-run like a jog: it dies without its heartbeat, and
+    // stops where it is let go; a late press of it is ignored.
+    #[test]
+    fn a_target_stops_where_it_is_let_go() {
+        let mut j = jog();
+        let last = [0.0; 6];
+        let target = vec![Some(1.0); 6];
+        j.press_target(1, target.clone()).unwrap();
+        let g = goal(j.tick(0.05, &last, &last));
+        j.release(1);
+        assert_eq!(j.tick(0.05, &g, &g), JogStep::Idle);
+        assert_eq!(j.press_target(1, target.clone()), Ok(false));
+        j.press_target(2, target.clone()).unwrap();
+        assert_eq!(j.tick(0.3, &g, &g), JogStep::Idle, "no heartbeat for 0.3 s");
+        assert_eq!(j.target(), None);
+        assert_eq!(j.press_target(2, target), Ok(false));
+    }
+
+    // A renewed press may change the target (a drag): the line runs from the
+    // last goal to the new target.
+    #[test]
+    fn a_renewed_press_may_move_the_target() {
+        let mut j = jog();
+        let last = [0.0; 6];
+        let mut target = vec![None; 6];
+        target[0] = Some(1.0);
+        j.press_target(1, target.clone()).unwrap();
+        let g = goal(j.tick(0.05, &last, &last));
+        target[0] = Some(-1.0);
+        j.press_target(1, target).unwrap();
+        let g2 = goal(j.tick(0.05, &g, &g));
+        assert!((g2[0] - (g[0] - 0.025)).abs() < 1e-12, "{g:?} {g2:?}");
+    }
+
+    // A joint that does not follow latches a "go to" as it does a jog.
+    #[test]
+    fn a_target_whose_joint_does_not_follow_latches() {
+        let mut j = jog();
+        let last = [0.0; 6];
+        j.press_target(1, vec![Some(1.0); 6]).unwrap();
+        let mut stuck = last;
+        stuck[3] = -0.2;
+        assert!(matches!(j.tick(0.01, &last, &stuck), JogStep::Latch(_)));
+        assert_eq!(j.target(), None);
+        let e = j.press_target(2, vec![Some(1.0); 6]).unwrap_err();
+        assert!(e.contains("clear it first"), "{e}");
+        assert_eq!(j.over(), 2, "a refused hold is over");
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_pose() {
+        let mut j = jog();
+        assert!(j.press_target(1, vec![Some(0.0); 5]).is_err());
+        assert!(j.press_target(2, vec![Some(f64::NAN); 6]).is_err());
+        assert!(j.press_target(3, vec![Some(f64::INFINITY); 6]).is_err());
+        assert!(j.press_target(4, vec![None; 6]).is_err());
+        assert_eq!(j.target(), None);
     }
 
     #[test]

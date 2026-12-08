@@ -229,6 +229,10 @@ struct IkRequest {
     /// gripper, which a drag never moves.
     #[serde(default)]
     locked: Vec<usize>,
+    /// The governed solve only: the tip's position first, its orientation as
+    /// near as the joints that move allow (see `governed_ik`).
+    #[serde(default, rename = "positionFirst")]
+    position_first: bool,
 }
 
 /// Singularity + manipulability report for the HUD and the tip ellipsoid.
@@ -855,19 +859,40 @@ fn solve_ik_governed(
     if let Some(&i) = req.locked.iter().find(|&&i| i >= model.ndof) {
         return Err(format!("no joint {i} to lock"));
     }
-    Ok(governed_ik(model, frame, &target, &req.seed, &req.locked))
+    Ok(governed_ik(
+        model,
+        frame,
+        &target,
+        &req.seed,
+        &req.locked,
+        req.position_first,
+    ))
 }
+
+/// How much an orientation error weighs against a position error in a
+/// `position_first` solve: 1 rad as much as 5 cm. Measured on the SO-101 with
+/// its gripper locked (5 joints for a 6-D pose): a 10 cm sideways drag needs
+/// the pan, which turns the tip; at weight 1 the tip follows 1 cm of the 10,
+/// at 0.05 it follows within 3 mm, turned by just the pan's yaw.
+const POSITION_FIRST_ROT_WEIGHT: f64 = 0.05;
 
 /// The governed solve: 12 damped least-squares steps from `seed` (each at most
 /// 0.3 rad on its largest joint), damping raised near a singularity, every
 /// joint clamped to the model's limits. No restarts: the answer stays on the
 /// seed's branch, as a real arm needs. Joints in `locked` keep their seed.
+///
+/// `position_first`: the error is the position (in the tip's frame) and the
+/// orientation weighted by POSITION_FIRST_ROT_WEIGHT, so an arm with fewer
+/// joints than a pose has (a 5-joint arm) puts its tip where it is dragged and
+/// turns it as little as it can; `residual` is then the position error (m).
+/// Otherwise the error is the pose's twist, as before.
 fn governed_ik(
     model: &Model,
     frame: usize,
     target: &Se3,
     seed: &[f64],
     locked: &[usize],
+    position_first: bool,
 ) -> IkSolution {
     let gov = SingularityGovernor::new(SingularityParams::default());
     let n = model.ndof;
@@ -875,10 +900,26 @@ fn governed_ik(
     let mut residual = f64::INFINITY;
     for _ in 0..12 {
         let t_cur = fk_frame(model, &q, frame);
-        let e_tw = Se3(t_cur.0.inverse() * target.0).log().0; // [v; ω], body frame
-        let e = DVector::from_iterator(6, e_tw.iter().copied());
-        residual = e.norm();
-        if residual < 1e-6 {
+        let w = if position_first {
+            POSITION_FIRST_ROT_WEIGHT
+        } else {
+            1.0
+        };
+        let e = if position_first {
+            // body frame, as the Jacobian: the position error seen from the
+            // tip, and the rotation still to turn
+            let r = t_cur.0.rotation;
+            let ep = r.inverse() * (target.0.translation.vector - t_cur.0.translation.vector);
+            let er = (r.inverse() * target.0.rotation).scaled_axis() * w;
+            residual = ep.norm();
+            DVector::from_column_slice(&[ep.x, ep.y, ep.z, er.x, er.y, er.z])
+        } else {
+            let e_tw = Se3(t_cur.0.inverse() * target.0).log().0; // [v; ω], body frame
+            let e = DVector::from_iterator(6, e_tw.iter().copied());
+            residual = e.norm();
+            e
+        };
+        if e.norm() < 1e-6 {
             break;
         }
         let (_, mut j) = jacobian(model, &q, frame, JacFrame::Body);
@@ -898,6 +939,10 @@ fn governed_ik(
         // a locked joint does not move: no column, so no step for it
         for &i in locked {
             j.column_mut(i).fill(0.0);
+        }
+        // the rotation rows at the rotation error's weight
+        for r in 3..6 {
+            j.row_mut(r).scale_mut(w);
         }
         let lambda2 = gov.damping_sq(sigma_min).max(1e-10); // C¹ ramp; floor keeps SPD
         let jt = j.transpose();
@@ -4324,16 +4369,16 @@ mod tests {
         q_true[0] += 0.15;
         q_true[2] -= 0.1;
         q_true[3] += 0.1;
-        let res = governed_ik(&m, tip, &so101_tip(&m, &q_true), &seed, &[5]);
+        let res = governed_ik(&m, tip, &so101_tip(&m, &q_true), &seed, &[5], false);
         assert!(res.success, "residual {}", res.residual);
         assert_eq!(res.q[5], seed[5]);
         // a pose only the gripper reaches: unlocked, the solve moves it;
         // locked, never
         let mut far = seed;
         far[5] = 0.2;
-        let free = governed_ik(&m, tip, &so101_tip(&m, &far), &seed, &[]);
+        let free = governed_ik(&m, tip, &so101_tip(&m, &far), &seed, &[], false);
         assert!((free.q[5] - seed[5]).abs() > 0.1, "{:?}", free.q);
-        let res = governed_ik(&m, tip, &so101_tip(&m, &far), &seed, &[5]);
+        let res = governed_ik(&m, tip, &so101_tip(&m, &far), &seed, &[5], false);
         assert_eq!(res.q[5], seed[5]);
     }
 
@@ -4349,12 +4394,108 @@ mod tests {
         q_true[0] += 0.25;
         q_true[1] -= 0.2;
         q_true[2] += 0.25;
-        let res = governed_ik(&m, tip, &so101_tip(&m, &q_true), &seed, &[5]);
+        let res = governed_ik(&m, tip, &so101_tip(&m, &q_true), &seed, &[5], false);
         assert!(res.residual < 1e-6, "residual {}", res.residual);
     }
 
     // A locked joint keeps its seed even outside the model's limits (a real
     // arm's reading): it is not clamped.
+    /// Drag the tip `steps` cm along world `d` from `seed` (orientation kept),
+    /// each frame seeded off the last answer, the gripper locked: how far the
+    /// tip moved along `d` (m), its worst position error, the worst arm-joint
+    /// change of one frame (rad), and the gripper's last value.
+    fn drag_cm(
+        m: &Model,
+        seed: &[f64],
+        d: [f64; 3],
+        steps: u32,
+        position_first: bool,
+    ) -> (f64, f64, f64, f64) {
+        let tip = m.tip_frame();
+        let t0 = fk_frame(m, seed, tip);
+        let p0 = t0.0.translation.vector;
+        let d = nalgebra::Vector3::from(d);
+        let (mut q, mut worst_err, mut worst_jump) = (seed.to_vec(), 0.0f64, 0.0f64);
+        for k in 1..=steps {
+            let mut t = t0;
+            t.0.translation.vector += d * (0.01 * f64::from(k));
+            let res = governed_ik(m, tip, &t, &q, &[5], position_first);
+            let jump = q
+                .iter()
+                .zip(&res.q)
+                .take(5)
+                .map(|(a, b)| (b - a).abs())
+                .fold(0.0, f64::max);
+            worst_jump = worst_jump.max(jump);
+            let got = fk_frame(m, &res.q, tip).0.translation.vector;
+            worst_err = worst_err.max((got - t.0.translation.vector).norm());
+            q = res.q;
+        }
+        let moved = (fk_frame(m, &q, tip).0.translation.vector - p0).dot(&d);
+        (moved, worst_err, worst_jump, q[5])
+    }
+
+    // A 5-joint arm (the SO-101, gripper locked) dragged sideways: the tip
+    // must turn with the pan. The pose's twist as the error holds the
+    // orientation and barely moves; position first follows the drag.
+    #[test]
+    fn position_first_follows_a_sideways_drag() {
+        let m = so101();
+        let seed = [0.0, 0.4, -0.6, 0.3, 0.0, 0.2];
+        let (moved, _, _, _) = drag_cm(&m, &seed, [1.0, 0.0, 0.0], 10, false);
+        assert!(moved < 0.02, "the twist error moved it {moved}");
+        let (moved, err, jump, grip) = drag_cm(&m, &seed, [1.0, 0.0, 0.0], 10, true);
+        assert!(moved > 0.095, "{moved}");
+        assert!(err < 0.005, "{err}");
+        assert!(jump < 20f64.to_radians(), "{jump}");
+        assert_eq!(grip, seed[5]);
+        // and toward and up, from another pose
+        let seed = [0.3, -0.2, 0.5, 0.6, -0.4, 0.2];
+        for d in [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]] {
+            let (moved, err, _, _) = drag_cm(&m, &seed, d, 10, true);
+            assert!(moved > 0.095 && err < 0.005, "{d:?}: {moved} {err}");
+        }
+    }
+
+    // A pose the arm can take whole (its own, moved): position first still
+    // gets the orientation too, and says success on the position.
+    #[test]
+    fn position_first_reaches_a_reachable_pose_whole() {
+        let m = so101();
+        let seed = [0.0, 0.4, -0.6, 0.3, 0.0, 0.2];
+        let q_true = [0.1, 0.35, -0.5, 0.25, 0.1, 0.2];
+        let target = so101_tip(&m, &q_true);
+        let res = governed_ik(&m, m.tip_frame(), &target, &seed, &[5], true);
+        let got = so101_tip(&m, &res.q);
+        assert!(res.success, "{} {:?}", res.residual, res.q);
+        assert!((got.0.translation.vector - target.0.translation.vector).norm() < 1e-3);
+        assert!(
+            got.0.rotation.angle_to(&target.0.rotation) < 1f64.to_radians(),
+            "{:?}",
+            res.q
+        );
+        assert!(
+            (res.residual - (got.0.translation.vector - target.0.translation.vector).norm()).abs()
+                < 1e-9
+        );
+        // the same tip yawed 20° in place: the arm cannot (its pan moves the
+        // tip); the residual is still the position's alone
+        let mut yawed = target;
+        yawed.0.rotation =
+            nalgebra::UnitQuaternion::from_axis_angle(&nalgebra::Vector3::z_axis(), 0.35)
+                * yawed.0.rotation;
+        let res = governed_ik(&m, m.tip_frame(), &yawed, &seed, &[5], true);
+        let got = so101_tip(&m, &res.q);
+        assert!(
+            got.0.rotation.angle_to(&yawed.0.rotation) > 2f64.to_radians(),
+            "the yaw cannot be met"
+        );
+        assert!(
+            (res.residual - (got.0.translation.vector - yawed.0.translation.vector).norm()).abs()
+                < 1e-9
+        );
+    }
+
     #[test]
     fn a_locked_joint_is_not_clamped() {
         let m = so101();
@@ -4362,8 +4503,34 @@ mod tests {
         let seed = [0.0, 0.4, -0.6, 0.3, 0.0, hi + 0.05];
         let mut q_true = seed;
         q_true[0] += 0.2;
-        let res = governed_ik(&m, m.tip_frame(), &so101_tip(&m, &q_true), &seed, &[5]);
+        let res = governed_ik(
+            &m,
+            m.tip_frame(),
+            &so101_tip(&m, &q_true),
+            &seed,
+            &[5],
+            false,
+        );
         assert_eq!(res.q[5], hi + 0.05);
+    }
+
+    // What the UI sends (hwSlice's drag): camelCase positionFirst, a frame by
+    // name; both new fields default off for every older caller.
+    #[test]
+    fn ik_request_reads_the_drag_and_the_old_shape() {
+        let eye = "[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]";
+        let r: IkRequest = serde_json::from_str(&format!(
+            r#"{{"target":{eye},"seed":[0,0],"frame":"moving_jaw","locked":[5],"positionFirst":true}}"#
+        ))
+        .unwrap();
+        assert!(r.position_first);
+        assert_eq!(r.locked, vec![5]);
+        assert_eq!(r.frame.as_deref(), Some("moving_jaw"));
+        let r: IkRequest =
+            serde_json::from_str(&format!(r#"{{"target":{eye},"seed":[0,0],"frame":null}}"#))
+                .unwrap();
+        assert!(!r.position_first);
+        assert!(r.locked.is_empty());
     }
 
     #[test]
@@ -4377,6 +4544,7 @@ mod tests {
             seed: vec![0.0; m.ndof],
             frame: None,
             locked: vec![],
+            position_first: false,
         };
         let goal = se3_from_col_major(&req.target).unwrap();
         let res = ik(&m, tip, &goal, &req.seed, &IkOpts::default());

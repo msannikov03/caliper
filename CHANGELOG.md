@@ -166,10 +166,15 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   through the same limits as a jog, and stops where it is let go (or when the
   pointer is let go anywhere, the window loses focus or the tab is hidden).
   Each drag frame is solved by the governed IK, seeded off the last solution,
-  with the gripper locked: a drag never opens or closes it. A frame that would
-  swing an arm joint more than 20° (IK flipping to another branch near a
-  singularity) is not followed, and the Arm card says so. **Tested against the
-  virtual arm only.**
+  with the gripper locked: a drag never opens or closes it. With five joints
+  left, the tip goes where it is dragged and turns only as the arm must
+  (position first: `solve_ik_governed` takes `positionFirst`; a sideways drag
+  turns the tip with the pan). A frame that would swing an arm joint more than
+  20° (IK flipping to another branch near a singularity) is not followed, and
+  the Arm card says so. **Tested in parts:** the IK on the SO-101 model, one
+  hold retargeted on the virtual arm, the drag logic and its wiring in unit
+  tests; the drag itself not yet driven in the running app, nor on a real
+  arm.
 - `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;
   `OutsideLimits::HoldOrInward` on `SafetyConfig`; `SafetyMonitor::lag` and
   `set_ceiling`;

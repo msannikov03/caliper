@@ -1636,6 +1636,36 @@ mod tests {
         assert_eq!(l.jog().unwrap().joint, None);
     }
 
+    // A tip drag is ONE hold whose target moves: its first press is where the
+    // arm is (there at once), the next ones new targets on the same hold. An
+    // arrived target must not end the hold: each new one moves the arm again.
+    #[test]
+    fn one_hold_retargeted_follows_each_new_target() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        go_for(&mut l, 7, &q0, 0.2).unwrap();
+        assert!(l.jog().unwrap().target.unwrap().arrived);
+        let mut want = q0.clone();
+        for k in 1..=3 {
+            want[1] = q0[1] + 0.05 * f64::from(k);
+            want[3] = q0[3] - 0.03 * f64::from(k);
+            move_to(&mut l, 7, &want).unwrap();
+            tick(&mut l, 1);
+            assert!(!l.jog().unwrap().target.unwrap().arrived, "target {k}");
+            go_for(&mut l, 7, &want, 0.4).unwrap();
+            let q = q_now(&mut l);
+            assert!(
+                (q[1] - want[1]).abs() < 0.5f64.to_radians()
+                    && (q[3] - want[3]).abs() < 0.5f64.to_radians(),
+                "target {k}: {q:?} {want:?}"
+            );
+        }
+        // and a target back where it started, same hold
+        go_for(&mut l, 7, &q0, 0.6).unwrap();
+        assert!((q_now(&mut l)[1] - q0[1]).abs() < 0.5f64.to_radians());
+        assert!(l.jog().unwrap().target.unwrap().arrived);
+    }
+
     // A pose past a joint's soft limit: that joint stops at the limit, and
     // the deck is told which joint stops short.
     #[test]

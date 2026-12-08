@@ -690,7 +690,9 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         {
           solve: async (target, seed) => {
             const res = await invoke<IkSolution>("solve_ik_governed", {
-              req: { target, seed, frame, locked: [GRIPPER] },
+              // position first: 5 joints cannot hold a 6-D pose while
+              // the tip moves sideways (lib.rs governed_ik)
+              req: { target, seed, frame, locked: [GRIPPER], positionFirst: true },
             });
             return res.q;
           },

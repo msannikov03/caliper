@@ -554,7 +554,7 @@ describe("dragging the tip of a real arm", () => {
     useStore.getState().hwDragTo(POSE);
     await vi.advanceTimersByTimeAsync(0);
     expect(invoked("solve_ik_governed")[0][1]).toEqual({
-      req: { target: POSE, seed: AT, frame: "moving_jaw", locked: [5] },
+      req: { target: POSE, seed: AT, frame: "moving_jaw", locked: [5], positionFirst: true },
     });
     await vi.advanceTimersByTimeAsync(100);
     const last = moves()[moves().length - 1];

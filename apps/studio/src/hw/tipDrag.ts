@@ -8,7 +8,11 @@
 //   - one solve at a time, the LAST request always solved (a drag that ends
 //     while a solve is out keeps nothing: the hold is over by then);
 //   - seeded off the last solution, not the lagging arm, so frames compose;
-//   - the gripper locked: a drag never opens or closes it;
+//   - the gripper locked: a drag never opens or closes it; with five joints
+//     left, the tip goes where it is dragged and turns only as the arm must
+//     (position first);
+//   - an answer that misses (past the arm's reach, or a turn the arm cannot
+//     make) is followed all the same: the arm goes as near as it can;
 //   - a solution that swings an arm joint more than DRAG_JUMP_DEG from the
 //     last one is refused (near a singularity IK can flip to another branch:
 //     followed, the arm would sweep far for a small drag). The arm keeps the

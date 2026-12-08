@@ -23,6 +23,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
 import { _flushHw, _resetHw } from "./hwSlice";
 import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwStateEvent } from "./hw";
+import wire from "./wire.fixture.json";
 
 const mockInvoke = vi.mocked(invoke);
 const mockListen = vi.mocked(listen);
@@ -121,13 +122,12 @@ describe("connecting", () => {
     expect(useStore.getState().hw).toMatchObject({ sessionId: 7, port: VIRTUAL_PORT, seen: false });
   });
 
-  it("sends a real port's calibration file", async () => {
-    useStore.setState({ hwPort: "/dev/ttyACM0", hwCalibration: "/c/arm.json" });
+  it("sends a real port's calibration file, as the backend reads it", async () => {
+    // wire.connectReq is checked to deserialize in the Rust wire test
+    useStore.setState({ hwPort: wire.connectReq.port, hwCalibration: wire.connectReq.calibration });
     replyWith(ok7);
     await useStore.getState().connectHw();
-    expect(invoked("hw_connect")[0][1]).toEqual({
-      req: { port: "/dev/ttyACM0", calibration: "/c/arm.json" },
-    });
+    expect(invoked("hw_connect")[0][1]).toEqual({ req: wire.connectReq });
   });
 
   it("does not connect a robot other than the SO-101", async () => {
@@ -203,6 +203,30 @@ describe("connecting", () => {
     // the first's disconnect lands before the second connect, never after it
     expect(order.indexOf("hw_disconnect")).toBeLessThan(order.indexOf("hw_connect"));
     expect(order.lastIndexOf("hw_disconnect")).toBeLessThan(order.indexOf("hw_connect"));
+    expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
+  });
+
+  it("a connect right after a forced end waits for its disconnect", async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    let disconnected!: () => void;
+    const order: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      order.push(cmd);
+      if (cmd === "hw_disconnect") await new Promise<void>((r) => (disconnected = r));
+      return cmd === "hw_connect" ? { sessionId: 8, error: null, findings: [] } : undefined;
+    });
+    useStore.getState().setMode("motion");
+    useStore.getState().setMode("jog");
+    const again = useStore.getState().connectHw();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).not.toContain("hw_connect");
+    disconnected();
+    await again;
+    expect(order.filter((c) => c.startsWith("hw_c") || c === "hw_disconnect")).toEqual([
+      "hw_disconnect",
+      "hw_connect",
+    ]);
     expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
   });
 

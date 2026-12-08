@@ -80,9 +80,11 @@ let unlisten: UnlistenFn[] = [];
 let subscribed = false;
 /** bumped by every forced end: a connect from before it is abandoned */
 let epoch = 0;
-/** The last connect's run to its very end. An abandoned connect (a forced end
- *  overtook it) still runs on, to disconnect what it opened; the next connect
- *  waits for it, so that disconnect can never reach the newer session. */
+/** Everything a new connect must wait for: the last connect's run to its very
+ *  end (an abandoned one still runs on, to disconnect what it opened) and every
+ *  disconnect sent since. The backend runs each command on its own thread, so a
+ *  connect sent while a disconnect is still on its way could be overtaken by it,
+ *  and that disconnect would end the newer session. */
 let settling: Promise<void> | null = null;
 /** ends that beat their connect reply, by session, for that reply to apply */
 const endedEarly = new Map<number, HwEndedEvent>();
@@ -210,7 +212,13 @@ export function endHwNow(get: Get, set: Set): void {
   const s = get();
   if (!s.hw && !subscribed && !s.hwConnecting) return;
   teardown({ hwConnecting: false }, set);
-  void invoke("hw_disconnect").catch(() => {});
+  afterSettling(invoke("hw_disconnect").catch(() => {}));
+}
+
+/** Make the next connect wait for `p` too. */
+function afterSettling(p: Promise<unknown>): void {
+  const prev = settling;
+  settling = Promise.all([prev, p]).then(() => {});
 }
 
 /** Still the session `sid`: what a reply says belongs on screen. */
@@ -350,8 +358,10 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       const sid = get().hw?.sessionId;
       if (sid === undefined) return;
       let error: string | null = null;
+      const sent = invoke("hw_disconnect");
+      afterSettling(sent.catch(() => {}));
       try {
-        await invoke("hw_disconnect");
+        await sent;
       } catch (e) {
         error = String(e);
       }

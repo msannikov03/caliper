@@ -711,7 +711,9 @@ describe("dragging the tip of a real arm", () => {
       useStore.getState().hwCartStart(0, 1);
       useStore.getState().hwCartStart(1, 1);
       await vi.advanceTimersByTimeAsync(100);
-      expect(solves().slice(n).every((t) => t[12] === TOOL[12])).toBe(true);
+      const after = solves().slice(n);
+      expect(after.length).toBeGreaterThan(0);
+      expect(after.every((t) => t[12] === TOOL[12] && t[13] > TOOL[13])).toBe(true);
     });
 
     it("nothing without the tool's pose or an arm that can move; onEnd at once", async () => {

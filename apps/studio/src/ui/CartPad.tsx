@@ -46,13 +46,21 @@ export function CartPad() {
     });
   };
 
-  // a let go anywhere, the window's focus, the pad going away or turning off
+  // a let go anywhere, the window's focus, a hidden tab, the pad going away
+  // or turning off
   useEffect(() => {
+    const hidden = () => {
+      if (document.hidden) end();
+    };
     window.addEventListener("pointerup", end, true);
+    window.addEventListener("pointercancel", end, true);
     window.addEventListener("blur", end);
+    document.addEventListener("visibilitychange", hidden);
     return () => {
       window.removeEventListener("pointerup", end, true);
+      window.removeEventListener("pointercancel", end, true);
       window.removeEventListener("blur", end);
+      document.removeEventListener("visibilitychange", hidden);
       end();
     };
     // `end` reads only refs and the store: one listener for the pad's life
@@ -62,6 +70,12 @@ export function CartPad() {
     if (off || playing || mode !== "jog") end();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [off, playing, mode]);
+  // an arm taking the pose mid-press (or giving it back): what the pad was
+  // doing was for the other one
+  useEffect(() => {
+    end();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [arm]);
 
   if (mode !== "jog" || playing || !robot) return null;
   return (

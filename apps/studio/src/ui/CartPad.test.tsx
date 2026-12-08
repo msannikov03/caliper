@@ -126,9 +126,20 @@ describe("CartPad", () => {
     expect(fn("hwDragEnd")).toHaveBeenCalledTimes(1);
   });
 
-  it("a let go anywhere or the window's focus ends it; another mouse button never starts it", async () => {
+  it("a let go anywhere, the window's focus or a hidden tab ends it; another mouse button never starts it", async () => {
     render();
-    for (const end of [() => fire(window, "pointerup"), () => fire(window, "blur")]) {
+    const hide = () =>
+      act(() => {
+        Object.defineProperty(document, "hidden", { value: true, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete (document as { hidden?: boolean }).hidden;
+      });
+    for (const end of [
+      () => fire(window, "pointerup"),
+      () => fire(window, "pointercancel"),
+      () => fire(window, "blur"),
+      hide,
+    ]) {
       fire(btn("+x")!, "pointerdown");
       end();
       await act(() => vi.advanceTimersByTimeAsync(300));
@@ -137,6 +148,22 @@ describe("CartPad", () => {
     fire(btn("+z")!, "pointerdown", { button: 2 });
     await act(() => vi.advanceTimersByTimeAsync(300));
     expect(fn("solveIkGoverned")).not.toHaveBeenCalled();
+  });
+
+  it("an arm taking the pose mid-press ends the model's jog; it does not come back with the arm gone", async () => {
+    render();
+    fire(btn("+z")!, "pointerdown");
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    const n = fn("solveIkGoverned").mock.calls.length;
+    expect(n).toBeGreaterThan(0);
+    S.hw = { ...ARM };
+    render();
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    S.hw = null;
+    render();
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(fn("solveIkGoverned").mock.calls).toHaveLength(n);
+    expect(fn("hwDragEnd")).not.toHaveBeenCalled();
   });
 
   it("the slice ending the arm's jog on its own (Stop, a let go it saw) frees the pad", () => {

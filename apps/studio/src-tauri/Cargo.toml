@@ -1,6 +1,6 @@
 [package]
 name = "studio"
-version = "0.4.0"
+version = "0.4.1"
 description = "Caliper Studio: a desktop workbench for robot arms (kinematics, IK, contact simulation, datasets)"
 authors = ["Caliper contributors"]
 edition = "2021"

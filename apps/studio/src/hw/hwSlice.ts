@@ -153,14 +153,17 @@ export function hwCanJog(hw: HwInfo | null): boolean {
     hw.enabled &&
     !hw.estopped &&
     !hw.check &&
-    !hw.jog?.latched
+    !!hw.jog &&
+    !hw.jog.latched
   );
 }
 
-/** Why the jog latched (a joint stopped following; the arm is held where it
- *  is), while it stays latched. Only a calibrated arm has a jog. */
+/** Why the jog latched (a joint stopped following), while the latch is what
+ *  holds the arm: torque on, no Stop, no check (the arm limp, or stopped,
+ *  says so elsewhere; the latch shows again once it holds). */
 export function hwJogLatch(hw: HwInfo | null): string | null {
-  return hw?.jog?.latched ?? null;
+  if (!hw?.holding || hw.estopped || hw.check) return null;
+  return hw.jog?.latched ?? null;
 }
 
 /** The arm owns the pose: a session is up, or one is being connected. */

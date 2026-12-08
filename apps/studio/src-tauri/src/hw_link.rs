@@ -82,6 +82,9 @@ struct ArmGate {
     /// Anchored at the pose measured when the arm last became able to jog
     /// (torque on, Stop cleared, a check ended): off whenever it cannot.
     armed: bool,
+    /// The latch holds the arm (goal = present, torque on): Clear puts it
+    /// under torque on again. Off once anything else changes the torque.
+    latch_held: bool,
 }
 
 impl ArmGate {
@@ -117,6 +120,7 @@ impl ArmGate {
             monitor,
             jog: Jog::new(params, hard.to_vec(), speed)?,
             armed: false,
+            latch_held: false,
         })
     }
 }
@@ -270,6 +274,12 @@ pub(crate) struct LinkState {
     gate_error: Option<String>,
     /// The jog speed, °/s: kept across calibrations.
     jog_speed_deg: f64,
+    /// The highest hold that is over, across gates: a new gate's jog starts
+    /// with every hold up to it over (a late press of one is not a press).
+    hold_over: u64,
+    /// No motor's torque is known to be off (as last read): one that went off
+    /// by itself (an overload) is not driven on again by a jog's goals.
+    all_hold: bool,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -300,6 +310,8 @@ impl LinkState {
             gate: None,
             gate_error: None,
             jog_speed_deg: JOG_SPEED_DEG,
+            hold_over: 0,
+            all_hold: true,
         }
     }
 
@@ -309,15 +321,30 @@ impl LinkState {
         self.reset_gate();
     }
 
-    /// A new backend, or none: its gate is made at its first read.
+    /// A new backend, or none: its gate is made at its first read. The holds
+    /// over stay over.
     fn reset_gate(&mut self) {
-        self.gate = None;
+        if let Some(g) = self.gate.take() {
+            self.hold_over = self.hold_over.max(g.jog.over());
+        }
         self.gate_error = None;
     }
 
+    /// Hold `hold` is over, gate or none.
+    fn end_hold(&mut self, hold: u64) {
+        self.hold_over = self.hold_over.max(hold);
+        if let Some(g) = &mut self.gate {
+            g.jog.release(hold);
+        }
+    }
+
+    /// A request changed the torque (on, off, Stop, a check): any press ends,
+    /// and the gate re-anchors before its next goal, wherever the arm is then.
     fn stop_jog(&mut self) {
         if let Some(g) = &mut self.gate {
             g.jog.stop();
+            g.armed = false;
+            g.latch_held = false;
         }
     }
 
@@ -375,7 +402,7 @@ impl LinkState {
     }
 
     pub(crate) fn notice(&self) -> Option<String> {
-        self.notice.clone()
+        self.notice.clone().or_else(|| self.gate_error.clone())
     }
 
     pub(crate) fn calib(&self) -> Option<CalibDto> {
@@ -467,8 +494,10 @@ impl LinkState {
     /// whenever it cannot; armed, the jog's goal goes through it. A joint
     /// that stops following, or a goal that cannot be written, latches the
     /// jog, and the arm is held where it is.
-    pub(crate) fn jog_tick(&mut self, dt: f64, q: &[f64]) {
+    pub(crate) fn jog_tick(&mut self, dt: f64, q: &[f64], all_hold: bool) {
+        self.all_hold = all_hold;
         let can = !self.latched
+            && all_hold
             && self.check.is_none()
             && matches!(&self.link, Some(Link::Arm(b)) if b.is_enabled());
         let Some(Link::Arm(b)) = self.link.as_mut() else {
@@ -480,7 +509,10 @@ impl LinkState {
                 None => Err("the model's joint limits are not known".into()),
             };
             match made {
-                Ok(g) => self.gate = Some(g),
+                Ok(mut g) => {
+                    g.jog.release(self.hold_over);
+                    self.gate = Some(g);
+                }
                 Err(e) => self.gate_error = Some(format!("jogging is off: {e}")),
             }
         }
@@ -502,20 +534,28 @@ impl LinkState {
         match g.jog.tick(dt, g.monitor.last(), q) {
             JogStep::Idle => {}
             JogStep::Goal(goal) => {
-                let (safe, verdict) = g.monitor.propose(&goal, JOG_MAX_DT_S);
+                // the gate's own step: the cap over this tick's time, as the
+                // jog's (a jog asking more, say its speed left higher by a
+                // speed change cut off part-way, is held to the cap)
+                let step = if dt.is_finite() {
+                    dt.clamp(0.0, JOG_MAX_DT_S)
+                } else {
+                    0.0
+                };
+                let (safe, verdict) = g.monitor.propose(&goal, step);
                 match b.command_joint_positions(&safe) {
                     Ok(()) => g.monitor.commit(&safe, &verdict),
                     Err(e) => {
                         g.jog.fault(format!("a goal could not be sent ({e})"));
                         g.armed = false;
-                        let _ = b.disable();
+                        g.latch_held = b.disable().is_ok();
                     }
                 }
             }
             // held where it is (goal = present): it stops pushing
             JogStep::Latch(_) => {
                 g.armed = false;
-                let _ = b.disable();
+                g.latch_held = b.disable().is_ok();
             }
         }
     }
@@ -582,7 +622,14 @@ impl LinkState {
                 Link::Arm(_) if checking => {
                     Err("end the calibration check first: it needs the arm limp".into())
                 }
-                Link::Arm(b) => b.enable().map(|()| Vec::new()).map_err(err),
+                Link::Arm(_) => {
+                    // any press ends; the gate re-anchors where the arm is held
+                    self.stop_jog();
+                    let Link::Arm(b) = self.link() else {
+                        unreachable!("matched above");
+                    };
+                    b.enable().map(|()| Vec::new()).map_err(err)
+                }
                 Link::Uncalibrated(_) => Err("calibrate the arm first".into()),
                 Link::Calibrating { .. } => Err("finish or cancel the calibration first".into()),
             },
@@ -664,8 +711,13 @@ impl LinkState {
                 if self.check.is_some() {
                     return Err("the check is under way already".into());
                 }
-                let Link::Arm(b) = self.link() else {
+                if !matches!(self.link(), Link::Arm(_)) {
                     return Err("calibrate the arm first".into());
+                }
+                // the check lets the arm go limp: no press outlives it
+                self.stop_jog();
+                let Link::Arm(b) = self.link() else {
+                    unreachable!("matched above");
                 };
                 let cal = *b.calibration();
                 let inner = CalibrationCheck::start(b.bus_mut(), &cal).map_err(err)?;
@@ -723,9 +775,7 @@ impl LinkState {
             }
             HwRequest::Jog { hold, joint, dir } => self.jog_press(hold, joint, dir, holding),
             HwRequest::JogRelease { hold } => {
-                if let Some(g) = &mut self.gate {
-                    g.jog.release(hold);
-                }
+                self.end_hold(hold);
                 Ok(Vec::new())
             }
             HwRequest::JogSpeed { deg_per_s } => self.jog_speed(deg_per_s),
@@ -736,13 +786,17 @@ impl LinkState {
                 let Some(g) = self.gate.as_mut().filter(|g| g.jog.latched().is_some()) else {
                     return Ok(Vec::new());
                 };
-                g.jog.clear();
-                // held since the latch: torque on again (anchored where it is)
-                if holding && !checking {
+                // held since the latch (and nothing since changed the torque):
+                // under torque on again, before the latch goes, so a failure
+                // leaves it latched
+                if g.latch_held {
                     if let Some(Link::Arm(b)) = self.link.as_mut() {
                         b.enable().map_err(err)?;
                     }
                 }
+                g.jog.clear();
+                g.armed = false;
+                g.latch_held = false;
                 Ok(Vec::new())
             }
         }
@@ -763,6 +817,9 @@ impl LinkState {
                 Some(Link::Arm(b)) if !(b.is_enabled() && holding) => {
                     Some("turn the torque on first".into())
                 }
+                Some(Link::Arm(_)) if !self.all_hold => {
+                    Some("a motor's torque went off: turn the torque on again".into())
+                }
                 Some(Link::Arm(_)) if self.gate.is_none() => Some(
                     self.gate_error
                         .clone()
@@ -775,12 +832,13 @@ impl LinkState {
                 _ => Some("calibrate the arm first".into()),
             }
         };
-        let Some(g) = self.gate.as_mut().filter(|_| refused.is_none()) else {
+        if let Some(why) = refused {
             // a heartbeat of a refused hold must not start it later
-            if let Some(g) = &mut self.gate {
-                g.jog.release(hold);
-            }
-            return Err(refused.unwrap_or_default());
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let Some(g) = self.gate.as_mut() else {
+            unreachable!("refused without a gate");
         };
         match g.jog.press(hold, joint, dir) {
             Ok(true) => Ok(Vec::new()),
@@ -1035,15 +1093,12 @@ impl LinkState {
         } else {
             None
         };
-        // the arm is left as it is, a jog stopped where it is (held), and the
-        // servos at their top speed again: a cap left in them would slow
-        // whatever drives them next (LeRobot never writes it)
-        let jogging = self
-            .gate
-            .as_ref()
-            .is_some_and(|g| g.jog.jogging().is_some());
+        // the arm is left as it is: under torque on, held where it is (no
+        // goal left ahead of it, jogged or lagging), and the servos at their
+        // top speed again: a cap left in them would slow whatever drives them
+        // next (LeRobot never writes it)
         if let Some(Link::Arm(b)) = self.link.as_mut() {
-            if jogging {
+            if b.is_enabled() {
                 let _ = b.disable();
             }
             let _ = b.release_speed_cap();
@@ -1175,7 +1230,7 @@ mod tests {
         for _ in 0..n {
             l.step(0.01).unwrap();
             let q = l.read().unwrap().q.unwrap();
-            l.jog_tick(0.01, &q);
+            l.jog_tick(0.01, &q, true);
         }
     }
 
@@ -1410,6 +1465,172 @@ mod tests {
             end <= hi - 2.5 && end > hi - 4.0,
             "{end}° (model limit {hi}°)"
         );
+    }
+
+    /// The gate's last goal against the pose read now, degrees, per joint.
+    fn anchor_gap(l: &mut LinkState) -> f64 {
+        let q = l.read().unwrap().q.unwrap();
+        let last = l.gate.as_ref().unwrap().monitor.last().to_vec();
+        last.iter()
+            .zip(&q)
+            .map(|(a, b)| (a - b).abs().to_degrees())
+            .fold(0.0, f64::max)
+    }
+
+    // Requests are served several per loop: torque off and on again, or a
+    // check started and ended, between two ticks still end the press and
+    // re-anchor the gate where the arm is (a jog's last goal is ahead of the
+    // arm by its lag; a check leaves it limp).
+    #[test]
+    fn a_torque_change_between_two_ticks_ends_the_press_and_re_anchors() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        hold_for(&mut l, 1, 0, 1, 0.4).unwrap();
+        assert!(
+            anchor_gap(&mut l) > 1.0,
+            "a lag to lose: {}",
+            anchor_gap(&mut l)
+        );
+        ok(&mut l, HwRequest::TorqueOff);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(anchor_gap(&mut l) < 0.2, "{}", anchor_gap(&mut l));
+        // a check started and ended in one batch
+        press(&mut l, 2, 0, 1).unwrap();
+        tick(&mut l, 5);
+        ok(&mut l, HwRequest::CheckStart);
+        assert_eq!(l.jog().unwrap().joint, None, "ended by the check itself");
+        ok(&mut l, HwRequest::CheckEnd);
+        ok(&mut l, HwRequest::TorqueOn);
+        let d = deg(&arm);
+        tick(&mut l, 20);
+        assert_eq!(l.jog().unwrap().joint, None);
+        assert_still(d, deg(&arm), None, 0.3);
+        assert_eq!(press(&mut l, 2, 0, 1).unwrap_err(), HOLD_OVER);
+        // torque on again while jogging: the press ends there too
+        press(&mut l, 3, 0, 1).unwrap();
+        tick(&mut l, 5);
+        ok(&mut l, HwRequest::TorqueOn);
+        assert_eq!(l.jog().unwrap().joint, None);
+    }
+
+    // Ending the session right after letting go: the arm is held where it
+    // is, not left to finish its lag at the servos' top speed.
+    #[test]
+    fn the_session_ending_just_after_a_jog_holds_the_arm_where_it_is() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        hold_for(&mut l, 1, 0, 1, 0.4).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() > 10, "a lag to lose: {s:?}");
+        assert_eq!(l.close(), None);
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() <= 2, "{s:?}");
+        assert_eq!(goal_speeds(&arm), [0; 6]);
+    }
+
+    // The gate holds every goal to its own cap over the tick's time: a jog
+    // asking more (its speed left higher by a speed change cut off part-way)
+    // goes no faster than the cap.
+    #[test]
+    fn the_gate_holds_a_faster_jog_to_its_cap() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        let g = l.gate.as_mut().unwrap();
+        g.monitor.set_ceiling(Some(10f64.to_radians())).unwrap();
+        let d = deg(&arm);
+        hold_for(&mut l, 1, 0, 1, 1.0).unwrap();
+        let moved = deg(&arm)[0] - d[0];
+        assert!((8.0..11.0).contains(&moved), "{moved}°");
+    }
+
+    // A hold refused or let go of while there is no gate (calibrating), or
+    // before a calibration made a new one, stays over with the new gate.
+    #[test]
+    fn a_hold_over_stays_over_across_calibrations() {
+        let (_, mut l) = jog_link();
+        // ended by the heartbeat: only the jog knew it
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 35);
+        assert_eq!(l.jog().unwrap().joint, None);
+        ok(&mut l, HwRequest::CalibrateStart);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert_eq!(press(&mut l, 1, 0, 1).unwrap_err(), HOLD_OVER);
+        // refused, and let go of, with no gate at all
+        ok(&mut l, HwRequest::CalibrateStart);
+        press(&mut l, 2, 0, 1).unwrap_err();
+        ok(&mut l, HwRequest::JogRelease { hold: 3 });
+        ok(&mut l, HwRequest::CalibrateCancel);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        for hold in 1..=3 {
+            assert_eq!(press(&mut l, hold, 0, 1).unwrap_err(), HOLD_OVER, "{hold}");
+        }
+        press(&mut l, 4, 0, 1).unwrap();
+    }
+
+    // Clear after a latch: the torque goes on again only if the latch still
+    // holds the arm (not after a torque off, whatever the flags read), and a
+    // torque on that fails leaves it latched.
+    #[test]
+    fn clear_takes_the_arm_back_only_from_the_latch() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
+        assert!(l.jog().unwrap().latched.is_some());
+        ok(&mut l, HwRequest::TorqueOff);
+        // torque flags not known count as holding: still no torque on
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(limp(&arm));
+        assert!(!l.is_enabled());
+        assert_eq!(l.jog().unwrap().latched, None);
+        // latched again, then a motor gone when Clear tries
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        hold_for(&mut l, 2, 0, 1, 2.0).unwrap_err();
+        assert!(l.jog().unwrap().latched.is_some());
+        arm.set_mute(3, true);
+        l.serve(HwRequest::JogClear, true).unwrap_err();
+        assert!(
+            l.jog().unwrap().latched.is_some(),
+            "kept: the arm was not taken back"
+        );
+        arm.set_mute(3, false);
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(l.is_enabled());
+    }
+
+    // A motor whose torque went off by itself (an overload trip) stops the
+    // jog, and presses are refused: no goal drives it on again.
+    #[test]
+    fn a_motor_that_let_go_stops_the_jog() {
+        let (_, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 5);
+        l.step(0.01).unwrap();
+        let q = l.read().unwrap().q.unwrap();
+        l.jog_tick(0.01, &q, false);
+        assert_eq!(l.jog().unwrap().joint, None);
+        let e = press(&mut l, 2, 0, 1).unwrap_err();
+        assert!(e.contains("torque went off"), "{e}");
+    }
+
+    // Limits that leave a joint no range: no gate, said in the notice and to
+    // every press.
+    #[test]
+    fn a_gate_that_cannot_be_made_says_why() {
+        let (_, _, mut l) = arm_link(None);
+        l.set_model_limits(vec![Some((0.0, 0.01)); 6]);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(l.jog().is_none());
+        let n = l.notice().unwrap();
+        assert!(n.contains("jogging is off"), "{n}");
+        let e = press(&mut l, 1, 0, 1).unwrap_err();
+        assert!(e.contains("jogging is off"), "{e}");
     }
 
     // Torque off, a calibration and the end of the session give the servos

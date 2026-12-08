@@ -110,7 +110,7 @@ describe("jogging a real arm (hold-to-run)", () => {
     enabled: true,
     estopped: false,
     check: null,
-    jog: null as null | { speedDeg: number; latched: string | null; joint: number | null },
+    jog: { speedDeg: 30, latched: null } as null | { speedDeg: number; latched: string | null; joint?: number | null },
   };
   beforeEach(() => {
     press.mockClear();
@@ -153,6 +153,16 @@ describe("jogging a real arm (hold-to-run)", () => {
     expect(clear).toHaveBeenCalledTimes(1);
   });
 
+  it("a latch is not shown as holding the arm once it is limp, stopped or checked", () => {
+    const latched = { speedDeg: 30, latched: "joint 3 is 12.0° from where it was sent", joint: null };
+    for (const p of [{ holding: false }, { estopped: true }, { check: { final: false, rows: [], error: null } }]) {
+      S.hw = { ...holdingArm, enabled: false, jog: latched, ...p };
+      render();
+      expect(host.querySelector(".deck-latch"), JSON.stringify(p)).toBeNull();
+      expect([...host.querySelectorAll("button")].some((b) => b.textContent === "Clear")).toBe(false);
+    }
+  });
+
   it("jogs only under this session's torque on, with nothing stopping it", () => {
     const off: object[] = [
       { enabled: false },
@@ -162,6 +172,8 @@ describe("jogging a real arm (hold-to-run)", () => {
       { link: "uncalibrated" },
       { seen: false },
       { jog: { speedDeg: 30, latched: "x", joint: null } },
+      // no gate (it could not be made): every press would be refused
+      { jog: null },
     ];
     for (const p of off) {
       S.hw = { ...holdingArm, ...p };

@@ -159,6 +159,11 @@ impl Jog {
         }
     }
 
+    /// The highest hold that is over.
+    pub fn over(&self) -> u64 {
+        self.over
+    }
+
     /// The joint and direction held, if any.
     pub fn jogging(&self) -> Option<(usize, i8)> {
         self.press.map(|p| (p.joint, p.dir))

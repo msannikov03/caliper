@@ -555,7 +555,10 @@ fn run<E: HwEmitter>(
                 failed = 0;
                 if let Some(q) = &st.q {
                     let now = Instant::now();
-                    link.jog_tick(now.duration_since(jog_at).as_secs_f64(), q);
+                    // a motor known to have let go (an overload trip): no goal
+                    // drives it on again
+                    let all_hold = !torque.contains(&Some(false));
+                    link.jog_tick(now.duration_since(jog_at).as_secs_f64(), q, all_hold);
                     jog_at = now;
                 }
                 let hz = rate.tick(Instant::now());

@@ -824,8 +824,14 @@ impl CalibrationCheck {
                 differ.join("; ")
             )));
         }
-        bus.set_torque(false)?;
+        // read while the arm still holds: a refusal leaves it as it was
         let now = read_present(bus)?;
+        bus.set_torque(false).map_err(|e| {
+            calib_err(format!(
+                "turning the torque off failed ({e}): some joints may be limp and \
+                 others holding. Support the arm, turn the torque off and start again"
+            ))
+        })?;
         Ok(Self {
             cal: *cal,
             min: now,
@@ -836,7 +842,8 @@ impl CalibrationCheck {
     }
 
     /// One reading while the joints are taken to their stops. A joint whose
-    /// reading jumps more than half a turn between two readings fails the check
+    /// reading jumps half a turn or more between two readings (which way it
+    /// went is then unknown) fails the check
     /// (sample every 50 ms or so, as for the calibration: no hand turns a joint
     /// that far in that time).
     pub fn sample(&mut self, bus: &mut FeetechBus) -> Result<[JointCheck; 6], Error> {
@@ -1852,5 +1859,19 @@ mod tests {
         bus.set_torque(true).unwrap();
         CalibrationCheck::start(&mut bus, &cal).unwrap();
         assert_eq!(bus.sync_read_register("torque_enable").unwrap(), vec![0; 6]);
+    }
+
+    // A start refused (here: its first reading fails) leaves the arm holding.
+    #[test]
+    fn a_check_that_cannot_start_leaves_the_arm_holding() {
+        let arm = VirtualArm::so101();
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let cal = calibrate(&arm, &mut bus);
+        bus.set_torque(true).unwrap();
+        // the calibration's three registers answer; everything after does not
+        arm.corrupt_after(18, 1000);
+        assert!(CalibrationCheck::start(&mut bus, &cal).is_err());
+        arm.corrupt_next(0);
+        assert!((0..6).all(|i| arm.snapshot(i).torque_on));
     }
 }

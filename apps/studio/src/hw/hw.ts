@@ -275,6 +275,17 @@ export function motorTone(m: HwMotor): HwTone {
   return "ok";
 }
 
+/** The six motors in one line, for the folded motors card: the hottest and
+ *  the lowest supply, coloured by the worst motor. */
+export function motorsSummary(motors: HwMotor[]): { label: string; tone: HwTone } {
+  if (motors.length === 0) return { label: "", tone: "idle" };
+  const hot = Math.max(...motors.map((m) => m.temperatureC));
+  const low = Math.min(...motors.map((m) => m.voltage));
+  const rank: Record<HwTone, number> = { idle: 0, ok: 1, warn: 2, danger: 3 };
+  const tone = motors.map(motorTone).reduce((a, b) => (rank[b] > rank[a] ? b : a), "ok" as HwTone);
+  return { label: `${hot} °C · ${low.toFixed(1)} V`, tone };
+}
+
 /** A port as the picker lists it. */
 export function portLabel(p: HwPort): string {
   if (p.name === VIRTUAL_PORT) return p.description ?? "Virtual SO-101";

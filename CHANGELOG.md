@@ -75,8 +75,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   session that loses the arm ends with them. The live simulation and a connected
   arm exclude each other; disconnecting or quitting leaves the arm as it is.
   `caliper` gains the opt-in feature `feetech`; `caliper-hal` gains
-  `calibrate_virtual`, `serial_ports` and `FeetechBackend::read_torque`.
-  **Tested against the virtual arm only.**
+  `calibrate_virtual`, `serial_ports` (USB ports first, without Linux's 32
+  reserved `/dev/ttyS*` or macOS's `/dev/tty.*` twin of each `/dev/cu.*`) and
+  `FeetechBackend::read_torque`. **Tested against the virtual arm only.**
 - Studio: the Arm card, in Jog mode with the SO-101 loaded. Pick a port (or the
   virtual SO-101) and the arm's LeRobot calibration file, and Connect: the 3D
   arm and the joint bars follow the real one, and the singularity HUD with it.

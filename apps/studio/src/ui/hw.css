@@ -47,11 +47,53 @@
   font-size: 10.5px;
   color: var(--muted);
 }
+.hw-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .hw-clean {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
-  color: var(--good) !important;
+}
+.hw-clean .hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--good);
+}
+/* --- motors card: folds to its summary line on small windows, where the
+   right column would run over the view's axis gizmo; alarms stay unfolded --- */
+.hw-motors .h-toggle,
+.hw-motors .hw-sum {
+  display: none;
+}
+.hw-motors .h-toggle {
+  width: 20px;
+  height: 20px;
+  margin: -2px -6px -2px auto;
+}
+.hw-motors .h-toggle svg {
+  transition: transform 0.15s ease;
+}
+.hw-motors[data-open] .h-toggle svg {
+  transform: rotate(180deg);
+}
+@media (max-width: 1100px), (max-height: 820px) {
+  .hw-motors .h-toggle {
+    display: grid;
+  }
+  .hw-motors:not([data-open]) .hw-table {
+    display: none;
+  }
+  .hw-motors:not([data-open]) .hw-sum {
+    display: inline;
+    margin-left: 8px;
+    font-size: 11px;
+  }
 }
 .hw-findings .df-fix {
   display: block;

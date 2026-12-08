@@ -14,6 +14,7 @@ import {
   hwControls,
   isSo101,
   motorTone,
+  motorsSummary,
   portLabel,
   VIRTUAL_PORT,
 } from "../hw/hw";
@@ -29,9 +30,14 @@ function HwFindings() {
   if (!findings) return null;
   if (findings.length === 0)
     return (
-      <p className="hint hw-clean">
-        <Icon name="check" size={13} /> No problems found
-      </p>
+      <div className="hw-clean">
+        <span className="hint">
+          <Icon name="check" size={13} /> No problems found
+        </span>
+        <button className="icon-btn small" title="dismiss" aria-label="dismiss" onClick={dismiss}>
+          <Icon name="close" size={12} />
+        </button>
+      </div>
     );
   return (
     <div className="doctor-findings hw-findings">
@@ -201,18 +207,19 @@ function Connected() {
         >
           Check
         </button>
-        <span className="sp" />
+      </div>
+      <div className="hw-foot">
+        <span className="hw-link mono">
+          {hw.seen ? `${Math.round(hw.readHz)} reads/s` : "first read…"}
+          {hw.readErrors > 0 && ` · ${hw.readErrors} failed`}
+        </span>
         <button
-          className="btn ghost"
+          className="btn small ghost"
           title="the arm is left as it is: holding if the torque is on"
           onClick={() => void disconnect()}
         >
           Disconnect
         </button>
-      </div>
-      <div className="hw-link mono">
-        {hw.seen ? `${Math.round(hw.readHz)} reads/s` : "first read…"}
-        {hw.readErrors > 0 && ` · ${hw.readErrors} failed`}
       </div>
       {error && <p className="hint warn">{error}</p>}
       <HwFindings />
@@ -240,12 +247,25 @@ export function HwCard() {
 export function HwMotorsCard() {
   const mode = useStore((s) => s.mode);
   const hw = useStore((s) => s.hw);
+  const [open, setOpen] = useState(false);
   if (mode !== "jog" || !hw || !hw.seen) return null;
   const alarms = hw.motors.filter((m) => m.alarms.length > 0);
+  const sum = motorsSummary(hw.motors);
   return (
-    <div className="card hw-motors">
+    <div className="card hw-motors" data-open={open || undefined}>
       <div className="card-head">
         <span className="card-title">Motors</span>
+        {/* shown folded only (hw.css): the worst of the six, in one line */}
+        <span className={`hw-sum mono tone-${sum.tone}`}>{sum.label}</span>
+        <button
+          className="icon-btn h-toggle"
+          aria-expanded={open}
+          aria-label={open ? "hide the motors" : "show the motors"}
+          title={open ? "hide the motors" : "show the motors"}
+          onClick={() => setOpen((o) => !o)}
+        >
+          <Icon name="chevron" size={13} />
+        </button>
       </div>
       <table className="hw-table">
         <thead>

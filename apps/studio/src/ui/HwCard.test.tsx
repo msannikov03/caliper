@@ -207,11 +207,13 @@ describe("a connected arm", () => {
     expect(S.hwDoctor).toHaveBeenCalled();
   });
 
-  it("says when the check found nothing", () => {
+  it("says when the check found nothing, until dismissed", () => {
     S.hw = connected({ holding: false, enabled: false, motors: motors(false) });
     S.hwFindings = [];
     render(<HwCard />);
     expect(host.textContent).toContain("No problems found");
+    act(() => host.querySelector<HTMLButtonElement>(".hw-clean button")!.click());
+    expect(S.dismissHwFindings).toHaveBeenCalled();
   });
 });
 
@@ -223,6 +225,18 @@ describe("the motors card", () => {
     expect(host.querySelector(".hw-table tbody tr:nth-child(3)")?.className).toBe("tone-danger");
     expect(host.textContent).toContain("elbow_flex: overload");
     expect(host.querySelector(".hw-table tbody td:nth-child(4)")?.textContent).toBe("12%");
+  });
+
+  it("folds to one line, keeping the alarms out", () => {
+    S.hw = connected({ motors: motors(true).map((m, i) => (i === 2 ? { ...m, alarms: ["overload"] } : m)) });
+    render(<HwMotorsCard />);
+    const card = host.querySelector(".hw-motors")!;
+    expect(card.hasAttribute("data-open")).toBe(false);
+    expect(host.querySelector(".hw-sum")?.className).toContain("tone-danger");
+    act(() => host.querySelector<HTMLButtonElement>(".h-toggle")!.click());
+    expect(card.hasAttribute("data-open")).toBe(true);
+    // the alarm line is outside what folds
+    expect(host.querySelector(".hw-table + .hint, .hint.warn")?.textContent).toContain("overload");
   });
 
   it("is absent until the first state", () => {

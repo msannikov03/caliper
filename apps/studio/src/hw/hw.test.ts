@@ -9,6 +9,7 @@ import {
   hwStatePatch,
   isSo101,
   motorTone,
+  motorsSummary,
   portLabel,
   SO101_JOINTS,
   VIRTUAL_PORT,
@@ -198,6 +199,15 @@ describe("controls", () => {
 });
 
 describe("readouts", () => {
+  it("sums the motors up by the worst of them", () => {
+    const ms = motors(Array(6).fill(true));
+    expect(motorsSummary(ms)).toEqual({ label: `${ms[0].temperatureC} °C · ${ms[0].voltage.toFixed(1)} V`, tone: "ok" });
+    const hot = ms.map((m, i) => (i === 4 ? { ...m, temperatureC: 58 } : m));
+    expect(motorsSummary(hot)).toMatchObject({ label: expect.stringContaining("58 °C"), tone: "warn" });
+    const alarm = hot.map((m, i) => (i === 1 ? { ...m, alarms: ["overload"] } : m));
+    expect(motorsSummary(alarm).tone).toBe("danger");
+  });
+
   it("colours a motor by alarms, heat and supply", () => {
     expect(motorTone(motor(1, true))).toBe("ok");
     expect(motorTone(motor(1, true, { alarms: ["overload"] }))).toBe("danger");

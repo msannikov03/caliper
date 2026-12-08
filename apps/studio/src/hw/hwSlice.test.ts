@@ -742,7 +742,10 @@ describe("dragging the tip of a real arm", () => {
   it("the session ending ends the drag", async () => {
     const onEnd = vi.fn();
     useStore.getState().hwDragStart(onEnd);
-    await useStore.getState().disconnectHw();
+    // no end event here: the disconnect tears down once its wait for one runs out
+    const d = useStore.getState().disconnectHw();
+    await vi.advanceTimersByTimeAsync(600);
+    await d;
     expect(onEnd).toHaveBeenCalledTimes(1);
     useStore.getState().hwDragTo([1]);
     await vi.advanceTimersByTimeAsync(0);

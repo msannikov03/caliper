@@ -21,6 +21,7 @@ const ARM = {
   enabled: true,
   estopped: false,
   check: null,
+  motors: [],
   jog: { speedDeg: 30, latched: null, joint: null, target: null },
 };
 

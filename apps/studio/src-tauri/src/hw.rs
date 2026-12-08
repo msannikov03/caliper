@@ -680,7 +680,11 @@ fn holding(torque: &[Option<bool>]) -> bool {
 /// No motor's torque read off: none let go by itself (an overload trip). On
 /// what was last read off, not on the flags: after a trip, a failed read
 /// leaves the flags unknown, and a goal written then would turn the tripped
-/// motor's torque on again (an STS3215 in position mode).
+/// motor's torque on again (in position mode, as the reverse-engineered
+/// STS3215 firmware does; not yet checked on a real servo). So a trip is seen
+/// only while no goals go out: mid-jog, the jog's own next goal (every tick)
+/// turns the motor on again before a read sees it off, and the lag check is
+/// what stops a blocked joint.
 fn all_hold(off: &[bool]) -> bool {
     !off.contains(&true)
 }
@@ -2028,7 +2032,9 @@ mod tests {
         let mut bus = FeetechBus::virtual_so101(&arm);
         bus.write_register(id, "torque_enable", 0).unwrap();
         // a torque read (every 0.5 s) sees it
-        std::thread::sleep(Duration::from_millis(800));
+        out.until("the trip seen", |st| {
+            st.motors.get(2).is_some_and(|m| m.torque_on == Some(false))
+        });
         let r = ask(HwRequest::Jog {
             hold: 1,
             joint: 0,

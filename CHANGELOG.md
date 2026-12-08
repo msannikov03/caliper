@@ -152,9 +152,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   joint's recorded stops or past the model's limits; a joint resting on a
   stop may stay or come in, never go further out. A joint 10° or more from
   where it was sent (an obstacle) stops the jog, and the arm is held where it
-  is until Clear. A motor that lets go by itself (an overload trip) stops
-  the jog until the torque is turned on again, a failed read in between
-  included. Torque off, a calibration and disconnecting put the servos back
+  is until Clear. A motor that lets go by itself (an overload trip) while
+  no jog moves keeps the jog off until the torque is turned on again, a
+  failed read in between included; mid-jog, the jog's next goal may turn it
+  on again before it is seen (unverified on a real servo), and the 10° check
+  is the stop. Torque off, a calibration and disconnecting put the servos back
   to their top speed, for whatever drives them next, once each holding one
   is held where it is (a hold that fails leaves the cap in). **Tested against
   the virtual arm only**; the 10° is a placeholder until a real arm's sag

@@ -206,6 +206,10 @@ export function hwControls(hw: HwInfo): HwControls {
   if (!hw.seen) {
     label = "Connecting";
     tone = "idle";
+  } else if (unread) {
+    // a torque read failed: the flags are unknown until the next one lands
+    label = "Torque unknown";
+    tone = "warn";
   } else if (hw.estopped) {
     label = hw.holding ? "Stopped · holding" : "Stopped · limp";
     tone = "danger";
@@ -236,10 +240,12 @@ export function hwControls(hw: HwInfo): HwControls {
     : {
         label: "Torque on",
         on: true,
-        disabled: hw.estopped || !hw.seen,
+        disabled: hw.estopped || unread,
         title: hw.estopped
           ? "clear the stop first"
-          : "hold the arm where it is (nothing moves)",
+          : unread
+            ? "reading the motors' torque…"
+            : "hold the arm where it is (nothing moves)",
       };
   const doctorBlocked = hw.holding || unread;
   return {

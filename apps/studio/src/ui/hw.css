@@ -1,0 +1,117 @@
+/* --- the arm: connect card + motors card (HwCard.tsx) --- */
+.hw-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.hw-file .mono {
+  font-size: 11.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hw-card .btn-row .sp {
+  flex: 1;
+}
+.hw-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.hw-pill i,
+.hold-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  background: currentColor;
+}
+.tone-ok {
+  color: var(--good);
+}
+.tone-warn {
+  color: var(--caution);
+}
+.tone-danger {
+  color: var(--danger);
+}
+.tone-idle {
+  color: var(--muted);
+}
+.hw-link {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.hw-clean {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--good) !important;
+}
+.hw-findings .df-fix {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+}
+.hw-dismiss {
+  align-self: flex-start;
+}
+
+/* motors */
+.hw-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.hw-table th {
+  text-align: right;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 0 0 4px 6px;
+}
+.hw-table th:first-child,
+.hw-table td:first-child {
+  text-align: left;
+  padding-left: 0;
+}
+.hw-table td {
+  text-align: right;
+  padding: 2px 0 2px 6px;
+  color: var(--text-2);
+}
+.hw-table td small {
+  color: var(--muted);
+  font-size: 10px;
+}
+/* a row's tone colours its readings, not the joint name */
+.hw-table tr.tone-ok td,
+.hw-table tr.tone-idle td {
+  color: var(--text-2);
+}
+.hw-table tr.tone-warn td.mono {
+  color: var(--caution);
+}
+.hw-table tr.tone-danger td.mono {
+  color: var(--danger);
+}
+.hold-dot {
+  color: var(--border-2);
+}
+.hold-dot.on {
+  color: var(--good);
+}
+.hold-dot.unknown {
+  color: transparent;
+  box-shadow: inset 0 0 0 1px var(--muted);
+}
+.hw-motors .hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}

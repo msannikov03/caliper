@@ -1,0 +1,275 @@
+// ============================================================
+// HwCard.tsx — the arm: connect an SO-101 (real or virtual), see whether it
+// holds, Stop, torque, the hardware doctor (left column); and its motors
+// (right column). Jog mode only, and only for the SO-101 or a connected arm.
+// Pure renderers: what to show and offer is decided in hw/hw.ts.
+// ============================================================
+
+import { useEffect, useRef, useState } from "react";
+import { useStore } from "../store";
+import { baseName } from "../commands";
+import { sevClass, sevLabel } from "../doctor/doctor";
+import {
+  connectBlocker,
+  hwControls,
+  isSo101,
+  motorTone,
+  portLabel,
+  VIRTUAL_PORT,
+} from "../hw/hw";
+import { Icon } from "./icons";
+import "./hw.css";
+
+/** How long a real arm's Torque off waits for its second click. */
+const LET_GO_CONFIRM_MS = 3000;
+
+function HwFindings() {
+  const findings = useStore((s) => s.hwFindings);
+  const dismiss = useStore((s) => s.dismissHwFindings);
+  if (!findings) return null;
+  if (findings.length === 0)
+    return (
+      <p className="hint hw-clean">
+        <Icon name="check" size={13} /> No problems found
+      </p>
+    );
+  return (
+    <div className="doctor-findings hw-findings">
+      {findings.map((f, i) => (
+        <div className="df-row" key={`${f.code}-${f.motor ?? ""}-${i}`}>
+          <span className={`sev-chip ${sevClass(f.severity)}`}>{sevLabel(f.severity)}</span>
+          <span className="df-code">{f.code}</span>
+          <span className="df-msg">
+            {f.motor && <b>{f.motor}: </b>}
+            {f.message}
+            {f.fixHint && <span className="df-fix">{f.fixHint}</span>}
+          </span>
+        </div>
+      ))}
+      <button className="btn small ghost hw-dismiss" onClick={dismiss}>
+        Dismiss
+      </button>
+    </div>
+  );
+}
+
+function ConnectForm() {
+  const robot = useStore((s) => s.robot);
+  const ports = useStore((s) => s.hwPorts);
+  const port = useStore((s) => s.hwPort);
+  const calibration = useStore((s) => s.hwCalibration);
+  const connecting = useStore((s) => s.hwConnecting);
+  const error = useStore((s) => s.hwError);
+  const refreshPorts = useStore((s) => s.refreshHwPorts);
+  const setPort = useStore((s) => s.setHwPort);
+  const pickCalibration = useStore((s) => s.pickHwCalibration);
+  const connect = useStore((s) => s.connectHw);
+  const blocker = connectBlocker(port, calibration, isSo101(robot?.jointNames));
+  return (
+    <div className="card hw-card" data-tour="hw-card">
+      <div className="card-head">
+        <span className="card-title">Arm</span>
+        <span className="sp" />
+        <button
+          className="icon-btn small"
+          title="look for serial ports again"
+          aria-label="Refresh ports"
+          onClick={() => void refreshPorts()}
+        >
+          <Icon name="reload" size={14} />
+        </button>
+      </div>
+      <select
+        aria-label="Port"
+        value={port ?? ""}
+        disabled={connecting}
+        onChange={(e) => setPort(e.target.value || null)}
+      >
+        <option value="">Choose a port…</option>
+        {ports.map((p) => (
+          <option key={p.name} value={p.name}>
+            {portLabel(p)}
+          </option>
+        ))}
+      </select>
+      {port && port !== VIRTUAL_PORT && (
+        <div className="hw-file">
+          <span className="mono" title={calibration ?? undefined}>
+            {calibration ? baseName(calibration) : "no calibration file"}
+          </span>
+          <span className="sp" />
+          <button
+            className="btn small ghost"
+            disabled={connecting}
+            title="the arm's LeRobot calibration (.json)"
+            onClick={() => void pickCalibration()}
+          >
+            Choose…
+          </button>
+        </div>
+      )}
+      <button
+        className="btn primary wide"
+        disabled={!!blocker || connecting}
+        title={blocker ?? "connect: reads the arm, moves nothing"}
+        onClick={() => void connect()}
+      >
+        <Icon name="plug" size={14} />
+        {connecting ? "Connecting…" : "Connect"}
+      </button>
+      {blocker && port && <p className="hint">{blocker}</p>}
+      {error && <p className="hint warn">{error}</p>}
+      <HwFindings />
+    </div>
+  );
+}
+
+function Connected() {
+  const hw = useStore((s) => s.hw)!;
+  const busy = useStore((s) => s.hwBusy);
+  const error = useStore((s) => s.hwError);
+  const stop = useStore((s) => s.hwStop);
+  const clearStop = useStore((s) => s.hwClearStop);
+  const torque = useStore((s) => s.hwTorque);
+  const doctor = useStore((s) => s.hwDoctor);
+  const disconnect = useStore((s) => s.disconnectHw);
+  const c = hwControls(hw);
+  // a real arm drops when let go: Torque off asks twice
+  const real = hw.port !== VIRTUAL_PORT;
+  const [confirming, setConfirming] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const letGo = !c.torque.on;
+  const onTorque = () => {
+    if (letGo && real && !confirming) {
+      setConfirming(true);
+      timer.current = window.setTimeout(() => setConfirming(false), LET_GO_CONFIRM_MS);
+      return;
+    }
+    window.clearTimeout(timer.current);
+    setConfirming(false);
+    void torque(c.torque.on);
+  };
+  return (
+    <div className="card hw-card" data-tour="hw-card">
+      <div className="card-head">
+        <span className="card-title" title={hw.port}>
+          Arm · {real ? baseName(hw.port) : "virtual"}
+        </span>
+        <span className="sp" />
+        <span className={`hw-pill tone-${c.tone}`}>
+          <i />
+          {c.label}
+        </span>
+      </div>
+      {c.detail && <p className="hint">{c.detail}</p>}
+      <div className="btn-row">
+        <button
+          className="btn danger"
+          // Stop is never held back by another request
+          disabled={c.stop.clear && busy}
+          title={c.stop.clear ? "clear the latch (the arm keeps holding)" : "hold the arm where it is, and latch"}
+          onClick={() => void (c.stop.clear ? clearStop() : stop())}
+        >
+          <Icon name="stop" size={14} />
+          {c.stop.label}
+        </button>
+        <button
+          className={`btn${confirming ? " danger" : ""}`}
+          disabled={c.torque.disabled || busy}
+          title={c.torque.title}
+          onClick={onTorque}
+        >
+          {confirming ? "Let go? Click again" : c.torque.label}
+        </button>
+        <button
+          className="btn ghost"
+          disabled={c.doctor.disabled || busy}
+          title={c.doctor.title}
+          onClick={() => void doctor()}
+        >
+          Check
+        </button>
+        <span className="sp" />
+        <button
+          className="btn ghost"
+          title="the arm is left as it is: holding if the torque is on"
+          onClick={() => void disconnect()}
+        >
+          Disconnect
+        </button>
+      </div>
+      <div className="hw-link mono">
+        {hw.seen ? `${Math.round(hw.readHz)} reads/s` : "first read…"}
+        {hw.readErrors > 0 && ` · ${hw.readErrors} failed`}
+      </div>
+      {error && <p className="hint warn">{error}</p>}
+      <HwFindings />
+    </div>
+  );
+}
+
+/** Left column: connect, or the connected arm's controls. */
+export function HwCard() {
+  const mode = useStore((s) => s.mode);
+  const robot = useStore((s) => s.robot);
+  const hw = useStore((s) => s.hw);
+  const refreshPorts = useStore((s) => s.refreshHwPorts);
+  const so101 = isSo101(robot?.jointNames);
+  const show = mode === "jog" && !!robot && (so101 || hw !== null);
+  const connected = hw !== null;
+  useEffect(() => {
+    if (show && !connected) void refreshPorts();
+  }, [show, connected, refreshPorts]);
+  if (!show) return null;
+  return connected ? <Connected /> : <ConnectForm />;
+}
+
+/** Right column: the connected arm's motors. */
+export function HwMotorsCard() {
+  const mode = useStore((s) => s.mode);
+  const hw = useStore((s) => s.hw);
+  if (mode !== "jog" || !hw || !hw.seen) return null;
+  const alarms = hw.motors.filter((m) => m.alarms.length > 0);
+  return (
+    <div className="card hw-motors">
+      <div className="card-head">
+        <span className="card-title">Motors</span>
+      </div>
+      <table className="hw-table">
+        <thead>
+          <tr>
+            <th>Joint</th>
+            <th title="temperature">°C</th>
+            <th title="supply voltage">V</th>
+            <th title="load, % of the servo's torque limit">Load</th>
+            <th title="torque on: the motor holds">Hold</th>
+          </tr>
+        </thead>
+        <tbody>
+          {hw.motors.map((m) => (
+            <tr key={m.id} className={`tone-${motorTone(m)}`}>
+              <td>
+                {m.name} <small>{m.id}</small>
+              </td>
+              <td className="mono">{m.temperatureC}</td>
+              <td className="mono">{m.voltage.toFixed(1)}</td>
+              <td className="mono">{Math.round(m.load / 10)}%</td>
+              <td>
+                <i
+                  className={`hold-dot${m.torqueOn === null ? " unknown" : m.torqueOn ? " on" : ""}`}
+                  title={m.torqueOn === null ? "not read yet" : m.torqueOn ? "holding" : "limp"}
+                />
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {alarms.map((m) => (
+        <p key={m.id} className="hint warn">
+          <Icon name="alert" size={12} /> {m.name}: {m.alarms.join(", ")}
+        </p>
+      ))}
+    </div>
+  );
+}

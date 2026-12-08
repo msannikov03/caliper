@@ -19,6 +19,7 @@ import { Hud } from "./ui/Hud";
 import { SingularityHud } from "./ui/SingularityHud";
 import { Transport } from "./ui/Transport";
 import { SimSessionCard, SimSideCard } from "./ui/SimulatePanel";
+import { HwCard, HwMotorsCard } from "./ui/HwCard";
 import { Rail } from "./ui/Rail";
 import { Deck, nudgeJoint } from "./ui/Deck";
 import { usePalette, useTheme } from "./theme";
@@ -304,10 +305,12 @@ export default function App() {
             <div className="hud-col left">
               {!isData && <Hud />}
               {!docked && <SimSessionCard />}
+              <HwCard />
             </div>
             <div className="hud-col right">
               {!isData && <SingularityHud />}
               {!docked && <SimSideCard />}
+              <HwMotorsCard />
             </div>
           </div>
           {!isData && <Transport />}

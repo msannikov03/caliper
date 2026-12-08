@@ -172,9 +172,11 @@ describe("controls", () => {
     expect(c.doctor.disabled).toBe(true);
   });
 
-  it("refuses the doctor while a torque flag is unread", () => {
+  it("offers nothing while a torque flag is unknown", () => {
     const c = hwControls(info({ motors: motors([false, false, null, false, false, false]) }));
+    expect(c.label).toBe("Torque unknown");
     expect(c.doctor.disabled).toBe(true);
+    expect(c.torque).toMatchObject({ label: "Torque on", disabled: true });
   });
 });
 

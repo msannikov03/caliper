@@ -85,6 +85,13 @@ let epoch = 0;
 let endedEarly: HwEndedEvent | null = null;
 let lastAnalyze = 0;
 
+/** The end of session `id` that beat its connect reply, if one did. (A function,
+ *  so the compiler does not take the reset at the top of connectHw as final:
+ *  onEnded sets it while the reply is awaited.) */
+function endedBefore(id: number): HwEndedEvent | null {
+  return endedEarly?.sessionId === id ? endedEarly : null;
+}
+
 /** The arm owns the pose: a session is up, or one is being connected. */
 export function hwOwnsPose(s: StudioState): boolean {
   return s.hw !== null || connectsInFlight > 0;
@@ -276,7 +283,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
           void invoke("hw_disconnect").catch(() => {});
           return;
         }
-        const early = endedEarly?.sessionId === dto.sessionId ? endedEarly : null;
+        const early = endedBefore(dto.sessionId);
         if (early) {
           teardown(hwEndedPatch(early), set);
           return;
@@ -342,4 +349,19 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       set({ hwFindings: null, hwError: null });
     },
   };
+}
+
+// ---- test seams ----
+
+/** Run the rAF flush now (test helper only). */
+export function _flushHw(get: Get, set: Set): void {
+  flush(get, set);
+}
+
+/** Drop all module-level stream state (test helper only). */
+export function _resetHw(): void {
+  stopStream();
+  connectsInFlight = 0;
+  endedEarly = null;
+  lastAnalyze = 0;
 }

@@ -32,11 +32,13 @@ function useJointSource() {
   const playing = useStore((s) => s.playing);
   const live = useStore((s) => s.live);
   const liveTarget = useStore((s) => s.liveTarget);
+  const hw = useStore((s) => s.hw);
   // A live session hands the bars back: they stop being the pose (physics
   // owns that) and become editors of the hold target the arm is pulled
-  // toward. Baked playback owns everything.
+  // toward. Baked playback owns everything, and so does a connected arm: the
+  // bars show where the real joints are.
   const driving = !!robot && !!live && mode === "simulate" && liveTarget.length === robot.ndof;
-  const locked = playing || (mode === "simulate" && !driving);
+  const locked = playing || hw !== null || (mode === "simulate" && !driving);
   return { robot, q, driving, locked, liveTarget, live, mode, playing };
 }
 

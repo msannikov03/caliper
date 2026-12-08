@@ -2301,6 +2301,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
+    /// Poll until `f` holds: the live thread runs on its own clock, and on a
+    /// loaded machine a fixed sleep is not enough. Panics naming `what` after 5 s.
+    fn until(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: did not happen within 5 s"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Poll until the live thread has buffered at least one recorded frame.
+    fn until_frames_buffered(state: &AppState) {
+        until("frames buffered", || {
+            live_record_status_impl(state)
+                .unwrap()
+                .is_some_and(|s| s.buffered_frames > 0)
+        });
+    }
+
     // -- pacing math (pure, no clock) --
 
     #[test]
@@ -2355,7 +2377,7 @@ mod tests {
         assert!((dto.emit_hz - 1.0 / (17.0 * 1e-3)).abs() < 1e-9);
         assert!(dto.props.is_empty());
 
-        sleep_ms(150);
+        until("three state events", || em.states().len() >= 3);
         let states = em.states();
         assert!(states.len() >= 3, "only {} state events", states.len());
         for w in states.windows(2) {
@@ -2381,7 +2403,9 @@ mod tests {
         // set a target mid-run: subsequent events carry it
         let tgt = vec![0.1, 0.05];
         live_set_target_impl(&state, &tgt).unwrap();
-        sleep_ms(100);
+        until("target reaches the state stream", || {
+            em.last_state().target == tgt
+        });
         assert_eq!(em.last_state().target, tgt);
 
         // stop: ended("stopped"), status null
@@ -2399,11 +2423,11 @@ mod tests {
     fn builtin_pause_freezes_and_reset_zeroes_clock() {
         let state = pendulum_state();
         let (em, _dto) = start_builtin(&state, vec![0.2, -0.1]);
-        sleep_ms(80);
+        until("state events", || em.states().len() >= 3);
 
         // pause: one transition event, then ticks stop advancing
         live_pause_impl(&state, true).unwrap();
-        sleep_ms(50);
+        until("paused state event", || em.last_state().paused);
         let a = em.last_state();
         assert!(a.paused);
         sleep_ms(100);
@@ -2413,7 +2437,7 @@ mod tests {
         // reset(None) emits one state EVEN WHILE PAUSED, with tick/t back to 0
         // (chosen semantics: reset rebuilds the loop → tick and t restart at 0).
         live_reset_impl(&state, None).unwrap();
-        sleep_ms(50);
+        until("reset state event (tick 0)", || em.last_state().tick == 0);
         let r = em.last_state();
         assert_eq!(r.tick, 0);
         assert!(r.t.abs() < 1e-12);
@@ -2422,7 +2446,10 @@ mod tests {
 
         // resume: stepping continues from the reset clock
         live_pause_impl(&state, false).unwrap();
-        sleep_ms(80);
+        until("stepping resumes", || {
+            let s = em.last_state();
+            !s.paused && s.tick > 0
+        });
         let s = em.last_state();
         assert!(!s.paused);
         assert!(s.tick > 0);
@@ -2453,13 +2480,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dto.ndof, 2);
-        sleep_ms(60);
+        until("state events", || !em.states().is_empty());
 
         // Jump far from the old monitor anchor: the rebuilt loop must hold the
         // NEW pose, not rate-limit-fight its way back or snap.
         let far = vec![0.8, -0.5];
         live_reset_impl(&state, Some(far.clone())).unwrap();
-        sleep_ms(700); // settle under PD + gravity FF
+        // settle under PD + gravity FF
+        until("joints settle at the new pose", || {
+            em.last_state()
+                .q
+                .iter()
+                .zip(&far)
+                .all(|(&qi, &fi)| (qi - fi).abs() < 0.05)
+        });
         let s = em.last_state();
         for (i, (&qi, &fi)) in s.q.iter().zip(&far).enumerate() {
             assert!((qi - fi).abs() < 0.05, "joint {i} at {qi} not holding {fi}");
@@ -2630,7 +2664,7 @@ mod tests {
         assert!((g.closed_target - 0.0008).abs() < 1e-12, "{g:?}");
         assert!((g.open_target - 0.0392).abs() < 1e-12, "{g:?}");
 
-        sleep_ms(80);
+        until("state events", || !em.states().is_empty());
         let s = em.last_state();
         let gs = s.gripper.expect("state events carry the gripper");
         assert!(!gs.closed, "a session starts with the gripper open");
@@ -2651,11 +2685,16 @@ mod tests {
         )
         .unwrap();
         let g = dto.gripper.unwrap();
-        sleep_ms(60);
+        until("state events", || !em.states().is_empty());
         let before = em.last_state().target;
 
         live_gripper_impl(&state, true).unwrap();
-        sleep_ms(120);
+        until("gripper closes and tracks its target", || {
+            let s = em.last_state();
+            s.target[g.index] == g.closed_target
+                && s.gripper.is_some_and(|gs| gs.closed)
+                && (s.q[g.index] - g.closed_target).abs() < 0.01
+        });
         let s = em.last_state();
         assert_eq!(s.target[g.index], g.closed_target);
         assert_eq!(
@@ -2674,7 +2713,10 @@ mod tests {
         assert!(s.held.is_none());
 
         live_gripper_impl(&state, false).unwrap();
-        sleep_ms(120);
+        until("gripper reopens", || {
+            let s = em.last_state();
+            s.target[g.index] == g.open_target && s.gripper.is_some_and(|gs| !gs.closed)
+        });
         let s = em.last_state();
         assert_eq!(s.target[g.index], g.open_target);
         assert!(!s.gripper.unwrap().closed);
@@ -2689,7 +2731,7 @@ mod tests {
         let dto =
             live_start_on(&state, gripper_req(vec![0.0, 0.0], None, None), em.clone()).unwrap();
         assert!(dto.gripper.is_none(), "dyn_pendulum2 has no gripper");
-        sleep_ms(60);
+        until("state events", || !em.states().is_empty());
         let s = em.last_state();
         assert!(s.gripper.is_none() && s.held.is_none());
 
@@ -2747,11 +2789,17 @@ mod tests {
         .unwrap();
         let g = dto.gripper.unwrap();
         live_gripper_impl(&state, true).unwrap();
-        sleep_ms(100);
+        until("gripper closed", || {
+            em.states()
+                .last()
+                .is_some_and(|s| s.gripper.as_ref().is_some_and(|g| g.closed))
+        });
         assert!(em.last_state().gripper.unwrap().closed);
 
         live_reset_impl(&state, None).unwrap();
-        sleep_ms(100);
+        until("reset reopens the gripper", || {
+            em.last_state().gripper.is_some_and(|g| !g.closed)
+        });
         let s = em.last_state();
         assert!(
             !s.gripper.unwrap().closed,
@@ -2819,7 +2867,7 @@ mod tests {
         req.success = Some(lift_cube(0.05));
         let em = Collect::default();
         live_start_on(&state, req, em.clone()).expect("builtin start with a predicate");
-        sleep_ms(120);
+        until("state events", || em.states().len() >= 3);
         let states = em.states();
         assert!(!states.is_empty());
         assert!(
@@ -2833,7 +2881,7 @@ mod tests {
     fn no_predicate_means_no_verdict() {
         let state = pendulum_state();
         let (em, _dto) = start_builtin(&state, vec![0.1, 0.0]);
-        sleep_ms(80);
+        until("state events", || !em.states().is_empty());
         assert!(em.last_state().success.is_none());
         live_stop_impl(&state).unwrap();
     }
@@ -2891,6 +2939,7 @@ mod tests {
         sleep_ms(250);
         live_set_target_impl(&state, &[-0.15, 0.2]).unwrap();
         sleep_ms(250);
+        until_frames_buffered(&state);
 
         let st = live_record_status_impl(&state)
             .unwrap()
@@ -2918,7 +2967,7 @@ mod tests {
         let started2 = live_record_start_impl(&state, start_req(&dir, "place", None)).unwrap();
         assert_eq!(started2.episode_index, 1);
         assert_eq!(started2.fps, 50); // the default
-        sleep_ms(200);
+        until_frames_buffered(&state);
         let dropped = live_record_stop_impl(&state, false).unwrap();
         assert!(!dropped.saved);
         assert_eq!(dropped.episode_index, None);
@@ -2998,7 +3047,7 @@ mod tests {
         let err = live_record_finish_impl(&state).unwrap_err();
         assert!(err.contains("stop the take first"), "got: {err}");
 
-        sleep_ms(150);
+        until_frames_buffered(&state);
         live_record_stop_impl(&state, true).unwrap();
         let err = live_record_stop_impl(&state, true).unwrap_err();
         assert!(err.contains("not recording"), "got: {err}");
@@ -3124,7 +3173,7 @@ mod tests {
 
         live_record_start_impl(&state, start_req(&dir, "keep", Some(50))).unwrap();
         assert!(dir.exists());
-        sleep_ms(150);
+        until_frames_buffered(&state);
         assert!(live_record_stop_impl(&state, true).unwrap().saved);
         live_record_finish_impl(&state).unwrap();
         assert!(dir.exists(), "an accepted start must leave its dataset");
@@ -3140,7 +3189,7 @@ mod tests {
         let dir = rec_dir("reset");
 
         live_record_start_impl(&state, start_req(&dir, "spoiled", Some(50))).unwrap();
-        sleep_ms(200);
+        until_frames_buffered(&state);
         assert!(
             live_record_status_impl(&state)
                 .unwrap()
@@ -3150,7 +3199,11 @@ mod tests {
         );
 
         live_reset_impl(&state, None).unwrap();
-        sleep_ms(100);
+        until("the reset invalidates the take", || {
+            live_record_status_impl(&state)
+                .unwrap()
+                .is_some_and(|s| !s.recording)
+        });
         let st = live_record_status_impl(&state)
             .unwrap()
             .expect("the dataset stays open across a reset");
@@ -3161,7 +3214,7 @@ mod tests {
 
         // and the dataset still records: the next take saves normally
         live_record_start_impl(&state, start_req(&dir, "clean", Some(50))).unwrap();
-        sleep_ms(200);
+        until_frames_buffered(&state);
         assert!(live_record_stop_impl(&state, true).unwrap().saved);
         assert_eq!(live_record_finish_impl(&state).unwrap().episodes, 1);
 
@@ -3175,13 +3228,15 @@ mod tests {
     #[test]
     fn pausing_mid_take_freezes_capture_and_resumes_the_same_take() {
         let state = pendulum_state();
-        let (_em, _dto) = start_builtin(&state, vec![0.2, -0.1]);
+        let (em, _dto) = start_builtin(&state, vec![0.2, -0.1]);
         let dir = rec_dir("pause");
 
         live_record_start_impl(&state, start_req(&dir, "paused", Some(50))).unwrap();
-        sleep_ms(200);
+        until_frames_buffered(&state);
         live_pause_impl(&state, true).unwrap();
-        sleep_ms(60);
+        until("paused state event", || {
+            em.states().last().is_some_and(|s| s.paused)
+        });
         let a = live_record_status_impl(&state)
             .unwrap()
             .unwrap()
@@ -3195,7 +3250,11 @@ mod tests {
         assert_eq!(a, b, "a paused sim captures no frames");
 
         live_pause_impl(&state, false).unwrap();
-        sleep_ms(200);
+        until("the same take keeps capturing after resume", || {
+            live_record_status_impl(&state)
+                .unwrap()
+                .is_some_and(|s| s.buffered_frames > b)
+        });
         let stopped = live_record_stop_impl(&state, true).unwrap();
         assert!(stopped.saved);
         assert!(stopped.frames > b, "the same take continues after resume");
@@ -3219,11 +3278,11 @@ mod tests {
         let dir = rec_dir("sessionend");
 
         live_record_start_impl(&state, start_req(&dir, "held", Some(50))).unwrap();
-        sleep_ms(200);
+        until_frames_buffered(&state);
         assert!(live_record_stop_impl(&state, true).unwrap().saved);
         // leave a take running: ending the session must drop it, not save it
         live_record_start_impl(&state, start_req(&dir, "aborted", Some(50))).unwrap();
-        sleep_ms(150);
+        until_frames_buffered(&state);
 
         live_stop_impl(&state).unwrap(); // joins the thread → finalize is done
         assert!(live_record_status_impl(&state).unwrap().is_none());
@@ -3238,18 +3297,23 @@ mod tests {
     fn state_events_carry_the_recording_flag() {
         let state = pendulum_state();
         let (em, _dto) = start_builtin(&state, vec![0.2, -0.1]);
-        sleep_ms(60);
+        until("state events", || !em.states().is_empty());
         let idle = em.last_state();
         assert!(!idle.recording);
         assert_eq!(idle.rec_frames, 0);
 
         let dir = rec_dir("events");
         live_record_start_impl(&state, start_req(&dir, "wave", Some(50))).unwrap();
-        sleep_ms(150);
+        until("a recording state event with frames", || {
+            let s = em.last_state();
+            s.recording && s.rec_frames > 0
+        });
         let a = em.last_state();
         assert!(a.recording);
         assert!(a.rec_frames > 0);
-        sleep_ms(200);
+        until("recFrames advances during the take", || {
+            em.last_state().rec_frames > a.rec_frames
+        });
         let b = em.last_state();
         assert!(
             b.rec_frames > a.rec_frames,
@@ -3259,7 +3323,9 @@ mod tests {
         );
 
         live_record_stop_impl(&state, false).unwrap();
-        sleep_ms(80);
+        until("a state event after the take stops", || {
+            !em.last_state().recording
+        });
         let c = em.last_state();
         assert!(!c.recording);
         assert_eq!(c.rec_frames, 0);
@@ -3360,7 +3426,13 @@ mod tests {
             assert_eq!(dto.props.len(), 1);
             assert!(dto.props[0].frames.is_empty());
 
-            sleep_ms(150);
+            until("state events with the box falling", || {
+                em.states().len() >= 3
+                    && em
+                        .states()
+                        .last()
+                        .is_some_and(|s| s.props.len() == 1 && s.props[0][2] < 0.5)
+            });
             let states = em.states();
             assert!(states.len() >= 3);
             for w in states.windows(2) {
@@ -3447,7 +3519,9 @@ mod tests {
             assert_eq!(g.joint, "gripper");
 
             // Idle: touching the cube, but an OPEN gripper holds nothing.
-            sleep_ms(150);
+            until("the jaw touches the cube", || {
+                em.states().last().is_some_and(|s| s.ncon > 0)
+            });
             let s = em.last_state();
             assert!(
                 s.held.is_none(),
@@ -3543,7 +3617,9 @@ mod tests {
 
             // The baseline is the pose the session STARTED from, so a cube
             // sitting where it spawned is not a lift.
-            sleep_ms(150);
+            until("a verdict in the stream", || {
+                em.states().last().is_some_and(|s| s.success.is_some())
+            });
             let s = em.last_state();
             assert_eq!(s.success, Some(false), "an untouched cube is not lifted");
             let rest_z = s.props[0][2];

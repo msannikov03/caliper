@@ -108,8 +108,6 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   loading another robot disconnects, leaving the arm as it is. **Tested
   against the virtual arm only.**
 
-## [0.4.1] — 2026-12-07
-
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the
   arm. A real arm connects without a calibration file too (its motors scanned:
@@ -141,6 +139,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   app's data folder at once; the card asks to save it elsewhere, and asks
   twice before disconnecting from one that is in no file. The doctor's button
   is now "Doctor" (the check is the calibration's).
+
+## [0.4.1] — 2026-12-07
+
+### Changed
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds
   to its status line and gauge (plus the way-out note near a singularity),
   so it covers less of the 3D view; the chevron unfolds the full card.

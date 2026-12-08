@@ -42,8 +42,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   (jostled, not taken to its stops). It cannot see the servos' turn count (#5324), which lives in the
   position controller; the backend clears that. `FeetechBackend::on_bus` and
   `into_bus` hand a bus to the backend and back, so a calibration can become a
-  connected arm without letting go of the port. **Tested against the virtual arm
-  only.**
+  connected arm without letting go of the port; refused, `on_bus` gives the
+  bus back, still open. **Tested against the virtual arm only.**
 - `caliper-hal` (`feetech`): `FeetechBackend`, an SO-101 as a `RobotBackend`,
   real or virtual, so Caliper's control loop and safety monitor can drive it.
   Connecting only reads: it refuses motors that are missing, of another model,

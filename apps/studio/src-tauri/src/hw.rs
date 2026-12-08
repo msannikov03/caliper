@@ -583,6 +583,11 @@ fn run<E: HwEmitter>(
     // gone for the commands now, not after the doctor: what is queued is
     // answered "not connected" at once, and nothing more can queue
     dead.store(true, Ordering::Release);
+    // a Stop queued before the end is still carried out (and nothing else):
+    // the loop may have seen `stop` before it got to the inbox
+    serve_queued(&inbox, &AtomicBool::new(true), |req| {
+        link.serve(req, holding(&torque))
+    });
     drop(inbox);
     // a calibration under way is undone, whatever ended the session; one that
     // could not be undone makes this an error end, and says so in any case
@@ -1674,6 +1679,80 @@ mod tests {
         record_low(&arm, &|r| s.requester().ask(r), &out);
         assert!(!motors_hold(&arm, &old));
         s.end(false);
+        assert_eq!(out.ended_with().reason, "stopped");
+        assert!(motors_hold(&arm, &old));
+    }
+
+    /// Queue `reqs` for a session's thread; their answers, in order.
+    fn queued(tx: &mpsc::Sender<Envelope>, reqs: &[HwRequest]) -> Vec<mpsc::Receiver<Reply>> {
+        reqs.iter()
+            .map(|req| {
+                let (reply, back) = mpsc::channel();
+                tx.send(Envelope {
+                    req: req.clone(),
+                    state: Arc::new(AtomicU8::new(QUEUED)),
+                    reply,
+                })
+                .unwrap();
+                back
+            })
+            .collect()
+    }
+
+    /// The session's thread, run here: told to end before its first loop,
+    /// with `reqs` already queued.
+    fn run_ended(link: LinkState, reqs: &[HwRequest]) -> (Vec<mpsc::Receiver<Reply>>, Collect) {
+        let (tx, rx) = mpsc::channel();
+        let answers = queued(&tx, reqs);
+        let flags = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let out = Collect::default();
+        run(link, so101(), None, 1, rx, flags, out.clone());
+        (answers, out)
+    }
+
+    // A Stop queued just before the session is told to end (a disconnect
+    // right after it) is still carried out: the loop sees the end before the
+    // inbox. Nothing else queued is: its caller hears the arm is not there.
+    #[test]
+    fn a_stop_queued_as_the_session_ends_is_carried_out() {
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let link = LinkState::new(
+            Link::Arm(FeetechBackend::virtual_so101(&arm, cal).unwrap()),
+            Some(arm.clone()),
+            None,
+            None,
+        );
+        let (answers, out) = run_ended(link, &[HwRequest::TorqueOn, HwRequest::Stop]);
+        assert!(answers[0].recv().is_err(), "the torque on was carried out");
+        assert!(answers[1].recv().unwrap().is_ok(), "the Stop was not");
+        assert_eq!(out.ended_with().reason, "stopped");
+        // the torque on was not done: the arm is still limp
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let torque = bus.sync_read_register("torque_enable").unwrap();
+        assert!(torque.iter().all(|&t| t == 0), "{torque:?}");
+    }
+
+    // The same Stop mid-calibration undoes the calibration before the end
+    // looks: the motors get theirs back and the end is plain, as without it.
+    #[test]
+    fn a_stop_queued_as_a_calibration_ends_gives_the_calibration_back() {
+        let arm = VirtualArm::so101();
+        let old = calibrate_virtual(&arm).unwrap();
+        let mut link = LinkState::new(
+            Link::Arm(FeetechBackend::virtual_so101(&arm, old).unwrap()),
+            Some(arm.clone()),
+            None,
+            None,
+        );
+        link.serve(HwRequest::CalibrateStart, false).unwrap();
+        assert!(!motors_hold(&arm, &old));
+        let (answers, out) = run_ended(link, &[HwRequest::Stop]);
+        assert!(answers[0].recv().unwrap().is_ok());
         assert_eq!(out.ended_with().reason, "stopped");
         assert!(motors_hold(&arm, &old));
     }

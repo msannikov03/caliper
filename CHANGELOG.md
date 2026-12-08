@@ -123,8 +123,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   motors. The calibration check runs on a limp arm, with live and final rows.
   On the virtual arm a hand takes a joint to either stop or its middle. The Stop
   latch belongs to the session and holds across all of it. An arm lost
-  mid-calibration ends the session saying it is left uncalibrated. **Tested
-  against the virtual arm only.**
+  mid-calibration ends the session saying it is left uncalibrated, and so does
+  any session that left it so earlier (a failed undo). A Stop pressed just
+  before a disconnect is still carried out. **Tested against the virtual arm
+  only.**
 
 ## [0.4.1] — 2026-12-07
 

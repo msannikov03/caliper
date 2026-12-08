@@ -74,40 +74,40 @@ pub(crate) struct Reading {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RangeRowDto {
-    min: i64,
-    present: i64,
-    max: i64,
+    pub(crate) min: i64,
+    pub(crate) present: i64,
+    pub(crate) max: i64,
 }
 
 /// The recording, while calibrating.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CalibDto {
-    middle_set: bool,
+    pub(crate) middle_set: bool,
     /// Each motor's lowest, present and highest position so far, encoder steps;
     /// `None` until the middle is set.
-    rows: Option<Vec<RangeRowDto>>,
+    pub(crate) rows: Option<Vec<RangeRowDto>>,
     /// Why the recording stopped (a joint wrapped): set the middle again.
-    error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StopDto {
-    reached: bool,
+    pub(crate) reached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_deg: Option<f64>,
+    pub(crate) error_deg: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    short_deg: Option<f64>,
+    pub(crate) short_deg: Option<f64>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct JointCheckDto {
-    low: StopDto,
-    high: StopDto,
+    pub(crate) low: StopDto,
+    pub(crate) high: StopDto,
     /// Both stops off alike: the whole joint shifted, degrees.
-    shift_deg: Option<f64>,
+    pub(crate) shift_deg: Option<f64>,
 }
 
 /// The calibration check.
@@ -117,10 +117,10 @@ pub struct CheckDto {
     /// The user said every joint has been to both stops: the rows are the raw
     /// errors (`final_rows`), not the live window.
     #[serde(rename = "final")]
-    final_: bool,
-    rows: Vec<JointCheckDto>,
+    pub(crate) final_: bool,
+    pub(crate) rows: Vec<JointCheckDto>,
     /// Why the check ended (a reading jumped or failed): start it again.
-    error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 fn stop_dto(s: StopCheck) -> StopDto {

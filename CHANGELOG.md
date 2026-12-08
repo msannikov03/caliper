@@ -150,11 +150,18 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   and is held where it is until cleared. Torque off puts the servos back to
   their top speed, for whatever drives them next.
 - `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;
-  `OutsideLimits::HoldOrInward` on `SafetyConfig` (a field: struct literals
-  need it); `SafetyMonitor::lag` and `set_ceiling`;
+  `OutsideLimits::HoldOrInward` on `SafetyConfig`; `SafetyMonitor::lag` and
+  `set_ceiling`;
   `FeetechBackend::set_speed_cap` / `release_speed_cap` (the servos' goal
   speed); `SafetyBackend::into_inner`, and `set_speed_cap` on a gated SO-101
   (one cap for the gate and the servos).
+
+### Changed (breaking)
+- `caliper_hal::SafetyConfig` has a new public field, `outside:
+  OutsideLimits`: what the monitor does with a joint anchored outside its
+  position limits. A struct literal must add `outside:
+  OutsideLimits::WalkIn` (the behaviour so far); `SafetyConfig::from_model`
+  sets it.
 
 ## [0.4.1] — 2026-12-07
 

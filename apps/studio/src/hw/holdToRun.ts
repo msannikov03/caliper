@@ -2,6 +2,10 @@
 // at once and then every `everyMs`: each press is the backend's heartbeat (a
 // press it stops hearing dies there). Letting go sends `release(hold)` once.
 //
+// One press of a hold is out at a time: two would race on their way, and the
+// older one (an older target) could land last. A press due while one is out
+// goes as soon as that one is answered.
+//
 // Each hold has its own id, rising for the app's life: requests can overtake
 // each other on the way, and the backend ignores a press of a hold that is
 // already over. A press answered false (the hold is over there: Stop, a latch,
@@ -41,6 +45,9 @@ export function holdToRun(
   /** the hold on, 0 for none */
   let hold = 0;
   let timer: number | undefined;
+  /** the hold whose press is out, 0 for none; and whether one fell due meanwhile */
+  let out = 0;
+  let due = false;
 
   function stop() {
     if (hold === 0) return;
@@ -52,12 +59,22 @@ export function holdToRun(
   }
 
   function send(h: number) {
+    if (out === h) {
+      due = true;
+      return;
+    }
+    out = h;
+    due = false;
     // an answer for a hold that is no longer on changes nothing
     press(h).then(
       (on) => {
-        if (!on && hold === h) stop();
+        if (out === h) out = 0;
+        if (hold !== h) return;
+        if (!on) stop();
+        else if (due) send(h);
       },
       () => {
+        if (out === h) out = 0;
         if (hold === h) stop();
       },
     );

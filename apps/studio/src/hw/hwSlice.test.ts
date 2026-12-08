@@ -22,8 +22,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
-import { _flushHw, _resetHw, goToNote } from "./hwSlice";
-import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwStateEvent } from "./hw";
+import { _flushHw, _resetHw, goToNote, hwCanJog } from "./hwSlice";
+import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwInfo, type HwStateEvent } from "./hw";
 import wire from "./wire.fixture.json";
 
 const mockInvoke = vi.mocked(invoke);
@@ -1032,5 +1032,33 @@ describe("the virtual arm's calibration", () => {
     emit("hw://state", state({ file: "/data/calibrations/so101-x.json", unsaved: true }));
     flush();
     expect(useStore.getState().hwCalibration).toBeNull();
+  });
+});
+
+describe("hwCanJog", () => {
+  const info = (p: Partial<HwStateEvent> = {}): HwInfo => {
+    const e = state({
+      holding: true,
+      enabled: true,
+      jog: { speedDeg: 30, latched: null, joint: null, target: null },
+      ...p,
+    });
+    return { ...e, port: VIRTUAL_PORT, seen: true } as unknown as HwInfo;
+  };
+  const motors = (on: Array<boolean | null>) =>
+    state().motors.map((m, i) => ({ ...m, torqueOn: on[i] }));
+
+  it("jogs under torque on", () => {
+    expect(hwCanJog(info({ motors: motors(Array(6).fill(true)) }))).toBe(true);
+  });
+
+  // the session refuses a press once a motor's torque is read off: the
+  // buttons say so rather than answer with an error
+  it("not with a motor that let go by itself", () => {
+    expect(hwCanJog(info({ motors: motors([true, true, false, true, true, true]) }))).toBe(false);
+  });
+
+  it("an unread flag is not a motor that let go", () => {
+    expect(hwCanJog(info({ motors: motors([true, true, null, true, true, true]) }))).toBe(true);
   });
 });

@@ -111,6 +111,7 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
     enabled: true,
     estopped: false,
     check: null,
+    motors: [] as { torqueOn: boolean | null }[],
     jog: { speedDeg: 30, latched: null, joint: null, target: null } as Record<string, unknown>,
   };
   beforeEach(() => {
@@ -221,6 +222,7 @@ describe("jogging a real arm (hold-to-run)", () => {
     enabled: true,
     estopped: false,
     check: null,
+    motors: [] as { torqueOn: boolean | null }[],
     jog: { speedDeg: 30, latched: null } as null | { speedDeg: number; latched: string | null; joint?: number | null },
   };
   beforeEach(() => {

@@ -518,6 +518,9 @@ fn run<E: HwEmitter>(
     let mut failed = 0u32;
     let mut read_errors = 0u64;
     let mut torque: Vec<Option<bool>> = vec![None; 6];
+    // each motor's torque as last read off (a trip, or the arm limp): a
+    // failed read does not forget it
+    let mut off = vec![false; 6];
     let mut torque_due = Instant::now(); // read at once
                                          // the jog's clock: the time between two of its ticks, stalls and all
     let mut jog_at = Instant::now();
@@ -539,14 +542,14 @@ fn run<E: HwEmitter>(
         }
         let started = Instant::now();
         if started >= torque_due {
-            torque_due = next_torque_read(&mut link, &mut torque);
+            torque_due = next_torque_read(&mut link, &mut torque, &mut off);
         }
         serve_queued(&inbox, &stop, |req| {
-            link.set_all_hold(all_hold(&torque));
+            link.set_all_hold(all_hold(&off));
             let r = link.serve(req, holding(&torque));
             // what it did, read back before the answer: the next request (a
             // doctor right behind a torque on) and the next state both see it
-            torque_due = next_torque_read(&mut link, &mut torque);
+            torque_due = next_torque_read(&mut link, &mut torque, &mut off);
             r
         });
         // the virtual arm: as much of its time as of ours
@@ -565,11 +568,7 @@ fn run<E: HwEmitter>(
                     let now = Instant::now();
                     // a motor known to have let go (an overload trip): no goal
                     // drives it on again
-                    link.jog_tick(
-                        now.duration_since(jog_at).as_secs_f64(),
-                        q,
-                        all_hold(&torque),
-                    );
+                    link.jog_tick(now.duration_since(jog_at).as_secs_f64(), q, all_hold(&off));
                     jog_at = now;
                 }
                 let hz = rate.tick(Instant::now());
@@ -626,6 +625,11 @@ fn run<E: HwEmitter>(
     // gone for the commands now, not after the doctor: what is queued is
     // answered "not connected" at once, and nothing more can queue
     dead.store(true, Ordering::Release);
+    // a Stop queued before the end is still carried out (and nothing else):
+    // the loop may have seen `stop` before it got to the inbox
+    serve_queued(&inbox, &AtomicBool::new(true), |req| {
+        link.serve(req, holding(&torque))
+    });
     drop(inbox);
     // a calibration under way is undone, whatever ended the session; one that
     // could not be undone makes this an error end, and says so in any case
@@ -673,19 +677,24 @@ fn holding(torque: &[Option<bool>]) -> bool {
     torque.iter().any(|t| *t != Some(false))
 }
 
-/// No motor's torque known off: none let go by itself (an overload trip).
-fn all_hold(torque: &[Option<bool>]) -> bool {
-    !torque.contains(&Some(false))
+/// No motor's torque read off: none let go by itself (an overload trip). On
+/// what was last read off, not on the flags: after a trip, a failed read
+/// leaves the flags unknown, and a goal written then would turn the tripped
+/// motor's torque on again (an STS3215 in position mode).
+fn all_hold(off: &[bool]) -> bool {
+    !off.contains(&true)
 }
 
 /// Read the motors' torque flags; say when to read them next. A failed read
 /// leaves them unknown (which the doctor treats as holding) and is tried again
-/// at the next tick, so a glitch never leaves a stale "limp" standing.
-fn next_torque_read(b: &mut LinkState, torque: &mut [Option<bool>]) -> Instant {
+/// at the next tick, so a glitch never leaves a stale "limp" standing; `off`
+/// keeps what the last good read saw off.
+fn next_torque_read(b: &mut LinkState, torque: &mut [Option<bool>], off: &mut [bool]) -> Instant {
     match b.read_torque() {
         Ok(t) => {
-            for (slot, on) in torque.iter_mut().zip(t) {
+            for ((slot, was_off), on) in torque.iter_mut().zip(off.iter_mut()).zip(t) {
                 *slot = Some(on);
+                *was_off = !on;
             }
             Instant::now() + TORQUE_EVERY
         }
@@ -1552,12 +1561,45 @@ mod tests {
         let backend = FeetechBackend::virtual_so101(&arm, cal).unwrap();
         let mut b = LinkState::new(Link::Arm(backend), Some(arm.clone()), None, None);
         let mut t = vec![None; 6];
-        assert!(next_torque_read(&mut b, &mut t) > Instant::now());
+        let mut off = vec![false; 6];
+        assert!(next_torque_read(&mut b, &mut t, &mut off) > Instant::now());
         assert_eq!(t, vec![Some(false); 6]);
         arm.corrupt_next(100);
-        let due = next_torque_read(&mut b, &mut t);
+        let due = next_torque_read(&mut b, &mut t, &mut off);
         assert_eq!(t, vec![None; 6]);
         assert!(due <= Instant::now());
+    }
+
+    // A motor that let go by itself (an overload trip) stays off for the jog
+    // through a failed torque read: unknown flags would let a press through,
+    // and its goal would turn the tripped motor on again. The doctor's view
+    // (unknown: holding) is unchanged. A good read that sees it on again (a
+    // torque on) is believed.
+    #[test]
+    fn a_failed_torque_read_does_not_forget_a_trip() {
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let backend = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut b = LinkState::new(Link::Arm(backend), Some(arm.clone()), None, None);
+        b.serve(HwRequest::TorqueOn, false).unwrap();
+        let (mut t, mut off) = (vec![None; 6], vec![false; 6]);
+        next_torque_read(&mut b, &mut t, &mut off);
+        assert!(all_hold(&off), "{t:?}");
+        // elbow_flex trips
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        bus.write_register(caliper::hal::SO101_IDS[2], "torque_enable", 0)
+            .unwrap();
+        next_torque_read(&mut b, &mut t, &mut off);
+        assert!(!all_hold(&off));
+        arm.corrupt_next(100);
+        next_torque_read(&mut b, &mut t, &mut off);
+        assert_eq!(t, vec![None; 6]);
+        assert!(holding(&t), "the doctor's view");
+        assert!(!all_hold(&off), "the trip was forgotten");
+        arm.corrupt_next(0);
+        b.serve(HwRequest::TorqueOn, false).unwrap();
+        next_torque_read(&mut b, &mut t, &mut off);
+        assert!(all_hold(&off), "{t:?}");
     }
 
     #[test]
@@ -1973,6 +2015,31 @@ mod tests {
         s.end(false);
     }
 
+    // A motor that let go by itself (an overload trip) is seen at the next
+    // torque read: a press after it is refused, and no goal turns that motor
+    // on again.
+    #[test]
+    fn a_press_after_a_trip_is_refused_and_the_motor_stays_off() {
+        let (arm, _, s, out) = cal_session(None);
+        let ask = |r| s.requester().ask(r);
+        ask(HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |st| st.enabled && st.jog.is_some());
+        let id = caliper::hal::SO101_IDS[2];
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        bus.write_register(id, "torque_enable", 0).unwrap();
+        // a torque read (every 0.5 s) sees it
+        std::thread::sleep(Duration::from_millis(800));
+        let r = ask(HwRequest::Jog {
+            hold: 1,
+            joint: 0,
+            dir: 1,
+        });
+        assert!(r.is_err(), "{r:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(bus.read_register(id, "torque_enable").unwrap(), 0);
+        s.end(false);
+    }
+
     fn rows(st: &HwStateEvent) -> Option<&Vec<crate::hw_link::RangeRowDto>> {
         st.calib.as_ref().and_then(|c| c.rows.as_ref())
     }
@@ -2069,6 +2136,80 @@ mod tests {
         record_low(&arm, &|r| s.requester().ask(r), &out);
         assert!(!motors_hold(&arm, &old));
         s.end(false);
+        assert_eq!(out.ended_with().reason, "stopped");
+        assert!(motors_hold(&arm, &old));
+    }
+
+    /// Queue `reqs` for a session's thread; their answers, in order.
+    fn queued(tx: &mpsc::Sender<Envelope>, reqs: &[HwRequest]) -> Vec<mpsc::Receiver<Reply>> {
+        reqs.iter()
+            .map(|req| {
+                let (reply, back) = mpsc::channel();
+                tx.send(Envelope {
+                    req: req.clone(),
+                    state: Arc::new(AtomicU8::new(QUEUED)),
+                    reply,
+                })
+                .unwrap();
+                back
+            })
+            .collect()
+    }
+
+    /// The session's thread, run here: told to end before its first loop,
+    /// with `reqs` already queued.
+    fn run_ended(link: LinkState, reqs: &[HwRequest]) -> (Vec<mpsc::Receiver<Reply>>, Collect) {
+        let (tx, rx) = mpsc::channel();
+        let answers = queued(&tx, reqs);
+        let flags = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let out = Collect::default();
+        run(link, so101(), None, 1, rx, flags, out.clone());
+        (answers, out)
+    }
+
+    // A Stop queued just before the session is told to end (a disconnect
+    // right after it) is still carried out: the loop sees the end before the
+    // inbox. Nothing else queued is: its caller hears the arm is not there.
+    #[test]
+    fn a_stop_queued_as_the_session_ends_is_carried_out() {
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let link = LinkState::new(
+            Link::Arm(FeetechBackend::virtual_so101(&arm, cal).unwrap()),
+            Some(arm.clone()),
+            None,
+            None,
+        );
+        let (answers, out) = run_ended(link, &[HwRequest::TorqueOn, HwRequest::Stop]);
+        assert!(answers[0].recv().is_err(), "the torque on was carried out");
+        assert!(answers[1].recv().unwrap().is_ok(), "the Stop was not");
+        assert_eq!(out.ended_with().reason, "stopped");
+        // the torque on was not done: the arm is still limp
+        let mut bus = FeetechBus::virtual_so101(&arm);
+        let torque = bus.sync_read_register("torque_enable").unwrap();
+        assert!(torque.iter().all(|&t| t == 0), "{torque:?}");
+    }
+
+    // The same Stop mid-calibration undoes the calibration before the end
+    // looks: the motors get theirs back and the end is plain, as without it.
+    #[test]
+    fn a_stop_queued_as_a_calibration_ends_gives_the_calibration_back() {
+        let arm = VirtualArm::so101();
+        let old = calibrate_virtual(&arm).unwrap();
+        let mut link = LinkState::new(
+            Link::Arm(FeetechBackend::virtual_so101(&arm, old).unwrap()),
+            Some(arm.clone()),
+            None,
+            None,
+        );
+        link.serve(HwRequest::CalibrateStart, false).unwrap();
+        assert!(!motors_hold(&arm, &old));
+        let (answers, out) = run_ended(link, &[HwRequest::Stop]);
+        assert!(answers[0].recv().unwrap().is_ok());
         assert_eq!(out.ended_with().reason, "stopped");
         assert!(motors_hold(&arm, &old));
     }

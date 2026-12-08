@@ -10,6 +10,7 @@ import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
 import { kbd } from "../keys";
+import { hwOwnsPose } from "../hw/hwSlice";
 import { Icon } from "./icons";
 import {
   STEPS,
@@ -32,19 +33,24 @@ function useJointSource() {
   const playing = useStore((s) => s.playing);
   const live = useStore((s) => s.live);
   const liveTarget = useStore((s) => s.liveTarget);
+  // an arm connected, or being connected, owns the pose (hwOwnsPose)
+  const armOwns = useStore((s) => s.hw !== null || s.hwConnecting);
   // A live session hands the bars back: they stop being the pose (physics
   // owns that) and become editors of the hold target the arm is pulled
-  // toward. Baked playback owns everything.
+  // toward. Baked playback owns everything, and so does a connected arm: the
+  // bars show where the real joints are.
   const driving = !!robot && !!live && mode === "simulate" && liveTarget.length === robot.ndof;
-  const locked = playing || (mode === "simulate" && !driving);
-  return { robot, q, driving, locked, liveTarget, live, mode, playing };
+  const locked = playing || armOwns || (mode === "simulate" && !driving);
+  return { robot, q, driving, locked, liveTarget, live, mode, playing, armOwns };
 }
 
-/** Set joint `i`, clamped into its range, on whichever thing the bars edit. */
+/** Set joint `i`, clamped into its range, on whichever thing the bars edit.
+ *  Never while an arm owns the pose: the deck locks then, and this is the
+ *  floor under every way in (bars, typed values, Home, keys, a held nudge). */
 export function setJointValue(i: number, v: number): void {
   const st = useStore.getState();
   const r = st.robot;
-  if (!r || i < 0 || i >= r.ndof) return;
+  if (!r || i < 0 || i >= r.ndof || hwOwnsPose(st)) return;
   const c = clampJoint(v, r.limits[i], r.jointKinds[i]);
   const driving = !!st.live && st.mode === "simulate" && st.liveTarget.length === r.ndof;
   if (driving) st.setLiveTargetJoint(i, c);
@@ -333,7 +339,7 @@ function Kbd({ k }: { k: string }) {
 }
 
 function JointDeck() {
-  const { robot, q, driving, locked, liveTarget, live, mode, playing } = useJointSource();
+  const { robot, q, driving, locked, liveTarget, live, mode, playing, armOwns } = useJointSource();
   const liveJoint = useStore((s) => s.liveJoint);
   const toggleGripper = useStore((s) => s.toggleGripper);
   if (!robot) return null;
@@ -381,10 +387,13 @@ function JointDeck() {
         )}
         {mode === "jog" && !playing && (
           <>
-            <button className="btn" title="all joints to zero (clamped into their limits)" onClick={home}>
-              <Icon name="home" size={15} />
-              Home
-            </button>
+            {/* a connected arm is not moved from here; its pose can still be saved */}
+            {!armOwns && (
+              <button className="btn" title="all joints to zero (clamped into their limits)" onClick={home}>
+                <Icon name="home" size={15} />
+                Home
+              </button>
+            )}
             <SavePose />
           </>
         )}

@@ -19,12 +19,14 @@ import { Hud } from "./ui/Hud";
 import { SingularityHud } from "./ui/SingularityHud";
 import { Transport } from "./ui/Transport";
 import { SimSessionCard, SimSideCard } from "./ui/SimulatePanel";
+import { HwCard, HwMotorsCard } from "./ui/HwCard";
 import { Rail } from "./ui/Rail";
 import { Deck, nudgeJoint } from "./ui/Deck";
 import { usePalette, useTheme } from "./theme";
 import { GraphEditor } from "./graph/GraphEditor";
 import { DataMode } from "./data/DataMode";
 import { useStore } from "./store";
+import { hwOwnsPose } from "./hw/hwSlice";
 import { checkForUpdate, type UpdateOffer } from "./update";
 import { WebGLRenderer } from "three";
 import { probeWebgl } from "./webgl";
@@ -176,7 +178,7 @@ export default function App() {
 
       // Jog mode: the same keys move the deck's selected joint by the
       // deck's step (held keys repeat at the OS rate). Not while a clip plays.
-      if (!mod && !e.altKey && st.mode === "jog" && st.robot && !st.playing) {
+      if (!mod && !e.altKey && st.mode === "jog" && st.robot && !st.playing && !hwOwnsPose(st)) {
         const act = liveKeyAction(e.key);
         if (act === "prev-joint" || act === "next-joint") {
           e.preventDefault();
@@ -304,10 +306,12 @@ export default function App() {
             <div className="hud-col left">
               {!isData && <Hud />}
               {!docked && <SimSessionCard />}
+              <HwCard />
             </div>
             <div className="hud-col right">
               {!isData && <SingularityHud />}
               {!docked && <SimSideCard />}
+              <HwMotorsCard />
             </div>
           </div>
           {!isData && <Transport />}

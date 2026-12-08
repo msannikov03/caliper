@@ -1730,6 +1730,98 @@ mod tests {
         disconnect(&state).unwrap();
     }
 
+    /// The wire shapes the UI reads, pinned. `src/hw/wire.fixture.json` is what
+    /// these serialize to, and the UI's tests run that same file through its
+    /// handlers, so a renamed field fails on one side or the other. The connect
+    /// request in it is what the UI sends; it must deserialize here. After a
+    /// deliberate change: `CALIPER_UPDATE_FIXTURES=1 cargo test -p studio wire`.
+    #[test]
+    fn the_wire_shapes_are_the_ones_the_ui_reads() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/hw/wire.fixture.json");
+        let finding = HwFindingDto {
+            code: "H003".into(),
+            severity: "error",
+            motor: Some("elbow_flex (id 3)".into()),
+            message: "elbow_flex (id 3) does not answer".into(),
+            fix_hint: Some("check its cable".into()),
+        };
+        let motor = |id: u8, torque_on: Option<bool>| MotorDto {
+            id,
+            name: SO101_MOTORS[usize::from(id) - 1].into(),
+            position: 2047,
+            load: -120,
+            voltage: 7.4,
+            temperature_c: 31,
+            alarms: if id == 3 { vec!["overload"] } else { vec![] },
+            torque_on,
+        };
+        let state = HwStateEvent {
+            session_id: 7,
+            tick: 3,
+            t: 0.03,
+            q: vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.6],
+            qd: vec![0.0; 6],
+            frames: vec![std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 })],
+            motors: (1..=6)
+                .map(|id| motor(id, if id == 6 { None } else { Some(true) }))
+                .collect(),
+            holding: true,
+            enabled: true,
+            estopped: false,
+            read_hz: 99.5,
+            read_errors: 1,
+        };
+        let ended = HwEndedEvent {
+            session_id: 7,
+            reason: "error: elbow_flex (id 3) did not answer".into(),
+            findings: vec![finding.clone()],
+        };
+        let refused = HwConnectDto {
+            session_id: None,
+            error: Some("elbow_flex (id 3) did not answer".into()),
+            findings: vec![finding.clone()],
+        };
+        let connected = HwConnectDto {
+            session_id: Some(7),
+            error: None,
+            findings: vec![],
+        };
+        let ports = vec![
+            HwPortDto {
+                name: VIRTUAL.into(),
+                description: Some("Virtual SO-101".into()),
+            },
+            HwPortDto {
+                name: "/dev/ttyACM0".into(),
+                description: None,
+            },
+        ];
+        // what the UI's connectHw sends, as its test checks
+        let connect_req =
+            serde_json::json!({ "port": "/dev/ttyACM0", "calibration": "/c/arm.json" });
+        let wire = serde_json::json!({
+            "state": state,
+            "ended": ended,
+            "refused": refused,
+            "connected": connected,
+            "ports": ports,
+            "doctor": [finding],
+            "connectReq": connect_req,
+        });
+        let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
+        if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let pinned = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            pinned, text,
+            "the hw wire shapes changed: update the UI (src/hw/hw.ts), then the fixture"
+        );
+        let req: HwConnectReq = serde_json::from_value(connect_req).unwrap();
+        assert_eq!(req.port, "/dev/ttyACM0");
+        assert_eq!(req.calibration.as_deref(), Some("/c/arm.json"));
+    }
+
     // A session that is ending carries out nothing more that is queued but a
     // Stop: a torque on queued behind a long request is not done late, and its
     // caller hears the arm is not connected.

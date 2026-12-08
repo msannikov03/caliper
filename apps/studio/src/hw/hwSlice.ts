@@ -1,0 +1,430 @@
+// ============================================================
+// hw/hwSlice.ts — the store's hardware slice: state, actions, and the
+// "hw://state" / "hw://ended" plumbing. Spread into the store by store.ts;
+// the pure decisions live in hw.ts.
+//
+// The session belongs to Jog mode and to the robot it was connected on:
+// leaving Jog or loading another robot ends it (the arm is left as it is),
+// as leaving Simulate ends a live sim. While it runs, the arm owns the pose:
+// every other writer of `q` / `frames` checks `hwOwnsPose` and stands down.
+// ============================================================
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import type { StudioState } from "../store";
+import {
+  classifyHwEvent,
+  connectBlocker,
+  hwEndedPatch,
+  hwFlushFate,
+  hwInfoFromConnect,
+  hwStatePatch,
+  isSo101,
+  VIRTUAL_PORT,
+  type HwConnectDto,
+  type HwEndedEvent,
+  type HwFinding,
+  type HwInfo,
+  type HwPort,
+  type HwStateEvent,
+} from "./hw";
+
+type Get = () => StudioState;
+type Set = (p: Partial<StudioState>) => void;
+
+const PORT_KEY = "caliper.hw.port";
+const CAL_KEY = "caliper.hw.calibration";
+/** how often the singularity HUD re-analyses the mirrored arm */
+const ANALYZE_EVERY_MS = 200;
+
+export interface HwSlice {
+  /** the connected arm, or null */
+  hw: HwInfo | null;
+  /** ports from the last refresh, the virtual SO-101 first */
+  hwPorts: HwPort[];
+  /** the port picked (remembered across launches) */
+  hwPort: string | null;
+  /** the arm's LeRobot calibration file (remembered across launches) */
+  hwCalibration: string | null;
+  hwConnecting: boolean;
+  /** a torque / doctor request is out (Stop is never held back by it) */
+  hwBusy: boolean;
+  /** a refused connect, a lost arm, a refused request */
+  hwError: string | null;
+  /** the doctor's findings: null = nothing to show, [] = it ran and found
+   *  nothing wrong */
+  hwFindings: HwFinding[] | null;
+  refreshHwPorts: () => Promise<void>;
+  setHwPort: (port: string | null) => void;
+  pickHwCalibration: () => Promise<void>;
+  connectHw: () => Promise<void>;
+  /** End the session; the arm is left as it is (holding if the torque is on). */
+  disconnectHw: () => Promise<void>;
+  /** On: hold where it is. Off: limp. */
+  hwTorque: (on: boolean) => Promise<void>;
+  /** Hold and latch. Never waits behind another request. */
+  hwStop: () => Promise<void>;
+  hwClearStop: () => Promise<void>;
+  /** Run the hardware doctor (a limp arm only). */
+  hwDoctor: () => Promise<void>;
+  dismissHwFindings: () => void;
+}
+
+// ---- module state (one Studio window, one session) ----
+let rafId = 0;
+/** the newest un-applied "hw://state" payload; replaced, never queued */
+let latest: HwStateEvent | null = null;
+let unlisten: UnlistenFn[] = [];
+let subscribed = false;
+/** bumped by every forced end: a connect from before it is abandoned */
+let epoch = 0;
+/** Everything a new connect must wait for: the last connect's run to its very
+ *  end (an abandoned one still runs on, to disconnect what it opened) and every
+ *  disconnect sent since. The backend runs each command on its own thread, so a
+ *  connect sent while a disconnect is still on its way could be overtaken by it,
+ *  and that disconnect would end the newer session. */
+let settling: Promise<void> | null = null;
+/** bumped by every port refresh: only the latest one's reply lands */
+let portsSeq = 0;
+/** ends that beat their connect reply, by session, for that reply to apply */
+const endedEarly = new Map<number, HwEndedEvent>();
+let lastAnalyze = 0;
+
+/** The arm owns the pose: a session is up, or one is being connected. */
+export function hwOwnsPose(s: StudioState): boolean {
+  // hwConnecting is the live connect only: a forced end clears it at once
+  return s.hw !== null || s.hwConnecting;
+}
+
+function remembered(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function remember(key: string, v: string | null): void {
+  try {
+    if (v === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, v);
+  } catch {
+    // a private window / no storage: the pick lasts this run only
+  }
+}
+
+/** Listen to the session's two channels. False if the connect was abandoned
+ *  while a listener registered: that handle is dropped at once (the forced end
+ *  already dropped the others), so nothing outlives the connect. */
+async function subscribe(get: Get, set: Set, myEpoch: number): Promise<boolean> {
+  if (subscribed) return true;
+  subscribed = true;
+  try {
+    // one at a time, each handle banked as it resolves (see subscribeLive)
+    const channels = [
+      () => listen<HwStateEvent>("hw://state", (e) => onState(e.payload, get, set)),
+      () => listen<HwEndedEvent>("hw://ended", (e) => onEnded(e.payload, get, set)),
+    ];
+    for (const open of channels) {
+      const un = await open();
+      if (epoch !== myEpoch) {
+        un();
+        return false;
+      }
+      unlisten.push(un);
+    }
+    return true;
+  } catch (e) {
+    stopStream();
+    throw e;
+  }
+}
+
+function stopStream(): void {
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+  latest = null;
+  for (const un of unlisten) un();
+  unlisten = [];
+  subscribed = false;
+}
+
+function onState(ev: HwStateEvent, get: Get, set: Set): void {
+  const s = get();
+  if (classifyHwEvent(s.hw, ev.sessionId, s.hwConnecting ? 1 : 0) === "drop") return;
+  latest = ev;
+  scheduleFlush(get, set);
+}
+
+function onEnded(ev: HwEndedEvent, get: Get, set: Set): void {
+  const cur = get().hw;
+  if (cur) {
+    if (ev.sessionId === cur.sessionId) teardown(hwEndedPatch(ev), set);
+    return;
+  }
+  // no session yet: this may be the one a connect in flight is about to adopt
+  if (get().hwConnecting) endedEarly.set(ev.sessionId, ev);
+}
+
+/** The session is gone: stream off, slice cleared (an old session's error and
+ *  findings with it, unless `patch` brings the ones to show). */
+function teardown(patch: Partial<StudioState>, set: Set): void {
+  stopStream();
+  set({ hw: null, hwBusy: false, hwError: null, hwFindings: null, ...patch });
+}
+
+function scheduleFlush(get: Get, set: Set): void {
+  if (!rafId) rafId = requestAnimationFrame(() => flush(get, set));
+}
+
+/** One frame's worth of the arm → one set(). */
+function flush(get: Get, set: Set): void {
+  rafId = 0;
+  const cur = get().hw;
+  const ev = latest;
+  switch (hwFlushFate(cur, ev)) {
+    case "apply": {
+      latest = null;
+      // bump _reqId as playback does: an in-flight get_frames / solve_ik reply
+      // must not paint over the arm
+      set({ ...hwStatePatch(cur!, ev!), _reqId: get()._reqId + 1 });
+      const now = performance.now();
+      if (now - lastAnalyze >= ANALYZE_EVERY_MS) {
+        lastAnalyze = now;
+        void get().refreshAnalysis(); // the singularity HUD follows the arm
+      }
+      return;
+    }
+    case "keep":
+      return; // the connect reply adopts it and schedules again
+    case "drop":
+      latest = null;
+  }
+}
+
+/** End the session NOW, because what it belongs to is going away (a robot
+ *  load, leaving Jog). The arm is left as it is; the late "hw://ended" finds no
+ *  listener, and a connect in flight is disconnected rather than adopted. */
+export function endHwNow(get: Get, set: Set): void {
+  epoch += 1;
+  const s = get();
+  if (!s.hw && !subscribed && !s.hwConnecting) return;
+  teardown({ hwConnecting: false }, set);
+  afterSettling(invoke("hw_disconnect").catch(() => {}));
+}
+
+/** Make the next connect wait for `p` too. */
+function afterSettling(p: Promise<unknown>): void {
+  const prev = settling;
+  settling = Promise.all([prev, p]).then(() => {});
+}
+
+/** Still the session `sid`: what a reply says belongs on screen. */
+const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
+
+/** A request to the session thread, one at a time, with the busy flag around
+ *  it. Its reply lands only on the session that asked: an arm lost or
+ *  disconnected meanwhile keeps the message it ended with. */
+async function request<T>(
+  get: Get,
+  set: Set,
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T | undefined> {
+  const s = get();
+  if (!s.hw || s.hwBusy) return undefined;
+  const sid = s.hw.sessionId;
+  set({ hwBusy: true, hwError: null });
+  try {
+    // named, so the backend refuses it on any later session
+    const r = await invoke<T>(cmd, { ...args, sessionId: sid });
+    return still(get, sid) ? r : undefined;
+  } catch (e) {
+    if (still(get, sid)) set({ hwError: String(e) });
+    return undefined;
+  } finally {
+    if (still(get, sid)) set({ hwBusy: false });
+  }
+}
+
+export function hwSlice(set: Set, get: Get): HwSlice {
+  return {
+    hw: null,
+    hwPorts: [],
+    hwPort: remembered(PORT_KEY),
+    hwCalibration: remembered(CAL_KEY),
+    hwConnecting: false,
+    hwBusy: false,
+    hwError: null,
+    hwFindings: null,
+
+    async refreshHwPorts() {
+      // only the latest refresh lands; its error only on the connect form (a
+      // connected or connecting arm's error is its own)
+      const mine = ++portsSeq;
+      try {
+        const hwPorts = await invoke<HwPort[]>("hw_ports");
+        if (mine !== portsSeq) return;
+        const cur = get().hwPort;
+        // a remembered port that is not plugged in now is not offered
+        const hwPort = cur && hwPorts.some((p) => p.name === cur) ? cur : null;
+        set({ hwPorts, hwPort });
+      } catch (e) {
+        const s = get();
+        if (mine === portsSeq && !s.hw && !s.hwConnecting) set({ hwError: String(e) });
+      }
+    },
+
+    setHwPort(port) {
+      remember(PORT_KEY, port);
+      set({ hwPort: port, hwError: null, hwFindings: null });
+    },
+
+    async pickHwCalibration() {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: "LeRobot calibration (*.json)", extensions: ["json"] }],
+      });
+      if (typeof picked !== "string") return; // cancelled
+      remember(CAL_KEY, picked);
+      set({ hwCalibration: picked, hwError: null, hwFindings: null });
+    },
+
+    async connectHw() {
+      const s = get();
+      const port = s.hwPort;
+      // in Jog, onto a robot that has finished loading
+      if (s.hw || s.hwConnecting || s.mode !== "jog" || s.loading) return;
+      if (connectBlocker(port, s.hwCalibration, isSo101(s.robot?.jointNames))) return;
+      const myEpoch = epoch;
+      const prev = settling;
+      let settled!: () => void;
+      settling = new Promise<void>((r) => (settled = r));
+      // the arm owns the pose from here: stop a clip, and let any reply still
+      // in flight (frames, IK) find itself superseded
+      get().clearTraj();
+      set({
+        hwConnecting: true,
+        hwError: null,
+        hwFindings: null,
+        ikOk: null,
+        ikResidual: null,
+        _reqId: get()._reqId + 1,
+      });
+      const abandoned = () => epoch !== myEpoch;
+      try {
+        if (prev) await prev; // an abandoned connect finishes first (see settling)
+        if (abandoned()) return;
+        endedEarly.clear();
+        // listen first: the session's first events can beat the reply
+        if (!(await subscribe(get, set, myEpoch))) return;
+        const dto = await invoke<HwConnectDto>("hw_connect", {
+          req: { port, calibration: port === VIRTUAL_PORT ? null : s.hwCalibration },
+        });
+        if (abandoned()) {
+          // the robot or the mode changed while connecting: not this robot's
+          // arm. Awaited, so no newer connect can reach the backend first.
+          if (dto.sessionId !== null) await invoke("hw_disconnect").catch(() => {});
+          return;
+        }
+        if (dto.sessionId === null) {
+          stopStream();
+          set({
+            hwError: dto.error ?? "the arm refused to connect",
+            hwFindings: dto.findings.length ? dto.findings : null,
+          });
+          return;
+        }
+        const early = endedEarly.get(dto.sessionId);
+        if (early) {
+          teardown(hwEndedPatch(early), set);
+          return;
+        }
+        set({ hw: hwInfoFromConnect(dto.sessionId, port!) });
+        scheduleFlush(get, set);
+      } catch (e) {
+        if (!abandoned()) {
+          stopStream();
+          set({ hwError: String(e) });
+        }
+      } finally {
+        // abandoned: the forced end already cleared the flag, and a newer
+        // connect may own it now
+        if (!abandoned()) {
+          endedEarly.clear();
+          set({ hwConnecting: false });
+        }
+        settled();
+      }
+    },
+
+    async disconnectHw() {
+      const sid = get().hw?.sessionId;
+      if (sid === undefined) return;
+      let error: string | null = null;
+      const sent = invoke("hw_disconnect");
+      afterSettling(sent.catch(() => {}));
+      try {
+        await sent;
+      } catch (e) {
+        error = String(e);
+      }
+      // the "stopped" end normally tears down; if it has not landed, do it here
+      if (still(get, sid)) teardown({ hwError: error }, set);
+    },
+
+    async hwTorque(on) {
+      await request(get, set, "hw_torque", { on });
+    },
+
+    async hwStop() {
+      // not through `request`: Stop goes out even while another request is
+      // waiting, and does not touch the busy flag that request owns
+      const sid = get().hw?.sessionId;
+      if (sid === undefined) return;
+      try {
+        await invoke("hw_stop");
+      } catch (e) {
+        if (still(get, sid)) set({ hwError: String(e) });
+      }
+    },
+
+    async hwClearStop() {
+      await request(get, set, "hw_clear_stop");
+    },
+
+    async hwDoctor() {
+      // a request already out: this one is not sent, and the findings on
+      // screen stay
+      const s = get();
+      if (!s.hw || s.hwBusy) return;
+      const sid = s.hw.sessionId;
+      set({ hwFindings: null });
+      const findings = await request<HwFinding[]>(get, set, "hw_doctor");
+      if (findings && still(get, sid)) set({ hwFindings: findings });
+    },
+
+    dismissHwFindings() {
+      set({ hwFindings: null, hwError: null });
+    },
+  };
+}
+
+// ---- test seams ----
+
+/** Run the rAF flush now (test helper only). */
+export function _flushHw(get: Get, set: Set): void {
+  flush(get, set);
+}
+
+/** Drop all module-level stream state (test helper only). */
+export function _resetHw(): void {
+  stopStream();
+  settling = null;
+  endedEarly.clear();
+  lastAnalyze = 0;
+}

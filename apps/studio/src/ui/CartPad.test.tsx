@@ -95,7 +95,7 @@ describe("CartPad", () => {
   it("with an arm that can move: held, it is the arm's Cartesian jog; let go, the drag ends", () => {
     S.hw = { ...ARM };
     render();
-    expect(host.querySelector(".cart-label")?.textContent).toBe("Move the arm");
+    expect(btn("−y")!.title).toMatch(/the arm at the jog speed, gripper kept/);
     fire(btn("−y")!, "pointerdown");
     expect(fn("hwCartStart")).toHaveBeenCalledWith(1, -1, expect.any(Function));
     expect(fn("solveIkGoverned")).not.toHaveBeenCalled();

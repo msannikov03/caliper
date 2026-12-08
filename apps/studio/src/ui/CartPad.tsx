@@ -66,7 +66,7 @@ export function CartPad() {
   if (mode !== "jog" || playing || !robot) return null;
   return (
     <div className="cart-pad" role="group" aria-label="move the tool">
-      <span className="cart-label">{arm ? "Move the arm" : "Move"}</span>
+      <span className="cart-label">Move</span>
       {AXES.map((name, axis) =>
         DIRS.map((dir) => {
           const sign = dir < 0 ? "−" : "+";

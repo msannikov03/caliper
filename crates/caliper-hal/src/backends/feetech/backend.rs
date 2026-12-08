@@ -11,6 +11,9 @@ pub const SO101_BAUD: u32 = 1_000_000;
 /// The acceleration LeRobot sets on every motor (in units of 100 steps/s²).
 const ACCELERATION: i64 = 254;
 
+/// The largest goal speed the register holds (sign and magnitude, 15 bits).
+const MAX_GOAL_SPEED: i64 = 32_767;
+
 /// How far outside its calibrated range a joint may rest and still be enabled,
 /// raw steps (about 4°). The servo's limits clamp its goal, so enabling a joint
 /// outside them moves it to the nearer limit: a few steps, not across the arm.
@@ -55,6 +58,8 @@ pub struct FeetechBackend {
     readings: Vec<ServoReading>,
     t: f64,
     tick: u64,
+    /// The fastest a joint may turn, rad/s, as the servos' goal speed.
+    speed_cap: Option<f64>,
 }
 
 impl std::fmt::Debug for FeetechBackend {
@@ -128,6 +133,7 @@ impl FeetechBackend {
             readings: Vec::new(),
             t: 0.0,
             tick: 0,
+            speed_cap: None,
         };
         match b.read_raw() {
             Ok(_) => Ok(b),
@@ -248,6 +254,53 @@ impl FeetechBackend {
         let present = self.bus.read_register(id, "present_position")?;
         // answered: the servo has it
         self.bus.write_register(id, "goal_position", present)
+    }
+
+    /// The fastest any joint may turn, rad/s, as the servos' own goal speed: a
+    /// ceiling under every goal, whatever sends it (a far goal included). `None`
+    /// leaves the servos at their top speed. In RAM, as the acceleration: written
+    /// at every enable, and at once while enabled.
+    pub fn set_speed_cap(&mut self, cap: Option<f64>) -> Result<(), Error> {
+        if let Some(c) = cap
+            && !(c.is_finite() && c > 0.0)
+        {
+            return Err(Error::Backend(format!(
+                "a speed cap of {c} rad/s is not one"
+            )));
+        }
+        self.speed_cap = cap;
+        if self.enabled {
+            self.write_speed_cap()?;
+        }
+        Ok(())
+    }
+
+    pub fn speed_cap(&self) -> Option<f64> {
+        self.speed_cap
+    }
+
+    /// The cap as each servo's goal speed, steps/s, rounded down so no joint
+    /// exceeds it (at least 1: 0 is the servo's top speed); 0 for no cap.
+    fn speed_steps(&self) -> [i64; 6] {
+        let Some(cap) = self.speed_cap else {
+            return [0; 6];
+        };
+        self.cal
+            .joint_rad_per_step()
+            .map(|r| ((cap / r.abs()).floor() as i64).clamp(1, MAX_GOAL_SPEED))
+    }
+
+    /// Only motors whose goal speed differs are written, each acknowledged.
+    fn write_speed_cap(&mut self) -> Result<(), Error> {
+        let want = self.speed_steps();
+        let now = self.bus.sync_read_register("goal_speed")?;
+        for (i, v) in now.into_iter().enumerate() {
+            if v != want[i] {
+                self.bus
+                    .write_register(SO101_IDS[i], "goal_speed", want[i])?;
+            }
+        }
+        Ok(())
     }
 
     /// LeRobot's acceleration settings, as its follower writes them at every
@@ -417,6 +470,7 @@ impl RobotBackend for FeetechBackend {
         self.bus.set_torque(false)?;
         self.bus.reset_turn_count()?;
         self.set_acceleration()?;
+        self.write_speed_cap()?;
         let raw = self.read_raw()?;
         let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
         self.set_goals_checked(&goals)?;
@@ -715,6 +769,51 @@ mod tests {
             "held: {}",
             arm.joint_deg(1)
         );
+    }
+
+    // A speed cap holds under a far goal sent straight to the backend: the
+    // servos' own goal speed, not the stream of goals, keeps it.
+    #[test]
+    fn a_speed_cap_holds_under_a_far_goal() {
+        let (arm, mut b) = arm();
+        let cap = 30f64.to_radians();
+        b.set_speed_cap(Some(cap)).unwrap();
+        b.enable().unwrap();
+        let start = arm.joint_deg(0);
+        b.command_joint_positions(&[1.2, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        b.step(1.0).unwrap();
+        let moved = arm.joint_deg(0) - start;
+        assert!(moved <= 30.0 + 0.5, "{moved}° in 1 s");
+        assert!(moved >= 25.0, "it does move at about the cap: {moved}°");
+        // lifted at once, while enabled: it hurries on
+        b.set_speed_cap(None).unwrap();
+        b.step(0.3).unwrap();
+        assert!(
+            arm.joint_deg(0) - start > 50.0,
+            "{}",
+            arm.joint_deg(0) - start
+        );
+        // refused: not a speed
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(b.set_speed_cap(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(b.speed_cap(), None);
+    }
+
+    // Set while limp, the cap waits for the enable: nothing is written to a
+    // servo meant to stay limp.
+    #[test]
+    fn a_speed_cap_set_while_limp_is_written_at_enable() {
+        let (arm, mut b) = arm();
+        b.set_speed_cap(Some(1.0)).unwrap();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap(), [0; 6]);
+        b.enable().unwrap();
+        let steps = probe.sync_read_register("goal_speed").unwrap();
+        // 1 rad/s at 4096 steps a turn: 651 steps/s on the body joints
+        assert_eq!(steps[..5], [651; 5]);
+        assert!(steps[5] > 0);
     }
 
     #[test]

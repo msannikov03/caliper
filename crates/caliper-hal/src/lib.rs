@@ -29,7 +29,8 @@ pub use control::{ControlLoop, Frame, FrameSink, Gains, VecSink};
 pub use paced::{Clock, PacedOpts, PacedReport, WallClock};
 pub use physics::PhysicsSimBackend;
 pub use safety::{
-    SafetyBackend, SafetyCheck, SafetyConfig, SafetyError, SafetyMonitor, Verdict, WatchdogAction,
+    OutsideLimits, SafetyBackend, SafetyCheck, SafetyConfig, SafetyError, SafetyMonitor, Verdict,
+    WatchdogAction,
 };
 pub use setpoint::{HoldSetpoint, Setpoint, Target, TeleopSetpoint, TrajectorySetpoint};
 pub use sim::SimBackend;

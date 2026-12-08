@@ -301,6 +301,7 @@ fn cfg() -> SafetyConfig {
         effort: vec![Some(5.0), Some(5.0)],
         watchdog_timeout: None,
         watchdog_action: WatchdogAction::Hold,
+        outside: caliper_hal::OutsideLimits::WalkIn,
     }
 }
 

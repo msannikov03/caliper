@@ -419,6 +419,43 @@ impl So101Calibration {
         out
     }
 
+    /// The joint ranges goals may span, model joint angles in radians: each
+    /// motor's calibrated range (its stops, as recorded) intersected with the
+    /// model's limit where it has one, then shrunk by `margin` at both ends, so
+    /// no goal drives a joint into a mechanical stop (where the servo stalls,
+    /// heats and trips its overload). Refused when a joint keeps no range.
+    pub fn soft_limits(
+        &self,
+        model: &[Option<(f64, f64)>],
+        margin: f64,
+    ) -> Result<[(f64, f64); 6], Error> {
+        if !(margin.is_finite() && margin >= 0.0) {
+            return Err(calib_err(format!("a margin of {margin} rad is not one")));
+        }
+        crate::check_len(model.len(), 6)?;
+        let lows = self.to_joint_rad(&self.motors.map(|m| m.range_min))?;
+        let highs = self.to_joint_rad(&self.motors.map(|m| m.range_max))?;
+        let mut out = [(0.0, 0.0); 6];
+        for i in 0..6 {
+            // an inverted motor (drive mode) maps its range the other way round
+            let (mut lo, mut hi) = (lows[i].min(highs[i]), lows[i].max(highs[i]));
+            if let Some((mlo, mhi)) = model[i] {
+                lo = lo.max(mlo);
+                hi = hi.min(mhi);
+            }
+            let (lo, hi) = (lo + margin, hi - margin);
+            if lo.is_nan() || hi.is_nan() || lo > hi {
+                return Err(calib_err(format!(
+                    "{}: no range left between its stops and the model's limits, {:.1}° kept clear of each",
+                    SO101_MOTORS[i],
+                    margin.to_degrees()
+                )));
+            }
+            out[i] = (lo, hi);
+        }
+        Ok(out)
+    }
+
     /// Raw positions clamped into each motor's calibrated range.
     pub fn clamp_to_range(&self, raw: &[i64; 6]) -> [i64; 6] {
         let mut out = *raw;
@@ -1873,5 +1910,66 @@ mod tests {
         assert!(CalibrationCheck::start(&mut bus, &cal).is_err());
         arm.corrupt_next(0);
         assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+    }
+
+    /// The SO-101 model's limits (oracle/fixtures/robots/so101.urdf).
+    const SO101_MODEL_LIMITS: [Option<(f64, f64)>; 6] = [
+        Some((-1.91986, 1.91986)),
+        Some((-1.74533, 1.74533)),
+        Some((-1.69, 1.69)),
+        Some((-1.65806, 1.65806)),
+        Some((-2.74385, 2.84121)),
+        Some((-0.174533, 1.74533)),
+    ];
+
+    // Goals stay `margin` clear of each recorded stop and inside the model.
+    #[test]
+    fn soft_limits_keep_clear_of_the_stops_and_inside_the_model() {
+        let arm = super::super::VirtualArm::so101();
+        // the pan's stops well inside the model's, the elbow's beyond it
+        arm.set_stops(0, -60.0, 70.0);
+        arm.set_stops(2, -120.0, 120.0);
+        let cal = calibrate_virtual(&arm).unwrap();
+        let m = 3f64.to_radians();
+        let soft = cal.soft_limits(&SO101_MODEL_LIMITS, m).unwrap();
+        let stops = |i: usize| {
+            let r = cal.motors()[i];
+            let mut lo = [0; 6];
+            let mut hi = [0; 6];
+            lo[i] = r.range_min;
+            hi[i] = r.range_max;
+            let (a, b) = (
+                cal.to_joint_rad(&lo).unwrap()[i],
+                cal.to_joint_rad(&hi).unwrap()[i],
+            );
+            (a.min(b), a.max(b))
+        };
+        // the pan: the stops decide, 3° in from each
+        let (lo, hi) = stops(0);
+        assert!((soft[0].0 - (lo + m)).abs() < 1e-9 && (soft[0].1 - (hi - m)).abs() < 1e-9);
+        // the elbow: the model decides
+        assert!((soft[2].0 - (-1.69 + m)).abs() < 1e-9 && (soft[2].1 - (1.69 - m)).abs() < 1e-9);
+        for (i, (lo, hi)) in soft.iter().enumerate() {
+            let (mlo, mhi) = SO101_MODEL_LIMITS[i].unwrap();
+            assert!(*lo >= mlo + m - 1e-9 && *hi <= mhi - m + 1e-9, "joint {i}");
+            let (slo, shi) = stops(i);
+            assert!(*lo >= slo + m - 1e-9 && *hi <= shi - m + 1e-9, "joint {i}");
+        }
+        // no margin: the gripper spans the model's limits exactly
+        let soft0 = cal.soft_limits(&SO101_MODEL_LIMITS, 0.0).unwrap();
+        assert!((soft0[5].0 - -0.174533).abs() < 1e-6 && (soft0[5].1 - 1.74533).abs() < 1e-6);
+    }
+
+    #[test]
+    fn soft_limits_refuse_what_leaves_no_range() {
+        let cal = calibrate_virtual(&super::super::VirtualArm::so101()).unwrap();
+        let e = cal
+            .soft_limits(&SO101_MODEL_LIMITS, 2.0)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no range left"), "{e}");
+        assert!(cal.soft_limits(&SO101_MODEL_LIMITS, f64::NAN).is_err());
+        assert!(cal.soft_limits(&SO101_MODEL_LIMITS, -0.1).is_err());
+        assert!(cal.soft_limits(&SO101_MODEL_LIMITS[..5], 0.0).is_err());
     }
 }

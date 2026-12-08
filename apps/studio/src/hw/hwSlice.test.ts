@@ -477,6 +477,46 @@ describe("a connected arm", () => {
     }
   });
 
+  it("two disconnects in one wait share it: the end lets both go at once", async () => {
+    vi.useFakeTimers();
+    try {
+      const done = [false, false];
+      const d1 = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done[0] = true));
+      await vi.advanceTimersByTimeAsync(0);
+      const d2 = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done[1] = true));
+      await vi.advanceTimersByTimeAsync(0);
+      emit("hw://ended", { sessionId: 7, reason: "stopped", findings: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(done).toEqual([true, true]);
+      await Promise.all([d1, d2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // a wait cut short by a reset (between tests) tears nothing down: the
+  // session there may be a new one under the same id
+  it("a wait ended by a reset tears nothing down", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = useStore.getState().disconnectHw();
+      await vi.advanceTimersByTimeAsync(0);
+      const hw = useStore.getState().hw;
+      _resetHw();
+      useStore.setState({ hw });
+      await d;
+      expect(useStore.getState().hw).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a disconnect whose end never lands tears down by itself", async () => {
     vi.useFakeTimers();
     try {

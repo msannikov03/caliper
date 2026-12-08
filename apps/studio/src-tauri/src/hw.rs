@@ -1885,6 +1885,7 @@ mod tests {
             st.enabled && st.jog.as_ref().is_some_and(|j| j.speed_deg == 30.0)
         });
         let d0 = arm.joint_deg(0);
+        let pressed = Instant::now();
         for _ in 0..5 {
             ask(HwRequest::Jog {
                 hold: 1,
@@ -1898,11 +1899,17 @@ mod tests {
             st.jog.as_ref().is_some_and(|j| j.joint == Some(0))
         });
         ask(HwRequest::JogRelease { hold: 1 }).unwrap();
+        let held = pressed.elapsed().as_secs_f64();
         out.until("let go", |st| {
             st.jog.as_ref().is_some_and(|j| j.joint.is_none())
         });
+        // 30°/s for as long as it was held, never more (a slow runner holds
+        // it longer: the bound is the time, not a number)
         let moved = arm.joint_deg(0) - d0;
-        assert!((8.0..20.0).contains(&moved), "{moved}°");
+        assert!(
+            moved > 8.0 && moved < 30.0 * held + 1.0,
+            "{moved}° in {held:.2} s"
+        );
         s.end(false);
     }
 

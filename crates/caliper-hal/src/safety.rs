@@ -451,9 +451,11 @@ impl<B: RobotBackend> SafetyBackend<B> {
     }
     /// For configuring the backend from this crate (a speed cap), never for
     /// commands: a command sent here is not gated.
+    #[cfg(feature = "feetech")]
     pub(crate) fn inner_mut(&mut self) -> &mut B {
         &mut self.inner
     }
+    #[cfg(feature = "feetech")]
     pub(crate) fn monitor_mut(&mut self) -> &mut SafetyMonitor {
         &mut self.monitor
     }

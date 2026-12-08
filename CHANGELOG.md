@@ -127,6 +127,20 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   any session that left it so earlier (a failed undo). A Stop pressed just
   before a disconnect is still carried out. **Tested against the virtual arm
   only.**
+- Studio: calibrating and checking the arm, in the Arm card. A real arm
+  connects without its calibration file too (uncalibrated; "×" forgets a
+  remembered file), and the card then offers to calibrate it or to write a
+  saved file to its motors. The wizard follows LeRobot's steps (the arm goes
+  limp, every joint to its middle, each joint to both stops, finish), with
+  each joint's recorded travel on a gauge; finishing is offered once every
+  joint has moved 10° or more. The check takes each joint to both stops again
+  and reads each stop's error, naming a horn that slipped by whole teeth. On
+  the virtual arm a hand moves the joints (low · mid · high per joint, or all
+  at once). On a real arm, calibrating, and a check while the arm holds, ask
+  for a second click: the arm goes limp. A finished calibration is kept in the
+  app's data folder at once; the card asks to save it elsewhere, and asks
+  twice before disconnecting from one that is in no file. The doctor's button
+  is now "Doctor" (the check is the calibration's).
 
 ## [0.4.1] — 2026-12-07
 

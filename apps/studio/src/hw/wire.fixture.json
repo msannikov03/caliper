@@ -335,6 +335,11 @@
     "reason": "error: elbow_flex (id 3) did not answer",
     "sessionId": 7
   },
+  "handReq": {
+    "sessionId": 7,
+    "slot": 2,
+    "to": "low"
+  },
   "ports": [
     {
       "description": "Virtual SO-101",

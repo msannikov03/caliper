@@ -233,6 +233,11 @@ let settling: Promise<void> | null = null;
 let portsSeq = 0;
 /** ends that beat their connect reply, by session, for that reply to apply */
 const endedEarly = new Map<number, HwEndedEvent>();
+/** A disconnect's wait for its session's end, which can land after the reply
+ *  (an event and a command's reply are not ordered): ended by the end, by a
+ *  reset, or by the time running out. One per session, however many wait. */
+const endWaits = new Map<number, { wait: Promise<boolean>; wake: (timedOut: boolean) => void }>();
+const END_WAIT_MS = 500;
 let lastAnalyze = 0;
 
 /** A held − / + may move the arm: calibrated, under this session's torque on,
@@ -365,6 +370,13 @@ function onEnded(ev: HwEndedEvent, get: Get, set: Set): void {
   const cur = get().hw;
   if (cur) {
     if (ev.sessionId === cur.sessionId) teardown(hwEndedPatch(ev), set);
+    endWaits.get(ev.sessionId)?.wake(false);
+    return;
+  }
+  // a disconnect waiting for it: it is over
+  const waiting = endWaits.get(ev.sessionId);
+  if (waiting) {
+    waiting.wake(false);
     return;
   }
   // no session yet: this may be the one a connect in flight is about to adopt
@@ -373,6 +385,23 @@ function onEnded(ev: HwEndedEvent, get: Get, set: Set): void {
 
 /** The session is gone: stream off, slice cleared (an old session's error and
  *  findings with it, unless `patch` brings the ones to show). */
+/** Until session `sid` ends (or a reset), false; or `ms` pass, true. */
+function endedWithin(sid: number, ms: number): Promise<boolean> {
+  const had = endWaits.get(sid);
+  if (had) return had.wait;
+  let wake!: (timedOut: boolean) => void;
+  const wait = new Promise<boolean>((resolve) => {
+    const t = setTimeout(() => wake(true), ms);
+    wake = (timedOut) => {
+      clearTimeout(t);
+      endWaits.delete(sid);
+      resolve(timedOut);
+    };
+  });
+  endWaits.set(sid, { wait, wake });
+  return wait;
+}
+
 function teardown(patch: Partial<StudioState>, set: Set): void {
   stopStream();
   set({ hw: null, hwBusy: false, hwError: null, hwFindings: null, ...patch });
@@ -621,8 +650,11 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       } catch (e) {
         error = String(e);
       }
-      // the "stopped" end normally tears down; if it has not landed, do it here
-      if (still(get, sid)) teardown({ hwError: error }, set);
+      // the end normally tears down, and can land after the reply: it may say
+      // the arm is left uncalibrated, so it gets a moment; then, if it has
+      // not landed, the teardown is done here
+      if (still(get, sid) && (await endedWithin(sid, END_WAIT_MS)) && still(get, sid))
+        teardown({ hwError: error }, set);
     },
 
     async hwTorque(on) {
@@ -793,5 +825,6 @@ export function _resetHw(): void {
   stopStream();
   settling = null;
   endedEarly.clear();
+  for (const w of [...endWaits.values()]) w.wake(false);
   lastAnalyze = 0;
 }

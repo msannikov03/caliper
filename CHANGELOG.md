@@ -159,6 +159,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   is held where it is (a hold that fails leaves the cap in). **Tested against
   the virtual arm only**; the 10° is a placeholder until a real arm's sag
   under load is measured.
+- Studio: going to a saved pose, or home, on the real arm. With the arm under
+  torque on, each pose in Motion has a Go to button, and the deck a Go home
+  button: held, the arm joints head for the pose on one straight line in joint
+  space (the joint farthest off at the jog speed, the others in proportion, all
+  arriving together); let go, the arm stops where it is, as a jog does. The
+  gripper stays as it is. A joint the pose takes past its soft limits stops at
+  them, and the deck names it. The move is not checked for collisions. **Tested
+  against the virtual arm only.**
 - `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;
   `OutsideLimits::HoldOrInward` on `SafetyConfig`; `SafetyMonitor::lag` and
   `set_ceiling`;

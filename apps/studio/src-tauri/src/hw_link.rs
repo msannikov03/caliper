@@ -50,6 +50,12 @@ const JOG_MAX_DT_S: f64 = 0.05;
 /// A joint this far from where it was sent latches the jog. A placeholder
 /// until a real arm's sag under load is measured (SO101-SESSION-PREP.md).
 const JOG_LAG_LIMIT_DEG: f64 = 10.0;
+/// The gripper's joint: a "go to" leaves it as it is (decision pending: it
+/// would close the gripper on whatever it holds).
+const GRIPPER: usize = 5;
+/// A pose's joint held this far or more inside its soft limits stops short of
+/// it, rad (0.1°).
+const SHORT_RAD: f64 = 0.1 * std::f64::consts::PI / 180.0;
 /// What a press of a hold that is over gets: not an error, the hold just ends.
 pub(crate) const HOLD_OVER: &str = "that hold is over";
 
@@ -85,6 +91,10 @@ struct ArmGate {
     /// The latch holds the arm (goal = present, torque on): Clear puts it
     /// under torque on again. Off once anything else changes the torque.
     latch_held: bool,
+    /// Each joint's soft limits, rad: where a "go to" stops.
+    soft: Vec<(f64, f64)>,
+    /// The joints the "go to" held takes past its soft limits.
+    short: Vec<usize>,
 }
 
 impl ArmGate {
@@ -121,6 +131,8 @@ impl ArmGate {
             jog: Jog::new(params, hard.to_vec(), speed)?,
             armed: false,
             latch_held: false,
+            soft: soft.to_vec(),
+            short: Vec::new(),
         })
     }
 }
@@ -134,6 +146,19 @@ pub struct JogDto {
     pub(crate) latched: Option<String>,
     /// The joint being jogged, if one is.
     pub(crate) joint: Option<usize>,
+    /// The pose a held "go to" heads for, if one is held.
+    pub(crate) target: Option<TargetDto>,
+}
+
+/// A held "go to", as the UI shows it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetDto {
+    /// The arm's goals are at the pose (as far as it reaches).
+    pub(crate) arrived: bool,
+    /// The joints (0-based) the pose takes past their soft limits: they stop
+    /// at the limit, short of it.
+    pub(crate) short: Vec<usize>,
 }
 
 /// Where the virtual hand takes a joint.
@@ -360,6 +385,10 @@ impl LinkState {
             speed_deg: self.jog_speed_deg,
             latched: g.jog.latched().map(str::to_string),
             joint: g.jog.jogging().map(|(j, _)| j),
+            target: g.jog.arrived(g.monitor.last()).map(|arrived| TargetDto {
+                arrived,
+                short: g.short.clone(),
+            }),
         })
     }
 
@@ -792,6 +821,7 @@ impl LinkState {
                 Ok(Vec::new())
             }
             HwRequest::Jog { hold, joint, dir } => self.jog_press(hold, joint, dir, holding),
+            HwRequest::MoveTo { hold, target } => self.move_press(hold, target, holding),
             HwRequest::JogRelease { hold } => {
                 self.end_hold(hold);
                 Ok(Vec::new())
@@ -823,7 +853,78 @@ impl LinkState {
     /// A press of `hold`: refused (and the hold over) unless a calibrated arm
     /// holds under this session's torque on, with no Stop, check or latch.
     fn jog_press(&mut self, hold: u64, joint: usize, dir: i8, holding: bool) -> Reply {
-        let refused = if self.latched {
+        if let Some(why) = self.press_refused(holding) {
+            // a heartbeat of a refused hold must not start it later
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let Some(g) = self.gate.as_mut() else {
+            unreachable!("refused without a gate");
+        };
+        let pressed = g.jog.press(hold, joint, dir);
+        self.pressed(hold, pressed)
+    }
+
+    /// A "go to" pressed: the arm joints head for `target`, each held to its
+    /// soft limits (the ones that stop short are said); the gripper stays.
+    fn move_press(&mut self, hold: u64, target: Vec<f64>, holding: bool) -> Reply {
+        if let Some(why) = self.press_refused(holding) {
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let Some(g) = self.gate.as_mut() else {
+            unreachable!("refused without a gate");
+        };
+        if target.len() != g.soft.len() {
+            let why = format!("{} joints in a pose for {}", target.len(), g.soft.len());
+            self.end_hold(hold);
+            return Err(why);
+        }
+        // every value, the gripper's too, and before the clamp (which turns
+        // an infinity into a limit)
+        if !target.iter().all(|t| t.is_finite()) {
+            let why = format!("not a pose: {target:?}");
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let mut short = Vec::new();
+        let aim = target
+            .iter()
+            .zip(&g.soft)
+            .enumerate()
+            .map(|(i, (&t, &(lo, hi)))| {
+                if i == GRIPPER {
+                    return None;
+                }
+                let held = t.clamp(lo, hi);
+                if (held - t).abs() > SHORT_RAD {
+                    short.push(i);
+                }
+                Some(held)
+            })
+            .collect();
+        let pressed = g.jog.press_target(hold, aim);
+        if pressed == Ok(true) {
+            g.short = short;
+        }
+        self.pressed(hold, pressed)
+    }
+
+    /// What a press came to: a refusal ends its hold.
+    fn pressed(&mut self, hold: u64, pressed: Result<bool, String>) -> Reply {
+        match pressed {
+            Ok(true) => Ok(Vec::new()),
+            Ok(false) => Err(HOLD_OVER.into()),
+            Err(e) => {
+                self.end_hold(hold);
+                Err(e)
+            }
+        }
+    }
+
+    /// Why a press cannot move the arm now, if it cannot.
+    fn press_refused(&self, holding: bool) -> Option<String> {
+        if self.latched {
             Some("Stop is latched: clear it first".to_string())
         } else if self.check.is_some() {
             Some("end the calibration check first".into())
@@ -849,19 +950,6 @@ impl LinkState {
                 }
                 _ => Some("calibrate the arm first".into()),
             }
-        };
-        if let Some(why) = refused {
-            // a heartbeat of a refused hold must not start it later
-            self.end_hold(hold);
-            return Err(why);
-        }
-        let Some(g) = self.gate.as_mut() else {
-            unreachable!("refused without a gate");
-        };
-        match g.jog.press(hold, joint, dir) {
-            Ok(true) => Ok(Vec::new()),
-            Ok(false) => Err(HOLD_OVER.into()),
-            Err(e) => Err(e),
         }
     }
 
@@ -1494,6 +1582,176 @@ mod tests {
             end <= hi - 2.5 && end > hi - 4.0,
             "{end}° (model limit {hi}°)"
         );
+    }
+
+    fn move_to(l: &mut LinkState, hold: u64, target: &[f64]) -> Reply {
+        l.serve(
+            HwRequest::MoveTo {
+                hold,
+                target: target.to_vec(),
+            },
+            true,
+        )
+    }
+
+    /// Hold a "go to" `target` for `secs`, pressed again every 0.1 s.
+    fn go_for(l: &mut LinkState, hold: u64, target: &[f64], secs: f64) -> Reply {
+        for k in 0..(secs / 0.01).round() as usize {
+            if k % 10 == 0 {
+                move_to(l, hold, target)?;
+            }
+            tick(l, 1);
+        }
+        Ok(Vec::new())
+    }
+
+    fn q_now(l: &mut LinkState) -> Vec<f64> {
+        l.read().unwrap().q.unwrap()
+    }
+
+    // Held, Go to takes the arm joints to the pose on one straight line at the
+    // jog speed (the farthest joint at it, the others in proportion); the
+    // gripper stays as it is; the deck is told it is there.
+    #[test]
+    fn a_held_go_to_reaches_the_pose_on_one_line_and_leaves_the_gripper() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        let mut target = q0.clone();
+        target[0] += 0.5;
+        target[2] -= 0.25;
+        target[5] += 0.3;
+        go_for(&mut l, 1, &target, 0.5).unwrap();
+        let q = q_now(&mut l);
+        let (pan, elbow) = (q[0] - q0[0], q[2] - q0[2]);
+        // 30°/s for 0.5 s, less the servo's lag
+        assert!(pan > 0.2 && pan <= 0.5 * 30f64.to_radians() + 0.01, "{pan}");
+        assert!(
+            (elbow + 0.5 * pan).abs() < 1f64.to_radians(),
+            "{pan} {elbow}"
+        );
+        assert!(!l.jog().unwrap().target.unwrap().arrived);
+        go_for(&mut l, 1, &target, 1.0).unwrap();
+        let q = q_now(&mut l);
+        for i in 0..5 {
+            assert!(
+                (q[i] - target[i]).abs() < 0.5f64.to_radians(),
+                "joint {i}: {q:?} {target:?}"
+            );
+        }
+        assert!(
+            (q[5] - q0[5]).abs() < 0.3f64.to_radians(),
+            "the gripper moved: {q:?}"
+        );
+        assert_eq!(
+            l.jog().unwrap().target,
+            Some(TargetDto {
+                arrived: true,
+                short: vec![]
+            })
+        );
+        assert_eq!(l.jog().unwrap().joint, None);
+    }
+
+    // A pose past a joint's soft limit: that joint stops at the limit, and
+    // the deck is told which joint stops short.
+    #[test]
+    fn a_pose_past_the_soft_limits_stops_at_them_and_says_which() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        let hi = so101_limits()[0].unwrap().1;
+        let mut target = q_now(&mut l);
+        target[0] = hi + 0.2;
+        let secs = (hi.to_degrees() - arm.joint_deg(0)) / 90.0 + 1.0;
+        go_for(&mut l, 1, &target, secs).unwrap();
+        let end = arm.joint_deg(0);
+        let hi = hi.to_degrees();
+        assert!(
+            end <= hi - 2.5 && end > hi - 4.0,
+            "{end}° (model limit {hi}°)"
+        );
+        assert_eq!(
+            l.jog().unwrap().target,
+            Some(TargetDto {
+                arrived: true,
+                short: vec![0]
+            })
+        );
+    }
+
+    // Let go on the way: the arm stops there, and that hold is over.
+    #[test]
+    fn a_go_to_let_go_stops_where_it_is() {
+        let (arm, mut l) = jog_link();
+        let mut target = q_now(&mut l);
+        target[0] += 0.5;
+        go_for(&mut l, 1, &target, 0.3).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        assert_eq!(l.jog().unwrap().target, None);
+        tick(&mut l, 10);
+        let d = deg(&arm);
+        tick(&mut l, 50);
+        assert_still(d, deg(&arm), None, 0.1);
+        assert_eq!(move_to(&mut l, 1, &target).unwrap_err(), HOLD_OVER);
+    }
+
+    // A late press of a hold that is over changes nothing the deck is told:
+    // the go-to held keeps its own short joints.
+    #[test]
+    fn a_late_go_to_does_not_change_what_the_held_one_says() {
+        let (_, mut l) = jog_link();
+        let here = q_now(&mut l);
+        let mut far = here.clone();
+        far[0] = 10.0;
+        move_to(&mut l, 1, &far).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        move_to(&mut l, 2, &here).unwrap();
+        tick(&mut l, 1);
+        assert_eq!(move_to(&mut l, 1, &far).unwrap_err(), HOLD_OVER);
+        assert_eq!(l.jog().unwrap().target.unwrap().short, Vec::<usize>::new());
+    }
+
+    // A refused go-to (torque off, not a pose) ends its hold: its heartbeats
+    // start nothing once it could go.
+    #[test]
+    fn a_refused_go_to_is_over() {
+        let (_, mut l) = jog_link();
+        let target = q_now(&mut l);
+        ok(&mut l, HwRequest::TorqueOff);
+        let e = move_to(&mut l, 1, &target).unwrap_err();
+        assert!(e.contains("torque on"), "{e}");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert_eq!(move_to(&mut l, 1, &target).unwrap_err(), HOLD_OVER);
+        move_to(&mut l, 2, &target[..5]).unwrap_err();
+        assert_eq!(move_to(&mut l, 2, &target).unwrap_err(), HOLD_OVER);
+        move_to(&mut l, 3, &[f64::NAN; 6]).unwrap_err();
+        assert_eq!(move_to(&mut l, 3, &target).unwrap_err(), HOLD_OVER);
+        // an infinity (the clamp would make it a limit), a NaN the gripper
+        // would never use: not poses either
+        let mut inf = target.clone();
+        inf[0] = f64::INFINITY;
+        move_to(&mut l, 4, &inf).unwrap_err();
+        let mut nan = target.clone();
+        nan[5] = f64::NAN;
+        move_to(&mut l, 5, &nan).unwrap_err();
+        assert_eq!(l.jog().unwrap().target, None, "nothing held");
+        move_to(&mut l, 6, &target).unwrap();
+    }
+
+    // A joint that does not follow latches a go-to as it does a jog: held
+    // where it is, the go-to over.
+    #[test]
+    fn a_blocked_joint_latches_a_go_to() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        let mut target = q_now(&mut l);
+        target[0] += 0.6;
+        let e = go_for(&mut l, 1, &target, 2.0).unwrap_err();
+        assert!(e.contains("clear it first"), "{e}");
+        let jog = l.jog().unwrap();
+        assert!(jog.latched.is_some());
+        assert_eq!(jog.target, None);
+        assert!(!l.is_enabled(), "held by the latch, not under torque on");
     }
 
     /// The gate's last goal against the pose read now, degrees, per joint.

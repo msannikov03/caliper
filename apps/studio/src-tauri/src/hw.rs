@@ -299,6 +299,13 @@ pub(crate) enum HwRequest {
         joint: usize,
         dir: i8,
     },
+    /// Hold-to-run "go to": every arm joint heads for `target` (rad, one per
+    /// joint; the gripper is left as it is) on one straight line while presses
+    /// of `hold` keep coming. Released by [`JogRelease`](Self::JogRelease).
+    MoveTo {
+        hold: u64,
+        target: Vec<f64>,
+    },
     /// Hold `hold` let go of: never refused.
     JogRelease {
         hold: u64,
@@ -1184,6 +1191,26 @@ pub async fn hw_jog(
     .await
 }
 
+/// Hold-to-run "go to" a pose (rad per joint): `true` while it moves or holds
+/// there, `false` once that hold is over.
+#[tauri::command]
+pub async fn hw_move_to(
+    session_id: u64,
+    hold: u64,
+    target: Vec<f64>,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
+    blocking(app, move |st| {
+        let r = ask(st, Some(session_id), HwRequest::MoveTo { hold, target });
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if e == crate::hw_link::HOLD_OVER => Ok(false),
+            Err(e) => crate::logged("hw_move_to", Err(e)),
+        }
+    })
+    .await
+}
+
 /// A hold let go of.
 #[tauri::command]
 pub async fn hw_jog_release(
@@ -1752,7 +1779,22 @@ mod tests {
                 speed_deg: 30.0,
                 latched: None,
                 joint: Some(2),
+                target: None,
             }),
+        };
+        // going to a pose the shoulder lift cannot reach: it stops short
+        use crate::hw_link::TargetDto;
+        let moving = HwStateEvent {
+            jog: Some(JogDto {
+                speed_deg: 30.0,
+                latched: None,
+                joint: None,
+                target: Some(TargetDto {
+                    arrived: false,
+                    short: vec![1],
+                }),
+            }),
+            ..state.clone()
         };
         // calibrating: no pose, the recording's rows
         use crate::hw_link::{CalibDto, CheckDto, JointCheckDto, RangeRowDto, StopDto};
@@ -1814,6 +1856,7 @@ mod tests {
                 speed_deg: 45.0,
                 latched: Some("joint 2 is 12.0° from where it was sent".into()),
                 joint: None,
+                target: None,
             }),
             ..state.clone()
         };
@@ -1863,8 +1906,15 @@ mod tests {
         // what the UI's hwJogPress and hwSetJogSpeed send, as their tests check
         let jog_req = serde_json::json!({ "sessionId": 7, "hold": 3, "joint": 2, "dir": -1 });
         let jog_speed_req = serde_json::json!({ "sessionId": 7, "degPerS": 45 });
+        // what the UI's hwMovePress sends, as its test checks
+        let move_req = serde_json::json!({
+            "sessionId": 7,
+            "hold": 4,
+            "target": [0.0, 0.5, -0.25, 0.0, 0.0, 0.0],
+        });
         let wire = serde_json::json!({
             "state": state,
+            "moving": moving,
             "calibrating": calibrating,
             "checking": checking,
             "uncalibrated": uncalibrated,
@@ -1877,6 +1927,7 @@ mod tests {
             "handReq": hand_req,
             "jogReq": jog_req,
             "jogSpeedReq": jog_speed_req,
+            "moveReq": move_req,
         });
         let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
         if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {

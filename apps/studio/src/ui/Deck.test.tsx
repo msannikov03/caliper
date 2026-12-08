@@ -98,6 +98,118 @@ describe("the deck with an arm connected", () => {
   });
 });
 
+describe("going to a pose on a real arm (hold-to-run)", () => {
+  const move = vi.fn(async () => true);
+  const release = vi.fn();
+  const plan = vi.fn();
+  const pose = { name: "pick", q: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6] };
+  const arm = {
+    sessionId: 1,
+    seen: true,
+    link: "arm",
+    holding: true,
+    enabled: true,
+    estopped: false,
+    check: null,
+    motors: [] as { torqueOn: boolean | null }[],
+    jog: { speedDeg: 30, latched: null, joint: null, target: null } as Record<string, unknown>,
+  };
+  beforeEach(() => {
+    move.mockClear();
+    release.mockClear();
+    plan.mockClear();
+    Object.assign(S, {
+      mode: "motion",
+      poses: [pose],
+      hw: { ...arm },
+      hwMovePress: move,
+      hwJogRelease: release,
+      planMoveToPose: plan,
+      planMoveJ: plan,
+      deletePose: vi.fn(),
+      lastPlan: null,
+    });
+  });
+  const btn = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+  const fire = (el: Element, type: string, init: MouseEventInit = {}) =>
+    act(() => {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, ...init }));
+    });
+  const hint = () => host.querySelector(".deck-hint")?.textContent ?? "";
+
+  it("held, Go to sends the pose with one hold; let go, that hold is released; Go home sends zeros", () => {
+    render();
+    expect(hint()).toMatch(/hold Go.*not checked for collisions.*the gripper stays/);
+    fire(btn("go to pick")!, "pointerdown");
+    expect(move).toHaveBeenCalledTimes(1);
+    const [hold, q] = move.mock.calls[0] as unknown as [number, number[]];
+    expect(q).toEqual(pose.q);
+    fire(btn("go to pick")!, "pointerup");
+    expect(release).toHaveBeenCalledWith(hold);
+    fire(btn("go home")!, "pointerdown");
+    expect((move.mock.calls[1] as unknown as [number, number[]])[1]).toEqual([0, 0, 0, 0, 0, 0]);
+    fire(btn("go home")!, "pointerup");
+    expect(plan).not.toHaveBeenCalled();
+    expect([...host.querySelectorAll("button")].some((b) => /Move to|Plan to home/.test(b.textContent ?? ""))).toBe(false);
+  });
+
+  it("a pose saved again under its name: Go sends the new joints", () => {
+    render();
+    S.poses = [{ name: "pick", q: [1, 1, 1, 1, 1, 1] }];
+    render();
+    fire(btn("go to pick")!, "pointerdown");
+    expect((move.mock.calls[0] as unknown as [number, number[]])[1]).toEqual([1, 1, 1, 1, 1, 1]);
+    fire(btn("go to pick")!, "pointerup");
+  });
+
+  it("an arm that cannot move now: Go is there but off, and the deck says why", () => {
+    const cases: [Record<string, unknown>, RegExp][] = [
+      [{ enabled: false }, /turn the torque on/],
+      [{ holding: false }, /turn the torque on/],
+      [{ estopped: true, enabled: false }, /Stop is latched/],
+      [{ check: { final: false }, enabled: false }, /calibration check/],
+      [{ link: "uncalibrated", jog: null }, /calibrate the arm/],
+      [{ jog: { ...arm.jog, latched: "joint 3 is 12.0° from where it was sent" }, enabled: false }, /^joint 3 is 12\.0°.*Clear it in Jog/],
+      [{ jog: null, notice: "jogging is off: no range" }, /^jogging is off/],
+      [{ seen: false }, /not read yet/],
+    ];
+    for (const [p, why] of cases) {
+      S.hw = { ...arm, ...p };
+      render();
+      expect(btn("go to pick"), JSON.stringify(p)).toHaveProperty("disabled", true);
+      expect(btn("go home")).toHaveProperty("disabled", true);
+      expect(hint(), JSON.stringify(p)).toMatch(why);
+    }
+  });
+
+  it("Stop (or anything that takes the move away) while held ends the hold", () => {
+    render();
+    fire(btn("go to pick")!, "pointerdown");
+    S.hw = { ...arm, estopped: true };
+    render();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("with no arm, a pose is planned to, not driven", () => {
+    S.hw = null;
+    render();
+    expect(btn("go to pick")).toBeNull();
+    const moveTo = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Move to"))!;
+    fire(moveTo, "click");
+    expect(plan).toHaveBeenCalledWith("pick");
+    expect(move).not.toHaveBeenCalled();
+  });
+
+  it("a held go-to says where it is, and which joints stop short", () => {
+    S.hw = { ...arm, jog: { ...arm.jog, target: { arrived: false, short: [1] } } };
+    render();
+    expect(hint()).toBe("shoulder_lift stops short: past the arm's range");
+    S.hw = { ...arm, jog: { ...arm.jog, target: { arrived: true, short: [] } } };
+    render();
+    expect(hint()).toBe("there · let go");
+  });
+});
+
 describe("jogging a real arm (hold-to-run)", () => {
   const press = vi.fn(async (_h: number, _i: number, _d: number) => true);
   const release = vi.fn((_h: number) => {});

@@ -1,0 +1,213 @@
+import { describe, expect, it } from "vitest";
+import {
+  classifyHwEvent,
+  connectBlocker,
+  hwControls,
+  hwEndedPatch,
+  hwFlushFate,
+  hwInfoFromConnect,
+  hwStatePatch,
+  isSo101,
+  motorTone,
+  portLabel,
+  SO101_JOINTS,
+  VIRTUAL_PORT,
+  type HwInfo,
+  type HwMotor,
+  type HwStateEvent,
+} from "./hw";
+
+const motor = (id: number, torqueOn: boolean | null, extra: Partial<HwMotor> = {}): HwMotor => ({
+  id,
+  name: SO101_JOINTS[id - 1],
+  position: 2048,
+  load: 0,
+  voltage: 7.4,
+  temperatureC: 30,
+  alarms: [],
+  torqueOn,
+  ...extra,
+});
+
+const motors = (t: (boolean | null)[]) => t.map((on, i) => motor(i + 1, on));
+
+const info = (p: Partial<HwInfo> = {}): HwInfo => ({
+  ...hwInfoFromConnect(3, VIRTUAL_PORT),
+  seen: true,
+  motors: motors([false, false, false, false, false, false]),
+  ...p,
+});
+
+const event = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
+  sessionId: 3,
+  tick: 10,
+  t: 0.1,
+  q: [0, 0.1, 0.2, 0.3, 0.4, 0.5],
+  qd: [0, 0, 0, 0, 0, 0],
+  frames: [[1]],
+  motors: motors([true, true, true, true, true, true]),
+  holding: true,
+  enabled: true,
+  estopped: false,
+  readHz: 98,
+  readErrors: 0,
+  ...p,
+});
+
+describe("events", () => {
+  it("stashes the current session's events and drops older ones", () => {
+    const cur = info();
+    expect(classifyHwEvent(cur, 3, 0)).toBe("stash");
+    expect(classifyHwEvent(cur, 2, 0)).toBe("drop");
+    expect(classifyHwEvent(cur, 2, 1)).toBe("drop");
+  });
+
+  it("stashes a newer session's events only while a connect is in flight", () => {
+    expect(classifyHwEvent(null, 4, 0)).toBe("drop");
+    expect(classifyHwEvent(null, 4, 1)).toBe("stash");
+    expect(classifyHwEvent(info(), 4, 1)).toBe("stash");
+    expect(classifyHwEvent(info(), 4, 0)).toBe("drop");
+  });
+
+  it("applies only the current session's event, keeps a newer one", () => {
+    expect(hwFlushFate(info(), null)).toBe("drop");
+    expect(hwFlushFate(null, event())).toBe("keep");
+    expect(hwFlushFate(info(), event())).toBe("apply");
+    expect(hwFlushFate(info(), event({ sessionId: 4 }))).toBe("keep");
+    expect(hwFlushFate(info(), event({ sessionId: 2 }))).toBe("drop");
+  });
+
+  it("puts the pose where every pose source does, and the rest on hw", () => {
+    const ev = event();
+    const p = hwStatePatch(hwInfoFromConnect(3, "/dev/ttyACM0"), ev);
+    expect(p.q).toBe(ev.q);
+    expect(p.frames).toBe(ev.frames);
+    expect(p.hw).toMatchObject({
+      sessionId: 3,
+      port: "/dev/ttyACM0",
+      seen: true,
+      holding: true,
+      enabled: true,
+      readHz: 98,
+    });
+  });
+
+  it("says nothing on a plain end, and why on an error end", () => {
+    expect(hwEndedPatch({ sessionId: 3, reason: "stopped", findings: [] })).toEqual({
+      hw: null,
+      hwError: null,
+      hwFindings: null,
+    });
+    expect(hwEndedPatch({ sessionId: 3, reason: "superseded", findings: [] }).hwError).toBeNull();
+    const f = {
+      code: "H003",
+      severity: "error" as const,
+      motor: "elbow_flex (id 3)",
+      message: "does not answer",
+      fixHint: null,
+    };
+    const p = hwEndedPatch({ sessionId: 3, reason: "error: motor 3 timed out", findings: [f] });
+    expect(p.hw).toBeNull();
+    expect(p.hwError).toBe("The arm was lost: motor 3 timed out. It is left as it was.");
+    expect(p.hwFindings).toEqual([f]);
+  });
+});
+
+describe("controls", () => {
+  it("a limp arm offers Torque on, Stop and the doctor", () => {
+    const c = hwControls(info());
+    expect(c.label).toBe("Limp");
+    expect(c.torque).toMatchObject({ label: "Torque on", on: true, disabled: false });
+    expect(c.stop).toEqual({ label: "Stop", clear: false });
+    expect(c.doctor.disabled).toBe(false);
+  });
+
+  it("a holding arm offers Torque off and refuses the doctor", () => {
+    const c = hwControls(info({ holding: true, enabled: true, motors: motors(Array(6).fill(true)) }));
+    expect(c.label).toBe("Holding");
+    expect(c.tone).toBe("ok");
+    expect(c.torque).toMatchObject({ label: "Torque off", on: false });
+    expect(c.torque.title).toContain("support it");
+    expect(c.doctor.disabled).toBe(true);
+  });
+
+  // the case the backend's `enabled` gets wrong: Stop, then Clear — the motors
+  // still hold while enabled is false; the button must offer to let go
+  it("follows the motors, not `enabled`, after Stop and Clear", () => {
+    const all = motors(Array(6).fill(true));
+    const stopped = hwControls(info({ holding: true, enabled: false, estopped: true, motors: all }));
+    expect(stopped.label).toBe("Stopped · holding");
+    expect(stopped.tone).toBe("danger");
+    expect(stopped.stop).toEqual({ label: "Clear stop", clear: true });
+    expect(stopped.torque.label).toBe("Torque off");
+    expect(stopped.detail).toContain("cleared");
+
+    const cleared = hwControls(info({ holding: true, enabled: false, estopped: false, motors: all }));
+    expect(cleared.label).toBe("Holding");
+    expect(cleared.torque.label).toBe("Torque off");
+    expect(cleared.doctor.disabled).toBe(true);
+  });
+
+  it("refuses Torque on while stopped and limp", () => {
+    const c = hwControls(info({ estopped: true }));
+    expect(c.label).toBe("Stopped · limp");
+    expect(c.torque).toMatchObject({ label: "Torque on", disabled: true });
+    expect(c.torque.title).toContain("clear the stop");
+  });
+
+  it("names a partly holding arm", () => {
+    const c = hwControls(
+      info({ holding: true, enabled: true, motors: motors([true, true, false, true, true, true]) }),
+    );
+    expect(c.label).toBe("Holding 5 of 6");
+    expect(c.tone).toBe("warn");
+    expect(c.detail).toContain("let go on their own");
+    expect(c.torque.label).toBe("Torque off");
+  });
+
+  it("before the first state, offers nothing it cannot know", () => {
+    const c = hwControls(hwInfoFromConnect(3, VIRTUAL_PORT));
+    expect(c.label).toBe("Connecting");
+    expect(c.torque.disabled).toBe(true);
+    expect(c.doctor.disabled).toBe(true);
+  });
+
+  it("refuses the doctor while a torque flag is unread", () => {
+    const c = hwControls(info({ motors: motors([false, false, null, false, false, false]) }));
+    expect(c.doctor.disabled).toBe(true);
+  });
+});
+
+describe("readouts", () => {
+  it("colours a motor by alarms, heat and supply", () => {
+    expect(motorTone(motor(1, true))).toBe("ok");
+    expect(motorTone(motor(1, true, { alarms: ["overload"] }))).toBe("danger");
+    expect(motorTone(motor(1, true, { temperatureC: 66 }))).toBe("danger");
+    expect(motorTone(motor(1, true, { temperatureC: 56 }))).toBe("warn");
+    expect(motorTone(motor(1, true, { voltage: 5.8 }))).toBe("warn");
+  });
+
+  it("labels ports", () => {
+    expect(portLabel({ name: VIRTUAL_PORT, description: "Virtual SO-101" })).toBe("Virtual SO-101");
+    expect(portLabel({ name: "/dev/ttyACM0", description: "USB Single Serial" })).toBe(
+      "/dev/ttyACM0 — USB Single Serial",
+    );
+    expect(portLabel({ name: "COM3", description: null })).toBe("COM3");
+  });
+
+  it("says what Connect is waiting for", () => {
+    expect(connectBlocker(VIRTUAL_PORT, null, false)).toContain("load the SO-101");
+    expect(connectBlocker(null, null, true)).toBe("pick a port");
+    expect(connectBlocker("/dev/ttyACM0", null, true)).toContain("calibration file");
+    expect(connectBlocker("/dev/ttyACM0", "/x/cal.json", true)).toBeNull();
+    expect(connectBlocker(VIRTUAL_PORT, null, true)).toBeNull();
+  });
+
+  it("recognises the SO-101 as the backend does", () => {
+    expect(isSo101(SO101_JOINTS)).toBe(true);
+    expect(isSo101(["1", "2", "3", "4", "5", "6"])).toBe(true);
+    expect(isSo101(SO101_JOINTS.slice(0, 5))).toBe(false);
+    expect(isSo101([...SO101_JOINTS].reverse())).toBe(false);
+    expect(isSo101(null)).toBe(false);
+  });
+});

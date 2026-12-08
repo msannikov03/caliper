@@ -88,8 +88,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   whether the arm holds is what the motors say, after Stop or a reset too.
   Nothing moves the arm. A refused connect returns the doctor's findings, and a
   session that loses the arm ends with them. The live simulation and a connected
-  arm exclude each other; disconnecting or quitting leaves the arm as it is.
-  `caliper` gains the opt-in feature `feetech`; `caliper-hal` gains
+  arm exclude each other; disconnecting or quitting leaves the arm as it is, and
+  calls off a connect under way. Loading another robot ends the session: the arm
+  is mirrored onto the robot it connected with. `caliper` gains the opt-in feature `feetech`; `caliper-hal` gains
   `calibrate_virtual`, `serial_ports` (USB ports first, without Linux's 32
   reserved `/dev/ttyS*` or macOS's `/dev/tty.*` twin of each `/dev/cu.*`) and
   `FeetechBackend::read_torque`. **Tested against the virtual arm only.**

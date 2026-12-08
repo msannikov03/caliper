@@ -44,9 +44,10 @@ pub use backends::can_mks::{CanMksBackend, MksFrame};
 pub use backends::dynamixel::DynamixelBackend;
 #[cfg(feature = "feetech")]
 pub use backends::feetech::{
-    Alarms, Calibration, Calibrator, FeetechBackend, FeetechBus, MotorCalibration, NormMode,
-    RangeRow, SO101_IDS, SO101_MOTORS, STS3215_MODEL, ServoReading, ServoSnapshot,
-    So101Calibration, VirtualArm, VirtualPort, WireStats, check_so101_model,
+    Alarms, Calibration, Calibrator, FeetechBackend, FeetechBus, HwFinding, HwReport, HwSeverity,
+    MotorCalibration, NormMode, Probe, RangeRow, SO101_IDS, SO101_MOTORS, STS3215_MODEL,
+    ServoReading, ServoSnapshot, So101Calibration, VirtualArm, VirtualPort, WireStats,
+    check_so101_model, diagnose, diagnose_port, hw_codes,
 };
 #[cfg(feature = "remote")]
 pub use backends::remote::{RemoteBackend, RemoteCmd};

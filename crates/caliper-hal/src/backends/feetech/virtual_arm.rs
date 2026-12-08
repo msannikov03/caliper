@@ -232,7 +232,7 @@ impl Servo {
         put16(m, reg::MODEL, MODEL);
         m[reg::ID] = id;
         m[reg::BAUD] = 0;
-        m[reg::RETURN_DELAY] = 0;
+        m[reg::RETURN_DELAY] = 250; // 500 µs, as LeRobot's configure_motors notes
         m[reg::STATUS_LEVEL] = 1;
         put16(m, reg::MIN_LIMIT, 0);
         put16(m, reg::MAX_LIMIT, 4095);
@@ -250,6 +250,23 @@ impl Servo {
         m[reg::PROTECTIVE_TORQUE] = 20;
         m[reg::PROTECTION_TIME] = 200;
         m[reg::OVERLOAD_TORQUE] = 80;
+    }
+
+    /// What LeRobot's connect writes to EEPROM (`configure_motors` and the SO-101
+    /// follower's `configure`), kept in flash.
+    fn lerobot_configure(&mut self, gripper: bool) {
+        let m = &mut self.mem;
+        m[reg::RETURN_DELAY] = 0;
+        m[reg::P] = 16;
+        m[reg::I] = 0;
+        m[reg::D] = 32;
+        if gripper {
+            put16(m, reg::MAX_TORQUE, 500);
+            put16(m, reg::PROTECTION_CURRENT, 250);
+            m[reg::OVERLOAD_TORQUE] = 25;
+        }
+        self.flash.copy_from_slice(&self.mem[..reg::EEPROM_END]);
+        self.power_on();
     }
 
     /// Power-on: EEPROM from flash, RAM to its defaults, the turn count to zero and
@@ -748,9 +765,11 @@ pub struct VirtualArm {
 }
 
 impl VirtualArm {
-    /// A virtual SO-101 as LeRobot's motor setup leaves it: ids 1–6 at 1 Mbaud, not
-    /// calibrated (homing offsets 0, limits 0–4095), resting at the middle of every
-    /// joint. The shoulder lift's horn sits where its travel crosses the encoder's
+    /// A virtual SO-101 as LeRobot leaves it after motor setup and a first connect:
+    /// ids 1–6 at 1 Mbaud, LeRobot's settings written (P 16, I 0, D 32, return
+    /// delay 0; the gripper's torque 500, protection current 250, overload torque
+    /// 25), not calibrated (homing offsets 0, limits 0–4095), resting at the middle
+    /// of every joint. The shoulder lift's horn sits where its travel crosses the encoder's
     /// zero, as happens on real arms. Slot order is id order: shoulder_pan,
     /// shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper.
     pub fn so101() -> Self {
@@ -766,14 +785,16 @@ impl VirtualArm {
             .iter()
             .enumerate()
             .map(|(i, &(enc_mid, lo_deg, hi_deg))| {
-                Servo::new(
+                let mut s = Servo::new(
                     (i + 1) as u8,
                     Joint {
                         enc_mid,
                         lo_deg,
                         hi_deg,
                     },
-                )
+                );
+                s.lerobot_configure(i == 5);
+                s
             })
             .collect();
         Self::from_servos(servos)
@@ -912,6 +933,15 @@ impl VirtualArm {
     /// Servo `slot` stays powered but neither hears nor answers.
     pub fn set_mute(&self, slot: usize, mute: bool) {
         lock(&self.world).servos[slot].mute = mute;
+    }
+
+    /// Make servo `slot` another model: its model number, in ROM, as if a servo of
+    /// another kind were plugged in its place.
+    pub fn set_model(&self, slot: usize, model: u16) {
+        let mut w = lock(&self.world);
+        let s = &mut w.servos[slot];
+        put16(&mut s.flash, reg::MODEL, model);
+        put16(&mut s.mem, reg::MODEL, model);
     }
 
     /// Servo `slot`'s supply voltage.

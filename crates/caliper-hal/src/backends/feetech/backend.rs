@@ -276,25 +276,31 @@ impl FeetechBackend {
     }
 }
 
-/// Every motor in position mode (0), or an error naming those that are not: in
-/// another mode a goal does not hold, and the torque drives at the mode's speed or
-/// PWM. The mode lives in EEPROM, which the backend does not write.
+/// Every motor in position mode (0) with one-turn positions, or an error naming
+/// those that are not: in another mode a goal does not hold, and the torque drives
+/// at the mode's speed or PWM; with Phase bit 4 set, positions are multi-turn and
+/// the calibration's ranges mean nothing. Both live in EEPROM, which the backend
+/// does not write.
 fn check_position_mode(bus: &mut FeetechBus) -> Result<(), Error> {
     let modes = bus.sync_read_register("operating_mode")?;
+    let phases = bus.sync_read_register("phase")?;
     let wrong: Vec<String> = (0..6)
-        .filter(|&i| modes[i] != 0)
-        .map(|i| {
-            format!(
-                "{} (id {}) is in mode {}",
-                SO101_MOTORS[i], SO101_IDS[i], modes[i]
-            )
+        .filter_map(|i| {
+            let who = format!("{} (id {})", SO101_MOTORS[i], SO101_IDS[i]);
+            if modes[i] != 0 {
+                Some(format!("{who} is in mode {}", modes[i]))
+            } else if phases[i] & 0x10 != 0 {
+                Some(format!("{who} reports multi-turn positions (Phase bit 4)"))
+            } else {
+                None
+            }
         })
         .collect();
     if wrong.is_empty() {
         return Ok(());
     }
     Err(Error::Backend(format!(
-        "{}, not position mode (0): set the motors up again",
+        "{}: not set up for one-turn position control, run configure (motor setup)",
         wrong.join("; ")
     )))
 }

@@ -29,10 +29,13 @@ use std::time::{Duration, Instant};
 
 use caliper::hal::{
     calibrate_virtual, check_so101_model, diagnose, diagnose_port, serial_ports, Calibration,
-    FeetechBackend, FeetechBus, HwReport, HwSeverity, RobotBackend, ServoReading, So101Calibration,
-    VirtualArm, SO101_MOTORS,
+    FeetechBackend, FeetechBus, HwReport, HwSeverity, ServoReading, So101Calibration, VirtualArm,
+    SO101_MOTORS,
 };
 use caliper::model::Model;
+use std::path::PathBuf;
+
+use crate::hw_link::{CalibDto, CheckDto, HandTo, Link, LinkState};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -45,6 +48,9 @@ pub(crate) const VIRTUAL: &str = "virtual";
 const PERIOD: Duration = Duration::from_millis(10);
 /// Every how many reads a state event goes out (about 33 Hz).
 const EMIT_EVERY: u64 = 3;
+/// Every how many reads the calibration's recording or check samples (about
+/// 20 Hz): often enough that no hand turns a joint half a turn between two.
+const SAMPLE_EVERY: u64 = 5;
 /// Reads failing in a row before the session gives up: one is a glitch, ten
 /// (about 0.1 s) is a motor gone.
 const MAX_FAILED_READS: u32 = 10;
@@ -116,7 +122,18 @@ pub struct HwFindingDto {
     fix_hint: Option<String>,
 }
 
-fn findings_dto(r: HwReport) -> Vec<HwFindingDto> {
+/// A finding for a doctor that could not run at all.
+pub(crate) fn finding_h001(message: String) -> HwFindingDto {
+    HwFindingDto {
+        code: "H001".into(),
+        severity: "error",
+        motor: None,
+        message,
+        fix_hint: None,
+    }
+}
+
+pub(crate) fn findings_dto(r: HwReport) -> Vec<HwFindingDto> {
     r.findings
         .into_iter()
         .map(|f| HwFindingDto {
@@ -139,11 +156,14 @@ pub struct HwStateEvent {
     session_id: u64,
     tick: u64,
     t: f64,
-    /// Joint values, rad, in the model's order (the SO-101's six).
-    q: Vec<f64>,
-    qd: Vec<f64>,
+    /// "arm" | "uncalibrated" | "calibrating": only a calibrated arm has a pose.
+    link: &'static str,
+    /// Joint values, rad, in the model's order (the SO-101's six); `None`
+    /// without a calibration.
+    q: Option<Vec<f64>>,
+    qd: Option<Vec<f64>>,
     /// Column-major world matrices of the model's frames at `q`, unclamped.
-    frames: Vec<[f64; 16]>,
+    frames: Option<Vec<[f64; 16]>>,
     motors: Vec<MotorDto>,
     /// Some motor's torque is on, as the motors last said, or not known (a
     /// failed read): the arm (or part of it) holds, or may. Stop and an arm left
@@ -157,6 +177,17 @@ pub struct HwStateEvent {
     read_hz: f64,
     /// State reads that failed this session, retries and all: how good the link is.
     read_errors: u64,
+    /// The recording, while calibrating.
+    calib: Option<CalibDto>,
+    /// The calibration check, while one runs.
+    check: Option<CheckDto>,
+    /// The file the session's calibration is in, once it is in one.
+    file: Option<String>,
+    /// The calibration is only in its autosave, not saved where the user chose.
+    unsaved: bool,
+    /// Something to know that is not the last request's error (the arm left
+    /// uncalibrated, an autosave that failed).
+    notice: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -202,6 +233,9 @@ pub struct HwConnectDto {
 pub(crate) trait HwEmitter: Send + 'static {
     fn state(&self, ev: &HwStateEvent);
     fn ended(&self, ev: &HwEndedEvent);
+    /// A calibration was finished on the arm (the virtual one's is kept across
+    /// reconnects).
+    fn calibrated(&self, _cal: &So101Calibration, _virtual_arm: bool) {}
 }
 
 struct TauriEmitter(tauri::AppHandle);
@@ -212,10 +246,22 @@ impl HwEmitter for TauriEmitter {
     fn ended(&self, ev: &HwEndedEvent) {
         let _ = tauri::Emitter::emit(&self.0, "hw://ended", ev);
     }
+    fn calibrated(&self, cal: &So101Calibration, virtual_arm: bool) {
+        if !virtual_arm {
+            return;
+        }
+        // the virtual motors hold it now: the next connect checks them against it
+        let state = self.0.state::<AppState>();
+        if let Ok(mut slot) = state.hw_virtual.lock() {
+            if let Some((_, c)) = slot.as_mut() {
+                *c = *cal;
+            }
+        };
+    }
 }
 
 /// What a command asks of the session thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HwRequest {
     /// Hold where the arm is.
     TorqueOn,
@@ -226,9 +272,41 @@ pub(crate) enum HwRequest {
     ClearStop,
     /// Run the hardware doctor (the torque must be off).
     Doctor,
+    /// Calibrate: the arm goes limp; what the motors held is kept to restore.
+    CalibrateStart,
+    /// Every joint held in the middle of its travel: recording starts (again).
+    CalibrateMiddle,
+    /// Every joint taken to both stops: the calibration is written, kept in a
+    /// new file named with `stamp` (the UI's local time), and connected.
+    CalibrateFinish {
+        stamp: String,
+    },
+    /// Give up: the motors get back what they held.
+    CalibrateCancel,
+    /// Save the session's calibration where the user chose.
+    CalibrationSave {
+        path: PathBuf,
+    },
+    /// Write a calibration file to an uncalibrated arm's motors.
+    CalibrationWrite {
+        path: PathBuf,
+    },
+    /// The calibration check: the arm goes limp; each joint to both stops.
+    CheckStart,
+    /// Every joint has been to both stops: the rows are final.
+    CheckDone,
+    CheckEnd,
+    /// The virtual arm's hand takes a joint to a stop or the middle.
+    Hand {
+        slot: usize,
+        to: HandTo,
+    },
+    LetGo {
+        slot: usize,
+    },
 }
 
-type Reply = Result<Vec<HwFindingDto>, String>;
+pub(crate) type Reply = Result<Vec<HwFindingDto>, String>;
 type Mailbox = mpsc::Sender<Envelope>;
 
 /// A request on its way to the thread. Until the thread takes it the caller can
@@ -275,14 +353,19 @@ impl HwSession {
         model: Arc<Model>,
         emitter: E,
     ) -> Result<Self, String> {
-        Self::start_watched(backend, model, None, emitter)
+        Self::start_watched(
+            LinkState::new(Link::Arm(backend), None, None, None),
+            model,
+            None,
+            emitter,
+        )
     }
 
     /// As [`start`](Self::start), ending when `robot` (the app's robot
     /// generation, and the one `model` is) moves on: the arm is mirrored onto
     /// the robot it connected with, not onto a robot loaded since.
     pub(crate) fn start_watched<E: HwEmitter>(
-        backend: FeetechBackend,
+        link: LinkState,
         model: Arc<Model>,
         robot: Option<RobotWatch>,
         emitter: E,
@@ -296,7 +379,7 @@ impl HwSession {
         let flags = (stop.clone(), superseded.clone(), dead.clone());
         let join = std::thread::Builder::new()
             .name(format!("hw-{id}"))
-            .spawn(move || run(backend, model, robot, id, inbox, flags, emitter))
+            .spawn(move || run(link, model, robot, id, inbox, flags, emitter))
             .map_err(|e| format!("failed to start the hardware thread: {e}"))?;
         Ok(HwSession {
             id,
@@ -347,6 +430,7 @@ impl Requester {
     }
 
     fn ask_within(&self, req: HwRequest, timeout: Duration) -> Reply {
+        let is_stop = req == HwRequest::Stop;
         let (reply, rx) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(QUEUED));
         self.0
@@ -361,7 +445,7 @@ impl Requester {
             // the session ended with the request still queued
             Err(RecvTimeoutError::Disconnected) => Err(not_connected()),
             // a late Stop still holds the arm, as asked: it stays queued
-            Err(RecvTimeoutError::Timeout) if req == HwRequest::Stop => Err(
+            Err(RecvTimeoutError::Timeout) if is_stop => Err(
                 "the arm did not answer in time; the Stop stays queued and holds the arm \
                  when it gets through"
                     .into(),
@@ -407,7 +491,7 @@ impl RateMeter {
 pub(crate) type RobotWatch = (Arc<std::sync::atomic::AtomicU64>, u64);
 
 fn run<E: HwEmitter>(
-    mut backend: FeetechBackend,
+    mut link: LinkState,
     model: Arc<Model>,
     robot: Option<RobotWatch>,
     session_id: u64,
@@ -440,43 +524,49 @@ fn run<E: HwEmitter>(
         }
         let started = Instant::now();
         if started >= torque_due {
-            torque_due = next_torque_read(&mut backend, &mut torque);
+            torque_due = next_torque_read(&mut link, &mut torque);
         }
         serve_queued(&inbox, &stop, |req| {
-            let r = serve(&mut backend, req, holding(&torque));
+            let r = link.serve(req, holding(&torque));
             // what it did, read back before the answer: the next request (a
             // doctor right behind a torque on) and the next state both see it
-            torque_due = next_torque_read(&mut backend, &mut torque);
+            torque_due = next_torque_read(&mut link, &mut torque);
             r
         });
+        if let Some(cal) = link.take_finished() {
+            emitter.calibrated(&cal, link.is_virtual());
+        }
         // the virtual arm: as much of its time as of ours
         let now = Instant::now();
-        if !backend.real_time() {
+        if !link.real_time() {
             let dt = now.duration_since(last).as_secs_f64().min(0.1);
-            if let Err(e) = backend.step(dt) {
+            if let Err(e) = link.step(dt) {
                 break format!("error: {e}");
             }
         }
         last = now;
-        match backend.read_state() {
+        match link.read() {
             Ok(st) => {
                 failed = 0;
                 let hz = rate.tick(Instant::now());
+                if reads.is_multiple_of(SAMPLE_EVERY) {
+                    link.sample();
+                }
                 if reads.is_multiple_of(EMIT_EVERY) {
                     emitter.state(&HwStateEvent {
                         session_id,
                         tick: st.tick,
                         // a real arm's backend keeps no clock of its own
-                        t: if backend.real_time() {
-                            origin.elapsed().as_secs_f64()
-                        } else {
-                            st.t
-                        },
-                        frames: crate::frames_at(&model, &st.q),
-                        qd: st.qd.unwrap_or_else(|| vec![0.0; st.q.len()]),
+                        t: st.t.unwrap_or_else(|| origin.elapsed().as_secs_f64()),
+                        link: link.link_name(),
+                        frames: st.q.as_ref().map(|q| crate::frames_at(&model, q)),
+                        qd: st
+                            .q
+                            .as_ref()
+                            .map(|q| st.qd.clone().unwrap_or_else(|| vec![0.0; q.len()])),
                         q: st.q,
-                        motors: backend
-                            .readings()
+                        motors: st
+                            .motors
                             .iter()
                             .zip(&torque)
                             .map(|(r, &t)| MotorDto {
@@ -485,10 +575,15 @@ fn run<E: HwEmitter>(
                             })
                             .collect(),
                         holding: holding(&torque),
-                        enabled: backend.is_enabled(),
-                        estopped: backend.is_estopped(),
+                        enabled: link.is_enabled(),
+                        estopped: link.is_estopped(),
                         read_hz: hz,
                         read_errors,
+                        calib: link.calib(),
+                        check: link.check(),
+                        file: link.file(),
+                        unsaved: link.unsaved(),
+                        notice: link.notice(),
                     });
                 }
                 reads += 1;
@@ -507,9 +602,15 @@ fn run<E: HwEmitter>(
     // answered "not connected" at once, and nothing more can queue
     dead.store(true, Ordering::Release);
     drop(inbox);
+    // a calibration under way is undone, whatever ended the session; one that
+    // could not be undone makes this an error end
+    let reason = match link.close() {
+        Some(left) if !reason.starts_with("error") => format!("error: {left}"),
+        _ => reason,
+    };
     // a session that failed says why, as the doctor sees it
     let findings = if reason.starts_with("error") {
-        doctor(&mut backend)
+        link.doctor()
     } else {
         Vec::new()
     };
@@ -549,7 +650,7 @@ fn holding(torque: &[Option<bool>]) -> bool {
 /// Read the motors' torque flags; say when to read them next. A failed read
 /// leaves them unknown (which the doctor treats as holding) and is tried again
 /// at the next tick, so a glitch never leaves a stale "limp" standing.
-fn next_torque_read(b: &mut FeetechBackend, torque: &mut [Option<bool>]) -> Instant {
+fn next_torque_read(b: &mut LinkState, torque: &mut [Option<bool>]) -> Instant {
     match b.read_torque() {
         Ok(t) => {
             for (slot, on) in torque.iter_mut().zip(t) {
@@ -561,38 +662,6 @@ fn next_torque_read(b: &mut FeetechBackend, torque: &mut [Option<bool>]) -> Inst
             torque.fill(None);
             Instant::now()
         }
-    }
-}
-
-/// Serve one request. `holding`: some motor's torque may be on (on, or not yet
-/// read), which the doctor refuses.
-fn serve(b: &mut FeetechBackend, req: HwRequest, holding: bool) -> Reply {
-    let done =
-        |r: Result<(), caliper::hal::Error>| r.map(|()| Vec::new()).map_err(|e| e.to_string());
-    match req {
-        HwRequest::TorqueOn => done(b.enable()),
-        HwRequest::TorqueOff => done(b.release_torque()),
-        HwRequest::Stop => done(b.estop()),
-        HwRequest::ClearStop => done(b.clear_estop()),
-        HwRequest::Doctor if holding => {
-            Err("turn the torque off first: the doctor checks a limp arm".to_string())
-        }
-        HwRequest::Doctor => Ok(doctor(b)),
-    }
-}
-
-/// The hardware doctor on the session's own bus, against its calibration.
-fn doctor(b: &mut FeetechBackend) -> Vec<HwFindingDto> {
-    let cal = *b.calibration();
-    match diagnose(b.bus_mut(), Some(&cal)) {
-        Ok(r) => findings_dto(r),
-        Err(e) => vec![HwFindingDto {
-            code: "H001".into(),
-            severity: "error",
-            motor: None,
-            message: e.to_string(),
-            fix_hint: None,
-        }],
     }
 }
 
@@ -624,7 +693,12 @@ fn open(
     req: &HwConnectReq,
     cal: Option<So101Calibration>,
     state: &AppState,
-) -> Result<Result<FeetechBackend, HwConnectDto>, String> {
+) -> Result<Result<LinkState, HwConnectDto>, String> {
+    let calib_dir = state
+        .calib_dir
+        .lock()
+        .map_err(|_| "state lock poisoned")?
+        .clone();
     let refused = |error: String, findings: Vec<HwFindingDto>| {
         Ok(Err(HwConnectDto {
             session_id: None,
@@ -634,10 +708,19 @@ fn open(
     };
     if req.port == VIRTUAL {
         let (arm, cal) = virtual_arm(state)?;
-        return match FeetechBackend::virtual_so101(&arm, cal) {
-            Ok(b) => Ok(Ok(b)),
-            Err(e) => {
-                let mut bus = FeetechBus::virtual_so101(&arm);
+        let bus = FeetechBus::virtual_so101(&arm);
+        return match FeetechBackend::on_bus(bus, cal, Some(&arm)) {
+            Ok(b) => Ok(Ok(LinkState::new(Link::Arm(b), Some(arm), None, calib_dir))),
+            // its motors hold another calibration (one cut off part-way that
+            // could not be undone, say): connected uncalibrated, to calibrate
+            Err((caliper::hal::Error::Calibration(_), bus)) => Ok(Ok(LinkState::new(
+                Link::Uncalibrated(*bus),
+                Some(arm),
+                None,
+                calib_dir,
+            ))),
+            Err((e, bus)) => {
+                let mut bus = *bus;
                 let findings = diagnose(&mut bus, Some(&cal))
                     .map(findings_dto)
                     .unwrap_or_default();
@@ -646,19 +729,58 @@ fn open(
         };
     }
     let Some(cal) = cal else {
-        return refused(
-            "no calibration given: load the arm's LeRobot calibration file to connect; \
-             the doctor ran without it"
-                .into(),
-            findings_dto(diagnose_port(&req.port, None)),
-        );
+        // no calibration: the motors' readings, to calibrate the arm or to
+        // write its file to it
+        return match open_uncalibrated(&req.port) {
+            Ok(bus) => Ok(Ok(LinkState::new(
+                Link::Uncalibrated(bus),
+                None,
+                None,
+                calib_dir,
+            ))),
+            Err(e) => refused(e, findings_dto(diagnose_port(&req.port, None))),
+        };
     };
     match FeetechBackend::open(&req.port, cal) {
-        Ok(b) => Ok(Ok(b)),
+        Ok(b) => Ok(Ok(LinkState::new(
+            Link::Arm(b),
+            None,
+            req.calibration.as_ref().map(PathBuf::from),
+            calib_dir,
+        ))),
         Err(e) => refused(
             e.to_string(),
             findings_dto(diagnose_port(&req.port, Some(&cal))),
         ),
+    }
+}
+
+/// The SO-101's six motors on a real port, each an STS3215, with no calibration
+/// to check them against. The port is let go of again on a refusal.
+fn open_uncalibrated(port: &str) -> Result<FeetechBus, String> {
+    use caliper::hal::{SO101_IDS, STS3215_MODEL};
+    let mut bus = FeetechBus::open(
+        port,
+        caliper::hal::backends::feetech::SO101_BAUD,
+        &SO101_IDS,
+    )
+    .map_err(|e| e.to_string())?;
+    let found = bus.scan(&SO101_IDS).map_err(|e| e.to_string())?;
+    let problems: Vec<String> = SO101_IDS
+        .into_iter()
+        .zip(SO101_MOTORS)
+        .filter_map(|(id, name)| match found.get(&id) {
+            None => Some(format!("{name} (id {id}) did not answer")),
+            Some(&m) if m != STS3215_MODEL => Some(format!(
+                "{name} (id {id}) is model {m}, not an STS3215 ({STS3215_MODEL})"
+            )),
+            Some(_) => None,
+        })
+        .collect();
+    if problems.is_empty() {
+        Ok(bus)
+    } else {
+        Err(problems.join("; "))
     }
 }
 
@@ -723,12 +845,12 @@ pub(crate) fn connect_on<E: HwEmitter>(
     if state.hw_epoch.load(Ordering::Acquire) != epoch {
         return Err(called_off());
     }
-    let backend = match open(&req, cal, state)? {
-        Ok(b) => b,
+    let link = match open(&req, cal, state)? {
+        Ok(l) => l,
         Err(refused) => return Ok(refused),
     };
     let watch = (state.model_gen.clone(), robot_gen);
-    let session = HwSession::start_watched(backend, model, Some(watch), emitter)?;
+    let session = HwSession::start_watched(link, model, Some(watch), emitter)?;
     let id = session.id;
     // installed holding both slots, in the order live_start takes them, so a live
     // simulation cannot have started unseen while this one connected
@@ -888,6 +1010,122 @@ pub async fn hw_clear_stop(session_id: u64, app: tauri::AppHandle) -> Result<(),
     .await
 }
 
+/// A session request that answers nothing but whether it went through.
+async fn send(
+    app: tauri::AppHandle,
+    name: &'static str,
+    session_id: u64,
+    req: HwRequest,
+) -> Result<(), String> {
+    blocking(app, move |st| {
+        crate::logged(name, ask(st, Some(session_id), req).map(drop))
+    })
+    .await
+}
+
+/// Calibrate: the arm goes limp (support it); what its motors held is kept,
+/// and written back on every way out but finishing.
+#[tauri::command]
+pub async fn hw_calibrate_start(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    send(
+        app,
+        "hw_calibrate_start",
+        session_id,
+        HwRequest::CalibrateStart,
+    )
+    .await
+}
+
+/// Every joint held in the middle of its travel: the recording starts (again).
+#[tauri::command]
+pub async fn hw_calibrate_middle(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    send(
+        app,
+        "hw_calibrate_middle",
+        session_id,
+        HwRequest::CalibrateMiddle,
+    )
+    .await
+}
+
+/// Every joint taken to both stops: the calibration is written to the motors,
+/// kept at once in a new file (`stamp`: the UI's local time) and connected.
+#[tauri::command]
+pub async fn hw_calibrate_finish(
+    session_id: u64,
+    stamp: String,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let req = HwRequest::CalibrateFinish { stamp };
+    send(app, "hw_calibrate_finish", session_id, req).await
+}
+
+#[tauri::command]
+pub async fn hw_calibrate_cancel(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    send(
+        app,
+        "hw_calibrate_cancel",
+        session_id,
+        HwRequest::CalibrateCancel,
+    )
+    .await
+}
+
+/// Save the session's calibration where the user chose (the dialog asked
+/// about overwriting).
+#[tauri::command]
+pub async fn hw_calibration_save(
+    session_id: u64,
+    path: String,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let req = HwRequest::CalibrationSave { path: path.into() };
+    send(app, "hw_calibration_save", session_id, req).await
+}
+
+/// Write a calibration file to an uncalibrated arm's motors (limp).
+#[tauri::command]
+pub async fn hw_calibration_write(
+    session_id: u64,
+    path: String,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let req = HwRequest::CalibrationWrite { path: path.into() };
+    send(app, "hw_calibration_write", session_id, req).await
+}
+
+/// The calibration check: the arm goes limp; each joint is taken to both stops.
+#[tauri::command]
+pub async fn hw_check_start(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    send(app, "hw_check_start", session_id, HwRequest::CheckStart).await
+}
+
+#[tauri::command]
+pub async fn hw_check_done(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    send(app, "hw_check_done", session_id, HwRequest::CheckDone).await
+}
+
+#[tauri::command]
+pub async fn hw_check_end(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    send(app, "hw_check_end", session_id, HwRequest::CheckEnd).await
+}
+
+/// The virtual arm's hand: a joint to its low or high stop, or its middle.
+#[tauri::command]
+pub async fn hw_hand(
+    session_id: u64,
+    slot: usize,
+    to: HandTo,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    send(app, "hw_hand", session_id, HwRequest::Hand { slot, to }).await
+}
+
+#[tauri::command]
+pub async fn hw_let_go(session_id: u64, slot: usize, app: tauri::AppHandle) -> Result<(), String> {
+    send(app, "hw_let_go", session_id, HwRequest::LetGo { slot }).await
+}
+
 /// Run the hardware doctor on the connected arm (the torque must be off).
 #[tauri::command]
 pub async fn hw_doctor(
@@ -995,9 +1233,9 @@ mod tests {
         let (arm, s, out) = session();
         arm.hand_to(0, 30.0, 120.0);
         let st = out.until("shoulder_pan at 30°", |s| {
-            (s.q[0].to_degrees() - 30.0).abs() < 1.0
+            (s.q.as_ref().unwrap()[0].to_degrees() - 30.0).abs() < 1.0
         });
-        assert_eq!(st.frames.len(), so101().frames.len());
+        assert_eq!(st.frames.as_ref().unwrap().len(), so101().frames.len());
         assert_eq!(st.motors.len(), 6);
         assert_eq!(st.motors[5].name, "gripper");
         assert!(!st.enabled && !st.estopped);
@@ -1017,9 +1255,14 @@ mod tests {
         arm.set_stops(2, -150.0, 150.0);
         arm.hand_to(2, 120.0, 300.0);
         let upper = model.limits[2].expect("elbow_flex has limits").1;
-        let st2 = out.until("elbow_flex past its limit", |s| s.q[2] > upper + 0.1);
-        assert!(st2.q[2] > st.q[2]);
-        assert_eq!(st2.frames, crate::frames_at(&model, &st2.q));
+        let st2 = out.until("elbow_flex past its limit", |s| {
+            s.q.as_ref().unwrap()[2] > upper + 0.1
+        });
+        assert!(st2.q.as_ref().unwrap()[2] > st.q.as_ref().unwrap()[2]);
+        assert_eq!(
+            st2.frames.clone().unwrap(),
+            crate::frames_at(&model, st2.q.as_ref().unwrap())
+        );
         s.end(false);
     }
 
@@ -1193,7 +1436,8 @@ mod tests {
     fn a_failed_torque_read_leaves_the_flags_unknown_and_due() {
         let arm = VirtualArm::so101();
         let cal = calibrate_virtual(&arm).unwrap();
-        let mut b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let backend = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut b = LinkState::new(Link::Arm(backend), Some(arm.clone()), None, None);
         let mut t = vec![None; 6];
         assert!(next_torque_read(&mut b, &mut t) > Instant::now());
         assert_eq!(t, vec![Some(false); 6]);
@@ -1256,7 +1500,9 @@ mod tests {
         };
         let r = connect_on(&state, req, Collect::default()).unwrap();
         assert_eq!(r.session_id, None);
-        assert!(r.error.unwrap().contains("no calibration"));
+        // with no calibration it would have connected uncalibrated: it is the
+        // port that refuses
+        assert!(r.error.is_some());
         assert_eq!(r.findings[0].code, "H001");
         assert!(!is_connected(&state));
     }
@@ -1307,7 +1553,7 @@ mod tests {
         let (arm, _) = virtual_arm(&state).unwrap();
         arm.hand_to(4, -40.0, 200.0);
         out.until("wrist_roll at -40°", |s| {
-            (s.q[4].to_degrees() + 40.0).abs() < 1.0
+            (s.q.as_ref().unwrap()[4].to_degrees() + 40.0).abs() < 1.0
         });
 
         // connecting again ends the first session and finds the arm where it was
@@ -1315,7 +1561,7 @@ mod tests {
         connect_on(&state, virt(), out2.clone()).unwrap();
         assert_eq!(out.ended_with().reason, "superseded");
         out2.until("wrist_roll still at -40°", |s| {
-            (s.q[4].to_degrees() + 40.0).abs() < 1.0
+            (s.q.as_ref().unwrap()[4].to_degrees() + 40.0).abs() < 1.0
         });
         let s = state.hw.lock().unwrap().take().unwrap();
         s.end(false);

@@ -98,6 +98,21 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   `FeetechBackend::read_torque`. **Tested against the virtual arm only.**
 
 ### Changed
+- Studio (backend; no UI yet): the hardware session calibrates and checks the
+  arm. A real arm connects without a calibration file too (its motors scanned:
+  six STS3215s), as an uncalibrated arm: readings, no pose. Calibrating follows
+  LeRobot's steps (start: the arm goes limp; set the middle; each joint to both
+  stops; finish), with the recording's rows on the state event. Finishing writes
+  the calibration to the motors and keeps it at once in a new file in the app's
+  data folder (`calibrations/so101-<time>.json`, never over another); "save as"
+  copies it where the user chooses. Every other way out (cancel, Stop,
+  disconnecting, another connect, quitting, a lost arm) gives the motors back the
+  calibration they held, turn counts cleared; if that fails, the arm is left
+  uncalibrated and the session says so, and a saved file can be written to its
+  motors. The calibration check runs on a limp arm, with live and final rows.
+  On the virtual arm a hand takes a joint to either stop or its middle. The Stop
+  latch belongs to the session and holds across all of it. **Tested against the
+  virtual arm only.**
 - Studio: on windows 1100 px wide or narrower, the Conditioning card folds
   to its status line and gauge (plus the way-out note near a singularity),
   so it covers less of the 3D view; the chevron unfolds the full card.

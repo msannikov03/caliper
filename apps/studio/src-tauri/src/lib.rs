@@ -37,6 +37,7 @@ use tauri::Manager;
 
 mod calib_files;
 mod hw;
+mod hw_link;
 mod live;
 mod policy;
 
@@ -74,6 +75,9 @@ struct AppState {
     /// Bumped by every disconnect: a connect under way that sees it change ends
     /// the session it opened instead of installing it.
     hw_epoch: std::sync::atomic::AtomicU64,
+    /// `<app_data_dir>/calibrations`: where a finished calibration is kept at
+    /// once. `None` (tests, no data dir) keeps it in no file.
+    calib_dir: Mutex<Option<PathBuf>>,
     /// Held while a disconnect lets go of the port (joins the session's thread):
     /// a connect waits for it before it opens one.
     hw_ending: Mutex<()>,
@@ -3826,6 +3830,9 @@ pub fn run() {
                 if let Ok(mut f) = state.pose_file.lock() {
                     *f = Some(dir.join("poses.json"));
                 };
+                if let Ok(mut d) = state.calib_dir.lock() {
+                    *d = Some(dir.join("calibrations"));
+                };
             }
             Ok(())
         })
@@ -3924,7 +3931,18 @@ pub fn run() {
             hw::hw_torque,
             hw::hw_stop,
             hw::hw_clear_stop,
-            hw::hw_doctor
+            hw::hw_doctor,
+            hw::hw_calibrate_start,
+            hw::hw_calibrate_middle,
+            hw::hw_calibrate_finish,
+            hw::hw_calibrate_cancel,
+            hw::hw_calibration_save,
+            hw::hw_calibration_write,
+            hw::hw_check_start,
+            hw::hw_check_done,
+            hw::hw_check_end,
+            hw::hw_hand,
+            hw::hw_let_go
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

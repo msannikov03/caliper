@@ -1652,7 +1652,8 @@ mod tests {
             move_to(&mut l, 7, &want).unwrap();
             tick(&mut l, 1);
             assert!(!l.jog().unwrap().target.unwrap().arrived, "target {k}");
-            go_for(&mut l, 7, &want, 0.4).unwrap();
+            // moved after a pause: paced over at most 1.5 heartbeats (jog.rs)
+            go_for(&mut l, 7, &want, 0.7).unwrap();
             let q = q_now(&mut l);
             assert!(
                 (q[1] - want[1]).abs() < 0.5f64.to_radians()
@@ -1661,7 +1662,7 @@ mod tests {
             );
         }
         // and a target back where it started, same hold
-        go_for(&mut l, 7, &q0, 0.6).unwrap();
+        go_for(&mut l, 7, &q0, 0.9).unwrap();
         assert!((q_now(&mut l)[1] - q0[1]).abs() < 0.5f64.to_radians());
         assert!(l.jog().unwrap().target.unwrap().arrived);
     }

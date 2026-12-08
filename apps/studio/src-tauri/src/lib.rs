@@ -68,6 +68,15 @@ struct AppState {
     hw_gate: Mutex<()>,
     /// A connect is under way: the live simulation counts it as connected.
     hw_connecting: std::sync::atomic::AtomicBool,
+    /// Bumped with every robot loaded (under the `model` lock): an arm's session
+    /// ends when the robot it connected with is replaced.
+    model_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Bumped by every disconnect: a connect under way that sees it change ends
+    /// the session it opened instead of installing it.
+    hw_epoch: std::sync::atomic::AtomicU64,
+    /// Held while a disconnect lets go of the port (joins the session's thread):
+    /// a connect waits for it before it opens one.
+    hw_ending: Mutex<()>,
 }
 
 // ===== wire types (serde-facing; all kinematics live in the engine) =====
@@ -632,7 +641,14 @@ fn load_robot_into_state(path: &str, state: &AppState) -> Result<RobotInfo, Stri
         .lock()
         .map_err(|_| "state lock poisoned")? = allowlist;
     *state.robot_path.lock().map_err(|_| "state lock poisoned")? = Some(abs);
-    *state.model.lock().map_err(|_| "state lock poisoned")? = Some(model);
+    let mut slot = state.model.lock().map_err(|_| "state lock poisoned")?;
+    *slot = Some(model);
+    // with the model, under its lock: an arm's session mirrors the robot it
+    // connected with, and ends when that one is replaced
+    state
+        .model_gen
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(slot);
     Ok(info)
 }
 
@@ -3922,9 +3938,10 @@ pub fn run() {
                 if let Err(e) = live::live_stop_impl(&state) {
                     log::error!(target: "studio::live", "stopping the session on exit: {e}");
                 }
-                // the port closes; the arm is left as it is (holding if the torque is on)
-                if let Some(s) = state.hw.lock().ok().and_then(|mut s| s.take()) {
-                    s.end(false);
+                // the port closes, and a connect under way is called off; the arm
+                // is left as it is (holding if the torque is on)
+                if let Err(e) = hw::disconnect(&state) {
+                    log::error!(target: "studio::hw", "disconnecting on exit: {e}");
                 }
             }
         });

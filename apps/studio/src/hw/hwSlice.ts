@@ -187,7 +187,10 @@ export function hwCanJog(hw: HwInfo | null): boolean {
     !hw.estopped &&
     !hw.check &&
     !!hw.jog &&
-    !hw.jog.latched
+    !hw.jog.latched &&
+    // a motor that let go by itself (an overload trip): the session refuses a
+    // press until the torque is turned on again
+    !hw.motors.some((m) => m.torqueOn === false)
   );
 }
 

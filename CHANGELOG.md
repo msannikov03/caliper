@@ -123,8 +123,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   motors. The calibration check runs on a limp arm, with live and final rows.
   On the virtual arm a hand takes a joint to either stop or its middle. The Stop
   latch belongs to the session and holds across all of it. An arm lost
-  mid-calibration ends the session saying it is left uncalibrated. **Tested
-  against the virtual arm only.**
+  mid-calibration ends the session saying it is left uncalibrated, and so does
+  any session that left it so earlier (a failed undo). A Stop pressed just
+  before a disconnect is still carried out. **Tested against the virtual arm
+  only.**
 - Studio: calibrating and checking the arm, in the Arm card. A real arm
   connects without its calibration file too (uncalibrated; "×" forgets a
   remembered file), and the card then offers to calibrate it or to write a
@@ -143,13 +145,18 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   moved by holding a joint's − or + in the deck (the UI renews the press every
   0.1 s; one not renewed for 0.3 s ends); letting go stops it, as do the
   pointer leaving the button, a context menu, the window losing focus, a
-  hidden tab, Stop and torque off. Speed 30°/s to start, 5 to 90°/s on a
+  hidden tab, Stop and torque off. It stops at its last goal, which the
+  joint lags a little (on the virtual arm under 1° at 30°/s, about 2° at
+  90°/s). Speed 30°/s to start, 5 to 90°/s on a
   slider; the servos themselves are capped. No goal goes within 3° of a
   joint's recorded stops or past the model's limits; a joint resting on a
   stop may stay or come in, never go further out. A joint 10° or more from
   where it was sent (an obstacle) stops the jog, and the arm is held where it
-  is until Clear. Torque off, a calibration and disconnecting put the servos
-  back to their top speed, for whatever drives them next. **Tested against
+  is until Clear. A motor that lets go by itself (an overload trip) stops
+  the jog until the torque is turned on again, a failed read in between
+  included. Torque off, a calibration and disconnecting put the servos back
+  to their top speed, for whatever drives them next, once each holding one
+  is held where it is (a hold that fails leaves the cap in). **Tested against
   the virtual arm only**; the 10° is a placeholder until a real arm's sag
   under load is measured.
 - Studio: going to a saved pose, or home, on the real arm. With the arm under

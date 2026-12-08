@@ -834,6 +834,11 @@ fn solve_ik_governed(
 ) -> Result<IkSolution, String> {
     let guard = state.model.lock().map_err(|_| "state lock poisoned")?;
     let model = guard.as_ref().ok_or("no robot loaded")?;
+    governed_request(model, req)
+}
+
+/// `solve_ik_governed` on a loaded model: the request checked, then solved.
+fn governed_request(model: &Model, req: IkRequest) -> Result<IkSolution, String> {
     let frame = match req.frame {
         Some(name) => model
             .frame_id(&name)
@@ -858,6 +863,9 @@ fn solve_ik_governed(
     let target = se3_from_col_major(&req.target)?;
     if let Some(&i) = req.locked.iter().find(|&&i| i >= model.ndof) {
         return Err(format!("no joint {i} to lock"));
+    }
+    if (0..model.ndof).all(|i| req.locked.contains(&i)) {
+        return Err("every joint locked: nothing can move".into());
     }
     Ok(governed_ik(
         model,
@@ -897,29 +905,32 @@ fn governed_ik(
     let gov = SingularityGovernor::new(SingularityParams::default());
     let n = model.ndof;
     let mut q = seed.to_vec();
-    let mut residual = f64::INFINITY;
-    for _ in 0..12 {
-        let t_cur = fk_frame(model, &q, frame);
-        let w = if position_first {
-            POSITION_FIRST_ROT_WEIGHT
-        } else {
-            1.0
-        };
-        let e = if position_first {
-            // body frame, as the Jacobian: the position error seen from the
-            // tip, and the rotation still to turn
+    let w = if position_first {
+        POSITION_FIRST_ROT_WEIGHT
+    } else {
+        1.0
+    };
+    // the error at `q` (body frame, as the Jacobian) and its residual
+    let error = |q: &[f64]| -> (DVector<f64>, f64) {
+        let t_cur = fk_frame(model, q, frame);
+        if position_first {
+            // the position error seen from the tip, and the rotation still to turn
             let r = t_cur.0.rotation;
             let ep = r.inverse() * (target.0.translation.vector - t_cur.0.translation.vector);
             let er = (r.inverse() * target.0.rotation).scaled_axis() * w;
-            residual = ep.norm();
-            DVector::from_column_slice(&[ep.x, ep.y, ep.z, er.x, er.y, er.z])
+            let e = DVector::from_column_slice(&[ep.x, ep.y, ep.z, er.x, er.y, er.z]);
+            (e, ep.norm())
         } else {
-            let e_tw = Se3(t_cur.0.inverse() * target.0).log().0; // [v; ω], body frame
+            let e_tw = Se3(t_cur.0.inverse() * target.0).log().0; // [v; ω]
             let e = DVector::from_iterator(6, e_tw.iter().copied());
-            residual = e.norm();
-            e
-        };
-        if e.norm() < 1e-6 {
+            let r = e.norm();
+            (e, r)
+        }
+    };
+    let free: Vec<usize> = (0..n).filter(|i| !locked.contains(i)).collect();
+    let (mut e, mut residual) = error(&q);
+    for _ in 0..12 {
+        if e.norm() < 1e-6 || free.is_empty() {
             break;
         }
         let (_, mut j) = jacobian(model, &q, frame, JacFrame::Body);
@@ -928,11 +939,8 @@ fn governed_ik(
         let sigma_min = if locked.is_empty() {
             Jacobian(j.clone())
         } else {
-            let free: Vec<_> = (0..n)
-                .filter(|i| !locked.contains(i))
-                .map(|i| j.column(i).into_owned())
-                .collect();
-            Jacobian(DMatrix::from_columns(&free))
+            let cols: Vec<_> = free.iter().map(|&i| j.column(i).into_owned()).collect();
+            Jacobian(DMatrix::from_columns(&cols))
         }
         .analyze(&SingularityParams::default())
         .sigma_min;
@@ -959,10 +967,12 @@ fn governed_ik(
         if mx > 0.3 {
             dq *= 0.3 / mx;
         }
-        for i in (0..n).filter(|i| !locked.contains(i)) {
+        for &i in &free {
             let (lo, hi) = model.limits.get(i).and_then(|l| *l).unwrap_or((-1e6, 1e6));
             q[i] = (q[i] + dq[i]).clamp(lo, hi);
         }
+        // the residual is the answer's, not the last pose's before the step
+        (e, residual) = error(&q);
     }
     IkSolution {
         success: residual < 1e-3,
@@ -4512,6 +4522,64 @@ mod tests {
             false,
         );
         assert_eq!(res.q[5], hi + 0.05);
+    }
+
+    // Every joint locked: refused (nothing can move), never a panic on an
+    // empty set of joints; one left free still solves.
+    #[test]
+    fn every_joint_locked_is_refused() {
+        let m = so101();
+        let seed = vec![0.0, 0.4, -0.6, 0.3, 0.0, 0.2];
+        let mut q_true = seed.clone();
+        q_true[0] += 0.3;
+        let req = |locked: Vec<usize>| IkRequest {
+            target: col_major_from_se3(&so101_tip(&m, &q_true)),
+            seed: seed.clone(),
+            frame: None,
+            locked,
+            position_first: true,
+        };
+        let why = governed_request(&m, req((0..6).collect())).err().unwrap();
+        assert!(why.contains("every joint locked"), "{why}");
+        assert!(governed_request(&m, req(vec![5, 5, 0, 1, 2, 3, 4])).is_err());
+        assert!(governed_request(&m, req(vec![6])).is_err());
+        let res = governed_request(&m, req(vec![1, 2, 3, 4, 5])).unwrap();
+        assert!(res.success, "{} {:?}", res.residual, res.q);
+        // the solve itself, all locked: the seed back, no step, no panic
+        let res = governed_ik(
+            &m,
+            m.tip_frame(),
+            &so101_tip(&m, &q_true),
+            &seed,
+            &[0, 1, 2, 3, 4, 5],
+            false,
+        );
+        assert_eq!(res.q, seed);
+    }
+
+    // The residual is the answer's: a far target 12 steps do not reach, so
+    // the last step still moves the pose; residual = the error at res.q.
+    #[test]
+    fn the_residual_is_the_returned_poses() {
+        let m = so101();
+        let seed = [0.0, 0.4, -0.6, 0.3, 0.0, 0.2];
+        let mut far = so101_tip(&m, &seed);
+        far.0.translation.vector += nalgebra::Vector3::new(1.0, 1.0, 1.0); // out of reach
+        for position_first in [false, true] {
+            let res = governed_ik(&m, m.tip_frame(), &far, &seed, &[5], position_first);
+            let got = so101_tip(&m, &res.q);
+            let actual = if position_first {
+                (got.0.translation.vector - far.0.translation.vector).norm()
+            } else {
+                Se3(got.0.inverse() * far.0).log().0.norm()
+            };
+            assert!(!res.success, "{position_first}: reached it in 12 steps");
+            assert!(
+                (res.residual - actual).abs() < 1e-12,
+                "{position_first}: {} vs {actual}",
+                res.residual
+            );
+        }
     }
 
     // What the UI sends (hwSlice's drag): camelCase positionFirst, a frame by

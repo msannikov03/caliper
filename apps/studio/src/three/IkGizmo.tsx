@@ -79,7 +79,9 @@ export function IkGizmo() {
 
   // The handle going away IS a drag end, as far as everything a drag holds is
   // concerned — see releaseDrag. Written as a cleanup so the one path covers
-  // both ways it can happen: `hidden` flipping true, and the unmount.
+  // every way it can happen: `hidden` flipping true, the unmount, and the
+  // handle changing what it drives mid-drag (an arm disconnected: "arm" →
+  // "pose"; the drag must not go on posing the model).
   useEffect(() => {
     if (hidden) return; // nothing can be dragging: there is no handle
     // `refs` is a fresh object each render over the SAME refs, so it carries no
@@ -91,7 +93,7 @@ export function IkGizmo() {
       // mode left), it is let go of
       useStore.getState().hwDragEnd();
     };
-  }, [hidden, controls]);
+  }, [role, controls]);
 
   if (hidden) return null;
 
@@ -126,10 +128,17 @@ export function IkGizmo() {
         lineWidth={2.5}
         axisColors={axes}
         onDragStart={() => {
+          // a frame of a drag before must not land in this one
+          if (raf.current) {
+            cancelAnimationFrame(raf.current);
+            raf.current = 0;
+          }
           if (controls) controls.enabled = false;
           dragging.current = true;
           held.current = pivotMatrix;
-          if (armDrags) useStore.getState().hwDragStart();
+          // ended by the slice (a let go off the canvas, blur, the hold
+          // dying): the camera back, the handle back to the tip
+          if (armDrags) useStore.getState().hwDragStart(() => releaseDrag(refs, controls));
         }}
         onDrag={(_l, _dl, w) => {
           lastWorld.current.copy(w);

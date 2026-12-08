@@ -16,12 +16,21 @@
 //   - a solution that swings an arm joint more than DRAG_JUMP_DEG from the
 //     last one is refused (near a singularity IK can flip to another branch:
 //     followed, the arm would sweep far for a small drag). The arm keeps the
-//     last target; dragging back recovers.
+//     last target; dragging back recovers;
+//   - the target never leads the arm itself by more than MAX_LEAD_DEG on a
+//     joint: frames each under the jump guard can still add up (a drag
+//     faster than the arm, a slow flip near a singularity, a joint held at
+//     its soft limit), so a frame past the leash waits, and is solved again
+//     at each heartbeat until the arm has caught up. Let go of the handle,
+//     the arm goes at most that far on its own.
 // ============================================================
 import { holdToRun, PRESS_EVERY_MS, type HoldToRun, type Timers } from "./holdToRun";
 
 /** The largest swing of an arm joint one drag frame may ask, degrees. */
 export const DRAG_JUMP_DEG = 20;
+
+/** How far the target may lead the measured arm on any arm joint, degrees. */
+export const MAX_LEAD_DEG = 30;
 
 /** The SO-101's gripper joint: locked in a drag's IK. */
 export const GRIPPER = 5;
@@ -47,6 +56,8 @@ export interface TipDragDeps {
   release: (hold: number) => void;
   /** Say why a drag frame is not followed. */
   refuse: (why: string) => void;
+  /** Where the arm is now (measured). */
+  armQ: () => number[];
 }
 
 export interface TipDrag {
@@ -69,10 +80,26 @@ export function tipDrag(
   let q = start.slice();
   let busy = false;
   let pending: number[] | null = null;
+  // a frame held back by the leash, solved again at the next heartbeat
+  let waiting: number[] | null = null;
   let over = false;
   const hold: HoldToRun = holdToRun(
-    (h) => deps.press(h, q),
-    (h) => deps.release(h),
+    (h) => {
+      if (waiting && !busy) {
+        const t = waiting;
+        waiting = null;
+        void solve(t);
+      }
+      return deps.press(h, q);
+    },
+    (h) => {
+      // the hold over, by a let go or on its own (a heartbeat refused or
+      // answered false): the drag with it
+      over = true;
+      pending = null;
+      waiting = null;
+      deps.release(h);
+    },
     everyMs,
     timers,
   );
@@ -89,6 +116,10 @@ export function tipDrag(
       }
       const next = sol.slice();
       next[GRIPPER] = seed[GRIPPER];
+      if (armJumpDeg(deps.armQ(), next) > MAX_LEAD_DEG) {
+        waiting = target;
+        return;
+      }
       q = next;
     } catch (e) {
       if (!over) deps.refuse(String(e));
@@ -104,6 +135,7 @@ export function tipDrag(
   return {
     to(target) {
       if (over) return;
+      waiting = null; // a newer frame
       if (busy) {
         pending = target;
         return;

@@ -583,9 +583,89 @@ describe("dragging the tip of a real arm", () => {
       end();
       expect(invoked("hw_jog_release"), `way ${k}`).toHaveLength(k + 1);
     }
-    // ended, the listeners are gone: a later pointer-up releases nothing more
-    window.dispatchEvent(new Event("pointerup"));
-    expect(invoked("hw_jog_release")).toHaveLength(ends.length);
+  });
+
+  it("listens for a let go in the capture phase, and takes every listener away when it ends", () => {
+    const on = vi.spyOn(window, "addEventListener");
+    const off = vi.spyOn(window, "removeEventListener");
+    const docOff = vi.spyOn(document, "removeEventListener");
+    useStore.getState().hwDragStart();
+    const up = on.mock.calls.find(([t]) => t === "pointerup")!;
+    expect(up[2]).toBe(true);
+    expect(on.mock.calls.find(([t]) => t === "pointercancel")![2]).toBe(true);
+    useStore.getState().hwDragEnd();
+    // removed as added: the same function, the same phase
+    expect(off.mock.calls).toContainEqual(["pointerup", up[1], true]);
+    expect(docOff.mock.calls.map(([t]) => t)).toContain("visibilitychange");
+    on.mockRestore();
+    off.mockRestore();
+    docOff.mockRestore();
+  });
+
+  it("onEnd runs once, however the drag ends: let go, blur, the session ending, the hold dying; at once if it cannot start", async () => {
+    const ends: [string, () => Promise<unknown> | void][] = [
+      ["drag end", () => useStore.getState().hwDragEnd()],
+      ["blur", () => void window.dispatchEvent(new Event("blur"))],
+      ["a second start", () => useStore.getState().hwDragStart()],
+      [
+        "the hold dying",
+        () => {
+          mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? false : undefined));
+          return vi.advanceTimersByTimeAsync(100);
+        },
+      ],
+    ];
+    for (const [way, end] of ends) {
+      const onEnd = vi.fn();
+      useStore.getState().hwDragStart(onEnd);
+      await end();
+      expect(onEnd, way).toHaveBeenCalledTimes(1);
+      useStore.getState().hwDragEnd();
+      window.dispatchEvent(new Event("pointerup"));
+      expect(onEnd, way).toHaveBeenCalledTimes(1);
+      useStore.getState().hwDragEnd();
+    }
+    const onEnd = vi.fn();
+    useStore.setState((st) => ({ hw: { ...st.hw!, enabled: false } }));
+    useStore.getState().hwDragStart(onEnd);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("the hold dying on its own takes the listeners away (no let go needed)", async () => {
+    const off = vi.spyOn(window, "removeEventListener");
+    useStore.getState().hwDragStart();
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? false : undefined));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(off.mock.calls.map(([t]) => t)).toEqual(expect.arrayContaining(["pointerup", "pointercancel", "blur"]));
+    expect(invoked("hw_jog_release")).toHaveLength(1);
+    off.mockRestore();
+  });
+
+  it("the leash is against the arm as it is now: a frame held back goes once the arm has caught up", async () => {
+    const d = (x: number) => (x * Math.PI) / 180;
+    const s1 = AT.map((x, i) => (i === 1 ? x + d(15) : x));
+    const s2 = s1.map((x, i) => (i === 1 ? x + d(18) : x)); // 33° ahead of AT
+    useStore.getState().hwDragStart();
+    solution = s1;
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(0);
+    solution = s2;
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(moves()[moves().length - 1].target).toEqual(s1);
+    useStore.setState({ q: s1 }); // the arm read where s1 is
+    await vi.advanceTimersByTimeAsync(200);
+    expect(moves()[moves().length - 1].target).toEqual(s2);
+  });
+
+  it("the session ending ends the drag", async () => {
+    const onEnd = vi.fn();
+    useStore.getState().hwDragStart(onEnd);
+    await useStore.getState().disconnectHw();
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    useStore.getState().hwDragTo([1]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invoked("solve_ik_governed")).toHaveLength(0);
   });
 
   it("a second start lets the first drag go; an end takes its listeners away", async () => {

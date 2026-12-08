@@ -116,9 +116,11 @@ export interface HwSlice {
   hwJogClear: () => Promise<void>;
   /** Start dragging the arm's tip (hold-to-run), from where the arm is: it
    *  follows each dragged pose (hwDragTo) at the jog speed until hwDragEnd, a
-   *  pointer let go anywhere, the window losing focus or a hidden tab. Nothing
-   *  unless the arm can move now. */
-  hwDragStart: () => void;
+   *  pointer let go anywhere, the window losing focus, a hidden tab, the hold
+   *  dying (Stop, a latch, a lost heartbeat) or the session ending. `onEnd`
+   *  runs once when it ends, however it ends. Nothing unless the arm can move
+   *  now. */
+  hwDragStart: (onEnd?: () => void) => void;
   /** A new dragged tip pose (column-major 4×4, URDF world). */
   hwDragTo: (target: number[]) => void;
   /** Let go of the tip: the arm stops where it is. */
@@ -141,13 +143,18 @@ let rafId = 0;
 /** the tip drag on, if one is (tipDrag.ts), and how to stop listening for its end */
 let drag: TipDrag | null = null;
 let dragOff: (() => void) | null = null;
+let dragEnded: (() => void) | null = null;
 
-/** End the tip drag, if one is on: the arm stops where it is. */
+/** End the tip drag, if one is on: the arm stops where it is. Once: what it
+ *  ends is taken first, so the hold's release coming back here is nothing. */
 function endDrag(): void {
-  dragOff?.();
+  const [off, d, ended] = [dragOff, drag, dragEnded];
   dragOff = null;
-  drag?.end();
   drag = null;
+  dragEnded = null;
+  off?.();
+  d?.end();
+  ended?.();
 }
 /** the newest un-applied "hw://state" payload; replaced, never queued */
 let latest: HwStateEvent | null = null;
@@ -272,6 +279,7 @@ async function subscribe(get: Get, set: Set, myEpoch: number): Promise<boolean> 
 }
 
 function stopStream(): void {
+  endDrag(); // the session is going: so is any drag of it
   if (rafId) {
     cancelAnimationFrame(rafId);
     rafId = 0;
@@ -681,10 +689,13 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       await request(get, set, "hw_jog_clear");
     },
 
-    hwDragStart() {
+    hwDragStart(onEnd) {
       endDrag();
       const { robot, q, hw } = get();
-      if (!robot || !hwCanJog(hw) || q.length !== robot.ndof) return;
+      if (!robot || !hwCanJog(hw) || q.length !== robot.ndof) {
+        onEnd?.();
+        return;
+      }
       const frame = robot.frames[robot.tip].name;
       drag = tipDrag(
         {
@@ -697,24 +708,31 @@ export function hwSlice(set: Set, get: Get): HwSlice {
             return res.q;
           },
           press: (h, at) => get().hwMovePress(h, at),
-          release: (h) => get().hwJogRelease(h),
+          release: (h) => {
+            void get().hwJogRelease(h);
+            // the hold may have died on its own: the drag goes with it
+            endDrag();
+          },
           refuse: (why) => set({ hwError: why }),
+          armQ: () => get().q,
         },
         q,
       );
+      dragEnded = onEnd ?? null;
       // the handle may never see its release (let go off the canvas, the
       // window losing focus): any of these ends the drag
       const end = () => endDrag();
       const hidden = () => {
         if (document.hidden) endDrag();
       };
-      window.addEventListener("pointerup", end);
-      window.addEventListener("pointercancel", end);
+      // capture: no handler below can stop a let go from reaching us
+      window.addEventListener("pointerup", end, true);
+      window.addEventListener("pointercancel", end, true);
       window.addEventListener("blur", end);
       document.addEventListener("visibilitychange", hidden);
       dragOff = () => {
-        window.removeEventListener("pointerup", end);
-        window.removeEventListener("pointercancel", end);
+        window.removeEventListener("pointerup", end, true);
+        window.removeEventListener("pointercancel", end, true);
         window.removeEventListener("blur", end);
         document.removeEventListener("visibilitychange", hidden);
       };

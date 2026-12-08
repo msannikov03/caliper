@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { armJumpDeg, DRAG_JUMP_DEG, GRIPPER, tipDrag, type TipDragDeps } from "./tipDrag";
+import { armJumpDeg, DRAG_JUMP_DEG, GRIPPER, MAX_LEAD_DEG, tipDrag, type TipDragDeps } from "./tipDrag";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -10,10 +10,13 @@ const settle = () => vi.advanceTimersByTimeAsync(0);
 const START = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
 const deg = (d: number) => (d * Math.PI) / 180;
 
-/** Deps whose IK answers come from `answers` in order (or are held until let go). */
+/** Deps whose IK answers come from `answers` in order (or are held until let
+ *  go); the arm is at `arm.q` (START unless a test moves it). */
 function deps(answers: (number[] | Error)[] = []) {
   const solved: { target: number[]; seed: number[] }[] = [];
+  const arm = { q: START };
   const d = {
+    armQ: () => arm.q,
     solve: vi.fn(async (target: number[], seed: number[]) => {
       solved.push({ target, seed });
       const a = answers.shift();
@@ -24,7 +27,7 @@ function deps(answers: (number[] | Error)[] = []) {
     release: vi.fn(),
     refuse: vi.fn(),
   } satisfies TipDragDeps;
-  return { d, solved };
+  return { d, solved, arm };
 }
 
 const lastPress = (d: { press: { mock: { calls: unknown[][] } } }) =>
@@ -161,6 +164,76 @@ describe("tipDrag", () => {
     const drag = tipDrag(d, START, 100);
     await settle();
     expect(drag.holding).toBe(false);
+    expect(d.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("a frame leading the arm past the leash waits, is solved again each heartbeat, and goes once the arm caught up", async () => {
+    const s1 = START.slice();
+    s1[1] += deg(15);
+    const s2 = s1.slice();
+    s2[1] += deg(MAX_LEAD_DEG - 15 + 3); // 3° past the leash from START
+    const { d, solved, arm } = deps();
+    d.solve.mockImplementation(async (target: number[], seed: number[]) => {
+      solved.push({ target, seed });
+      return target[0] === 1 ? s1 : s2;
+    });
+    const drag = tipDrag(d, START, 100);
+    drag.to([1]);
+    await settle();
+    expect(drag.q).toEqual(s1);
+    drag.to([2]);
+    await settle();
+    expect(drag.q, "held back").toEqual(s1);
+    expect(d.refuse).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(solved.length, "solved again at the heartbeat").toBe(3);
+    expect(drag.q).toEqual(s1);
+    arm.q = s1; // the arm caught up
+    await vi.advanceTimersByTimeAsync(100);
+    expect(drag.q).toEqual(s2);
+    const n = solved.length;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(solved.length, "nothing waits now").toBe(n);
+    drag.end();
+  });
+
+  it("a newer frame drops the one waiting on the leash", async () => {
+    const far = START.slice();
+    far[2] += deg(19);
+    const { d, solved, arm } = deps();
+    arm.q = START.map((x, i) => (i === 2 ? x - deg(15) : x)); // the arm lags 15° behind
+    d.solve.mockImplementation(async (target: number[], seed: number[]) => {
+      solved.push({ target, seed });
+      return target[0] === 1 ? far : seed;
+    });
+    const drag = tipDrag(d, START, 100);
+    drag.to([1]);
+    await settle();
+    expect(drag.q).toEqual(START); // 34° ahead of the arm: waits
+    drag.to([2]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(solved.map((x) => x.target[0])).toEqual([1, 2]);
+    drag.end();
+  });
+
+  it("a hold that dies on its own (a heartbeat answered false) ends the drag: no more solves, no message over the real one", async () => {
+    const { d } = deps([START, START]);
+    let on = true;
+    d.press.mockImplementation(async () => on);
+    const drag = tipDrag(d, START, 100);
+    drag.to([1]);
+    await settle();
+    on = false;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(drag.holding).toBe(false);
+    expect(d.release).toHaveBeenCalledTimes(1);
+    const n = d.solve.mock.calls.length;
+    drag.to([2]);
+    await settle();
+    expect(d.solve).toHaveBeenCalledTimes(n);
+    expect(d.refuse).not.toHaveBeenCalled();
+    drag.end();
     expect(d.release).toHaveBeenCalledTimes(1);
   });
 });

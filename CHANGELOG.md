@@ -160,6 +160,16 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   gripper stays as it is. A joint the pose takes past its soft limits stops at
   them, and the deck names it. The move is not checked for collisions. **Tested
   against the virtual arm only.**
+- Studio: dragging the real arm's tip. In Jog, with the arm under torque on,
+  the tip handle shows again, and dragging it moves the arm, hold-to-run: from
+  drag start to drag end the arm follows the dragged pose at the jog speed,
+  through the same limits as a jog, and stops where it is let go (or when the
+  pointer is let go anywhere, the window loses focus or the tab is hidden).
+  Each drag frame is solved by the governed IK, seeded off the last solution,
+  with the gripper locked: a drag never opens or closes it. A frame that would
+  swing an arm joint more than 20° (IK flipping to another branch near a
+  singularity) is not followed, and the Arm card says so. **Tested against the
+  virtual arm only.**
 - `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;
   `OutsideLimits::HoldOrInward` on `SafetyConfig`; `SafetyMonitor::lag` and
   `set_ceiling`;

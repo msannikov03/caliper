@@ -13,7 +13,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { StudioState } from "../store";
+import type { IkSolution, StudioState } from "../store";
+import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
 import { baseName } from "../commands";
 import { calStamp, handTargets, type HandTo } from "./calflow";
 import {
@@ -113,6 +114,15 @@ export interface HwSlice {
   hwSetJogSpeed: (degPerS: number) => Promise<void>;
   /** Clear a jog latch (a joint that did not follow). Nothing resumes. */
   hwJogClear: () => Promise<void>;
+  /** Start dragging the arm's tip (hold-to-run), from where the arm is: it
+   *  follows each dragged pose (hwDragTo) at the jog speed until hwDragEnd, a
+   *  pointer let go anywhere, the window losing focus or a hidden tab. Nothing
+   *  unless the arm can move now. */
+  hwDragStart: () => void;
+  /** A new dragged tip pose (column-major 4×4, URDF world). */
+  hwDragTo: (target: number[]) => void;
+  /** Let go of the tip: the arm stops where it is. */
+  hwDragEnd: () => void;
 }
 
 /** The jog speed, °/s: 30 to start with (decision 6), up to 90. */
@@ -128,6 +138,17 @@ const CAL_FILTER = [{ name: "LeRobot calibration (*.json)", extensions: ["json"]
 
 // ---- module state (one Studio window, one session) ----
 let rafId = 0;
+/** the tip drag on, if one is (tipDrag.ts), and how to stop listening for its end */
+let drag: TipDrag | null = null;
+let dragOff: (() => void) | null = null;
+
+/** End the tip drag, if one is on: the arm stops where it is. */
+function endDrag(): void {
+  dragOff?.();
+  dragOff = null;
+  drag?.end();
+  drag = null;
+}
 /** the newest un-applied "hw://state" payload; replaced, never queued */
 let latest: HwStateEvent | null = null;
 let unlisten: UnlistenFn[] = [];
@@ -659,6 +680,51 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     async hwJogClear() {
       await request(get, set, "hw_jog_clear");
     },
+
+    hwDragStart() {
+      endDrag();
+      const { robot, q, hw } = get();
+      if (!robot || !hwCanJog(hw) || q.length !== robot.ndof) return;
+      const frame = robot.frames[robot.tip].name;
+      drag = tipDrag(
+        {
+          solve: async (target, seed) => {
+            const res = await invoke<IkSolution>("solve_ik_governed", {
+              req: { target, seed, frame, locked: [GRIPPER] },
+            });
+            return res.q;
+          },
+          press: (h, at) => get().hwMovePress(h, at),
+          release: (h) => get().hwJogRelease(h),
+          refuse: (why) => set({ hwError: why }),
+        },
+        q,
+      );
+      // the handle may never see its release (let go off the canvas, the
+      // window losing focus): any of these ends the drag
+      const end = () => endDrag();
+      const hidden = () => {
+        if (document.hidden) endDrag();
+      };
+      window.addEventListener("pointerup", end);
+      window.addEventListener("pointercancel", end);
+      window.addEventListener("blur", end);
+      document.addEventListener("visibilitychange", hidden);
+      dragOff = () => {
+        window.removeEventListener("pointerup", end);
+        window.removeEventListener("pointercancel", end);
+        window.removeEventListener("blur", end);
+        document.removeEventListener("visibilitychange", hidden);
+      };
+    },
+
+    hwDragTo(target) {
+      drag?.to(target);
+    },
+
+    hwDragEnd() {
+      endDrag();
+    },
   };
 }
 
@@ -671,6 +737,7 @@ export function _flushHw(get: Get, set: Set): void {
 
 /** Drop all module-level stream state (test helper only). */
 export function _resetHw(): void {
+  endDrag();
   stopStream();
   settling = null;
   endedEarly.clear();

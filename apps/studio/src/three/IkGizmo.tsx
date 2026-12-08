@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { PivotControls } from "@react-three/drei";
 import { useThree } from "@react-three/fiber";
 import { useStore } from "../store";
+import { hwCanJog } from "../hw/hwSlice";
 import { DISPLAY_UP, DISPLAY_UP_INV } from "../coords";
 import { usePalette } from "../theme";
 
@@ -15,8 +16,11 @@ import { usePalette } from "../theme";
  * DISPLAY_UP · T_target; we recover the URDF-world target with DISPLAY_UP_INV
  * and hand it to the engine. OrbitControls is disabled while dragging.
  *
- * Two destinations for that target:
+ * Three destinations for that target:
  *   - normally solveIkGoverned, which poses the robot directly;
+ *   - with a real arm that can move (Jog mode), hwDragTo: the drag is one
+ *     hold-to-run hold (hwDragStart … hwDragEnd), the arm follows at the jog
+ *     speed, and the handle stays where it is dragged meanwhile;
  *   - during a LIVE session driveTipLive, which turns it into the session's
  *     hold target and never touches `q` — the stream owns the pose, so the two
  *     can't fight. The handle also stops tracking the streamed tip for the
@@ -31,6 +35,8 @@ export function IkGizmo() {
   const mode = useStore((s) => s.mode);
   const live = useStore((s) => s.live);
   const armOwns = useStore((s) => s.hw !== null || s.hwConnecting);
+  // a real arm the drag moves (hold-to-run), not merely mirrors
+  const canDrag = useStore((s) => s.mode === "jog" && hwCanJog(s.hw));
   const solveIkGoverned = useStore((s) => s.solveIkGoverned);
   const driveTipLive = useStore((s) => s.driveTipLive);
   const controls = useThree((s) => s.controls) as unknown as
@@ -58,9 +64,18 @@ export function IkGizmo() {
 
   // hidden during playback, and in simulate mode UNLESS a live session is up
   // (then it retargets the running session instead of posing a static robot);
-  // hidden while an arm is connected: the arm owns the pose
-  const liveDrive = mode === "simulate" && !!live;
-  const hidden = !robot || !tipMat || playing || armOwns || (mode === "simulate" && !liveDrive);
+  const role = gizmoRole({
+    robot: !!robot,
+    tip: !!tipMat,
+    playing,
+    mode,
+    live: !!live,
+    armOwns,
+    armDrags: canDrag,
+  });
+  const armDrags = role === "arm";
+  const liveDrive = role === "live";
+  const hidden = role === "hidden";
 
   // The handle going away IS a drag end, as far as everything a drag holds is
   // concerned — see releaseDrag. Written as a cleanup so the one path covers
@@ -70,13 +85,19 @@ export function IkGizmo() {
     // `refs` is a fresh object each render over the SAME refs, so it carries no
     // state and is deliberately not a dep; `controls` is one, so a swapped
     // OrbitControls is never left disabled by a drag on the old one.
-    return () => releaseDrag(refs, controls);
+    return () => {
+      releaseDrag(refs, controls);
+      // a real arm's drag is a hold: the handle gone (Stop, torque off, the
+      // mode left), it is let go of
+      useStore.getState().hwDragEnd();
+    };
   }, [hidden, controls]);
 
   if (hidden) return null;
 
   const send = (m: number[], snap: boolean) => {
-    if (liveDrive) void driveTipLive(m);
+    if (armDrags) useStore.getState().hwDragTo(m);
+    else if (liveDrive) void driveTipLive(m);
     else void solveIkGoverned(m, snap);
   };
 
@@ -94,7 +115,7 @@ export function IkGizmo() {
   return (
     <group matrixAutoUpdate={false} matrix={groupMatrix}>
       <PivotControls
-        matrix={liveDrive && dragging.current ? (held.current ?? pivotMatrix) : pivotMatrix}
+        matrix={(liveDrive || armDrags) && dragging.current ? (held.current ?? pivotMatrix) : pivotMatrix}
         autoTransform={false}
         disableScaling
         depthTest={false}
@@ -108,6 +129,7 @@ export function IkGizmo() {
           if (controls) controls.enabled = false;
           dragging.current = true;
           held.current = pivotMatrix;
+          if (armDrags) useStore.getState().hwDragStart();
         }}
         onDrag={(_l, _dl, w) => {
           lastWorld.current.copy(w);
@@ -115,6 +137,11 @@ export function IkGizmo() {
         }}
         onDragEnd={() => {
           releaseDrag(refs, controls);
+          // a real arm stops where it is let go: no last word
+          if (armDrags) {
+            useStore.getState().hwDragEnd();
+            return;
+          }
           // exact final target from the last drag world matrix (same path as
           // queue); off-line that also snaps IK, live it is just the last word
           tmp.copy(DISPLAY_UP_INV).multiply(lastWorld.current);
@@ -123,6 +150,27 @@ export function IkGizmo() {
       />
     </group>
   );
+}
+
+/** What the handle does now: nothing (hidden: during playback, in simulate
+ *  mode with no live session, while a connected arm owns the pose and cannot
+ *  move), drag a real arm (hold-to-run, Jog mode), retarget a live sim
+ *  session, or pose the robot. Exported for the unit test. */
+export function gizmoRole(p: {
+  robot: boolean;
+  tip: boolean;
+  playing: boolean;
+  mode: string;
+  live: boolean;
+  /** an arm is connected (or connecting): it owns the pose */
+  armOwns: boolean;
+  /** that arm can move now, in Jog mode */
+  armDrags: boolean;
+}): "hidden" | "arm" | "live" | "pose" {
+  if (!p.robot || !p.tip || p.playing) return "hidden";
+  if (p.armOwns) return p.armDrags ? "arm" : "hidden";
+  if (p.mode === "simulate") return p.live ? "live" : "hidden";
+  return "pose";
 }
 
 /** The mutable half of a drag, as refs. Grouped so the release below is a plain

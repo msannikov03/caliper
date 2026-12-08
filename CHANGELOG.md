@@ -178,6 +178,15 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   hold retargeted on the virtual arm, the drag logic and its wiring in unit
   tests, and the drag driven in the running app (Linux, virtual arm); not on
   a real arm.
+- Studio: Cartesian jog. In Jog, the Tool card has x−/x+/y−/y+/z−/z+: held,
+  the tool moves along that base axis, at 50 mm/s for the 30°/s jog speed (in
+  proportion to the Speed slider). With the real arm under torque it is the
+  arm, hold-to-run, through the tip drag's path (governed IK position first,
+  the gripper kept, the 20° jump guard and the 30° leash, the same limits);
+  with no arm, the model is posed. Each step is the pose at the press moved by
+  speed × time held, counted in timer ticks, so a slowed window moves it
+  slower, never further. **Tested in unit tests; not yet driven in the
+  running app, nor on a real arm.**
 - `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;
   `OutsideLimits::HoldOrInward` on `SafetyConfig`; `SafetyMonitor::lag` and
   `set_ceiling`;

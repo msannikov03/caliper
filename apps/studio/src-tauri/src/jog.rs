@@ -180,6 +180,8 @@ impl Jog {
         let (since, pace, seg) = match &self.press {
             Some(p) if p.hold == hold => match &p.motion {
                 Motion::Target(t) if *t == target => (p.since, p.pace, p.seg),
+                // two changes with no tick between: the first one's pace
+                Motion::Target(_) if p.since <= 0.0 => (0.0, p.pace, None),
                 Motion::Target(_) => {
                     let w = p.since.min(self.params.heartbeat) * PACE_SLACK;
                     (0.0, Some(w), None)
@@ -330,8 +332,9 @@ impl Jog {
                 if far <= ARRIVED {
                     return JogStep::Idle;
                 }
+                // (a speed lowered mid-segment holds at once)
                 let speed = match (p.seg, p.pace) {
-                    (Some(v), _) => v,
+                    (Some(v), _) => v.min(self.speed),
                     (None, Some(w)) if w > 0.0 => {
                         let v = (far / w).min(self.speed);
                         p.seg = Some(v);
@@ -525,10 +528,33 @@ mod tests {
             assert!((g[0] - last[0] - step).abs() < 1e-12, "{g:?}");
             last = g;
         }
-        // a new hold's first target: the jog speed again
-        assert!(j.press_target(2, on0(1.0)).unwrap());
+        // the jog speed lowered mid-segment: at once, never above it
+        j.set_speed(0.05).unwrap();
+        assert!(j.press_target(1, on0(0.02)).unwrap());
+        let g = goal(j.tick(0.01, &last, &last));
+        assert!((g[0] - last[0] - 0.0005).abs() < 1e-12, "{g:?}");
+        last = g;
+        j.set_speed(0.5).unwrap();
+        // a new hold's first target, even a near one: the jog speed again
+        assert!(j.press_target(2, on0(0.02)).unwrap());
         let g = goal(j.tick(0.01, &last, &last));
         assert!((g[0] - last[0] - 0.005).abs() < 1e-12, "{g:?}");
+    }
+
+    // Two moves with no tick between (a batch of requests): paced as the
+    // first, not at the jog speed.
+    #[test]
+    fn two_moves_between_ticks_keep_the_pace() {
+        let mut j = jog();
+        let last = vec![0.0; 6];
+        assert!(j.press_target(1, on0(0.0)).unwrap());
+        for _ in 0..10 {
+            assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
+        }
+        assert!(j.press_target(1, on0(0.01)).unwrap());
+        assert!(j.press_target(1, on0(0.015)).unwrap());
+        let g = goal(j.tick(0.01, &last, &last));
+        assert!((g[0] - 0.015 / 0.15 * 0.01).abs() < 1e-12, "{g:?}");
     }
 
     // A target moved after a pause is paced over at most the heartbeat (it

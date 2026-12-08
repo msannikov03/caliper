@@ -28,7 +28,9 @@ use caliper::planning::reach::{ReachChecker, ReachConfig, ReachStatus};
 use caliper::planning::{Planner, PlannerConfig};
 use caliper::spatial::{rotation_from_matrix, Se3};
 use caliper_collision::{CollisionModel, WorldScene};
-use nalgebra::{Cholesky, DVector, Isometry3, Matrix3, SymmetricEigen, Translation3, Vector3};
+use nalgebra::{
+    Cholesky, DMatrix, DVector, Isometry3, Matrix3, SymmetricEigen, Translation3, Vector3,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -223,6 +225,10 @@ struct IkRequest {
     seed: Vec<f64>,
     /// Frame to solve for, by name. `None` → the model's default tip frame.
     frame: Option<String>,
+    /// Joints that keep their seed (the governed solve only): a real arm's
+    /// gripper, which a drag never moves.
+    #[serde(default)]
+    locked: Vec<usize>,
 }
 
 /// Singularity + manipulability report for the HUD and the tip ellipsoid.
@@ -846,9 +852,26 @@ fn solve_ik_governed(
         return Err("seed/target contains a non-finite value (NaN/Inf)".into());
     }
     let target = se3_from_col_major(&req.target)?;
+    if let Some(&i) = req.locked.iter().find(|&&i| i >= model.ndof) {
+        return Err(format!("no joint {i} to lock"));
+    }
+    Ok(governed_ik(model, frame, &target, &req.seed, &req.locked))
+}
+
+/// The governed solve: 12 damped least-squares steps from `seed` (each at most
+/// 0.3 rad on its largest joint), damping raised near a singularity, every
+/// joint clamped to the model's limits. No restarts: the answer stays on the
+/// seed's branch, as a real arm needs. Joints in `locked` keep their seed.
+fn governed_ik(
+    model: &Model,
+    frame: usize,
+    target: &Se3,
+    seed: &[f64],
+    locked: &[usize],
+) -> IkSolution {
     let gov = SingularityGovernor::new(SingularityParams::default());
     let n = model.ndof;
-    let mut q = req.seed.clone();
+    let mut q = seed.to_vec();
     let mut residual = f64::INFINITY;
     for _ in 0..12 {
         let t_cur = fk_frame(model, &q, frame);
@@ -858,10 +881,24 @@ fn solve_ik_governed(
         if residual < 1e-6 {
             break;
         }
-        let (_, j) = jacobian(model, &q, frame, JacFrame::Body);
-        let sigma_min = Jacobian(j.clone())
-            .analyze(&SingularityParams::default())
-            .sigma_min;
+        let (_, mut j) = jacobian(model, &q, frame, JacFrame::Body);
+        // conditioning of the joints that move: a locked one's zero column
+        // would read as a singularity and damp every step
+        let sigma_min = if locked.is_empty() {
+            Jacobian(j.clone())
+        } else {
+            let free: Vec<_> = (0..n)
+                .filter(|i| !locked.contains(i))
+                .map(|i| j.column(i).into_owned())
+                .collect();
+            Jacobian(DMatrix::from_columns(&free))
+        }
+        .analyze(&SingularityParams::default())
+        .sigma_min;
+        // a locked joint does not move: no column, so no step for it
+        for &i in locked {
+            j.column_mut(i).fill(0.0);
+        }
         let lambda2 = gov.damping_sq(sigma_min).max(1e-10); // C¹ ramp; floor keeps SPD
         let jt = j.transpose();
         let mut h = &jt * &j;
@@ -877,16 +914,16 @@ fn solve_ik_governed(
         if mx > 0.3 {
             dq *= 0.3 / mx;
         }
-        for i in 0..n {
+        for i in (0..n).filter(|i| !locked.contains(i)) {
             let (lo, hi) = model.limits.get(i).and_then(|l| *l).unwrap_or((-1e6, 1e6));
             q[i] = (q[i] + dq[i]).clamp(lo, hi);
         }
     }
-    Ok(IkSolution {
+    IkSolution {
         success: residual < 1e-3,
         q,
         residual,
-    })
+    }
 }
 
 // ===== Phase 3: motion planning + named poses =====
@@ -4261,6 +4298,74 @@ mod tests {
     }
 
     /// IK through the command boundary (incl. [16]→Se3 reorthonormalisation).
+    /// The SO-101 the Studio loads (the zoo's): its tip is the moving jaw, so
+    /// the gripper joint moves it.
+    fn so101() -> Model {
+        let p = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../crates/caliper-cli/zoo/so101_new_calib.urdf"
+        ));
+        Model::from_urdf(&p).expect("the zoo SO-101 loads")
+    }
+
+    /// The SO-101's tip at `q`, as a target.
+    fn so101_tip(m: &Model, q: &[f64]) -> Se3 {
+        fk_frame(m, q, m.tip_frame())
+    }
+
+    // The governed solve with the gripper locked reaches a pose the arm
+    // joints alone can reach, and the gripper keeps its seed exactly.
+    #[test]
+    fn governed_ik_with_the_gripper_locked_reaches_and_leaves_it() {
+        let m = so101();
+        let tip = m.tip_frame();
+        let seed = [0.1, 0.3, -0.4, 0.2, 0.1, 0.5];
+        let mut q_true = seed;
+        q_true[0] += 0.15;
+        q_true[2] -= 0.1;
+        q_true[3] += 0.1;
+        let res = governed_ik(&m, tip, &so101_tip(&m, &q_true), &seed, &[5]);
+        assert!(res.success, "residual {}", res.residual);
+        assert_eq!(res.q[5], seed[5]);
+        // a pose only the gripper reaches: unlocked, the solve moves it;
+        // locked, never
+        let mut far = seed;
+        far[5] = 0.2;
+        let free = governed_ik(&m, tip, &so101_tip(&m, &far), &seed, &[]);
+        assert!((free.q[5] - seed[5]).abs() > 0.1, "{:?}", free.q);
+        let res = governed_ik(&m, tip, &so101_tip(&m, &far), &seed, &[5]);
+        assert_eq!(res.q[5], seed[5]);
+    }
+
+    // Locking a joint does not slow the others: the conditioning is that of
+    // the joints that move (a zero column would read as a singularity and
+    // damp every step).
+    #[test]
+    fn a_locked_joint_does_not_damp_the_others() {
+        let m = so101();
+        let tip = m.tip_frame();
+        let seed = [0.0, 0.4, -0.6, 0.3, 0.0, 0.3];
+        let mut q_true = seed;
+        q_true[0] += 0.25;
+        q_true[1] -= 0.2;
+        q_true[2] += 0.25;
+        let res = governed_ik(&m, tip, &so101_tip(&m, &q_true), &seed, &[5]);
+        assert!(res.residual < 1e-6, "residual {}", res.residual);
+    }
+
+    // A locked joint keeps its seed even outside the model's limits (a real
+    // arm's reading): it is not clamped.
+    #[test]
+    fn a_locked_joint_is_not_clamped() {
+        let m = so101();
+        let (_, hi) = m.limits[5].unwrap();
+        let seed = [0.0, 0.4, -0.6, 0.3, 0.0, hi + 0.05];
+        let mut q_true = seed;
+        q_true[0] += 0.2;
+        let res = governed_ik(&m, m.tip_frame(), &so101_tip(&m, &q_true), &seed, &[5]);
+        assert_eq!(res.q[5], hi + 0.05);
+    }
+
     #[test]
     fn ik_command_roundtrip() {
         let m = load("toy.urdf");
@@ -4271,6 +4376,7 @@ mod tests {
             target,
             seed: vec![0.0; m.ndof],
             frame: None,
+            locked: vec![],
         };
         let goal = se3_from_col_major(&req.target).unwrap();
         let res = ik(&m, tip, &goal, &req.seed, &IkOpts::default());

@@ -30,6 +30,7 @@ export function IkGizmo() {
   const playing = useStore((s) => s.playing);
   const mode = useStore((s) => s.mode);
   const live = useStore((s) => s.live);
+  const armOwns = useStore((s) => s.hw !== null || s.hwConnecting);
   const solveIkGoverned = useStore((s) => s.solveIkGoverned);
   const driveTipLive = useStore((s) => s.driveTipLive);
   const controls = useThree((s) => s.controls) as unknown as
@@ -56,9 +57,10 @@ export function IkGizmo() {
   }, [tipMat]);
 
   // hidden during playback, and in simulate mode UNLESS a live session is up
-  // (then it retargets the running session instead of posing a static robot)
+  // (then it retargets the running session instead of posing a static robot);
+  // hidden while an arm is connected: the arm owns the pose
   const liveDrive = mode === "simulate" && !!live;
-  const hidden = !robot || !tipMat || playing || (mode === "simulate" && !liveDrive);
+  const hidden = !robot || !tipMat || playing || armOwns || (mode === "simulate" && !liveDrive);
 
   // The handle going away IS a drag end, as far as everything a drag holds is
   // concerned — see releaseDrag. Written as a cleanup so the one path covers

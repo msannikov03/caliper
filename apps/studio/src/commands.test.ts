@@ -25,6 +25,7 @@ function mkCtx(over: Partial<CommandCtx> = {}): CommandCtx {
     urdfPath: "/fx/showcase6.urdf",
     datasetLoaded: false,
     contactEngine: false, // default pins the no-mujoco build baseline
+    armConnected: false,
     themePref: "system",
     theme: "dark",
     actions: {
@@ -139,6 +140,13 @@ describe("buildCommands", () => {
     const graph = buildCommands(mkCtx({ mode: "graph" }));
     expect(byId(graph, "graph.run").enabled).toBe(true);
     expect(byId(graph, "graph.validate").enabled).toBe(true);
+  });
+
+  it("plans nothing while an arm is connected: the arm owns the pose", () => {
+    const jog = buildCommands(mkCtx({ armConnected: true }));
+    expect(byId(jog, "motion.home").enabled).toBe(false);
+    expect(byId(jog, "motion.home").hint).toBe("disconnect the arm first");
+    expect(byId(jog, "motion.pose.ready").enabled).toBe(false);
   });
 
   it("gates the graph editor commands (duplicate/fit/export/import) on graph mode", () => {

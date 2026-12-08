@@ -59,6 +59,7 @@ function ConnectForm() {
   const port = useStore((s) => s.hwPort);
   const calibration = useStore((s) => s.hwCalibration);
   const connecting = useStore((s) => s.hwConnecting);
+  const loading = useStore((s) => s.loading);
   const error = useStore((s) => s.hwError);
   const refreshPorts = useStore((s) => s.refreshHwPorts);
   const setPort = useStore((s) => s.setHwPort);
@@ -110,7 +111,7 @@ function ConnectForm() {
       )}
       <button
         className="btn primary wide"
-        disabled={!!blocker || connecting}
+        disabled={!!blocker || connecting || loading}
         title={blocker ?? "connect: reads the arm, moves nothing"}
         onClick={() => void connect()}
       >
@@ -140,8 +141,18 @@ function Connected() {
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const letGo = !c.torque.on;
+  // the question is about letting go of a holding arm: if the arm lets go on
+  // its own meanwhile (or the button goes out), it is withdrawn, never turned
+  // into "Torque on"
+  const askAgain = confirming && letGo && !c.torque.disabled;
+  useEffect(() => {
+    if (!letGo || c.torque.disabled) {
+      window.clearTimeout(timer.current);
+      setConfirming(false);
+    }
+  }, [letGo, c.torque.disabled]);
   const onTorque = () => {
-    if (letGo && real && !confirming) {
+    if (letGo && real && !askAgain) {
       setConfirming(true);
       timer.current = window.setTimeout(() => setConfirming(false), LET_GO_CONFIRM_MS);
       return;
@@ -175,12 +186,12 @@ function Connected() {
           {c.stop.label}
         </button>
         <button
-          className={`btn${confirming ? " danger" : ""}`}
+          className={`btn${askAgain ? " danger" : ""}`}
           disabled={c.torque.disabled || busy}
           title={c.torque.title}
           onClick={onTorque}
         >
-          {confirming ? "Let go? Click again" : c.torque.label}
+          {askAgain ? "Let go? Click again" : c.torque.label}
         </button>
         <button
           className="btn ghost"

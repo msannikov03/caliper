@@ -53,6 +53,7 @@ function reset() {
     hwBusy: false,
     hwError: null,
     hwFindings: null,
+    loading: false,
     refreshHwPorts: vi.fn(async () => {}),
     setHwPort: vi.fn(),
     pickHwCalibration: vi.fn(async () => {}),
@@ -149,6 +150,28 @@ describe("a connected arm", () => {
     expect(button("Torque off")).toBeDefined();
     act(() => button("Torque off").click());
     expect(S.hwTorque).not.toHaveBeenCalled();
+  });
+
+  it("withdraws the let-go question if the arm goes limp on its own", () => {
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Torque off").click());
+    expect(button("Let go? Click again")).toBeDefined();
+    // the arm drops by itself (a brownout) before the second click
+    S.hw = connected({ holding: false, enabled: false, motors: motors(false) });
+    render(<HwCard />);
+    expect(host.textContent).not.toContain("Let go?");
+    expect(button("Torque on").className).not.toContain("danger");
+    // and when it holds again, the question is not back on its own
+    S.hw = connected();
+    render(<HwCard />);
+    expect(host.textContent).not.toContain("Let go?");
+  });
+
+  it("does not connect while a robot loads", () => {
+    S.loading = true;
+    render(<HwCard />);
+    expect(button("Connect").disabled).toBe(true);
   });
 
   it("lets the virtual arm go at once", () => {

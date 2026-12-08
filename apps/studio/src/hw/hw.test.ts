@@ -178,6 +178,23 @@ describe("controls", () => {
     expect(c.doctor.disabled).toBe(true);
     expect(c.torque).toMatchObject({ label: "Torque on", disabled: true });
   });
+
+  it("does not take an unread flag for a motor that let go", () => {
+    const c = hwControls(
+      info({ holding: true, enabled: true, motors: motors([true, true, null, true, true, true]) }),
+    );
+    expect(c.label).toBe("Torque unknown");
+    expect(c.detail).toBeNull();
+  });
+
+  it("puts a latched stop above an unknown flag", () => {
+    const c = hwControls(
+      info({ holding: true, estopped: true, motors: motors([true, true, null, true, true, true]) }),
+    );
+    expect(c.label).toBe("Stopped · torque unknown");
+    expect(c.tone).toBe("danger");
+    expect(c.stop).toEqual({ label: "Clear stop", clear: true });
+  });
 });
 
 describe("readouts", () => {

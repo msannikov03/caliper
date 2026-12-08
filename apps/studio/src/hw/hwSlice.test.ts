@@ -100,6 +100,9 @@ beforeEach(() => {
     hwError: null,
     hwFindings: null,
     playing: false,
+    loading: false,
+    traj: null,
+    simTraj: null,
   });
 });
 
@@ -144,15 +147,108 @@ describe("connecting", () => {
     expect(handlers["hw://state"]).toBeUndefined();
   });
 
-  it("a connect overtaken by leaving Jog is not adopted, and is disconnected", async () => {
+  it("a connect overtaken by leaving Jog is not adopted, and disconnects what it opened", async () => {
     const resolve = deferConnect();
     const p = useStore.getState().connectHw();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(invoked("hw_connect")).toHaveLength(1));
     useStore.getState().setMode("motion");
+    // the pose is free at once: the abandoned connect owns nothing
+    expect(useStore.getState().hwConnecting).toBe(false);
+    mockInvoke.mockClear();
     resolve(ok7);
     await p;
     expect(useStore.getState().hw).toBeNull();
-    expect(invoked("hw_disconnect").length).toBeGreaterThan(0);
+    expect(invoked("hw_disconnect")).toHaveLength(1);
+    expect(handlers["hw://state"]).toBeUndefined();
+    expect(handlers["hw://ended"]).toBeUndefined();
+  });
+
+  it("a connect overtaken while it registers its listeners leaves none behind", async () => {
+    let releaseListen!: () => void;
+    const gate = new Promise<void>((r) => (releaseListen = r));
+    mockListen.mockImplementationOnce(async (name, cb) => {
+      await gate;
+      handlers[name as string] = cb as (e: { payload: unknown }) => void;
+      return () => delete handlers[name as string];
+    });
+    replyWith(ok7);
+    const p = useStore.getState().connectHw();
+    useStore.getState().setMode("motion");
+    releaseListen();
+    await p;
+    expect(handlers["hw://state"]).toBeUndefined();
+    expect(handlers["hw://ended"]).toBeUndefined();
+    expect(invoked("hw_connect")).toHaveLength(0);
+  });
+
+  it("a new connect waits for an abandoned one to disconnect first", async () => {
+    const resolveFirst = deferConnect();
+    const first = useStore.getState().connectHw();
+    await vi.waitFor(() => expect(invoked("hw_connect")).toHaveLength(1));
+    useStore.getState().setMode("motion");
+    useStore.getState().setMode("jog");
+    const order: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      order.push(cmd);
+      return cmd === "hw_connect" ? { sessionId: 8, error: null, findings: [] } : undefined;
+    });
+    const second = useStore.getState().connectHw();
+    expect(useStore.getState().hwConnecting).toBe(true);
+    // give the second every chance to run ahead before the first's reply
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).not.toContain("hw_connect");
+    resolveFirst(ok7);
+    await first;
+    await second;
+    // the first's disconnect lands before the second connect, never after it
+    expect(order.indexOf("hw_disconnect")).toBeLessThan(order.indexOf("hw_connect"));
+    expect(order.lastIndexOf("hw_disconnect")).toBeLessThan(order.indexOf("hw_connect"));
+    expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
+  });
+
+  it("does not connect while a robot loads", async () => {
+    useStore.setState({ loading: true });
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    expect(invoked("hw_connect")).toHaveLength(0);
+  });
+
+  it("stops a clip and supersedes replies in flight when it starts", async () => {
+    const resolve = deferConnect();
+    useStore.setState({ playing: true, _reqId: 4 });
+    const p = useStore.getState().connectHw();
+    expect(useStore.getState().playing).toBe(false);
+    expect(useStore.getState()._reqId).toBeGreaterThan(4);
+    resolve(ok7);
+    await p;
+  });
+
+  it("a plan that lands after the connect started is dropped", async () => {
+    let planReply!: (t: unknown) => void;
+    const connectReply = new Promise<HwConnectDto>(() => {}); // stays connecting
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_move_j") return new Promise((r) => (planReply = r));
+      if (cmd === "hw_connect") return connectReply;
+      return undefined;
+    });
+    const plan = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    await vi.waitFor(() => expect(invoked("plan_move_j")).toHaveLength(1));
+    void useStore.getState().connectHw();
+    planReply({ t: [0], q: [Q0], frames: [[]] });
+    await plan;
+    expect(useStore.getState().traj).toBeNull();
+  });
+
+  it("an earlier session's end does not hide this one's", async () => {
+    const resolve = deferConnect();
+    const p = useStore.getState().connectHw();
+    await vi.waitFor(() => expect(handlers["hw://ended"]).toBeDefined());
+    emit("hw://ended", { sessionId: 7, reason: "error: motor 3 timed out", findings: [] });
+    emit("hw://ended", { sessionId: 6, reason: "stopped", findings: [] });
+    resolve(ok7);
+    await p;
+    expect(useStore.getState().hw).toBeNull();
+    expect(useStore.getState().hwError).toContain("motor 3 timed out");
   });
 
   it("an end that beats the connect reply is applied to it", async () => {
@@ -233,6 +329,42 @@ describe("a connected arm", () => {
     release();
     await torque;
     expect(useStore.getState().hwBusy).toBe(false);
+  });
+
+  it("a reply that comes back after the arm was lost keeps the loss on screen", async () => {
+    let fail!: (e: unknown) => void;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "hw_doctor" ? new Promise((_, rej) => (fail = rej)) : undefined,
+    );
+    const doc = useStore.getState().hwDoctor();
+    emit("hw://ended", { sessionId: 7, reason: "error: timed out", findings: [] });
+    fail("the arm is not connected");
+    await doc;
+    const s = useStore.getState();
+    expect(s.hwError).toContain("The arm was lost");
+    expect(s.hwBusy).toBe(false);
+  });
+
+  it("a disconnect clears the old session's findings and error", async () => {
+    useStore.setState({ hwFindings: [], hwError: "stale" });
+    await useStore.getState().disconnectHw();
+    const s = useStore.getState();
+    expect(s.hw).toBeNull();
+    expect(s.hwFindings).toBeNull();
+    expect(s.hwError).toBeNull();
+  });
+
+  it("one request at a time", async () => {
+    let release!: () => void;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_torque") await new Promise<void>((r) => (release = r));
+      return undefined;
+    });
+    const a = useStore.getState().hwTorque(true);
+    await useStore.getState().hwTorque(false);
+    expect(invoked("hw_torque")).toHaveLength(1);
+    release();
+    await a;
   });
 
   it("the doctor's clean bill shows as an empty list, not as nothing", async () => {

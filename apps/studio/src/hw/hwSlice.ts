@@ -78,23 +78,20 @@ let rafId = 0;
 let latest: HwStateEvent | null = null;
 let unlisten: UnlistenFn[] = [];
 let subscribed = false;
-let connectsInFlight = 0;
-/** bumped by every forced end: a connect reply from before it is not adopted */
+/** bumped by every forced end: a connect from before it is abandoned */
 let epoch = 0;
-/** an end that beat its connect reply, for that reply to apply */
-let endedEarly: HwEndedEvent | null = null;
+/** The last connect's run to its very end. An abandoned connect (a forced end
+ *  overtook it) still runs on, to disconnect what it opened; the next connect
+ *  waits for it, so that disconnect can never reach the newer session. */
+let settling: Promise<void> | null = null;
+/** ends that beat their connect reply, by session, for that reply to apply */
+const endedEarly = new Map<number, HwEndedEvent>();
 let lastAnalyze = 0;
-
-/** The end of session `id` that beat its connect reply, if one did. (A function,
- *  so the compiler does not take the reset at the top of connectHw as final:
- *  onEnded sets it while the reply is awaited.) */
-function endedBefore(id: number): HwEndedEvent | null {
-  return endedEarly?.sessionId === id ? endedEarly : null;
-}
 
 /** The arm owns the pose: a session is up, or one is being connected. */
 export function hwOwnsPose(s: StudioState): boolean {
-  return s.hw !== null || connectsInFlight > 0;
+  // hwConnecting is the live connect only: a forced end clears it at once
+  return s.hw !== null || s.hwConnecting;
 }
 
 function remembered(key: string): string | null {
@@ -114,13 +111,27 @@ function remember(key: string, v: string | null): void {
   }
 }
 
-async function subscribe(get: Get, set: Set): Promise<void> {
-  if (subscribed) return;
+/** Listen to the session's two channels. False if the connect was abandoned
+ *  while a listener registered: that handle is dropped at once (the forced end
+ *  already dropped the others), so nothing outlives the connect. */
+async function subscribe(get: Get, set: Set, myEpoch: number): Promise<boolean> {
+  if (subscribed) return true;
   subscribed = true;
   try {
     // one at a time, each handle banked as it resolves (see subscribeLive)
-    unlisten.push(await listen<HwStateEvent>("hw://state", (e) => onState(e.payload, get, set)));
-    unlisten.push(await listen<HwEndedEvent>("hw://ended", (e) => onEnded(e.payload, get, set)));
+    const channels = [
+      () => listen<HwStateEvent>("hw://state", (e) => onState(e.payload, get, set)),
+      () => listen<HwEndedEvent>("hw://ended", (e) => onEnded(e.payload, get, set)),
+    ];
+    for (const open of channels) {
+      const un = await open();
+      if (epoch !== myEpoch) {
+        un();
+        return false;
+      }
+      unlisten.push(un);
+    }
+    return true;
   } catch (e) {
     stopStream();
     throw e;
@@ -139,7 +150,8 @@ function stopStream(): void {
 }
 
 function onState(ev: HwStateEvent, get: Get, set: Set): void {
-  if (classifyHwEvent(get().hw, ev.sessionId, connectsInFlight) === "drop") return;
+  const s = get();
+  if (classifyHwEvent(s.hw, ev.sessionId, s.hwConnecting ? 1 : 0) === "drop") return;
   latest = ev;
   scheduleFlush(get, set);
 }
@@ -151,12 +163,14 @@ function onEnded(ev: HwEndedEvent, get: Get, set: Set): void {
     return;
   }
   // no session yet: this may be the one a connect in flight is about to adopt
-  if (connectsInFlight > 0) endedEarly = ev;
+  if (get().hwConnecting) endedEarly.set(ev.sessionId, ev);
 }
 
+/** The session is gone: stream off, slice cleared (an old session's error and
+ *  findings with it, unless `patch` brings the ones to show). */
 function teardown(patch: Partial<StudioState>, set: Set): void {
   stopStream();
-  set({ hw: null, hwBusy: false, ...patch });
+  set({ hw: null, hwBusy: false, hwError: null, hwFindings: null, ...patch });
 }
 
 function scheduleFlush(get: Get, set: Set): void {
@@ -193,27 +207,36 @@ function flush(get: Get, set: Set): void {
  *  listener, and a connect in flight is disconnected rather than adopted. */
 export function endHwNow(get: Get, set: Set): void {
   epoch += 1;
-  if (!get().hw && !subscribed && connectsInFlight === 0) return;
-  teardown({}, set);
+  const s = get();
+  if (!s.hw && !subscribed && !s.hwConnecting) return;
+  teardown({ hwConnecting: false }, set);
   void invoke("hw_disconnect").catch(() => {});
 }
 
-/** A request to the session thread, with the busy flag around it. */
+/** Still the session `sid`: what a reply says belongs on screen. */
+const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
+
+/** A request to the session thread, one at a time, with the busy flag around
+ *  it. Its reply lands only on the session that asked: an arm lost or
+ *  disconnected meanwhile keeps the message it ended with. */
 async function request<T>(
   get: Get,
   set: Set,
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<T | undefined> {
-  if (!get().hw) return undefined;
+  const s = get();
+  if (!s.hw || s.hwBusy) return undefined;
+  const sid = s.hw.sessionId;
   set({ hwBusy: true, hwError: null });
   try {
-    return await invoke<T>(cmd, args);
+    const r = await invoke<T>(cmd, args);
+    return still(get, sid) ? r : undefined;
   } catch (e) {
-    set({ hwError: String(e) });
+    if (still(get, sid)) set({ hwError: String(e) });
     return undefined;
   } finally {
-    set({ hwBusy: false });
+    if (still(get, sid)) set({ hwBusy: false });
   }
 }
 
@@ -258,66 +281,82 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     async connectHw() {
       const s = get();
       const port = s.hwPort;
-      if (s.hw || s.hwConnecting || s.mode !== "jog") return;
+      // in Jog, onto a robot that has finished loading
+      if (s.hw || s.hwConnecting || s.mode !== "jog" || s.loading) return;
       if (connectBlocker(port, s.hwCalibration, isSo101(s.robot?.jointNames))) return;
       const myEpoch = epoch;
-      connectsInFlight += 1;
-      endedEarly = null;
-      set({ hwConnecting: true, hwError: null, hwFindings: null });
+      const prev = settling;
+      let settled!: () => void;
+      settling = new Promise<void>((r) => (settled = r));
+      // the arm owns the pose from here: stop a clip, and let any reply still
+      // in flight (frames, IK) find itself superseded
+      get().clearTraj();
+      set({
+        hwConnecting: true,
+        hwError: null,
+        hwFindings: null,
+        ikOk: null,
+        ikResidual: null,
+        _reqId: get()._reqId + 1,
+      });
+      const abandoned = () => epoch !== myEpoch;
       try {
+        if (prev) await prev; // an abandoned connect finishes first (see settling)
+        if (abandoned()) return;
+        endedEarly.clear();
         // listen first: the session's first events can beat the reply
-        await subscribe(get, set);
+        if (!(await subscribe(get, set, myEpoch))) return;
         const dto = await invoke<HwConnectDto>("hw_connect", {
           req: { port, calibration: port === VIRTUAL_PORT ? null : s.hwCalibration },
         });
+        if (abandoned()) {
+          // the robot or the mode changed while connecting: not this robot's
+          // arm. Awaited, so no newer connect can reach the backend first.
+          if (dto.sessionId !== null) await invoke("hw_disconnect").catch(() => {});
+          return;
+        }
         if (dto.sessionId === null) {
+          stopStream();
           set({
             hwError: dto.error ?? "the arm refused to connect",
             hwFindings: dto.findings.length ? dto.findings : null,
           });
-          if (!get().hw) stopStream();
           return;
         }
-        if (epoch !== myEpoch) {
-          // the robot or the mode changed while connecting: not this robot's arm
-          void invoke("hw_disconnect").catch(() => {});
-          return;
-        }
-        const early = endedBefore(dto.sessionId);
+        const early = endedEarly.get(dto.sessionId);
         if (early) {
           teardown(hwEndedPatch(early), set);
           return;
         }
-        set({
-          hw: hwInfoFromConnect(dto.sessionId, port!),
-          // the arm owns the pose from here: no baked clip, no stale IK verdict
-          traj: null,
-          simTraj: null,
-          playing: false,
-          playhead: 0,
-          ikOk: null,
-          ikResidual: null,
-        });
+        set({ hw: hwInfoFromConnect(dto.sessionId, port!) });
         scheduleFlush(get, set);
       } catch (e) {
-        set({ hwError: String(e) });
-        if (!get().hw) stopStream();
+        if (!abandoned()) {
+          stopStream();
+          set({ hwError: String(e) });
+        }
       } finally {
-        connectsInFlight -= 1;
-        endedEarly = null;
-        set({ hwConnecting: false });
+        // abandoned: the forced end already cleared the flag, and a newer
+        // connect may own it now
+        if (!abandoned()) {
+          endedEarly.clear();
+          set({ hwConnecting: false });
+        }
+        settled();
       }
     },
 
     async disconnectHw() {
-      if (!get().hw) return;
+      const sid = get().hw?.sessionId;
+      if (sid === undefined) return;
+      let error: string | null = null;
       try {
         await invoke("hw_disconnect");
       } catch (e) {
-        set({ hwError: String(e) });
+        error = String(e);
       }
       // the "stopped" end normally tears down; if it has not landed, do it here
-      if (get().hw) teardown({}, set);
+      if (still(get, sid)) teardown({ hwError: error }, set);
     },
 
     async hwTorque(on) {
@@ -327,11 +366,12 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     async hwStop() {
       // not through `request`: Stop goes out even while another request is
       // waiting, and does not touch the busy flag that request owns
-      if (!get().hw) return;
+      const sid = get().hw?.sessionId;
+      if (sid === undefined) return;
       try {
         await invoke("hw_stop");
       } catch (e) {
-        set({ hwError: String(e) });
+        if (still(get, sid)) set({ hwError: String(e) });
       }
     },
 
@@ -361,7 +401,7 @@ export function _flushHw(get: Get, set: Set): void {
 /** Drop all module-level stream state (test helper only). */
 export function _resetHw(): void {
   stopStream();
-  connectsInFlight = 0;
-  endedEarly = null;
+  settling = null;
+  endedEarly.clear();
   lastAnalyze = 0;
 }

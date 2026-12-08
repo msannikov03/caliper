@@ -60,6 +60,8 @@ export interface CommandCtx {
    *  commands are NOT listed at all — the palette is byte-identical to a
    *  pre-contact build. */
   contactEngine: boolean;
+  /** an arm is connected or connecting: it owns the pose, nothing is planned */
+  armConnected: boolean;
   /** the theme choice (system = follow the OS) and the theme on screen */
   themePref: "system" | "dark" | "light";
   theme: "dark" | "light";
@@ -196,7 +198,12 @@ export function buildCommands(ctx: CommandCtx): Command[] {
 
   // ---- Motion (jog/motion own the pose; sim/graph would fight the clip) ----
   const motionGate =
-    noRobot ?? (mode === "jog" || mode === "motion" ? null : "switch to Jog or Motion mode");
+    noRobot ??
+    (ctx.armConnected
+      ? "disconnect the arm first"
+      : mode === "jog" || mode === "motion"
+        ? null
+        : "switch to Jog or Motion mode");
   cmds.push({
     id: "motion.home",
     title: "Plan move to home",

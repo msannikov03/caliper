@@ -32,14 +32,15 @@ function useJointSource() {
   const playing = useStore((s) => s.playing);
   const live = useStore((s) => s.live);
   const liveTarget = useStore((s) => s.liveTarget);
-  const hw = useStore((s) => s.hw);
+  // an arm connected, or being connected, owns the pose (hwOwnsPose)
+  const armOwns = useStore((s) => s.hw !== null || s.hwConnecting);
   // A live session hands the bars back: they stop being the pose (physics
   // owns that) and become editors of the hold target the arm is pulled
   // toward. Baked playback owns everything, and so does a connected arm: the
   // bars show where the real joints are.
   const driving = !!robot && !!live && mode === "simulate" && liveTarget.length === robot.ndof;
-  const locked = playing || hw !== null || (mode === "simulate" && !driving);
-  return { robot, q, driving, locked, liveTarget, live, mode, playing };
+  const locked = playing || armOwns || (mode === "simulate" && !driving);
+  return { robot, q, driving, locked, liveTarget, live, mode, playing, armOwns };
 }
 
 /** Set joint `i`, clamped into its range, on whichever thing the bars edit. */
@@ -335,7 +336,7 @@ function Kbd({ k }: { k: string }) {
 }
 
 function JointDeck() {
-  const { robot, q, driving, locked, liveTarget, live, mode, playing } = useJointSource();
+  const { robot, q, driving, locked, liveTarget, live, mode, playing, armOwns } = useJointSource();
   const liveJoint = useStore((s) => s.liveJoint);
   const toggleGripper = useStore((s) => s.toggleGripper);
   if (!robot) return null;
@@ -383,10 +384,13 @@ function JointDeck() {
         )}
         {mode === "jog" && !playing && (
           <>
-            <button className="btn" title="all joints to zero (clamped into their limits)" onClick={home}>
-              <Icon name="home" size={15} />
-              Home
-            </button>
+            {/* a connected arm is not moved from here; its pose can still be saved */}
+            {!armOwns && (
+              <button className="btn" title="all joints to zero (clamped into their limits)" onClick={home}>
+                <Icon name="home" size={15} />
+                Home
+              </button>
+            )}
             <SavePose />
           </>
         )}

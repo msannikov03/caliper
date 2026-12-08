@@ -199,20 +199,23 @@ export interface HwControls {
 export function hwControls(hw: HwInfo): HwControls {
   const known = hw.motors.filter((m) => m.torqueOn !== null);
   const on = known.filter((m) => m.torqueOn).length;
-  const partly = on > 0 && on < hw.motors.length;
   const unread = !hw.seen || known.length < hw.motors.length;
+  // some motors hold and some let go: only when every flag is known (an
+  // unread one is not a motor that let go)
+  const partly = !unread && on > 0 && on < hw.motors.length;
   let label: string;
   let tone: HwTone;
   if (!hw.seen) {
     label = "Connecting";
     tone = "idle";
+  } else if (hw.estopped) {
+    // the latch outranks everything: it is what refuses Torque on
+    label = unread ? "Stopped · torque unknown" : hw.holding ? "Stopped · holding" : "Stopped · limp";
+    tone = "danger";
   } else if (unread) {
     // a torque read failed: the flags are unknown until the next one lands
     label = "Torque unknown";
     tone = "warn";
-  } else if (hw.estopped) {
-    label = hw.holding ? "Stopped · holding" : "Stopped · limp";
-    tone = "danger";
   } else if (partly) {
     label = `Holding ${on} of ${hw.motors.length}`;
     tone = "warn";

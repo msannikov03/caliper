@@ -174,7 +174,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   the Arm card says so; and the target never leads the arm itself by more than
   30° on a joint (frames that add up, a drag faster than the arm, a joint held
   at its limit wait until the arm catches up), so a let-go arm goes at most
-  that far on its own. **Tested in parts:** the IK on the SO-101 model, one
+  that far on its own. The arm follows the moving target at the target's own
+  pace (each new target paced to arrive after the next one is due, never
+  faster than the jog speed), not in bursts of the full speed with stops
+  between. **Tested in parts:** the IK on the SO-101 model, one
   hold retargeted on the virtual arm, the drag logic and its wiring in unit
   tests, and the drag driven in the running app (Linux, virtual arm); not on
   a real arm.

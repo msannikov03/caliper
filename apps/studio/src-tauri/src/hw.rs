@@ -1554,6 +1554,193 @@ mod tests {
         s.end(false);
     }
 
+    /// The wire shapes the UI reads, pinned. `src/hw/wire.fixture.json` is what
+    /// these serialize to, and the UI's tests run that same file through its
+    /// handlers, so a renamed field fails on one side or the other. The connect
+    /// request in it is what the UI sends; it must deserialize here. After a
+    /// deliberate change: `CALIPER_UPDATE_FIXTURES=1 cargo test -p studio wire`.
+    #[test]
+    fn the_wire_shapes_are_the_ones_the_ui_reads() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/hw/wire.fixture.json");
+        let finding = HwFindingDto {
+            code: "H003".into(),
+            severity: "error",
+            motor: Some("elbow_flex (id 3)".into()),
+            message: "elbow_flex (id 3) does not answer".into(),
+            fix_hint: Some("check its cable".into()),
+        };
+        let motor = |id: u8, torque_on: Option<bool>| MotorDto {
+            id,
+            name: SO101_MOTORS[usize::from(id) - 1].into(),
+            position: 2047,
+            load: -120,
+            voltage: 7.4,
+            temperature_c: 31,
+            alarms: if id == 3 { vec!["overload"] } else { vec![] },
+            torque_on,
+        };
+        let state = HwStateEvent {
+            session_id: 7,
+            tick: 3,
+            t: 0.03,
+            q: Some(vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.6]),
+            qd: Some(vec![0.0; 6]),
+            frames: Some(vec![std::array::from_fn(|i| {
+                if i % 5 == 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })]),
+            motors: (1..=6)
+                .map(|id| motor(id, if id == 6 { None } else { Some(true) }))
+                .collect(),
+            holding: true,
+            enabled: true,
+            estopped: false,
+            read_hz: 99.5,
+            read_errors: 1,
+            link: "arm",
+            calib: None,
+            check: None,
+            file: Some("/c/arm.json".into()),
+            unsaved: false,
+            notice: None,
+        };
+        // calibrating: no pose, the recording's rows
+        use crate::hw_link::{CalibDto, CheckDto, JointCheckDto, RangeRowDto, StopDto};
+        let row = |min, present, max| RangeRowDto { min, present, max };
+        let calibrating = HwStateEvent {
+            link: "calibrating",
+            q: None,
+            qd: None,
+            frames: None,
+            holding: false,
+            enabled: false,
+            calib: Some(CalibDto {
+                middle_set: true,
+                rows: Some(vec![
+                    row(1020, 2047, 3100),
+                    row(2000, 2047, 2047),
+                    row(900, 1500, 3000),
+                    row(2047, 2047, 2047),
+                    row(0, 2047, 4095),
+                    row(2047, 2047, 2047),
+                ]),
+                error: None,
+            }),
+            file: None,
+            unsaved: false,
+            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            ..state.clone()
+        };
+        // the check: one stop reached, one still to go
+        let stop = |reached: bool, deg: f64| StopDto {
+            reached,
+            error_deg: reached.then_some(deg),
+            short_deg: (!reached).then_some(deg),
+        };
+        let checking = HwStateEvent {
+            holding: false,
+            enabled: false,
+            check: Some(CheckDto {
+                final_: false,
+                rows: (0..6)
+                    .map(|i| JointCheckDto {
+                        low: stop(true, if i == 1 { 14.6 } else { 0.4 }),
+                        high: stop(
+                            i != 2,
+                            match i {
+                                1 => 14.2,
+                                2 => 35.0,
+                                _ => 0.2,
+                            },
+                        ),
+                        shift_deg: (i == 1).then_some(14.4),
+                    })
+                    .collect(),
+                error: None,
+            }),
+            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            ..state.clone()
+        };
+        let uncalibrated = HwStateEvent {
+            link: "uncalibrated",
+            q: None,
+            qd: None,
+            frames: None,
+            file: None,
+            notice: Some(crate::hw_link::LEFT_UNCALIBRATED.into()),
+            holding: false,
+            enabled: false,
+            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
+            ..state.clone()
+        };
+        let ended = HwEndedEvent {
+            session_id: 7,
+            reason: "error: elbow_flex (id 3) did not answer".into(),
+            findings: vec![finding.clone()],
+        };
+        let refused = HwConnectDto {
+            session_id: None,
+            error: Some("elbow_flex (id 3) did not answer".into()),
+            findings: vec![finding.clone()],
+        };
+        let connected = HwConnectDto {
+            session_id: Some(7),
+            error: None,
+            findings: vec![],
+        };
+        let ports = vec![
+            HwPortDto {
+                name: VIRTUAL.into(),
+                description: Some("Virtual SO-101".into()),
+            },
+            HwPortDto {
+                name: "/dev/ttyACM0".into(),
+                description: None,
+            },
+        ];
+        // what the UI's connectHw sends, as its test checks
+        let connect_req =
+            serde_json::json!({ "port": "/dev/ttyACM0", "calibration": "/c/arm.json" });
+        // what the UI's hwHand sends (hw_hand's arguments), as its test checks
+        let hand_req = serde_json::json!({ "slot": 2, "to": "low", "sessionId": 7 });
+        let wire = serde_json::json!({
+            "state": state,
+            "calibrating": calibrating,
+            "checking": checking,
+            "uncalibrated": uncalibrated,
+            "ended": ended,
+            "refused": refused,
+            "connected": connected,
+            "ports": ports,
+            "doctor": [finding],
+            "connectReq": connect_req,
+            "handReq": hand_req,
+        });
+        let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
+        if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let pinned = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            pinned, text,
+            "the hw wire shapes changed: update the UI (src/hw/hw.ts), then the fixture"
+        );
+        let req: HwConnectReq = serde_json::from_value(connect_req).unwrap();
+        assert_eq!(req.port, "/dev/ttyACM0");
+        assert_eq!(req.calibration.as_deref(), Some("/c/arm.json"));
+        let to: crate::hw_link::HandTo = serde_json::from_value(hand_req["to"].clone()).unwrap();
+        assert_eq!(to, crate::hw_link::HandTo::Low);
+        for to in ["low", "middle", "high"] {
+            assert!(
+                serde_json::from_value::<crate::hw_link::HandTo>(to.into()).is_ok(),
+                "{to}"
+            );
+        }
+    }
+
     // ===== calibrating through the session thread =====
 
     /// Wait (up to 8 s) until `f` holds.
@@ -1728,182 +1915,6 @@ mod tests {
         assert!(r.session_id.is_some(), "{:?}", r.error);
         assert_eq!(again.until("a first state", |_| true).link, "arm");
         disconnect(&state).unwrap();
-    }
-
-    /// The wire shapes the UI reads, pinned. `src/hw/wire.fixture.json` is what
-    /// these serialize to, and the UI's tests run that same file through its
-    /// handlers, so a renamed field fails on one side or the other. The connect
-    /// request in it is what the UI sends; it must deserialize here. After a
-    /// deliberate change: `CALIPER_UPDATE_FIXTURES=1 cargo test -p studio wire`.
-    #[test]
-    fn the_wire_shapes_are_the_ones_the_ui_reads() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/hw/wire.fixture.json");
-        let finding = HwFindingDto {
-            code: "H003".into(),
-            severity: "error",
-            motor: Some("elbow_flex (id 3)".into()),
-            message: "elbow_flex (id 3) does not answer".into(),
-            fix_hint: Some("check its cable".into()),
-        };
-        let motor = |id: u8, torque_on: Option<bool>| MotorDto {
-            id,
-            name: SO101_MOTORS[usize::from(id) - 1].into(),
-            position: 2047,
-            load: -120,
-            voltage: 7.4,
-            temperature_c: 31,
-            alarms: if id == 3 { vec!["overload"] } else { vec![] },
-            torque_on,
-        };
-        let state = HwStateEvent {
-            session_id: 7,
-            tick: 3,
-            t: 0.03,
-            q: Some(vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.6]),
-            qd: Some(vec![0.0; 6]),
-            frames: Some(vec![std::array::from_fn(|i| {
-                if i % 5 == 0 {
-                    1.0
-                } else {
-                    0.0
-                }
-            })]),
-            motors: (1..=6)
-                .map(|id| motor(id, if id == 6 { None } else { Some(true) }))
-                .collect(),
-            holding: true,
-            enabled: true,
-            estopped: false,
-            read_hz: 99.5,
-            read_errors: 1,
-            link: "arm",
-            calib: None,
-            check: None,
-            file: Some("/c/arm.json".into()),
-            unsaved: false,
-            notice: None,
-        };
-        // calibrating: no pose, the recording's rows
-        use crate::hw_link::{CalibDto, CheckDto, JointCheckDto, RangeRowDto, StopDto};
-        let row = |min, present, max| RangeRowDto { min, present, max };
-        let calibrating = HwStateEvent {
-            link: "calibrating",
-            q: None,
-            qd: None,
-            frames: None,
-            holding: false,
-            enabled: false,
-            calib: Some(CalibDto {
-                middle_set: true,
-                rows: Some(vec![
-                    row(1020, 2047, 3100),
-                    row(2000, 2047, 2047),
-                    row(900, 1500, 3000),
-                    row(2047, 2047, 2047),
-                    row(0, 2047, 4095),
-                    row(2047, 2047, 2047),
-                ]),
-                error: None,
-            }),
-            file: None,
-            unsaved: false,
-            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
-            ..state.clone()
-        };
-        // the check: one stop reached, one still to go
-        let stop = |reached: bool, deg: f64| StopDto {
-            reached,
-            error_deg: reached.then_some(deg),
-            short_deg: (!reached).then_some(deg),
-        };
-        let checking = HwStateEvent {
-            holding: false,
-            enabled: false,
-            check: Some(CheckDto {
-                final_: false,
-                rows: (0..6)
-                    .map(|i| JointCheckDto {
-                        low: stop(true, if i == 1 { 14.6 } else { 0.4 }),
-                        high: stop(
-                            i != 2,
-                            match i {
-                                1 => 14.2,
-                                2 => 35.0,
-                                _ => 0.2,
-                            },
-                        ),
-                        shift_deg: (i == 1).then_some(14.4),
-                    })
-                    .collect(),
-                error: None,
-            }),
-            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
-            ..state.clone()
-        };
-        let uncalibrated = HwStateEvent {
-            link: "uncalibrated",
-            q: None,
-            qd: None,
-            frames: None,
-            file: None,
-            notice: Some(crate::hw_link::LEFT_UNCALIBRATED.into()),
-            holding: false,
-            enabled: false,
-            motors: (1..=6).map(|id| motor(id, Some(false))).collect(),
-            ..state.clone()
-        };
-        let ended = HwEndedEvent {
-            session_id: 7,
-            reason: "error: elbow_flex (id 3) did not answer".into(),
-            findings: vec![finding.clone()],
-        };
-        let refused = HwConnectDto {
-            session_id: None,
-            error: Some("elbow_flex (id 3) did not answer".into()),
-            findings: vec![finding.clone()],
-        };
-        let connected = HwConnectDto {
-            session_id: Some(7),
-            error: None,
-            findings: vec![],
-        };
-        let ports = vec![
-            HwPortDto {
-                name: VIRTUAL.into(),
-                description: Some("Virtual SO-101".into()),
-            },
-            HwPortDto {
-                name: "/dev/ttyACM0".into(),
-                description: None,
-            },
-        ];
-        // what the UI's connectHw sends, as its test checks
-        let connect_req =
-            serde_json::json!({ "port": "/dev/ttyACM0", "calibration": "/c/arm.json" });
-        let wire = serde_json::json!({
-            "state": state,
-            "calibrating": calibrating,
-            "checking": checking,
-            "uncalibrated": uncalibrated,
-            "ended": ended,
-            "refused": refused,
-            "connected": connected,
-            "ports": ports,
-            "doctor": [finding],
-            "connectReq": connect_req,
-        });
-        let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
-        if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {
-            std::fs::write(&path, &text).unwrap();
-        }
-        let pinned = std::fs::read_to_string(&path).unwrap_or_default();
-        assert_eq!(
-            pinned, text,
-            "the hw wire shapes changed: update the UI (src/hw/hw.ts), then the fixture"
-        );
-        let req: HwConnectReq = serde_json::from_value(connect_req).unwrap();
-        assert_eq!(req.port, "/dev/ttyACM0");
-        assert_eq!(req.calibration.as_deref(), Some("/c/arm.json"));
     }
 
     // A session that is ending carries out nothing more that is queued but a

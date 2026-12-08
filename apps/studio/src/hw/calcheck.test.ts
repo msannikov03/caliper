@@ -38,12 +38,10 @@ describe("checkRowView", () => {
 
   it("a stop not reached is a step to take, not an error", () => {
     const v = checkRowView(0, short(30, null));
-    expect(v).toMatchObject({ tone: "idle", label: "take it to the low stop", ok: false });
-    expect(v.detail).toBe("low 30° away");
-    expect(checkRowView(0, short(null, 25)).label).toBe("take it to the high stop");
+    expect(v).toMatchObject({ tone: "idle", label: "low 30° away", detail: null, ok: false });
+    expect(checkRowView(0, short(null, 25)).label).toBe("high 25° away");
     const both = checkRowView(0, short(40, 41));
-    expect(both.label).toBe("take it to both stops");
-    expect(both.detail).toBe("low 40° away, high 41° away");
+    expect(both.label).toBe("low 40°, high 41° away");
   });
 
   it("a slipped horn names its teeth", () => {
@@ -80,6 +78,10 @@ describe("checkRowView", () => {
 describe("checkVerdict", () => {
   it("passes when every joint checks out", () => {
     expect(checkVerdict(clean())).toEqual({ tone: "ok", label: "checks out", passed: true });
+  });
+
+  it("does not pass with no rows", () => {
+    expect(checkVerdict([]).passed).toBe(false);
   });
 
   it("counts the joints still to take to their stops", () => {

@@ -9,8 +9,10 @@ import { useEffect, useRef, useState } from "react";
 import { useStore } from "../store";
 import { baseName } from "../commands";
 import { sevClass, sevLabel } from "../doctor/doctor";
+import { CalWizard, CONFIRM_MS } from "./CalWizard";
 import {
   connectBlocker,
+  connectNote,
   hwControls,
   isSo101,
   motorTone,
@@ -70,8 +72,9 @@ function ConnectForm() {
   const refreshPorts = useStore((s) => s.refreshHwPorts);
   const setPort = useStore((s) => s.setHwPort);
   const pickCalibration = useStore((s) => s.pickHwCalibration);
+  const clearCalibration = useStore((s) => s.clearHwCalibration);
   const connect = useStore((s) => s.connectHw);
-  const blocker = connectBlocker(port, calibration, isSo101(robot?.jointNames));
+  const blocker = connectBlocker(port, isSo101(robot?.jointNames));
   return (
     <div className="card hw-card" data-tour="hw-card">
       <div className="card-head">
@@ -105,6 +108,17 @@ function ConnectForm() {
             {calibration ? baseName(calibration) : "no calibration file"}
           </span>
           <span className="sp" />
+          {calibration && (
+            <button
+              className="icon-btn small"
+              disabled={connecting}
+              title="connect without a file: uncalibrated, to calibrate the arm or write a file to it"
+              aria-label="Forget the calibration file"
+              onClick={() => clearCalibration()}
+            >
+              <Icon name="close" size={12} />
+            </button>
+          )}
           <button
             className="btn small ghost"
             disabled={connecting}
@@ -125,6 +139,7 @@ function ConnectForm() {
         {connecting ? "Connecting…" : "Connect"}
       </button>
       {blocker && port && <p className="hint">{blocker}</p>}
+      {!blocker && connectNote(port, calibration) && <p className="hint">{connectNote(port, calibration)}</p>}
       {error && <p className="hint warn">{error}</p>}
       <HwFindings />
     </div>
@@ -146,6 +161,27 @@ function Connected() {
   const [confirming, setConfirming] = useState(false);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
+  // a calibration in no file at all is lost with the session: asks twice
+  const [leaving, setLeaving] = useState(false);
+  const leaveTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
+  const unsavedNowhere = hw.unsaved && !hw.file;
+  // saved meanwhile: nothing left to ask about
+  useEffect(() => {
+    if (unsavedNowhere) return;
+    window.clearTimeout(leaveTimer.current);
+    setLeaving(false);
+  }, [unsavedNowhere]);
+  const onDisconnect = () => {
+    if (unsavedNowhere && !leaving) {
+      setLeaving(true);
+      leaveTimer.current = window.setTimeout(() => setLeaving(false), CONFIRM_MS);
+      return;
+    }
+    window.clearTimeout(leaveTimer.current);
+    setLeaving(false);
+    void disconnect();
+  };
   const letGo = !c.torque.on;
   // the question is about letting go of a holding arm: if the arm lets go on
   // its own meanwhile (or the button goes out), it is withdrawn, never turned
@@ -205,20 +241,26 @@ function Connected() {
           title={c.doctor.title}
           onClick={() => void doctor()}
         >
-          Check
+          Doctor
         </button>
       </div>
+      {hw.notice && <p className="hint warn">{hw.notice}</p>}
+      <CalWizard />
       <div className="hw-foot">
         <span className="hw-link mono">
           {hw.seen ? `${Math.round(hw.readHz)} reads/s` : "first read…"}
           {hw.readErrors > 0 && ` · ${hw.readErrors} failed`}
         </span>
         <button
-          className="btn small ghost"
-          title="the arm is left as it is: holding if the torque is on"
-          onClick={() => void disconnect()}
+          className={`btn small ${leaving ? "danger" : "ghost"}`}
+          title={
+            hw.link === "calibrating"
+              ? "the calibration under way is undone: the motors get back what they held"
+              : "the arm is left as it is: holding if the torque is on"
+          }
+          onClick={onDisconnect}
         >
-          Disconnect
+          {leaving ? "Not saved: click again" : "Disconnect"}
         </button>
       </div>
       {error && <p className="hint warn">{error}</p>}

@@ -75,12 +75,12 @@ export function checkRowView(
     };
   }
   if (!low.reached || !high.reached) {
-    const which = !low.reached && !high.reached ? "both stops" : !low.reached ? "the low stop" : "the high stop";
-    const short = [low, high]
-      .map((s, i) => (s.reached ? null : `${i === 0 ? "low" : "high"} ${s.shortDeg.toFixed(0)}° away`))
+    // one line: the card says above to take each joint to both stops
+    const away = [low, high]
+      .map((s, i) => (s.reached ? null : `${i === 0 ? "low" : "high"} ${s.shortDeg.toFixed(0)}°`))
       .filter((x) => x !== null)
       .join(", ");
-    return { tone: "idle", label: `take it to ${which}`, detail: short, ok: false };
+    return { tone: "idle", label: `${away} away`, detail: null, ok: false };
   }
   const worst = Math.abs(low.errorDeg) >= Math.abs(high.errorDeg) ? "low" : "high";
   const err = worst === "low" ? low.errorDeg : high.errorDeg;
@@ -106,6 +106,7 @@ export function checkVerdict(
   rows: readonly HwJointCheck[],
   tol: number = CHECK_TOLERANCE_DEG,
 ): { tone: HwTone; label: string; passed: boolean } {
+  if (rows.length < SO101_JOINTS.length) return { tone: "idle", label: "starting…", passed: false };
   const views = rows.map((r, i) => checkRowView(i, r, tol));
   const off = views.filter((v) => v.tone === "danger" || v.tone === "warn").length;
   const todo = views.filter((v) => v.tone === "idle" && !v.ok).length;

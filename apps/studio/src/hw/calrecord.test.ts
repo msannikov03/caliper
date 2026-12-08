@@ -59,7 +59,7 @@ describe("recordVerdict", () => {
   const moved = [span(180), span(190), span(170), span(200), still, span(100)];
 
   it("offers finishing once every recorded joint moved, the wrist roll aside", () => {
-    expect(recordVerdict(moved)).toEqual({ tone: "ok", label: "every joint moved: finish", canFinish: true });
+    expect(recordVerdict(moved)).toEqual({ tone: "ok", label: "finish once each joint has been to both stops", canFinish: true });
   });
 
   it("counts the joints still to move", () => {
@@ -73,5 +73,9 @@ describe("recordVerdict", () => {
     const v = recordVerdict(Array.from({ length: 6 }, () => still));
     expect(v.canFinish).toBe(false);
     expect(v.label).toBe("5 joints to go");
+  });
+
+  it("with no rows yet (the first sample on its way) nothing is ready", () => {
+    expect(recordVerdict([])).toEqual({ tone: "idle", label: "recording…", canFinish: false });
   });
 });

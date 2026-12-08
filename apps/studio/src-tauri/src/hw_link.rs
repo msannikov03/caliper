@@ -280,6 +280,10 @@ pub(crate) struct LinkState {
     unsaved: bool,
     /// Something the user should know that is not an error of the last request.
     notice: Option<String>,
+    /// This session left the motors without a calibration it connects to (an
+    /// undo that failed, a calibration that would not connect): its end says
+    /// so, whatever ends it.
+    left_uncalibrated: bool,
     /// The app's record of what the virtual arm's motors hold: kept true on
     /// every calibration the session connects to, so the next connect checks
     /// the motors against what they hold now.
@@ -327,6 +331,7 @@ impl LinkState {
             file,
             unsaved: false,
             notice: None,
+            left_uncalibrated: false,
             virtual_cache: None,
             arm,
             calib_dir,
@@ -997,7 +1002,7 @@ impl LinkState {
             Link::Arm(mut b) => {
                 let prev = *b.calibration();
                 // the servos' top speed back, for whatever drives them next
-                let _ = b.release_speed_cap();
+                uncap(&mut b);
                 (b.into_bus(), Some(prev))
             }
             Link::Uncalibrated(bus) => (bus, None),
@@ -1143,6 +1148,7 @@ impl LinkState {
         self.file = None;
         self.unsaved = false;
         self.notice = Some(why);
+        self.left_uncalibrated = true;
     }
 
     /// The bus becomes the arm with `cal`; refused, it stays an uncalibrated
@@ -1164,6 +1170,7 @@ impl LinkState {
                 self.reset_gate();
                 // calibrated: an earlier "left uncalibrated" is over
                 self.notice = None;
+                self.left_uncalibrated = false;
             }
             Err((e, bus)) => self.uncalibrated(*bus, format!("{LEFT_UNCALIBRATED} ({e})")),
         }
@@ -1188,23 +1195,32 @@ impl LinkState {
     /// The session is ending: a calibration under way is undone. Says so if the
     /// arm is left uncalibrated.
     pub(crate) fn close(&mut self) -> Option<String> {
-        let left = if matches!(self.link, Some(Link::Calibrating { .. })) {
+        if matches!(self.link, Some(Link::Calibrating { .. })) {
             self.abort_calibration();
-            self.notice.clone()
-        } else {
-            None
-        };
+        }
         // the arm is left as it is: under torque on, held where it is (no
         // goal left ahead of it, jogged or lagging), and the servos at their
         // top speed again: a cap left in them would slow whatever drives them
         // next (LeRobot never writes it)
         if let Some(Link::Arm(b)) = self.link.as_mut() {
-            if b.is_enabled() {
-                let _ = b.disable();
-            }
-            let _ = b.release_speed_cap();
+            uncap(b);
         }
-        left
+        // also when it happened earlier (a cancel, a Stop): the notice said it
+        // then, the end says it again
+        self.left_uncalibrated.then(|| {
+            self.notice
+                .clone()
+                .unwrap_or_else(|| LEFT_UNCALIBRATED.to_string())
+        })
+    }
+}
+
+/// The servos' top speed back, once each holding one's goal is where it is: a
+/// goal left ahead of a joint (a jog's, or one it lags) would be run to at full
+/// speed. A hold that fails leaves the cap in.
+fn uncap(b: &mut FeetechBackend) {
+    if b.disable().is_ok() {
+        let _ = b.release_speed_cap();
     }
 }
 
@@ -1979,6 +1995,58 @@ mod tests {
         assert!((s.goal - s.present).abs() <= 2, "held where it is: {s:?}");
     }
 
+    // A calibration started mid-jog: the jogged joint's goal is brought to
+    // where it is before the servos get their top speed back (a goal left
+    // ahead of it would be run to at full speed until the torque goes off).
+    #[test]
+    fn a_calibration_started_mid_jog_holds_before_it_uncaps() {
+        let (arm, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 20);
+        let at = arm.snapshot(0);
+        assert!(at.goal - at.present > 5, "the goal leads: {at:?}");
+        ok(&mut l, HwRequest::CalibrateStart);
+        assert_eq!(goal_speeds(&arm), [0; 6]);
+        // the goal register as the hold left it (the calibration then moves
+        // the homing offset, so the present reads otherwise)
+        let s = arm.snapshot(0);
+        assert!(
+            (s.goal - at.present).abs() <= 2,
+            "held at {} before the cap went: {s:?}",
+            at.present
+        );
+    }
+
+    // A hold that fails as the session ends leaves the cap in: the goal left
+    // ahead of the jogged joint is not run to at full speed.
+    #[test]
+    fn a_failed_hold_at_the_end_leaves_the_cap_in() {
+        // the answers a failing hold uses up, counted on a twin
+        let used = {
+            let (arm, mut l) = jog_link();
+            press(&mut l, 1, 0, 1).unwrap();
+            tick(&mut l, 20);
+            let before = arm.stats().corrupted;
+            arm.corrupt_next(100_000);
+            let Some(Link::Arm(b)) = l.link.as_mut() else {
+                panic!("an arm")
+            };
+            assert!(b.disable().is_err());
+            arm.corrupt_next(0);
+            (arm.stats().corrupted - before) as u32
+        };
+        let (arm, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 20);
+        arm.corrupt_next(used);
+        l.close();
+        assert!(
+            goal_speeds(&arm).iter().all(|&s| s > 0),
+            "{:?}",
+            goal_speeds(&arm)
+        );
+    }
+
     #[test]
     fn a_calibration_runs_through_and_is_kept_in_a_file_at_once() {
         let dir = temp_dir("finish");
@@ -2154,9 +2222,10 @@ mod tests {
     #[test]
     fn a_start_that_fails_part_way_is_undone() {
         let (arm, old, mut l) = arm_link(None);
-        // torque off and the operating mode (12 answers), the first motor's
-        // three factory writes; then the second's homing write, three tries
-        arm.corrupt_after(15, 3);
+        // the hold and the speed cap read (18 answers), torque off and the
+        // operating mode (12), the first motor's three factory writes; then
+        // the second's homing write, three tries
+        arm.corrupt_after(33, 3);
         refused(&mut l, HwRequest::CalibrateStart);
         assert_eq!(l.link_name(), "arm");
         assert!(holds(&arm, &old));
@@ -2200,6 +2269,43 @@ mod tests {
     // uncalibrated), or with the give-back failing, still clears the turn a
     // joint kept from crossing its encoder's zero: another tool's first goal
     // would drive it a whole turn (#5324).
+    // An undo that fails mid-session (a cancel here) is said again when the
+    // session ends, whatever ends it; an arm that connected uncalibrated and
+    // stayed so ends plainly; a calibration given back ends plainly.
+    #[test]
+    fn a_failed_undo_is_said_again_at_the_end() {
+        let (arm, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        arm.corrupt_next(100);
+        let _ = l.serve(HwRequest::CalibrateCancel, false);
+        assert_eq!(l.link_name(), "uncalibrated");
+        let end = l.close().expect("said at the end");
+        assert!(end.starts_with(LEFT_UNCALIBRATED), "{end}");
+        // calibrated again in the same session: the end is plain
+        arm.corrupt_next(0);
+        start_recording(&mut l);
+        hand_all(&mut l, HandTo::Low);
+        hand_all(&mut l, HandTo::High);
+        ok(&mut l, HwRequest::CalibrateFinish { stamp: "x".into() });
+        assert_eq!(l.link_name(), "arm");
+        assert_eq!(l.close(), None);
+
+        let arm = VirtualArm::so101();
+        let mut l = LinkState::new(
+            Link::Uncalibrated(FeetechBus::virtual_so101(&arm)),
+            Some(arm.clone()),
+            None,
+            None,
+        );
+        assert_eq!(l.close(), None);
+
+        let (_, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        assert_eq!(l.link_name(), "arm");
+        assert_eq!(l.close(), None);
+    }
+
     #[test]
     fn leaving_a_calibration_clears_the_turns_whatever_else_fails() {
         for mute in [None, Some(3)] {

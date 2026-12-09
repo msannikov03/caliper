@@ -108,14 +108,18 @@ const button = (text: string) =>
   )!;
 
 describe("the connect card", () => {
-  it("is absent for a robot other than the SO-101, and outside Jog", () => {
+  it("is absent for a robot other than the SO-101, and outside Jog and Motion", () => {
     S.robot = { jointNames: ["a", "b"] };
     render(<HwCard />);
     expect(host.querySelector(".hw-card")).toBeNull();
     S.robot = { jointNames: SO101_JOINTS };
-    S.mode = "motion";
+    S.mode = "simulate";
     render(<HwCard />);
     expect(host.querySelector(".hw-card")).toBeNull();
+    // Motion keeps it: Go to / Go home move the arm there, Stop stays at hand
+    S.mode = "motion";
+    render(<HwCard />);
+    expect(host.querySelector(".hw-card")).not.toBeNull();
   });
 
   it("looks for ports when it opens, and connects the virtual arm", () => {

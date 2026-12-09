@@ -26,7 +26,7 @@ import { hasContactEngine, withProp } from "./sim/props";
 import type { PropKind, PropTrack, SimProp } from "./sim/props";
 import { taskInfoFromDto, taskLiveStartFields } from "./sim/task";
 import type { TaskInfo, TaskSpecDto } from "./sim/task";
-import { endHwNow, hwOwnsPose, hwSlice } from "./hw/hwSlice";
+import { armMode, endHwNow, hwOwnsPose, hwSlice } from "./hw/hwSlice";
 import type { HwSlice } from "./hw/hwSlice";
 import {
   classifyLiveState,
@@ -1130,8 +1130,9 @@ export const useStore = create<StudioState>((set, get) => ({
     // a live session is simulate-mode-only: leaving the mode ends it, and the
     // slice goes with it now rather than on the backend's reply
     if (m !== "simulate") endLiveNow(get, set);
-    // a connected arm is Jog's, the same way (the arm is left as it is)
-    if (m !== "jog") endHwNow(get, set);
+    // a connected arm is Jog's and Motion's, the same way (the arm is left as
+    // it is): Motion's Go to / Go home move it
+    if (!armMode(m)) endHwNow(get, set);
     set({ mode: m, traj: null, simTraj: null, playing: false, playhead: 0 });
     void get().refreshFrames();
   },

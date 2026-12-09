@@ -22,7 +22,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
-import { _flushHw, _resetHw, goToNote, hwCanJog } from "./hwSlice";
+import { _flushHw, _resetHw, goToNote, hwCanJog, hwOwnsPose } from "./hwSlice";
 import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwInfo, type HwStateEvent } from "./hw";
 import wire from "./wire.fixture.json";
 
@@ -199,11 +199,11 @@ describe("connecting", () => {
     expect(handlers["hw://state"]).toBeUndefined();
   });
 
-  it("a connect overtaken by leaving Jog is not adopted, and disconnects what it opened", async () => {
+  it("a connect overtaken by leaving Jog and Motion is not adopted, and disconnects what it opened", async () => {
     const resolve = deferConnect();
     const p = useStore.getState().connectHw();
     await vi.waitFor(() => expect(invoked("hw_connect")).toHaveLength(1));
-    useStore.getState().setMode("motion");
+    useStore.getState().setMode("simulate");
     // the pose is free at once: the abandoned connect owns nothing
     expect(useStore.getState().hwConnecting).toBe(false);
     mockInvoke.mockClear();
@@ -225,7 +225,7 @@ describe("connecting", () => {
     });
     replyWith(ok7);
     const p = useStore.getState().connectHw();
-    useStore.getState().setMode("motion");
+    useStore.getState().setMode("simulate");
     releaseListen();
     await p;
     expect(handlers["hw://state"]).toBeUndefined();
@@ -237,7 +237,7 @@ describe("connecting", () => {
     const resolveFirst = deferConnect();
     const first = useStore.getState().connectHw();
     await vi.waitFor(() => expect(invoked("hw_connect")).toHaveLength(1));
-    useStore.getState().setMode("motion");
+    useStore.getState().setMode("simulate");
     useStore.getState().setMode("jog");
     const order: string[] = [];
     let disconnected!: () => void;
@@ -275,7 +275,7 @@ describe("connecting", () => {
       if (cmd === "hw_disconnect") await new Promise<void>((r) => (disconnected = r));
       return cmd === "hw_connect" ? { sessionId: 8, error: null, findings: [] } : undefined;
     });
-    useStore.getState().setMode("motion");
+    useStore.getState().setMode("simulate");
     useStore.getState().setMode("jog");
     const again = useStore.getState().connectHw();
     await new Promise((r) => setTimeout(r, 20));
@@ -584,6 +584,39 @@ describe("what a held go-to says", () => {
       "shoulder_pan, elbow_flex stop short: past the arm's range · there",
     );
     expect(goToNote({ arrived: false, short: [7] }, names)).toMatch(/^joint 8 stops short/);
+  });
+});
+
+describe("Motion keeps the arm", () => {
+  // reached the way a user does: connect in Jog, then click Motion
+  beforeEach(async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+  });
+
+  it("switching to Motion keeps the session, Go reaches the arm, Simulate then disconnects", async () => {
+    expect(useStore.getState().hw).not.toBeNull();
+    useStore.getState().setMode("motion");
+    expect(useStore.getState().mode).toBe("motion");
+    expect(useStore.getState().hw).not.toBeNull();
+    // the Poses deck's Go buttons show while the arm owns the pose
+    expect(hwOwnsPose(useStore.getState())).toBe(true);
+    expect(invoked("hw_disconnect")).toHaveLength(0);
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? true : undefined));
+    expect(await useStore.getState().hwMovePress(1, [0, 0, 0, 0, 0, 0])).toBe(true);
+    expect(invoked("hw_move_to")).toHaveLength(1);
+    useStore.getState().setMode("simulate");
+    expect(useStore.getState().hw).toBeNull();
+    await vi.waitFor(() => expect(invoked("hw_disconnect")).toHaveLength(1));
+  });
+
+  it("an arm can be connected from Motion", async () => {
+    useStore.getState().setMode("simulate");
+    await vi.waitFor(() => expect(invoked("hw_disconnect")).toHaveLength(1));
+    useStore.getState().setMode("motion");
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    expect(useStore.getState().hw).not.toBeNull();
   });
 });
 

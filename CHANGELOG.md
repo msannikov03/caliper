@@ -104,8 +104,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   arm's Torque off asks twice: it drops) and Check, the hardware doctor, on a
   limp arm. A Motors card shows each motor's temperature, voltage, load,
   torque and alarms. While an arm is connected nothing else moves the 3D arm:
-  joint edits, the IK gizmo, plans and playback stand down. Leaving Jog or
-  loading another robot disconnects, leaving the arm as it is. **Tested
+  joint edits, the IK gizmo, plans and playback stand down. The arm stays
+  connected in Jog and Motion (the cards with it, Stop included); another
+  mode or another robot disconnects, leaving the arm as it is. **Tested
   against the virtual arm only.**
 
 ### Changed

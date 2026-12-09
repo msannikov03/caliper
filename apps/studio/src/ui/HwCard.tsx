@@ -20,6 +20,7 @@ import {
   portLabel,
   VIRTUAL_PORT,
 } from "../hw/hw";
+import { armMode } from "../hw/hwSlice";
 import { Icon } from "./icons";
 import "./hw.css";
 
@@ -276,7 +277,7 @@ export function HwCard() {
   const hw = useStore((s) => s.hw);
   const refreshPorts = useStore((s) => s.refreshHwPorts);
   const so101 = isSo101(robot?.jointNames);
-  const show = mode === "jog" && !!robot && (so101 || hw !== null);
+  const show = armMode(mode) && !!robot && (so101 || hw !== null);
   const connected = hw !== null;
   useEffect(() => {
     if (show && !connected) void refreshPorts();
@@ -290,7 +291,7 @@ export function HwMotorsCard() {
   const mode = useStore((s) => s.mode);
   const hw = useStore((s) => s.hw);
   const [open, setOpen] = useState(false);
-  if (mode !== "jog" || !hw || !hw.seen) return null;
+  if (!armMode(mode) || !hw || !hw.seen) return null;
   const alarms = hw.motors.filter((m) => m.alarms.length > 0);
   const sum = motorsSummary(hw.motors);
   return (

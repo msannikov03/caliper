@@ -298,6 +298,12 @@ export function hwJogLatch(hw: HwInfo | null): string | null {
 
 /** The arm owns the pose: a session is up, or one is being connected. */
 
+/** The modes a connected arm stays connected in: Jog (jog, tip drag,
+ *  Cartesian) and Motion (Go to a pose, Go home). Leaving them disconnects. */
+export function armMode(m: StudioState["mode"]): boolean {
+  return m === "jog" || m === "motion";
+}
+
 export function hwOwnsPose(s: StudioState): boolean {
   // hwConnecting is the live connect only: a forced end clears it at once
   return s.hw !== null || s.hwConnecting;
@@ -574,8 +580,8 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     async connectHw() {
       const s = get();
       const port = s.hwPort;
-      // in Jog, onto a robot that has finished loading
-      if (s.hw || s.hwConnecting || s.mode !== "jog" || s.loading) return;
+      // in Jog or Motion, onto a robot that has finished loading
+      if (s.hw || s.hwConnecting || !armMode(s.mode) || s.loading) return;
       if (connectBlocker(port, isSo101(s.robot?.jointNames))) return;
       const myEpoch = epoch;
       const prev = settling;

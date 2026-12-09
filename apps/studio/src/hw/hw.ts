@@ -9,6 +9,9 @@
 // holds it, lets it go, and stops it.
 // ============================================================
 
+import type { HwJointCheck } from "./calcheck";
+import type { HwRangeRow } from "./calrecord";
+
 /** The port name that stands for the virtual SO-101. */
 export const VIRTUAL_PORT = "virtual";
 
@@ -59,14 +62,38 @@ export interface HwMotor {
 }
 
 /** Camel-case mirror of `HwStateEvent` ("hw://state"). */
+/** What the session holds: only a calibrated arm has a pose. */
+export type HwLink = "arm" | "uncalibrated" | "calibrating";
+
+/** Camel-case mirror of `CalibDto`: the recording, while calibrating. */
+export interface HwCalib {
+  middleSet: boolean;
+  /** each motor's lowest, present and highest position so far; null until
+   *  the middle is set */
+  rows: HwRangeRow[] | null;
+  /** why the recording stopped (a joint wrapped): set the middle again */
+  error: string | null;
+}
+
+/** Camel-case mirror of `CheckDto`: the calibration check. */
+export interface HwCheck {
+  /** every joint has been to both stops: the rows are the final ones */
+  final: boolean;
+  rows: HwJointCheck[];
+  /** why the check ended (a reading jumped or failed): start it again */
+  error: string | null;
+}
+
 export interface HwStateEvent {
   sessionId: number;
   tick: number;
   t: number;
-  q: number[];
-  qd: number[];
+  link: HwLink;
+  /** null without a calibration (uncalibrated, calibrating) */
+  q: number[] | null;
+  qd: number[] | null;
   /** column-major world matrices of the model's frames at `q`, unclamped */
-  frames: number[][];
+  frames: number[][] | null;
   motors: HwMotor[];
   /** some motor's torque is on, as the motors said */
   holding: boolean;
@@ -77,6 +104,35 @@ export interface HwStateEvent {
   readHz: number;
   /** state reads that failed this session */
   readErrors: number;
+  calib: HwCalib | null;
+  check: HwCheck | null;
+  /** the file the session's calibration is in, once it is in one */
+  file: string | null;
+  /** the calibration is only in its autosave, not where the user chose */
+  unsaved: boolean;
+  /** something to know beyond the last request's error */
+  notice: string | null;
+  /** the jog, once a calibrated arm has been read */
+  jog: HwJog | null;
+}
+
+/** Camel-case mirror of `JogDto`. */
+export interface HwJog {
+  speedDeg: number;
+  /** why jogging stopped and the arm is held where it is: Clear to go on */
+  latched: string | null;
+  /** the joint being jogged, if one is */
+  joint: number | null;
+  /** the pose a held "go to" heads for, if one is held */
+  target: HwTarget | null;
+}
+
+/** A held "go to" (hold-to-run, a straight line in joint space). */
+export interface HwTarget {
+  /** the arm's goals are at the pose, as far as it reaches */
+  arrived: boolean;
+  /** joints (0-based) the pose takes past their soft limits: they stop short */
+  short: number[];
 }
 
 /** Camel-case mirror of `HwEndedEvent` ("hw://ended"). */
@@ -100,6 +156,14 @@ export interface HwInfo {
   motors: HwMotor[];
   readHz: number;
   readErrors: number;
+  /** null until the first state event lands */
+  link: HwLink | null;
+  calib: HwCalib | null;
+  check: HwCheck | null;
+  file: string | null;
+  unsaved: boolean;
+  notice: string | null;
+  jog: HwJog | null;
 }
 
 export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
@@ -113,6 +177,13 @@ export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
     motors: [],
     readHz: 0,
     readErrors: 0,
+    link: null,
+    calib: null,
+    check: null,
+    file: null,
+    unsaved: false,
+    notice: null,
+    jog: null,
   };
 }
 
@@ -146,10 +217,10 @@ export function hwFlushFate(cur: HwInfo | null, ev: HwStateEvent | null): HwFlus
 export function hwStatePatch(
   prev: HwInfo,
   ev: HwStateEvent,
-): { q: number[]; frames: number[][]; hw: HwInfo } {
+): { q?: number[]; frames?: number[][]; hw: HwInfo } {
   return {
-    q: ev.q,
-    frames: ev.frames,
+    // no pose without a calibration: the model stays where it was
+    ...(ev.q && ev.frames ? { q: ev.q, frames: ev.frames } : {}),
     hw: {
       ...prev,
       seen: true,
@@ -159,6 +230,13 @@ export function hwStatePatch(
       motors: ev.motors,
       readHz: ev.readHz,
       readErrors: ev.readErrors,
+      link: ev.link,
+      calib: ev.calib,
+      check: ev.check,
+      file: ev.file,
+      unsaved: ev.unsaved,
+      notice: ev.notice,
+      jog: ev.jog,
     },
   };
 }
@@ -173,9 +251,13 @@ export function hwEndedPatch(ev: HwEndedEvent): {
   if (ev.reason === "stopped" || ev.reason === "superseded")
     return { hw: null, hwError: null, hwFindings: null };
   const detail = ev.reason.replace(/^error:\s*/, "");
+  // a calibration that could not be undone: the motors are not as they were
+  const left = /left uncalibrated/.test(detail);
   return {
     hw: null,
-    hwError: `The arm was lost: ${detail}. It is left as it was.`,
+    hwError: left
+      ? `The session ended: ${detail}.`
+      : `The arm was lost: ${detail}. It is left as it was.`,
     hwFindings: ev.findings.length ? ev.findings : null,
   };
 }
@@ -212,6 +294,15 @@ export function hwControls(hw: HwInfo): HwControls {
     // the latch outranks everything: it is what refuses Torque on
     label = unread ? "Stopped · torque unknown" : hw.holding ? "Stopped · holding" : "Stopped · limp";
     tone = "danger";
+  } else if (hw.link === "calibrating") {
+    label = "Calibrating";
+    tone = "warn";
+  } else if (hw.link === "uncalibrated") {
+    label = "Uncalibrated";
+    tone = "warn";
+  } else if (hw.check) {
+    label = "Checking";
+    tone = "warn";
   } else if (unread) {
     // a torque read failed: the flags are unknown until the next one lands
     label = "Torque unknown";
@@ -226,9 +317,21 @@ export function hwControls(hw: HwInfo): HwControls {
     label = "Limp";
     tone = "idle";
   }
+  // what keeps the torque off, besides the latch: the arm is being calibrated
+  // or checked by hand, or has no calibration to hold with
+  const busyLink =
+    hw.link === "calibrating"
+      ? "finish or cancel the calibration first"
+      : hw.link === "uncalibrated"
+        ? "calibrate the arm first, or write its file to it"
+        : hw.check
+          ? "end the check first"
+          : null;
   const detail = hw.estopped
     ? "Stop latched: Torque on is refused until it is cleared."
-    : partly
+    : hw.link === "uncalibrated" || hw.link === "calibrating"
+      ? "No pose without a calibration: the model on screen is not the arm."
+      : partly
       ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
       : null;
   // holding (or partly) → offer to let go; limp → offer to hold
@@ -243,14 +346,16 @@ export function hwControls(hw: HwInfo): HwControls {
     : {
         label: "Torque on",
         on: true,
-        disabled: hw.estopped || unread,
+        disabled: hw.estopped || unread || busyLink !== null,
         title: hw.estopped
           ? "clear the stop first"
-          : unread
-            ? "reading the motors' torque…"
-            : "hold the arm where it is (nothing moves)",
+          : busyLink
+            ? busyLink
+            : unread
+              ? "reading the motors' torque…"
+              : "hold the arm where it is (nothing moves)",
       };
-  const doctorBlocked = hw.holding || unread;
+  const doctorBlocked = hw.holding || unread || hw.link === "calibrating";
   return {
     label,
     tone,
@@ -259,9 +364,12 @@ export function hwControls(hw: HwInfo): HwControls {
     stop: hw.estopped ? { label: "Clear stop", clear: true } : { label: "Stop", clear: false },
     doctor: {
       disabled: doctorBlocked,
-      title: doctorBlocked
-        ? "turn the torque off first: the doctor checks a limp arm"
-        : "check every motor: wiring, ids, voltage, temperature, calibration, settings",
+      title:
+        hw.link === "calibrating"
+          ? "finish or cancel the calibration first"
+          : doctorBlocked
+            ? "turn the torque off first: the doctor checks a limp arm"
+            : "check every motor: wiring, ids, voltage, temperature, calibration, settings",
     },
   };
 }
@@ -294,16 +402,16 @@ export function portLabel(p: HwPort): string {
 
 /** Why Connect cannot go yet, or null. A real port needs the arm's LeRobot
  *  calibration file; the virtual arm brings its own. */
-export function connectBlocker(
-  port: string | null,
-  calibration: string | null,
-  robotIsSo101: boolean,
-): string | null {
+export function connectBlocker(port: string | null, robotIsSo101: boolean): string | null {
   if (!robotIsSo101) return "load the SO-101 first: the arm is mirrored on it";
   if (!port) return "pick a port";
-  if (port !== VIRTUAL_PORT && !calibration)
-    return "pick the arm's LeRobot calibration file (it is what turns encoder steps into angles)";
   return null;
+}
+
+/** What connecting a real arm without its calibration file gets you. */
+export function connectNote(port: string | null, calibration: string | null): string | null {
+  if (!port || port === VIRTUAL_PORT || calibration) return null;
+  return "no calibration file: the arm connects uncalibrated (readings, no pose), to calibrate it or write its file to it";
 }
 
 /** The SO-101's joints, in order: what the backend's model check expects. */

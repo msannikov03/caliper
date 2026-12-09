@@ -12,8 +12,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import type { StudioState } from "../store";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import type { IkSolution, StudioState } from "../store";
+import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
+import { cartSpeed, cartTicker, type Axis, type Dir, type Ticker } from "./cartJog";
+import { baseName } from "../commands";
+import { calStamp, handTargets, type HandTo } from "./calflow";
 import {
   classifyHwEvent,
   connectBlocker,
@@ -29,6 +33,7 @@ import {
   type HwInfo,
   type HwPort,
   type HwStateEvent,
+  type HwTarget,
 } from "./hw";
 
 type Get = () => StudioState;
@@ -70,10 +75,148 @@ export interface HwSlice {
   /** Run the hardware doctor (a limp arm only). */
   hwDoctor: () => Promise<void>;
   dismissHwFindings: () => void;
+  /** Forget the remembered calibration file: a real arm then connects
+   *  uncalibrated, to calibrate it or write a file to it. */
+  clearHwCalibration: () => void;
+  /** Calibrate: the arm goes limp; its motors' calibration is kept, and
+   *  written back on every way out but finishing. */
+  hwCalibrateStart: () => Promise<void>;
+  /** Every joint held in the middle of its travel: recording starts (again). */
+  hwCalibrateMiddle: () => Promise<void>;
+  /** Write the recording to the motors; the backend keeps it in a new file. */
+  hwCalibrateFinish: () => Promise<void>;
+  hwCalibrateCancel: () => Promise<void>;
+  /** Save the session's calibration where the user chooses. */
+  hwSaveCalibration: () => Promise<void>;
+  /** Write a calibration file to an uncalibrated arm's motors. */
+  hwWriteCalibration: () => Promise<void>;
+  /** The calibration check: the arm goes limp; each joint to both stops. */
+  hwCheckStart: () => Promise<void>;
+  /** Every joint has been to both stops: the rows become final. */
+  hwCheckDone: () => Promise<void>;
+  hwCheckEnd: () => Promise<void>;
+  /** The virtual arm's hand: one joint, or every joint that can go there, in
+   *  turn (a request out holds the next back, so each is awaited). */
+  hwHand: (slot: number | "all", to: HandTo) => Promise<void>;
+  hwLetGo: (slot: number) => Promise<void>;
+  /** How fast a held jog control turns its joint, °/s: what the session
+   *  accepted, JOG_SPEED.default at every connect. */
+  hwJogSpeed: number;
+  /** One press of a held jog control (holdToRun's heartbeat): never waits for
+   *  the busy flag, never sets it. Resolves whether the hold is still on. */
+  hwJogPress: (hold: number, joint: number, dir: 1 | -1) => Promise<boolean>;
+  /** Press (or keep pressing) a "go to": the arm joints head for `target`
+   *  (rad per joint; the gripper stays) while presses of `hold` keep coming.
+   *  As hwJogPress otherwise; let go with hwJogRelease. */
+  hwMovePress: (hold: number, target: number[]) => Promise<boolean>;
+  /** The jog control let go: hold `hold`, and every one before it, is over. */
+  hwJogRelease: (hold: number) => void;
+  /** A new jog speed, °/s (clamped to JOG_SPEED); kept once the session took it. */
+  hwSetJogSpeed: (degPerS: number) => Promise<void>;
+  /** Clear a jog latch (a joint that did not follow). Nothing resumes. */
+  hwJogClear: () => Promise<void>;
+  /** Start dragging the arm's tip (hold-to-run), from where the arm is: it
+   *  follows each dragged pose (hwDragTo) at the jog speed until hwDragEnd, a
+   *  pointer let go anywhere, the window losing focus, a hidden tab, the hold
+   *  dying (Stop, a latch, a lost heartbeat) or the session ending. `onEnd`
+   *  runs once when it ends, however it ends. Nothing unless the arm can move
+   *  now. */
+  hwDragStart: (onEnd?: () => void) => void;
+  /** A new dragged tip pose (column-major 4×4, URDF world). */
+  hwDragTo: (target: number[]) => void;
+  /** Move the tool along base axis `axis` (hold-to-run) at the jog speed's
+   *  tool speed (cartJog.ts): a tip drag whose frames a timer makes, ended
+   *  as a drag is (hwDragEnd, a let go, …). Nothing unless the arm can move. */
+  hwCartStart: (axis: Axis, dir: Dir, onEnd?: () => void) => void;
+  /** Let go of the tip: the arm stops where it is. */
+  hwDragEnd: () => void;
 }
+
+/** The jog speed, °/s: 30 to start with (decision 6), up to 90. */
+export const JOG_SPEED = { min: 5, default: 30, max: 90, step: 5 } as const;
+
+export function clampJogSpeed(degPerS: number): number {
+  if (!Number.isFinite(degPerS)) return JOG_SPEED.default;
+  const stepped = Math.round(degPerS / JOG_SPEED.step) * JOG_SPEED.step;
+  return Math.min(JOG_SPEED.max, Math.max(JOG_SPEED.min, stepped));
+}
+
+const CAL_FILTER = [{ name: "LeRobot calibration (*.json)", extensions: ["json"] }];
 
 // ---- module state (one Studio window, one session) ----
 let rafId = 0;
+/** the tip drag on, if one is (tipDrag.ts), and how to stop listening for its end */
+let drag: TipDrag | null = null;
+let dragOff: (() => void) | null = null;
+let dragEnded: (() => void) | null = null;
+/** the timer of a Cartesian jog (a drag whose frames it makes), if one is on */
+let cart: Ticker | null = null;
+
+/** Start a tip drag (hold-to-run) from where the arm is, with everything that
+ *  ends it; false (and `onEnd` at once) if the arm cannot move now. */
+function beginDrag(get: Get, set: Set, onEnd?: () => void): boolean {
+  endDrag();
+  const { robot, q, hw } = get();
+  if (!robot || !hwCanJog(hw) || q.length !== robot.ndof) {
+    onEnd?.();
+    return false;
+  }
+  const frame = robot.frames[robot.tip].name;
+  drag = tipDrag(
+    {
+      solve: async (target, seed) => {
+        const res = await invoke<IkSolution>("solve_ik_governed", {
+          // position first: 5 joints cannot hold a 6-D pose while
+          // the tip moves sideways (lib.rs governed_ik)
+          req: { target, seed, frame, locked: [GRIPPER], positionFirst: true },
+        });
+        return res.q;
+      },
+      press: (h, at) => get().hwMovePress(h, at),
+      release: (h) => {
+        void get().hwJogRelease(h);
+        // the hold may have died on its own: the drag goes with it
+        endDrag();
+      },
+      refuse: (why) => set({ hwError: why }),
+      armQ: () => get().q,
+    },
+    q,
+  );
+  dragEnded = onEnd ?? null;
+  // the handle may never see its release (let go off the canvas, the
+  // window losing focus): any of these ends the drag
+  const end = () => endDrag();
+  const hidden = () => {
+    if (document.hidden) endDrag();
+  };
+  // capture: no handler below can stop a let go from reaching us
+  window.addEventListener("pointerup", end, true);
+  window.addEventListener("pointercancel", end, true);
+  window.addEventListener("blur", end);
+  document.addEventListener("visibilitychange", hidden);
+  dragOff = () => {
+    window.removeEventListener("pointerup", end, true);
+    window.removeEventListener("pointercancel", end, true);
+    window.removeEventListener("blur", end);
+    document.removeEventListener("visibilitychange", hidden);
+  };
+  return true;
+}
+
+/** End the tip drag, if one is on: the arm stops where it is. Once: what it
+ *  ends is taken first, so the hold's release coming back here is nothing. */
+function endDrag(): void {
+  const [off, d, ended, c] = [dragOff, drag, dragEnded, cart];
+  dragOff = null;
+  drag = null;
+  dragEnded = null;
+  cart = null;
+  c?.stop();
+  off?.();
+  d?.end();
+  ended?.();
+}
 /** the newest un-applied "hw://state" payload; replaced, never queued */
 let latest: HwStateEvent | null = null;
 let unlisten: UnlistenFn[] = [];
@@ -90,9 +233,71 @@ let settling: Promise<void> | null = null;
 let portsSeq = 0;
 /** ends that beat their connect reply, by session, for that reply to apply */
 const endedEarly = new Map<number, HwEndedEvent>();
+/** A disconnect's wait for its session's end, which can land after the reply
+ *  (an event and a command's reply are not ordered): ended by the end, by a
+ *  reset, or by the time running out. One per session, however many wait. */
+const endWaits = new Map<number, { wait: Promise<boolean>; wake: (timedOut: boolean) => void }>();
+const END_WAIT_MS = 500;
 let lastAnalyze = 0;
 
+/** A held − / + may move the arm: calibrated, under this session's torque on,
+ *  not stopped, no check running, the jog not latched. The session refuses a
+ *  press otherwise anyway. */
+export function hwCanJog(hw: HwInfo | null): boolean {
+  return (
+    !!hw &&
+    hw.seen &&
+    hw.link === "arm" &&
+    hw.holding &&
+    hw.enabled &&
+    !hw.estopped &&
+    !hw.check &&
+    !!hw.jog &&
+    !hw.jog.latched &&
+    // a motor that let go by itself (an overload trip): the session refuses a
+    // press until the torque is turned on again
+    !hw.motors.some((m) => m.torqueOn === false)
+  );
+}
+
+/** Why the arm cannot be moved now (null: it can), first reason first, as
+ *  the session would refuse a press. */
+export function hwMoveBlocked(hw: HwInfo | null): string | null {
+  if (hwCanJog(hw)) return null;
+  if (!hw || !hw.seen) return "the arm is not read yet";
+  if (hw.estopped) return "Stop is latched: clear it first";
+  if (hw.check) return "end the calibration check first";
+  if (hw.link !== "arm") return "calibrate the arm first";
+  if (hw.jog?.latched) return `${hw.jog.latched}: Clear it in Jog first`;
+  if (!hw.holding || !hw.enabled) return "turn the torque on to move the arm";
+  return hw.notice ?? "the arm cannot be moved yet: see the Arm card";
+}
+
+/** The "go to" held, if one is: arrived or not, and the joints that stop short. */
+export function hwTarget(hw: HwInfo | null): HwTarget | null {
+  return hw?.jog?.target ?? null;
+}
+
+/** What the deck says of a held "go to": there, or which joints stop short. */
+export function goToNote(t: HwTarget, names: string[]): string {
+  const short = t.short.map((i) => names[i] ?? `joint ${i + 1}`);
+  if (short.length > 0) {
+    const are = short.length === 1 ? "stops" : "stop";
+    return `${short.join(", ")} ${are} short: past the arm's range${t.arrived ? " · there" : ""}`;
+  }
+  return t.arrived ? "there · let go" : "going…";
+}
+
+/** Why the jog latched (a joint stopped following), while the latch is what
+ *  holds the arm: torque on, no Stop, no check (the arm limp, or stopped,
+ *  says so elsewhere; the latch shows again once it holds). */
+export function hwJogLatch(hw: HwInfo | null): string | null {
+  if (!hw?.holding || hw.estopped || hw.check) return null;
+  return hw.jog?.latched ?? null;
+}
+
 /** The arm owns the pose: a session is up, or one is being connected. */
+
 export function hwOwnsPose(s: StudioState): boolean {
   // hwConnecting is the live connect only: a forced end clears it at once
   return s.hw !== null || s.hwConnecting;
@@ -143,6 +348,7 @@ async function subscribe(get: Get, set: Set, myEpoch: number): Promise<boolean> 
 }
 
 function stopStream(): void {
+  endDrag(); // the session is going: so is any drag of it
   if (rafId) {
     cancelAnimationFrame(rafId);
     rafId = 0;
@@ -164,6 +370,13 @@ function onEnded(ev: HwEndedEvent, get: Get, set: Set): void {
   const cur = get().hw;
   if (cur) {
     if (ev.sessionId === cur.sessionId) teardown(hwEndedPatch(ev), set);
+    endWaits.get(ev.sessionId)?.wake(false);
+    return;
+  }
+  // a disconnect waiting for it: it is over
+  const waiting = endWaits.get(ev.sessionId);
+  if (waiting) {
+    waiting.wake(false);
     return;
   }
   // no session yet: this may be the one a connect in flight is about to adopt
@@ -172,6 +385,23 @@ function onEnded(ev: HwEndedEvent, get: Get, set: Set): void {
 
 /** The session is gone: stream off, slice cleared (an old session's error and
  *  findings with it, unless `patch` brings the ones to show). */
+/** Until session `sid` ends (or a reset), false; or `ms` pass, true. */
+function endedWithin(sid: number, ms: number): Promise<boolean> {
+  const had = endWaits.get(sid);
+  if (had) return had.wait;
+  let wake!: (timedOut: boolean) => void;
+  const wait = new Promise<boolean>((resolve) => {
+    const t = setTimeout(() => wake(true), ms);
+    wake = (timedOut) => {
+      clearTimeout(t);
+      endWaits.delete(sid);
+      resolve(timedOut);
+    };
+  });
+  endWaits.set(sid, { wait, wake });
+  return wait;
+}
+
 function teardown(patch: Partial<StudioState>, set: Set): void {
   stopStream();
   set({ hw: null, hwBusy: false, hwError: null, hwFindings: null, ...patch });
@@ -189,9 +419,18 @@ function flush(get: Get, set: Set): void {
   switch (hwFlushFate(cur, ev)) {
     case "apply": {
       latest = null;
+      // a real arm's calibration in a file of its own (finished, saved,
+      // written): the next connect uses it, not the one the motors no longer hold
+      const file = ev!.file;
+      const adopt = !!file && cur!.port !== VIRTUAL_PORT && file !== get().hwCalibration;
+      if (adopt) remember(CAL_KEY, file);
       // bump _reqId as playback does: an in-flight get_frames / solve_ik reply
       // must not paint over the arm
-      set({ ...hwStatePatch(cur!, ev!), _reqId: get()._reqId + 1 });
+      set({
+        ...hwStatePatch(cur!, ev!),
+        ...(adopt ? { hwCalibration: file } : {}),
+        _reqId: get()._reqId + 1,
+      });
       const now = performance.now();
       if (now - lastAnalyze >= ANALYZE_EVERY_MS) {
         lastAnalyze = now;
@@ -226,9 +465,31 @@ function afterSettling(p: Promise<unknown>): void {
 /** Still the session `sid`: what a reply says belongs on screen. */
 const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
 
+/** A hold-to-run press out to the session: never waits for busy (like Stop)
+ *  and never holds it; on only while the session that took it is still the
+ *  one connected. A refusal is shown, and the press is not on. */
+async function pressOut(
+  get: Get,
+  set: Set,
+  cmd: string,
+  args: Record<string, unknown>,
+): Promise<boolean> {
+  const sid = get().hw?.sessionId;
+  if (sid === undefined) return false;
+  try {
+    const on = await invoke<boolean>(cmd, { sessionId: sid, ...args });
+    return still(get, sid) && on === true;
+  } catch (e) {
+    if (still(get, sid)) set({ hwError: String(e) });
+    return false;
+  }
+}
+
 /** A request to the session thread, one at a time, with the busy flag around
  *  it. Its reply lands only on the session that asked: an arm lost or
- *  disconnected meanwhile keeps the message it ended with. */
+ *  disconnected meanwhile keeps the message it ended with. `undefined` = not
+ *  sent (busy), refused, or no longer this session's; a command that answers
+ *  nothing gives `null` when it went through. */
 async function request<T>(
   get: Get,
   set: Set,
@@ -242,10 +503,26 @@ async function request<T>(
   try {
     // named, so the backend refuses it on any later session
     const r = await invoke<T>(cmd, { ...args, sessionId: sid });
-    return still(get, sid) ? r : undefined;
+    return still(get, sid) ? (r ?? (null as T)) : undefined;
   } catch (e) {
     if (still(get, sid)) set({ hwError: String(e) });
     return undefined;
+  } finally {
+    if (still(get, sid)) set({ hwBusy: false });
+  }
+}
+
+/** A file dialog, holding the busy flag while it is open: one dialog at a
+ *  time (a second click, or Enter on the focused button, opens no other), and
+ *  no request goes out from under it. Stop does not use the flag. Undefined
+ *  when a request or dialog is already out. */
+async function whileBusy<T>(get: Get, set: Set, open: () => Promise<T>): Promise<T | undefined> {
+  const s = get();
+  if (!s.hw || s.hwBusy) return undefined;
+  const sid = s.hw.sessionId;
+  set({ hwBusy: true });
+  try {
+    return await open();
   } finally {
     if (still(get, sid)) set({ hwBusy: false });
   }
@@ -299,7 +576,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       const port = s.hwPort;
       // in Jog, onto a robot that has finished loading
       if (s.hw || s.hwConnecting || s.mode !== "jog" || s.loading) return;
-      if (connectBlocker(port, s.hwCalibration, isSo101(s.robot?.jointNames))) return;
+      if (connectBlocker(port, isSo101(s.robot?.jointNames))) return;
       const myEpoch = epoch;
       const prev = settling;
       let settled!: () => void;
@@ -344,7 +621,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
           teardown(hwEndedPatch(early), set);
           return;
         }
-        set({ hw: hwInfoFromConnect(dto.sessionId, port!) });
+        set({ hw: hwInfoFromConnect(dto.sessionId, port!), hwJogSpeed: JOG_SPEED.default });
         scheduleFlush(get, set);
       } catch (e) {
         if (!abandoned()) {
@@ -373,8 +650,11 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       } catch (e) {
         error = String(e);
       }
-      // the "stopped" end normally tears down; if it has not landed, do it here
-      if (still(get, sid)) teardown({ hwError: error }, set);
+      // the end normally tears down, and can land after the reply: it may say
+      // the arm is left uncalibrated, so it gets a moment; then, if it has
+      // not landed, the teardown is done here
+      if (still(get, sid) && (await endedWithin(sid, END_WAIT_MS)) && still(get, sid))
+        teardown({ hwError: error }, set);
     },
 
     async hwTorque(on) {
@@ -411,6 +691,124 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     dismissHwFindings() {
       set({ hwFindings: null, hwError: null });
     },
+
+    clearHwCalibration() {
+      remember(CAL_KEY, null);
+      set({ hwCalibration: null, hwError: null, hwFindings: null });
+    },
+
+    async hwCalibrateStart() {
+      await request(get, set, "hw_calibrate_start");
+    },
+
+    async hwCalibrateMiddle() {
+      await request(get, set, "hw_calibrate_middle");
+    },
+
+    async hwCalibrateFinish() {
+      await request(get, set, "hw_calibrate_finish", { stamp: calStamp(new Date()) });
+    },
+
+    async hwCalibrateCancel() {
+      await request(get, set, "hw_calibrate_cancel");
+    },
+
+    async hwSaveCalibration() {
+      const hw = get().hw;
+      if (!hw) return;
+      const path = await whileBusy(get, set, () =>
+        saveDialog({ defaultPath: hw.file ? baseName(hw.file) : "so101.json", filters: CAL_FILTER }),
+      );
+      if (typeof path !== "string" || !still(get, hw.sessionId)) return; // cancelled, busy, or gone
+      await request(get, set, "hw_calibration_save", { path });
+    },
+
+    async hwWriteCalibration() {
+      const hw = get().hw;
+      if (!hw) return;
+      const picked = await whileBusy(get, set, () => openDialog({ multiple: false, filters: CAL_FILTER }));
+      if (typeof picked !== "string" || !still(get, hw.sessionId)) return;
+      await request(get, set, "hw_calibration_write", { path: picked });
+    },
+
+    async hwCheckStart() {
+      await request(get, set, "hw_check_start");
+    },
+
+    async hwCheckDone() {
+      await request(get, set, "hw_check_done");
+    },
+
+    async hwCheckEnd() {
+      await request(get, set, "hw_check_end");
+    },
+
+    async hwHand(slot, to) {
+      const slots = slot === "all" ? [0, 1, 2, 3, 4, 5].filter((i) => handTargets(i).includes(to)) : [slot];
+      for (const i of slots) {
+        // refused, busy or gone: the rest are not sent
+        if ((await request(get, set, "hw_hand", { slot: i, to })) === undefined) return;
+      }
+    },
+
+    async hwLetGo(slot) {
+      await request(get, set, "hw_let_go", { slot });
+    },
+
+    hwJogSpeed: JOG_SPEED.default,
+
+    hwJogPress(hold, joint, dir) {
+      return pressOut(get, set, "hw_jog", { hold, joint, dir });
+    },
+
+    hwMovePress(hold, target) {
+      return pressOut(get, set, "hw_move_to", { hold, target });
+    },
+
+    hwJogRelease(hold) {
+      const sid = get().hw?.sessionId;
+      if (sid === undefined) return;
+      // a release lost on the way is covered by the heartbeat: the press dies
+      invoke("hw_jog_release", { sessionId: sid, hold }).catch(() => {});
+    },
+
+    async hwSetJogSpeed(degPerS) {
+      const v = clampJogSpeed(degPerS);
+      if (!get().hw || v === get().hwJogSpeed) return;
+      const sid = get().hw!.sessionId;
+      if ((await request(get, set, "hw_jog_speed", { degPerS: v })) !== undefined && still(get, sid)) {
+        set({ hwJogSpeed: v });
+      }
+    },
+
+    async hwJogClear() {
+      await request(get, set, "hw_jog_clear");
+    },
+
+    hwDragStart(onEnd) {
+      beginDrag(get, set, onEnd);
+    },
+
+    hwCartStart(axis, dir, onEnd) {
+      // the tool where the arm is: what the timer moves
+      const { robot, frames, hwJogSpeed } = get();
+      const from = robot ? frames[robot.tip] : undefined;
+      if (from?.length !== 16) {
+        endDrag();
+        onEnd?.();
+        return;
+      }
+      if (!beginDrag(get, set, onEnd)) return;
+      cart = cartTicker(from, axis, dir, cartSpeed(hwJogSpeed), (t) => drag?.to(t));
+    },
+
+    hwDragTo(target) {
+      drag?.to(target);
+    },
+
+    hwDragEnd() {
+      endDrag();
+    },
   };
 }
 
@@ -423,8 +821,10 @@ export function _flushHw(get: Get, set: Set): void {
 
 /** Drop all module-level stream state (test helper only). */
 export function _resetHw(): void {
+  endDrag();
   stopStream();
   settling = null;
   endedEarly.clear();
+  for (const w of [...endWaits.values()]) w.wake(false);
   lastAnalyze = 0;
 }

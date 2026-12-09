@@ -21,6 +21,20 @@ pub enum WatchdogAction {
     EStop,
 }
 
+/// What a monitor does with a joint whose anchor lies outside its position
+/// limits: an arm read where it rests, against a stop and so inside a soft
+/// margin kept clear of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OutsideLimits {
+    /// Walk it back inside at `vmax`, whatever the target asks.
+    #[default]
+    WalkIn,
+    /// Leave it where it is unless the target takes it inward: the joint's
+    /// limits widen to include the anchor, and narrow again as it comes in.
+    /// Nothing moves that was not asked to, and nothing moves outward.
+    HoldOrInward,
+}
+
 /// Per-joint safety envelope. `from_model` pulls position/velocity/effort limits
 /// straight off the compiled [`Model`].
 #[derive(Clone, Debug)]
@@ -32,6 +46,8 @@ pub struct SafetyConfig {
     /// idle (no command) elapses.
     pub watchdog_timeout: Option<f64>,
     pub watchdog_action: WatchdogAction,
+    /// A joint anchored outside its limits: see [`OutsideLimits`].
+    pub outside: OutsideLimits,
 }
 
 impl SafetyConfig {
@@ -42,6 +58,7 @@ impl SafetyConfig {
             effort: model.effort_limit.clone(),
             watchdog_timeout: None,
             watchdog_action: WatchdogAction::Hold,
+            outside: OutsideLimits::WalkIn,
         }
     }
     /// Every limit must be usable before a monitor arms on it: position
@@ -72,6 +89,10 @@ impl SafetyConfig {
     pub fn with_watchdog(mut self, timeout: f64, action: WatchdogAction) -> Self {
         self.watchdog_timeout = (timeout > 0.0).then_some(timeout);
         self.watchdog_action = action;
+        self
+    }
+    pub fn with_outside(mut self, outside: OutsideLimits) -> Self {
+        self.outside = outside;
         self
     }
 }
@@ -121,6 +142,8 @@ pub struct SafetyMonitor {
     q_prev: Vec<f64>,
     estopped: bool,
     idle: f64,
+    /// A speed every joint stays under, rad/s, on top of `cfg.vmax`.
+    ceiling: Option<f64>,
     pub warn_count: u64,
 }
 
@@ -151,6 +174,7 @@ impl SafetyMonitor {
             cfg,
             estopped: false,
             idle: 0.0,
+            ceiling: None,
             warn_count: 0,
         }
     }
@@ -169,6 +193,7 @@ impl SafetyMonitor {
             cfg,
             estopped: false,
             idle: 0.0,
+            ceiling: None,
             warn_count: 0,
         })
     }
@@ -181,8 +206,41 @@ impl SafetyMonitor {
     pub fn last(&self) -> &[f64] {
         &self.q_prev
     }
+    /// How far a measured pose trails the last command: the joint furthest
+    /// from it, and by how much. A joint that does not follow (blocked, or
+    /// pushed against) lets the commands run ahead of it; when it frees, the
+    /// servo closes the gap at its own speed, not at `vmax`. `None` for a
+    /// reading of the wrong length or with a non-finite value.
+    pub fn lag(&self, measured: &[f64]) -> Option<(usize, f64)> {
+        if measured.len() != self.q_prev.len() || measured.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        self.q_prev
+            .iter()
+            .zip(measured)
+            .map(|(c, m)| (c - m).abs())
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
     pub fn is_estopped(&self) -> bool {
         self.estopped
+    }
+    /// A speed every joint stays under, rad/s, over each joint's own `vmax`
+    /// (the lower wins); `None` leaves `vmax` alone. The anchor and the latch
+    /// are untouched.
+    pub fn set_ceiling(&mut self, ceiling: Option<f64>) -> Result<(), Error> {
+        if let Some(c) = ceiling
+            && !(c.is_finite() && c > 0.0)
+        {
+            return Err(Error::Backend(format!(
+                "a speed ceiling of {c} rad/s is not one"
+            )));
+        }
+        self.ceiling = ceiling;
+        Ok(())
+    }
+    pub fn ceiling(&self) -> Option<f64> {
+        self.ceiling
     }
     pub fn estop(&mut self) {
         self.estopped = true;
@@ -243,6 +301,13 @@ impl SafetyMonitor {
             // 1) position clamp; an unusable range (NaN, lo > hi: possible
             // through `new`, which does not validate) freezes the joint
             if let Some(Some((lo, hi))) = self.cfg.pos.get(i).copied() {
+                // a joint resting outside may stay there or come in, no further out
+                let (lo, hi) = match self.cfg.outside {
+                    OutsideLimits::HoldOrInward if lo <= hi => {
+                        (lo.min(self.q_prev[i]), hi.max(self.q_prev[i]))
+                    }
+                    _ => (lo, hi),
+                };
                 let c = if lo <= hi {
                     target.clamp(lo, hi)
                 } else {
@@ -253,8 +318,13 @@ impl SafetyMonitor {
                 }
                 target = c;
             }
-            // 2) velocity (per-tick step) clamp
-            if let Some(Some(vmax)) = self.cfg.vmax.get(i).copied() {
+            // 2) velocity (per-tick step) clamp, under the ceiling too
+            let vmax = match (self.cfg.vmax.get(i).copied().flatten(), self.ceiling) {
+                (Some(v), Some(c)) if !v.is_nan() => Some(v.abs().min(c)),
+                (None, c) => c,
+                (v, _) => v,
+            };
+            if let Some(vmax) = vmax {
                 // a NaN cap would compare false and disable the limit: freeze
                 let max_step = if vmax.is_nan() {
                     0.0
@@ -373,6 +443,21 @@ impl<B: RobotBackend> SafetyBackend<B> {
     }
     pub fn inner(&self) -> &B {
         &self.inner
+    }
+    /// The backend without its gate: for what never commands a goal (the
+    /// calibration takes the bus back through it).
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
+    /// For configuring the backend from this crate (a speed cap), never for
+    /// commands: a command sent here is not gated.
+    #[cfg(feature = "feetech")]
+    pub(crate) fn inner_mut(&mut self) -> &mut B {
+        &mut self.inner
+    }
+    #[cfg(feature = "feetech")]
+    pub(crate) fn monitor_mut(&mut self) -> &mut SafetyMonitor {
+        &mut self.monitor
     }
 }
 
@@ -508,7 +593,80 @@ mod tests {
             effort: vec![None, None],
             watchdog_timeout: None,
             watchdog_action: WatchdogAction::Hold,
+            outside: OutsideLimits::WalkIn,
         }
+    }
+
+    // An arm read where it rests (a joint against its stop, inside the soft
+    // margin): holding still moves nothing, and that joint may come in but
+    // not go further out, while another joint is jogged.
+    #[test]
+    fn a_joint_resting_outside_holds_or_comes_in() {
+        let cfg = cfg2().with_outside(OutsideLimits::HoldOrInward);
+        let mut m = SafetyMonitor::anchored(cfg, &[1.2, 0.0]).unwrap();
+        // hold, while the other joint moves
+        let (q, v) = m.gate(&[1.2, 0.5], 0.1);
+        assert_eq!(q, vec![1.2, 0.2]);
+        assert!(!v.clamped_position, "holding is not clamped");
+        // further out: refused, where it is
+        let (q, v) = m.gate(&[1.5, 0.2], 0.1);
+        assert_eq!(q[0], 1.2);
+        assert!(v.clamped_position);
+        // inward: at vmax, and the way back out closes behind it
+        let (q, _) = m.gate(&[0.0, 0.2], 0.1);
+        assert!((q[0] - 1.0).abs() < 1e-12);
+        let (q, v) = m.gate(&[1.2, 0.2], 0.1);
+        assert!((q[0] - 1.0).abs() < 1e-12 && v.clamped_position);
+        // the low side too
+        let cfg = cfg2().with_outside(OutsideLimits::HoldOrInward);
+        let mut m = SafetyMonitor::anchored(cfg, &[-1.3, 0.0]).unwrap();
+        assert_eq!(m.gate(&[-1.3, 0.0], 0.1).0, vec![-1.3, 0.0]);
+        assert_eq!(m.gate(&[-2.0, 0.0], 0.1).0, vec![-1.3, 0.0]);
+    }
+
+    // The default: a joint anchored outside is walked back in, asked or not.
+    #[test]
+    fn by_default_a_joint_outside_is_walked_in() {
+        let mut m = SafetyMonitor::anchored(cfg2(), &[1.2, 0.0]).unwrap();
+        let (q, v) = m.gate(&[1.2, 0.0], 0.01);
+        assert!((q[0] - 1.18).abs() < 1e-12);
+        assert!(v.clamped_position);
+    }
+
+    // The ceiling holds a far target to it, under a looser vmax and where a
+    // joint has none; the lower of the two wins.
+    #[test]
+    fn a_ceiling_limits_every_joint() {
+        let mut cfg = cfg2();
+        cfg.vmax = vec![Some(2.0), None];
+        let mut m = SafetyMonitor::anchored(cfg, &[0.0, 0.0]).unwrap();
+        m.set_ceiling(Some(0.5)).unwrap();
+        let (q, v) = m.gate(&[1.0, 1.0], 0.1);
+        assert!(
+            (q[0] - 0.05).abs() < 1e-12 && (q[1] - 0.05).abs() < 1e-12,
+            "{q:?}"
+        );
+        assert!(v.limited_velocity);
+        m.set_ceiling(Some(5.0)).unwrap();
+        let (q, _) = m.gate(&[1.0, 1.0], 0.1);
+        assert!((q[0] - 0.25).abs() < 1e-12, "vmax is lower: {q:?}");
+        assert!((q[1] - 0.55).abs() < 1e-12, "{q:?}");
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(m.set_ceiling(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(m.ceiling(), Some(5.0));
+    }
+
+    #[test]
+    fn lag_is_the_joint_furthest_behind_the_last_command() {
+        let mut m = SafetyMonitor::anchored(cfg2(), &[0.0, 0.0]).unwrap();
+        m.gate(&[0.2, -0.2], 0.1);
+        assert_eq!(m.lag(&[0.2, -0.2]).unwrap().1, 0.0, "following exactly");
+        let (j, e) = m.lag(&[0.15, 0.1]).unwrap();
+        assert_eq!(j, 1);
+        assert!((e - 0.3).abs() < 1e-12);
+        assert_eq!(m.lag(&[0.0]), None);
+        assert_eq!(m.lag(&[0.0, f64::NAN]), None);
     }
 
     #[test]

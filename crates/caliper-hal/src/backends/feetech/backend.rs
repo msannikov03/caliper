@@ -3,13 +3,16 @@
 use super::{
     FeetechBus, SO101_IDS, SO101_MOTORS, STS3215_MODEL, ServoReading, So101Calibration, VirtualArm,
 };
-use crate::{Error, JointState, RobotBackend, check_finite, check_len};
+use crate::{Error, JointState, RobotBackend, SafetyBackend, check_finite, check_len};
 
 /// The baud rate LeRobot's motor setup leaves an SO-101 at.
 pub const SO101_BAUD: u32 = 1_000_000;
 
 /// The acceleration LeRobot sets on every motor (in units of 100 steps/s²).
 const ACCELERATION: i64 = 254;
+
+/// The largest goal speed the register holds (sign and magnitude, 15 bits).
+const MAX_GOAL_SPEED: i64 = 32_767;
 
 /// How far outside its calibrated range a joint may rest and still be enabled,
 /// raw steps (about 4°). The servo's limits clamp its goal, so enabling a joint
@@ -55,6 +58,8 @@ pub struct FeetechBackend {
     readings: Vec<ServoReading>,
     t: f64,
     tick: u64,
+    /// The fastest a joint may turn, rad/s, as the servos' goal speed.
+    speed_cap: Option<f64>,
 }
 
 impl std::fmt::Debug for FeetechBackend {
@@ -128,6 +133,7 @@ impl FeetechBackend {
             readings: Vec::new(),
             t: 0.0,
             tick: 0,
+            speed_cap: None,
         };
         match b.read_raw() {
             Ok(_) => Ok(b),
@@ -163,10 +169,21 @@ impl FeetechBackend {
     }
 
     /// Torque off on every motor: **the arm goes limp, so support it.** Commands
-    /// are refused until [`enable`](RobotBackend::enable).
+    /// are refused until [`enable`](RobotBackend::enable). The servos then go
+    /// back to their top speed ([`release_speed_cap`](Self::release_speed_cap)).
     pub fn release_torque(&mut self) -> Result<(), Error> {
         self.enabled = false;
-        self.bus.set_torque(false)
+        self.bus.set_torque(false)?;
+        self.release_speed_cap()
+    }
+
+    /// The servos back to their top speed (goal speed 0), the cap kept for the
+    /// next enable: for when Caliper lets go of the arm, so whatever drives it
+    /// next is not slowed until a power cycle (LeRobot never writes the goal
+    /// speed). A holding servo does not move for it (its goal is where it is),
+    /// and a goal-speed write does not turn the torque on.
+    pub fn release_speed_cap(&mut self) -> Result<(), Error> {
+        self.write_speed_cap(None)
     }
 
     /// Read every servo; update the readings, positions and velocities. Returns the
@@ -248,6 +265,55 @@ impl FeetechBackend {
         let present = self.bus.read_register(id, "present_position")?;
         // answered: the servo has it
         self.bus.write_register(id, "goal_position", present)
+    }
+
+    /// The fastest any joint may turn, rad/s, as the servos' own goal speed: a
+    /// ceiling under every goal, whatever sends it (a far goal included). `None`
+    /// leaves the servos at their top speed. In RAM, as the acceleration: written
+    /// at every enable, and at once while enabled (kept only if that write went
+    /// through). The servos' floor is 1 step/s (about 0.09°/s on a body joint):
+    /// a cap below it runs there.
+    pub fn set_speed_cap(&mut self, cap: Option<f64>) -> Result<(), Error> {
+        if let Some(c) = cap
+            && !(c.is_finite() && c > 0.0)
+        {
+            return Err(Error::Backend(format!(
+                "a speed cap of {c} rad/s is not one"
+            )));
+        }
+        if self.enabled {
+            self.write_speed_cap(cap)?;
+        }
+        self.speed_cap = cap;
+        Ok(())
+    }
+
+    pub fn speed_cap(&self) -> Option<f64> {
+        self.speed_cap
+    }
+
+    /// The cap as each servo's goal speed, steps/s, rounded down so no joint
+    /// exceeds it (at least 1: 0 is the servo's top speed); 0 for no cap.
+    fn speed_steps(&self, cap: Option<f64>) -> [i64; 6] {
+        let Some(cap) = cap else {
+            return [0; 6];
+        };
+        self.cal
+            .joint_rad_per_step()
+            .map(|r| ((cap / r.abs()).floor() as i64).clamp(1, MAX_GOAL_SPEED))
+    }
+
+    /// Only motors whose goal speed differs are written, each acknowledged.
+    fn write_speed_cap(&mut self, cap: Option<f64>) -> Result<(), Error> {
+        let want = self.speed_steps(cap);
+        let now = self.bus.sync_read_register("goal_speed")?;
+        for (i, v) in now.into_iter().enumerate() {
+            if v != want[i] {
+                self.bus
+                    .write_register(SO101_IDS[i], "goal_speed", want[i])?;
+            }
+        }
+        Ok(())
     }
 
     /// LeRobot's acceleration settings, as its follower writes them at every
@@ -389,6 +455,25 @@ fn check_motors(bus: &mut FeetechBus, cal: &So101Calibration) -> Result<(), Erro
     Ok(())
 }
 
+impl SafetyBackend<FeetechBackend> {
+    /// One speed cap, rad/s, for both limiters: the servos' own goal speed (a
+    /// ceiling under any goal) and the gate's rate limit (so the commands do not
+    /// run ahead of servos that cannot follow). The gate is lowered first, so a
+    /// failed servo write never leaves it faster than the servos.
+    pub fn set_speed_cap(&mut self, cap: Option<f64>) -> Result<(), Error> {
+        let lower = match (self.monitor().ceiling(), cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, None) => a,
+            (None, b) => b,
+        };
+        // a cap that is not one is refused here or by the servos' own setter,
+        // before anything changes
+        self.monitor_mut().set_ceiling(lower)?;
+        self.inner_mut().set_speed_cap(cap)?;
+        self.monitor_mut().set_ceiling(cap)
+    }
+}
+
 impl RobotBackend for FeetechBackend {
     fn dof(&self) -> usize {
         6
@@ -417,6 +502,7 @@ impl RobotBackend for FeetechBackend {
         self.bus.set_torque(false)?;
         self.bus.reset_turn_count()?;
         self.set_acceleration()?;
+        self.write_speed_cap(self.speed_cap)?;
         let raw = self.read_raw()?;
         let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
         self.set_goals_checked(&goals)?;
@@ -715,6 +801,300 @@ mod tests {
             "held: {}",
             arm.joint_deg(1)
         );
+    }
+
+    /// The SO-101 model's joint limits.
+    fn so101_limits() -> Vec<Option<(f64, f64)>> {
+        let urdf = format!(
+            "{}/../../oracle/fixtures/robots/so101.urdf",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        caliper_model::Model::from_urdf(Path::new(&urdf))
+            .unwrap()
+            .limits
+    }
+
+    /// The stack a session holds: goals kept 3° clear of the stops and inside
+    /// the model, a joint resting outside free to hold or come in, the gate
+    /// over the servos, one speed cap for both.
+    fn gated(
+        arm: &VirtualArm,
+        cal: So101Calibration,
+        cap_deg: f64,
+    ) -> SafetyBackend<FeetechBackend> {
+        let soft = cal.soft_limits(&so101_limits(), 3f64.to_radians()).unwrap();
+        let mut b = FeetechBackend::virtual_so101(arm, cal).unwrap();
+        let q = b.read_state().unwrap().q;
+        let cfg = crate::SafetyConfig {
+            pos: soft.iter().map(|&p| Some(p)).collect(),
+            vmax: vec![None; 6],
+            effort: vec![None; 6],
+            watchdog_timeout: None,
+            watchdog_action: crate::WatchdogAction::Hold,
+            outside: crate::OutsideLimits::HoldOrInward,
+        };
+        let m = crate::SafetyMonitor::anchored(cfg, &q).unwrap();
+        let mut g = SafetyBackend::new(b, m, 0.02);
+        g.set_speed_cap(Some(cap_deg.to_radians())).unwrap();
+        g
+    }
+
+    fn lag_of(g: &mut SafetyBackend<FeetechBackend>) -> (usize, f64) {
+        let q = g.read_state().unwrap().q;
+        g.monitor().lag(&q).unwrap()
+    }
+
+    /// Jog joint `j` at `deg_per_s` for `secs`, 20 ms ticks, the other joints
+    /// held at their last goals; the largest lag on the way, degrees.
+    fn jog(g: &mut SafetyBackend<FeetechBackend>, j: usize, deg_per_s: f64, secs: f64) -> f64 {
+        let mut worst: f64 = 0.0;
+        for _ in 0..(secs / 0.02).round() as usize {
+            let mut q = g.monitor().last().to_vec();
+            q[j] += deg_per_s.to_radians() * 0.02;
+            g.command_joint_positions(&q).unwrap();
+            g.step(0.02).unwrap();
+            let lag = lag_of(g).1;
+            worst = worst.max(lag.to_degrees());
+        }
+        worst
+    }
+
+    fn calibrated(arm: &VirtualArm) -> So101Calibration {
+        let mut bus = FeetechBus::virtual_so101(arm);
+        calibrate(arm, &mut bus)
+    }
+
+    // The lift resting on its stop (inside the 3° soft margin) while the pan
+    // jogs: the lift's goal does not change, it may come in but not go out.
+    #[test]
+    fn the_gated_arm_holds_a_joint_on_its_stop_while_another_jogs() {
+        let arm = VirtualArm::so101();
+        let cal = calibrated(&arm);
+        arm.hand_to(1, 105.0, 120.0);
+        arm.step(2.0);
+        arm.let_go(1);
+        let mut g = gated(&arm, cal, 30.0);
+        g.enable().unwrap();
+        g.step(0.5).unwrap();
+        assert!(lag_of(&mut g).1 < 1e-3, "holding where it rests");
+        let goal = arm.snapshot(1).goal;
+        let pan = arm.joint_deg(0);
+        let worst = jog(&mut g, 0, 30.0, 1.0);
+        let moved = arm.joint_deg(0) - pan;
+        assert!((25.0..=30.5).contains(&moved), "{moved}° in 1 s at 30°/s");
+        assert!(worst < 1.0, "{worst}°");
+        assert_eq!(arm.snapshot(1).goal, goal, "the lift's goal is left alone");
+        assert!((arm.joint_deg(1) - 105.0).abs() < 0.3);
+        // further out: refused by the gate (the servo's own range would hide
+        // it at the stop), the goal stays
+        let held = g.monitor().last()[1];
+        let mut q = g.monitor().last().to_vec();
+        q[1] += 0.05;
+        g.command_joint_positions(&q).unwrap();
+        g.step(0.2).unwrap();
+        assert_eq!(g.monitor().last()[1], held);
+        assert_eq!(arm.snapshot(1).goal, goal);
+        // inward: it comes in, at the cap
+        jog(&mut g, 1, -30.0, 0.5);
+        assert!(
+            (88.0..92.0).contains(&arm.joint_deg(1)),
+            "{}",
+            arm.joint_deg(1)
+        );
+    }
+
+    // With the gate's limit equal to the servos' cap the servos keep up: the
+    // lag on the way is the controller's own (about v/40 here), and the joint
+    // stops at its soft limit, 3° inside the model's.
+    #[test]
+    fn jogging_at_the_cap_the_servos_keep_up_and_stop_at_the_soft_limit() {
+        let arm = VirtualArm::so101();
+        let mut g = gated(&arm, calibrated(&arm), 30.0);
+        g.enable().unwrap();
+        assert!(jog(&mut g, 2, -30.0, 2.0) < 1.0);
+        g.set_speed_cap(Some(90f64.to_radians())).unwrap();
+        assert!(jog(&mut g, 2, -90.0, 2.0) < 2.5);
+        let soft_lo = (-1.69f64).to_degrees() + 3.0;
+        assert!(
+            (arm.joint_deg(2) - soft_lo).abs() < 0.3,
+            "{}",
+            arm.joint_deg(2)
+        );
+    }
+
+    // A joint that cannot follow (an obstacle at +10°) shows as a lag that
+    // grows at the jog's speed: what a following-error latch watches.
+    #[test]
+    fn a_blocked_joint_shows_as_a_growing_lag() {
+        let arm = VirtualArm::so101();
+        let cal = calibrated(&arm);
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 10.0);
+        let mut g = gated(&arm, cal, 30.0);
+        g.enable().unwrap();
+        assert!(jog(&mut g, 0, 30.0, 0.5) < 6.0, "not blocked yet");
+        let w = jog(&mut g, 0, 30.0, 1.0);
+        assert!(w > 30.0, "{w}°");
+    }
+
+    // A joint resting past its calibrated range (inside the enable slack) is
+    // pulled to the edge by the servo: the raw lag then reads the gap while
+    // only holding, the lag against the command clamped to the calibrated
+    // range does not. A latch must use the latter.
+    #[test]
+    fn a_joint_past_its_range_lags_only_against_the_unclamped_command() {
+        let arm = VirtualArm::so101();
+        let cal = calibrated(&arm);
+        arm.set_stops(1, -108.0, 108.0);
+        arm.hand_to(1, 108.0, 120.0);
+        arm.step(2.0);
+        arm.let_go(1);
+        let hard = cal.soft_limits(&[None; 6], 0.0).unwrap();
+        let mut g = gated(&arm, cal, 30.0);
+        g.enable().unwrap();
+        g.step(1.0).unwrap();
+        let (j, raw) = lag_of(&mut g);
+        assert_eq!(j, 1);
+        assert!(
+            (2.5..4.0).contains(&raw.to_degrees()),
+            "{}",
+            raw.to_degrees()
+        );
+        let q = g.read_state().unwrap().q;
+        let cmd = g.monitor().last()[1].clamp(hard[1].0, hard[1].1);
+        assert!((cmd - q[1]).abs().to_degrees() < 0.1);
+    }
+
+    #[test]
+    fn one_speed_cap_sets_both_limiters() {
+        let arm = VirtualArm::so101();
+        let mut g = gated(&arm, calibrated(&arm), 30.0);
+        assert_eq!(g.monitor().ceiling(), Some(30f64.to_radians()));
+        assert_eq!(g.inner().speed_cap(), Some(30f64.to_radians()));
+        // refused before anything changes
+        assert!(g.set_speed_cap(Some(f64::NAN)).is_err());
+        assert!(g.set_speed_cap(Some(0.0)).is_err());
+        assert_eq!(g.monitor().ceiling(), Some(30f64.to_radians()));
+        assert_eq!(g.inner().speed_cap(), Some(30f64.to_radians()));
+        g.set_speed_cap(None).unwrap();
+        assert_eq!((g.monitor().ceiling(), g.inner().speed_cap()), (None, None));
+    }
+
+    // Letting go of the arm leaves its servos at their top speed for whatever
+    // drives them next; the next enable caps them again. Holding, the cap can
+    // go too (a disconnect) without anything moving.
+    #[test]
+    fn letting_go_puts_the_servos_back_to_their_top_speed() {
+        let (arm, mut b) = arm();
+        b.set_speed_cap(Some(1.0)).unwrap();
+        b.enable().unwrap();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap()[0], 651);
+        b.release_torque().unwrap();
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap(), [0; 6]);
+        assert_eq!(probe.sync_read_register("torque_enable").unwrap(), [0; 6]);
+        assert_eq!(b.speed_cap(), Some(1.0));
+        b.enable().unwrap();
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap()[0], 651);
+        let before = arm.joint_deg(0);
+        b.release_speed_cap().unwrap();
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap(), [0; 6]);
+        assert_eq!(probe.sync_read_register("torque_enable").unwrap(), [1; 6]);
+        b.step(0.5).unwrap();
+        assert!((arm.joint_deg(0) - before).abs() < 0.2);
+    }
+
+    // A cap the servos could not take is not kept: the bare backend's and the
+    // gated stack's both stay as they were.
+    #[test]
+    fn a_speed_cap_that_was_not_written_is_not_kept() {
+        let (arm, mut b) = arm();
+        b.enable().unwrap();
+        arm.set_mute(3, true);
+        assert!(b.set_speed_cap(Some(1.0)).is_err());
+        assert_eq!(b.speed_cap(), None);
+        arm.set_mute(3, false);
+        let arm = VirtualArm::so101();
+        let mut g = gated(&arm, calibrated(&arm), 30.0);
+        g.enable().unwrap();
+        arm.set_mute(3, true);
+        assert!(g.set_speed_cap(Some(90f64.to_radians())).is_err());
+        let thirty = Some(30f64.to_radians());
+        assert_eq!(
+            (g.monitor().ceiling(), g.inner().speed_cap()),
+            (thirty, thirty)
+        );
+    }
+
+    // A tiny cap is the slowest the servo goes, 1 step/s: never 0, which is
+    // its top speed.
+    #[test]
+    fn a_tiny_speed_cap_is_never_the_top_speed() {
+        let (arm, mut b) = arm();
+        b.set_speed_cap(Some(1e-4)).unwrap();
+        b.enable().unwrap();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap(), [1; 6]);
+    }
+
+    // A speed cap holds under a far goal sent straight to the backend: the
+    // servos' own goal speed, not the stream of goals, keeps it.
+    #[test]
+    fn a_speed_cap_holds_under_a_far_goal() {
+        let (arm, mut b) = arm();
+        let cap = 30f64.to_radians();
+        b.set_speed_cap(Some(cap)).unwrap();
+        b.enable().unwrap();
+        let start = arm.joint_deg(0);
+        b.command_joint_positions(&[1.2, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        b.step(1.0).unwrap();
+        let moved = arm.joint_deg(0) - start;
+        assert!(moved <= 30.0 + 0.5, "{moved}° in 1 s");
+        assert!(moved >= 25.0, "it does move at about the cap: {moved}°");
+        // lifted at once, while enabled: it hurries on
+        b.set_speed_cap(None).unwrap();
+        b.step(0.3).unwrap();
+        assert!(
+            arm.joint_deg(0) - start > 50.0,
+            "{}",
+            arm.joint_deg(0) - start
+        );
+        // refused: not a speed
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(b.set_speed_cap(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(b.speed_cap(), None);
+    }
+
+    // Set while limp, the cap waits for the enable: nothing is written to a
+    // servo meant to stay limp.
+    #[test]
+    fn a_speed_cap_set_while_limp_is_written_at_enable() {
+        // a gripper narrower than the model's range: its own scale shows
+        let arm = VirtualArm::so101();
+        arm.set_stops(5, -40.0, 40.0);
+        let mut b = FeetechBackend::virtual_so101(&arm, calibrated(&arm)).unwrap();
+        b.set_speed_cap(Some(1.0)).unwrap();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        assert_eq!(probe.sync_read_register("goal_speed").unwrap(), [0; 6]);
+        b.enable().unwrap();
+        let steps = probe.sync_read_register("goal_speed").unwrap();
+        // 1 rad/s at 4096 steps a turn: 651 steps/s on the body joints; the
+        // gripper by its own scale, whichever way it turns
+        assert_eq!(steps[..5], [651; 5]);
+        let g = b.calibration().joint_rad_per_step()[5];
+        assert_eq!(steps[5], (1.0 / g.abs()).floor() as i64);
+        assert!(steps[5] > 1 && steps[5] != 651, "{}", steps[5]);
+        // inverted (drive mode 1) it turns the other way: the same speed
+        let mut c = calibrated(&arm).to_calibration();
+        let mut gm = *c.get("gripper").unwrap();
+        gm.drive_mode = 1;
+        c.insert("gripper", gm);
+        let inv = So101Calibration::new(&c).unwrap();
+        let r = inv.joint_rad_per_step()[5];
+        assert!(r < 0.0);
+        let b = FeetechBackend::virtual_so101(&arm, inv).unwrap();
+        assert_eq!(b.speed_steps(Some(1.0))[5], (1.0 / r.abs()).floor() as i64);
     }
 
     #[test]

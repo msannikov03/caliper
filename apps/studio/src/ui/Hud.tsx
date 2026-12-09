@@ -2,6 +2,7 @@ import { useStore } from "../store";
 import { baseName } from "../commands";
 import { rpyFromColMajor } from "../coords";
 import { canRepair, groupFindings, sevClass, sevLabel, visibleFindings } from "../doctor/doctor";
+import { CartPad } from "./CartPad";
 import "./hud.css";
 
 /** Compact banner cap: the worst findings (engine pre-sorts) + a "+N more". */
@@ -137,6 +138,7 @@ export function Hud() {
             ? `IK solved · residual ${res?.toExponential(1)}`
             : `IK did not converge · residual ${res?.toExponential(1)}`}
       </div>
+      <CartPad />
     </div>
   );
 }

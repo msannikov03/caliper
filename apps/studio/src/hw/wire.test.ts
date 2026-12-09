@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
 import wire from "./wire.fixture.json";
+import { goToNote, hwTarget } from "./hwSlice";
+import { checkRowView, type HwJointCheck } from "./calcheck";
+import { recordRowView, type HwRangeRow } from "./calrecord";
 import {
   hwControls,
   hwEndedPatch,
   hwInfoFromConnect,
   hwStatePatch,
+  type HwCalib,
+  type HwCheck,
   type HwConnectDto,
   type HwEndedEvent,
   type HwFinding,
+  type HwJog,
+  HwTarget,
   type HwMotor,
   type HwPort,
   type HwStateEvent,
@@ -21,6 +28,7 @@ const STATE = {
   sessionId: 1,
   tick: 1,
   t: 1,
+  link: 1,
   q: 1,
   qd: 1,
   frames: 1,
@@ -30,7 +38,19 @@ const STATE = {
   estopped: 1,
   readHz: 1,
   readErrors: 1,
+  calib: 1,
+  check: 1,
+  file: 1,
+  unsaved: 1,
+  notice: 1,
+  jog: 1,
 } satisfies Record<keyof HwStateEvent, 1>;
+const JOG = { speedDeg: 1, latched: 1, joint: 1, target: 1 } satisfies Record<keyof HwJog, 1>;
+const TARGET = { arrived: 1, short: 1 } satisfies Record<keyof HwTarget, 1>;
+const CALIB = { middleSet: 1, rows: 1, error: 1 } satisfies Record<keyof HwCalib, 1>;
+const RANGE = { min: 1, present: 1, max: 1 } satisfies Record<keyof HwRangeRow, 1>;
+const CHECK = { final: 1, rows: 1, error: 1 } satisfies Record<keyof HwCheck, 1>;
+const JOINT = { low: 1, high: 1, shiftDeg: 1 } satisfies Record<keyof HwJointCheck, 1>;
 const MOTOR = {
   id: 1,
   name: 1,
@@ -53,8 +73,21 @@ const keys = (o: object) => Object.keys(o).sort();
 
 describe("the backend's wire shapes", () => {
   it("carry exactly the fields the UI types name", () => {
-    expect(keys(wire.state)).toEqual(keys(STATE));
+    const states = [wire.state, wire.calibrating, wire.checking, wire.uncalibrated];
+    for (const st of states) expect(keys(st)).toEqual(keys(STATE));
+    expect(keys(wire.calibrating.calib!)).toEqual(keys(CALIB));
+    for (const r of wire.calibrating.calib!.rows!) expect(keys(r)).toEqual(keys(RANGE));
+    expect(keys(wire.checking.check!)).toEqual(keys(CHECK));
+    for (const j of wire.checking.check!.rows) {
+      expect(keys(j)).toEqual(keys(JOINT));
+      // a stop carries what its kind needs, and nothing else
+      for (const s of [j.low, j.high] as Record<string, unknown>[]) {
+        expect(keys(s)).toEqual(s.reached ? ["errorDeg", "reached"] : ["reached", "shortDeg"]);
+      }
+    }
     for (const m of wire.state.motors) expect(keys(m)).toEqual(keys(MOTOR));
+    for (const j of [wire.state.jog, wire.checking.jog, wire.moving.jog]) expect(keys(j!)).toEqual(keys(JOG));
+    expect(keys(wire.moving.jog!.target!)).toEqual(keys(TARGET));
     for (const f of [...wire.doctor, ...wire.ended.findings, ...wire.refused.findings]) {
       expect(keys(f)).toEqual(keys(FINDING));
     }
@@ -74,6 +107,31 @@ describe("the backend's wire shapes", () => {
     expect(p.hw.readHz).toBe(99.5);
     // the sixth motor's torque flag is unread (null on the wire)
     expect(hwControls(p.hw).label).toBe("Torque unknown");
+
+    // without a calibration the model keeps its pose; the rest still lands
+    for (const st of [wire.calibrating, wire.uncalibrated]) {
+      const u = hwStatePatch(hw, st as HwStateEvent);
+      expect(u).not.toHaveProperty("q");
+      expect(u).not.toHaveProperty("frames");
+      expect(u.hw.link).toBe(st.link);
+    }
+    const cal = hwStatePatch(hw, wire.calibrating as HwStateEvent).hw.calib!;
+    expect(cal.middleSet).toBe(true);
+    expect(recordRowView(0, cal.rows![0]).ok).toBe(true);
+    expect(hwStatePatch(hw, wire.uncalibrated as HwStateEvent).hw.notice).toContain("uncalibrated");
+    const chk = hwStatePatch(hw, wire.checking as HwStateEvent).hw.check!;
+    expect(chk.final).toBe(false);
+    // the elbow's high stop is still to go; the lift's horn slipped a tooth
+    expect(checkRowView(2, chk.rows[2]).ok).toBe(false);
+    expect(checkRowView(1, chk.rows[1]).detail).toMatch(/one tooth/);
+    expect(p.hw.file).toBe("/c/arm.json");
+    expect(p.hw.jog).toEqual({ speedDeg: 30, latched: null, joint: 2, target: null });
+    // a "go to" held whose pose the shoulder lift cannot reach
+    const moving = hwStatePatch(hw, wire.moving as HwStateEvent).hw;
+    expect(hwTarget(moving)).toEqual({ arrived: false, short: [1] });
+    expect(goToNote(hwTarget(moving)!, ["shoulder_pan", "shoulder_lift"])).toMatch(/^shoulder_lift stops short/);
+    expect(hwStatePatch(hw, wire.checking as HwStateEvent).hw.jog?.latched).toMatch(/joint 2/);
+    expect(hwStatePatch(hw, wire.uncalibrated as HwStateEvent).hw.jog).toBeNull();
 
     const end = hwEndedPatch(wire.ended as HwEndedEvent);
     expect(end.hwError).toContain("did not answer");

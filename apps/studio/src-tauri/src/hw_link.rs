@@ -1,0 +1,2580 @@
+//! The hardware session's link to the arm (0.5, PR4b): what the session thread
+//! holds, and what each request does with it.
+//!
+//! - `Arm`: a calibrated arm, the backend: mirrored, held, stopped. The
+//!   calibration check runs on it, limp.
+//! - `Uncalibrated`: a real arm connected without a calibration: the motors'
+//!   readings, no pose.
+//! - `Calibrating`: LeRobot's procedure, one step per request; the arm limp.
+//!
+//! Every way out of `Calibrating` but finishing (cancel, Stop, disconnect, a
+//! superseding connect, quitting, a lost bus) writes back the calibration the
+//! motors held before and clears the turn counts: a calibration cut off part-way
+//! must not leave the motors holding half of one.
+//!
+//! The Stop latch is the session's, not the backend's: the backend is made anew
+//! whenever the bus comes back from a calibration, and must not forget a latch.
+
+use std::path::{Path, PathBuf};
+
+use caliper::hal::{
+    diagnose, CalibrationCheck, Calibrator, FeetechBackend, FeetechBus, JointCheck, OutsideLimits,
+    RangeRow, RobotBackend, SafetyConfig, SafetyMonitor, ServoReading, So101Calibration, StopCheck,
+    VirtualArm, WatchdogAction, SO101_MOTORS,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::hw::{findings_dto, HwFindingDto, HwRequest, Reply};
+use crate::jog::{Jog, JogParams, JogStep};
+
+/// The wrist roll's slot: it has no stops (LeRobot gives it the whole encoder).
+const WRIST_ROLL: usize = 4;
+/// Where the virtual hand takes a joint for "low"/"high", degrees from its
+/// middle: past every stop the virtual SO-101 has, so the stop is what stops it.
+const HAND_PAST_DEG: f64 = 150.0;
+/// The virtual hand's speed, about a person's.
+const HAND_DEG_PER_S: f64 = 150.0;
+
+/// Jogging (0.5, PR5; decision 6): no goal within this of a joint's recorded
+/// stops, or past the model's limits.
+const JOG_MARGIN_DEG: f64 = 3.0;
+/// The jog speed at connect, and the slider's range, °/s.
+pub(crate) const JOG_SPEED_DEG: f64 = 30.0;
+pub(crate) const JOG_SPEED_MIN_DEG: f64 = 5.0;
+pub(crate) const JOG_SPEED_MAX_DEG: f64 = 90.0;
+/// A press not renewed for this long ends (the UI renews it every 0.1 s).
+const JOG_HEARTBEAT_S: f64 = 0.3;
+/// The most one loop's step covers, and the gate's backstop per goal: a
+/// stalled loop never turns into a jump.
+const JOG_MAX_DT_S: f64 = 0.05;
+/// A joint this far from where it was sent latches the jog. A placeholder
+/// until a real arm's sag under load is measured (SO101-SESSION-PREP.md).
+const JOG_LAG_LIMIT_DEG: f64 = 10.0;
+/// The gripper's joint: a "go to" leaves it as it is (decision pending: it
+/// would close the gripper on whatever it holds).
+const GRIPPER: usize = 5;
+/// A pose's joint held this far or more inside its soft limits stops short of
+/// it, rad (0.1°).
+const SHORT_RAD: f64 = 0.1 * std::f64::consts::PI / 180.0;
+/// What a press of a hold that is over gets: not an error, the hold just ends.
+pub(crate) const HOLD_OVER: &str = "that hold is over";
+
+/// The virtual arm and the calibration its motors hold, as the app keeps them
+/// across sessions.
+pub(crate) type VirtualCache =
+    std::sync::Arc<std::sync::Mutex<Option<(VirtualArm, So101Calibration)>>>;
+
+pub(crate) const LEFT_UNCALIBRATED: &str =
+    "the arm is left uncalibrated: calibrate it again, or write its file to the motors";
+
+pub(crate) enum Link {
+    Arm(FeetechBackend),
+    Uncalibrated(FeetechBus),
+    Calibrating {
+        bus: FeetechBus,
+        cal: Calibrator,
+        /// What the motors held before: written back on every way out but finishing.
+        prev: Option<So101Calibration>,
+        middle_set: bool,
+    },
+}
+
+/// What moves a calibrated arm: the jog, through a gate that keeps every goal
+/// inside the soft limits and under the speed cap, from the last goal sent.
+/// Made for each backend (a calibration makes a new one), at its first read.
+struct ArmGate {
+    monitor: SafetyMonitor,
+    jog: Jog,
+    /// Anchored at the pose measured when the arm last became able to jog
+    /// (torque on, Stop cleared, a check ended): off whenever it cannot.
+    armed: bool,
+    /// The latch holds the arm (goal = present, torque on): Clear puts it
+    /// under torque on again. Off once anything else changes the torque.
+    latch_held: bool,
+    /// Each joint's soft limits, rad: where a "go to" stops.
+    soft: Vec<(f64, f64)>,
+    /// The joints the "go to" held takes past its soft limits.
+    short: Vec<usize>,
+}
+
+impl ArmGate {
+    fn new(
+        b: &mut FeetechBackend,
+        limits: &[Option<(f64, f64)>],
+        speed: f64,
+        q: &[f64],
+    ) -> Result<Self, String> {
+        let cal = *b.calibration();
+        let soft = cal
+            .soft_limits(limits, JOG_MARGIN_DEG.to_radians())
+            .map_err(err)?;
+        let hard = cal.soft_limits(&[None; 6], 0.0).map_err(err)?;
+        let cfg = SafetyConfig {
+            pos: soft.iter().map(|&p| Some(p)).collect(),
+            vmax: vec![None; 6],
+            effort: vec![None; 6],
+            watchdog_timeout: None,
+            watchdog_action: WatchdogAction::Hold,
+            outside: OutsideLimits::HoldOrInward,
+        };
+        let mut monitor = SafetyMonitor::anchored(cfg, q).map_err(err)?;
+        monitor.set_ceiling(Some(speed)).map_err(err)?;
+        // stored; written to the servos at every torque on
+        b.set_speed_cap(Some(speed)).map_err(err)?;
+        let params = JogParams {
+            heartbeat: JOG_HEARTBEAT_S,
+            max_dt: JOG_MAX_DT_S,
+            lag_limit: vec![Some(JOG_LAG_LIMIT_DEG.to_radians()); 6],
+        };
+        Ok(ArmGate {
+            monitor,
+            jog: Jog::new(params, hard.to_vec(), speed)?,
+            armed: false,
+            latch_held: false,
+            soft: soft.to_vec(),
+            short: Vec::new(),
+        })
+    }
+}
+
+/// The jog, as the UI shows it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct JogDto {
+    pub(crate) speed_deg: f64,
+    /// Why jogging stopped and the arm is held where it is: Clear to go on.
+    pub(crate) latched: Option<String>,
+    /// The joint being jogged, if one is.
+    pub(crate) joint: Option<usize>,
+    /// The pose a held "go to" heads for, if one is held.
+    pub(crate) target: Option<TargetDto>,
+}
+
+/// A held "go to", as the UI shows it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetDto {
+    /// The arm's goals are at the pose (as far as it reaches).
+    pub(crate) arrived: bool,
+    /// The joints (0-based) the pose takes past their soft limits: they stop
+    /// at the limit, short of it.
+    pub(crate) short: Vec<usize>,
+}
+
+/// Where the virtual hand takes a joint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HandTo {
+    Low,
+    Middle,
+    High,
+}
+
+/// One reading of the arm, whatever the link.
+pub(crate) struct Reading {
+    pub(crate) tick: u64,
+    /// The virtual arm's own time, when the backend keeps it.
+    pub(crate) t: Option<f64>,
+    /// Joint values, rad; `None` without a calibration.
+    pub(crate) q: Option<Vec<f64>>,
+    pub(crate) qd: Option<Vec<f64>>,
+    pub(crate) motors: Vec<ServoReading>,
+}
+
+// ===== wire types =====
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RangeRowDto {
+    pub(crate) min: i64,
+    pub(crate) present: i64,
+    pub(crate) max: i64,
+}
+
+/// The recording, while calibrating.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibDto {
+    pub(crate) middle_set: bool,
+    /// Each motor's lowest, present and highest position so far, encoder steps;
+    /// `None` until the middle is set.
+    pub(crate) rows: Option<Vec<RangeRowDto>>,
+    /// Why the recording stopped (a joint wrapped): set the middle again.
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StopDto {
+    pub(crate) reached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) short_deg: Option<f64>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct JointCheckDto {
+    pub(crate) low: StopDto,
+    pub(crate) high: StopDto,
+    /// Both stops off alike: the whole joint shifted, degrees.
+    pub(crate) shift_deg: Option<f64>,
+}
+
+/// The calibration check.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckDto {
+    /// The user said every joint has been to both stops: the rows are the raw
+    /// errors (`final_rows`), not the live window.
+    #[serde(rename = "final")]
+    pub(crate) final_: bool,
+    pub(crate) rows: Vec<JointCheckDto>,
+    /// Why the check ended (a reading jumped or failed): start it again.
+    pub(crate) error: Option<String>,
+}
+
+fn stop_dto(s: StopCheck) -> StopDto {
+    match s {
+        StopCheck::Reached { error_deg } => StopDto {
+            reached: true,
+            error_deg: Some(error_deg),
+            short_deg: None,
+        },
+        StopCheck::NotReached { short_deg } => StopDto {
+            reached: false,
+            error_deg: None,
+            short_deg: Some(short_deg),
+        },
+    }
+}
+
+fn joint_dto(j: &JointCheck) -> JointCheckDto {
+    JointCheckDto {
+        low: stop_dto(j.low),
+        high: stop_dto(j.high),
+        shift_deg: j.shift_deg(),
+    }
+}
+
+// ===== the state =====
+
+struct Check {
+    inner: CalibrationCheck,
+    rows: [JointCheck; 6],
+    final_: bool,
+    error: Option<String>,
+}
+
+pub(crate) struct LinkState {
+    /// `None` only for the length of a move between links.
+    link: Option<Link>,
+    latched: bool,
+    check: Option<Check>,
+    calib_rows: Option<[RangeRow; 6]>,
+    calib_error: Option<String>,
+    /// The file the session's calibration is in, once it is in one.
+    file: Option<PathBuf>,
+    /// The session's calibration is only in its autosave, not where the user chose.
+    unsaved: bool,
+    /// Something the user should know that is not an error of the last request.
+    notice: Option<String>,
+    /// This session left the motors without a calibration it connects to (an
+    /// undo that failed, a calibration that would not connect): its end says
+    /// so, whatever ends it.
+    left_uncalibrated: bool,
+    /// The app's record of what the virtual arm's motors hold: kept true on
+    /// every calibration the session connects to, so the next connect checks
+    /// the motors against what they hold now.
+    virtual_cache: Option<VirtualCache>,
+    /// The virtual arm behind a virtual bus.
+    arm: Option<VirtualArm>,
+    /// Where finished calibrations are kept; `None` keeps them nowhere.
+    calib_dir: Option<PathBuf>,
+    /// Readings without a backend's tick.
+    tick: u64,
+    /// The model's joint limits, rad: the soft limits' outer bounds.
+    limits: Option<Vec<Option<(f64, f64)>>>,
+    /// The calibrated arm's gate and jog; `None` until its first read, and
+    /// again whenever the backend is made anew.
+    gate: Option<ArmGate>,
+    /// Why the arm has no gate (no jogging), when it could not be made.
+    gate_error: Option<String>,
+    /// The jog speed, °/s: kept across calibrations.
+    jog_speed_deg: f64,
+    /// The highest hold that is over, across gates: a new gate's jog starts
+    /// with every hold up to it over (a late press of one is not a press).
+    hold_over: u64,
+    /// No motor's torque is known to be off (as last read): one that went off
+    /// by itself (an overload) is not driven on again by a jog's goals.
+    all_hold: bool,
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+impl LinkState {
+    pub(crate) fn new(
+        link: Link,
+        arm: Option<VirtualArm>,
+        file: Option<PathBuf>,
+        calib_dir: Option<PathBuf>,
+    ) -> Self {
+        LinkState {
+            link: Some(link),
+            latched: false,
+            check: None,
+            calib_rows: None,
+            calib_error: None,
+            file,
+            unsaved: false,
+            notice: None,
+            left_uncalibrated: false,
+            virtual_cache: None,
+            arm,
+            calib_dir,
+            tick: 0,
+            limits: None,
+            gate: None,
+            gate_error: None,
+            jog_speed_deg: JOG_SPEED_DEG,
+            hold_over: 0,
+            all_hold: true,
+        }
+    }
+
+    /// The model's joint limits, which jogging keeps inside.
+    pub(crate) fn set_model_limits(&mut self, limits: Vec<Option<(f64, f64)>>) {
+        self.limits = Some(limits);
+        self.reset_gate();
+    }
+
+    /// A new backend, or none: its gate is made at its first read. The holds
+    /// over stay over, the one held now with them.
+    fn reset_gate(&mut self) {
+        if let Some(mut g) = self.gate.take() {
+            g.jog.stop();
+            self.hold_over = self.hold_over.max(g.jog.over());
+        }
+        self.gate_error = None;
+    }
+
+    /// Hold `hold` is over, gate or none.
+    fn end_hold(&mut self, hold: u64) {
+        self.hold_over = self.hold_over.max(hold);
+        if let Some(g) = &mut self.gate {
+            g.jog.release(hold);
+        }
+    }
+
+    /// A request changed the torque (on, off, Stop, a check): any press ends,
+    /// and the gate re-anchors before its next goal, wherever the arm is then.
+    fn stop_jog(&mut self) {
+        if let Some(g) = &mut self.gate {
+            g.jog.stop();
+            g.armed = false;
+            g.latch_held = false;
+        }
+    }
+
+    pub(crate) fn jog(&self) -> Option<JogDto> {
+        let g = self.gate.as_ref()?;
+        Some(JogDto {
+            speed_deg: self.jog_speed_deg,
+            latched: g.jog.latched().map(str::to_string),
+            joint: g.jog.jogging().map(|(j, _)| j),
+            target: g.jog.arrived(g.monitor.last()).map(|arrived| TargetDto {
+                arrived,
+                short: g.short.clone(),
+            }),
+        })
+    }
+
+    /// The virtual arm's: keep `cache` true to its motors.
+    pub(crate) fn keeping(mut self, cache: VirtualCache) -> Self {
+        self.virtual_cache = Some(cache);
+        self
+    }
+
+    fn link(&mut self) -> &mut Link {
+        self.link.as_mut().expect("a link between moves")
+    }
+
+    pub(crate) fn link_name(&self) -> &'static str {
+        match self.link {
+            Some(Link::Arm(_)) => "arm",
+            Some(Link::Uncalibrated(_)) => "uncalibrated",
+            Some(Link::Calibrating { .. }) => "calibrating",
+            None => "uncalibrated",
+        }
+    }
+
+    /// A real arm: nothing to step, its own time.
+    pub(crate) fn real_time(&self) -> bool {
+        match &self.link {
+            Some(Link::Arm(b)) => b.real_time(),
+            _ => self.arm.is_none(),
+        }
+    }
+
+    pub(crate) fn is_estopped(&self) -> bool {
+        self.latched
+    }
+
+    /// Torque on went through and Stop has not latched since.
+    pub(crate) fn is_enabled(&self) -> bool {
+        matches!(&self.link, Some(Link::Arm(b)) if b.is_enabled())
+    }
+
+    pub(crate) fn unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    pub(crate) fn file(&self) -> Option<String> {
+        self.file.as_ref().map(|p| p.display().to_string())
+    }
+
+    pub(crate) fn notice(&self) -> Option<String> {
+        self.notice.clone().or_else(|| self.gate_error.clone())
+    }
+
+    pub(crate) fn calib(&self) -> Option<CalibDto> {
+        let Some(Link::Calibrating { middle_set, .. }) = &self.link else {
+            return None;
+        };
+        Some(CalibDto {
+            middle_set: *middle_set,
+            rows: self.calib_rows.map(|rows| {
+                rows.iter()
+                    .map(|r| RangeRowDto {
+                        min: r.min,
+                        present: r.present,
+                        max: r.max,
+                    })
+                    .collect()
+            }),
+            error: self.calib_error.clone(),
+        })
+    }
+
+    pub(crate) fn check(&self) -> Option<CheckDto> {
+        self.check.as_ref().map(|c| CheckDto {
+            final_: c.final_,
+            rows: c.rows.iter().map(joint_dto).collect(),
+            error: c.error.clone(),
+        })
+    }
+
+    // ===== every tick =====
+
+    /// Advance the virtual arm by `dt`: through the backend when there is one
+    /// (its clock keeps the time), else directly. Once, either way: the arm is
+    /// shared.
+    pub(crate) fn step(&mut self, dt: f64) -> Result<(), String> {
+        match self.link() {
+            Link::Arm(b) => b.step(dt).map_err(err),
+            _ => {
+                if let Some(a) = &self.arm {
+                    a.step(dt);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn read(&mut self) -> Result<Reading, String> {
+        match self.link.as_mut().expect("a link between moves") {
+            Link::Arm(b) => {
+                let st = b.read_state().map_err(err)?;
+                Ok(Reading {
+                    tick: st.tick,
+                    t: (!b.real_time()).then_some(st.t),
+                    qd: st.qd,
+                    q: Some(st.q),
+                    motors: b.readings().to_vec(),
+                })
+            }
+            Link::Uncalibrated(bus) | Link::Calibrating { bus, .. } => {
+                let motors = bus.read().map_err(err)?;
+                self.tick += 1;
+                Ok(Reading {
+                    tick: self.tick,
+                    t: None,
+                    q: None,
+                    qd: None,
+                    motors,
+                })
+            }
+        }
+    }
+
+    /// Each motor's torque flag, from the motors.
+    pub(crate) fn read_torque(&mut self) -> Result<Vec<bool>, String> {
+        match self.link() {
+            Link::Arm(b) => b.read_torque().map_err(err),
+            Link::Uncalibrated(bus) | Link::Calibrating { bus, .. } => Ok(bus
+                .sync_read_register("torque_enable")
+                .map_err(err)?
+                .into_iter()
+                .map(|t| t != 0)
+                .collect()),
+        }
+    }
+
+    /// The jog's loop, after a read of a calibrated arm (`q`), `dt` after the
+    /// last: the gate is made if it is new; it is armed (anchored at `q`)
+    /// whenever the arm becomes able to jog, and disarmed (any press ended)
+    /// whenever it cannot; armed, the jog's goal goes through it. A joint
+    /// that stops following, or a goal that cannot be written, latches the
+    /// jog, and the arm is held where it is.
+    /// Whether no motor's torque is known off, read before each request and
+    /// each tick. A motor that let go also ends what the latch held: Clear
+    /// then takes nothing back (the torque on does, asked for).
+    pub(crate) fn set_all_hold(&mut self, all_hold: bool) {
+        self.all_hold = all_hold;
+        if !all_hold {
+            if let Some(g) = &mut self.gate {
+                g.latch_held = false;
+            }
+        }
+    }
+
+    pub(crate) fn jog_tick(&mut self, dt: f64, q: &[f64], all_hold: bool) {
+        self.set_all_hold(all_hold);
+        let can = !self.latched
+            && all_hold
+            && self.check.is_none()
+            && matches!(&self.link, Some(Link::Arm(b)) if b.is_enabled());
+        let Some(Link::Arm(b)) = self.link.as_mut() else {
+            return;
+        };
+        if self.gate.is_none() && self.gate_error.is_none() {
+            let made = match &self.limits {
+                Some(limits) => ArmGate::new(b, limits, self.jog_speed_deg.to_radians(), q),
+                None => Err("the model's joint limits are not known".into()),
+            };
+            match made {
+                Ok(mut g) => {
+                    g.jog.release(self.hold_over);
+                    self.gate = Some(g);
+                }
+                Err(e) => self.gate_error = Some(format!("jogging is off: {e}")),
+            }
+        }
+        let Some(g) = self.gate.as_mut() else {
+            return;
+        };
+        if !can {
+            g.armed = false;
+            g.jog.stop();
+            return;
+        }
+        if !g.armed {
+            // the arm may have moved since the last goal (by hand, limp)
+            if g.monitor.reanchor(q).is_err() {
+                return;
+            }
+            g.armed = true;
+        }
+        match g.jog.tick(dt, g.monitor.last(), q) {
+            JogStep::Idle => {}
+            JogStep::Goal(goal) => {
+                // the gate's own step: the cap over this tick's time, as the
+                // jog's (a jog asking more, say its speed left higher by a
+                // speed change cut off part-way, is held to the cap)
+                let step = if dt.is_finite() {
+                    dt.clamp(0.0, JOG_MAX_DT_S)
+                } else {
+                    0.0
+                };
+                let (safe, verdict) = g.monitor.propose(&goal, step);
+                match b.command_joint_positions(&safe) {
+                    Ok(()) => g.monitor.commit(&safe, &verdict),
+                    Err(e) => {
+                        g.jog.fault(format!("a goal could not be sent ({e})"));
+                        g.armed = false;
+                        g.latch_held = b.disable().is_ok();
+                    }
+                }
+            }
+            // held where it is (goal = present): it stops pushing
+            JogStep::Latch(_) => {
+                g.armed = false;
+                g.latch_held = b.disable().is_ok();
+            }
+        }
+    }
+
+    /// The recording and the check sample the arm (every few ticks: often
+    /// enough that no hand turns a joint half a turn between two).
+    pub(crate) fn sample(&mut self) {
+        let link = self.link.as_mut().expect("a link between moves");
+        match link {
+            Link::Calibrating {
+                bus,
+                cal,
+                middle_set: true,
+                ..
+            } => match cal.sample(bus) {
+                Ok(rows) => self.calib_rows = Some(rows),
+                Err(e) => {
+                    // the recording is over: the middle has to be set again
+                    if let Link::Calibrating { middle_set, .. } = link {
+                        *middle_set = false;
+                    }
+                    self.calib_rows = None;
+                    self.calib_error = Some(e.to_string());
+                }
+            },
+            Link::Arm(b) => {
+                if let Some(c) = self
+                    .check
+                    .as_mut()
+                    .filter(|c| !c.final_ && c.error.is_none())
+                {
+                    match c.inner.sample(b.bus_mut()) {
+                        Ok(_) => c.rows = c.inner.rows(),
+                        Err(e) => c.error = Some(e.to_string()),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ===== requests =====
+
+    /// One request, by the link it finds (PR4b-DESIGN.md's table). `holding`:
+    /// some motor's torque may be on (on, or not yet read).
+    pub(crate) fn serve(&mut self, req: HwRequest, holding: bool) -> Reply {
+        // a notice stays until what it says stops being true (the arm is
+        // calibrated again, the calibration saved): another request does not
+        // clear it before the UI has seen it
+        let latched = self.latched;
+        let checking = self.check.is_some();
+        let refuse_latched = || -> Reply { Err("Stop is latched: clear it first".to_string()) };
+        match req {
+            HwRequest::Stop => self.stop(),
+            HwRequest::ClearStop => {
+                self.latched = false;
+                if let Link::Arm(b) = self.link() {
+                    b.clear_estop().map_err(err)?;
+                }
+                Ok(Vec::new())
+            }
+            HwRequest::TorqueOn => match self.link() {
+                _ if latched => refuse_latched(),
+                Link::Arm(_) if checking => {
+                    Err("end the calibration check first: it needs the arm limp".into())
+                }
+                Link::Arm(_) => {
+                    // any press ends; the gate re-anchors where the arm is held
+                    self.stop_jog();
+                    let Link::Arm(b) = self.link() else {
+                        unreachable!("matched above");
+                    };
+                    b.enable().map(|()| Vec::new()).map_err(err)
+                }
+                Link::Uncalibrated(_) => Err("calibrate the arm first".into()),
+                Link::Calibrating { .. } => Err("finish or cancel the calibration first".into()),
+            },
+            HwRequest::TorqueOff => {
+                self.stop_jog();
+                match self.link() {
+                    Link::Arm(b) => b.release_torque().map_err(err)?,
+                    Link::Uncalibrated(bus) => bus.set_torque(false).map_err(err)?,
+                    // limp already
+                    Link::Calibrating { .. } => {}
+                }
+                Ok(Vec::new())
+            }
+            HwRequest::Doctor if holding => {
+                Err("turn the torque off first: the doctor checks a limp arm".to_string())
+            }
+            HwRequest::Doctor => match self.link() {
+                Link::Calibrating { .. } => Err("finish or cancel the calibration first".into()),
+                _ => Ok(self.doctor()),
+            },
+            HwRequest::CalibrateStart => {
+                if latched {
+                    return refuse_latched();
+                }
+                self.calibrate_start()
+            }
+            HwRequest::CalibrateMiddle => match self.link() {
+                Link::Calibrating {
+                    bus,
+                    cal,
+                    middle_set,
+                    ..
+                } => {
+                    // whatever comes of it, the recording so far is over
+                    *middle_set = false;
+                    let set = cal.set_middle(bus);
+                    self.calib_error = None;
+                    self.calib_rows = None;
+                    set.map_err(err)?;
+                    if let Link::Calibrating { middle_set, .. } = self.link() {
+                        *middle_set = true;
+                    }
+                    self.sample();
+                    Ok(Vec::new())
+                }
+                _ => Err("start a calibration first".into()),
+            },
+            HwRequest::CalibrateFinish { stamp } => self.calibrate_finish(&stamp),
+            HwRequest::CalibrateCancel => match self.link() {
+                Link::Calibrating { .. } => {
+                    self.abort_calibration();
+                    Ok(Vec::new())
+                }
+                _ => Err("no calibration is under way".into()),
+            },
+            HwRequest::CalibrationSave { path } => {
+                let Link::Arm(b) = self.link() else {
+                    return Err("there is no calibration to save: calibrate first".into());
+                };
+                b.calibration()
+                    .to_calibration()
+                    .save(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                self.file = Some(path);
+                self.unsaved = false;
+                self.notice = None;
+                Ok(Vec::new())
+            }
+            HwRequest::CalibrationWrite { path } => {
+                if latched {
+                    return refuse_latched();
+                }
+                self.calibration_write(path, holding)
+            }
+            HwRequest::CheckStart => {
+                if latched {
+                    return refuse_latched();
+                }
+                if self.check.is_some() {
+                    return Err("the check is under way already".into());
+                }
+                if !matches!(self.link(), Link::Arm(_)) {
+                    return Err("calibrate the arm first".into());
+                }
+                // the check lets the arm go limp: no press outlives it
+                self.stop_jog();
+                let Link::Arm(b) = self.link() else {
+                    unreachable!("matched above");
+                };
+                let cal = *b.calibration();
+                let inner = CalibrationCheck::start(b.bus_mut(), &cal).map_err(err)?;
+                let rows = inner.rows();
+                self.check = Some(Check {
+                    inner,
+                    rows,
+                    final_: false,
+                    error: None,
+                });
+                Ok(Vec::new())
+            }
+            HwRequest::CheckDone => match self.check.as_mut() {
+                Some(c) if c.error.is_some() => {
+                    Err("the check failed part-way: end it and start it again".into())
+                }
+                Some(c) => {
+                    c.final_ = true;
+                    c.rows = c.inner.final_rows();
+                    Ok(Vec::new())
+                }
+                None => Err("no check is under way".into()),
+            },
+            HwRequest::CheckEnd => {
+                self.check = None;
+                Ok(Vec::new())
+            }
+            HwRequest::Hand { slot, to } => {
+                let Some(arm) = &self.arm else {
+                    return Err("only the virtual arm has a hand: move a real arm yourself".into());
+                };
+                if slot >= SO101_MOTORS.len() {
+                    return Err(format!("there is no joint {slot}"));
+                }
+                let deg = match to {
+                    HandTo::Middle => 0.0,
+                    _ if slot == WRIST_ROLL => {
+                        return Err("the wrist roll has no stops".into());
+                    }
+                    HandTo::Low => -HAND_PAST_DEG,
+                    HandTo::High => HAND_PAST_DEG,
+                };
+                arm.hand_to(slot, deg, HAND_DEG_PER_S);
+                Ok(Vec::new())
+            }
+            HwRequest::LetGo { slot } => {
+                let Some(arm) = &self.arm else {
+                    return Err("only the virtual arm has a hand".into());
+                };
+                if slot >= SO101_MOTORS.len() {
+                    return Err(format!("there is no joint {slot}"));
+                }
+                arm.let_go(slot);
+                Ok(Vec::new())
+            }
+            HwRequest::Jog { hold, joint, dir } => self.jog_press(hold, joint, dir, holding),
+            HwRequest::MoveTo { hold, target } => self.move_press(hold, target, holding),
+            HwRequest::JogRelease { hold } => {
+                self.end_hold(hold);
+                Ok(Vec::new())
+            }
+            HwRequest::JogSpeed { deg_per_s } => self.jog_speed(deg_per_s),
+            HwRequest::JogClear => {
+                if latched {
+                    return refuse_latched();
+                }
+                let Some(g) = self.gate.as_mut().filter(|g| g.jog.latched().is_some()) else {
+                    return Ok(Vec::new());
+                };
+                // held since the latch (and nothing since changed the torque):
+                // under torque on again, before the latch goes, so a failure
+                // leaves it latched
+                if g.latch_held {
+                    if let Some(Link::Arm(b)) = self.link.as_mut() {
+                        b.enable().map_err(err)?;
+                    }
+                }
+                g.jog.clear();
+                g.armed = false;
+                g.latch_held = false;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// A press of `hold`: refused (and the hold over) unless a calibrated arm
+    /// holds under this session's torque on, with no Stop, check or latch.
+    fn jog_press(&mut self, hold: u64, joint: usize, dir: i8, holding: bool) -> Reply {
+        if let Some(why) = self.press_refused(holding) {
+            // a heartbeat of a refused hold must not start it later
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let Some(g) = self.gate.as_mut() else {
+            unreachable!("refused without a gate");
+        };
+        let pressed = g.jog.press(hold, joint, dir);
+        self.pressed(hold, pressed)
+    }
+
+    /// A "go to" pressed: the arm joints head for `target`, each held to its
+    /// soft limits (the ones that stop short are said); the gripper stays.
+    fn move_press(&mut self, hold: u64, target: Vec<f64>, holding: bool) -> Reply {
+        if let Some(why) = self.press_refused(holding) {
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let Some(g) = self.gate.as_mut() else {
+            unreachable!("refused without a gate");
+        };
+        if target.len() != g.soft.len() {
+            let why = format!("{} joints in a pose for {}", target.len(), g.soft.len());
+            self.end_hold(hold);
+            return Err(why);
+        }
+        // every value, the gripper's too, and before the clamp (which turns
+        // an infinity into a limit)
+        if !target.iter().all(|t| t.is_finite()) {
+            let why = format!("not a pose: {target:?}");
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let mut short = Vec::new();
+        let aim = target
+            .iter()
+            .zip(&g.soft)
+            .enumerate()
+            .map(|(i, (&t, &(lo, hi)))| {
+                if i == GRIPPER {
+                    return None;
+                }
+                let held = t.clamp(lo, hi);
+                if (held - t).abs() > SHORT_RAD {
+                    short.push(i);
+                }
+                Some(held)
+            })
+            .collect();
+        let pressed = g.jog.press_target(hold, aim);
+        if pressed == Ok(true) {
+            g.short = short;
+        }
+        self.pressed(hold, pressed)
+    }
+
+    /// What a press came to: a refusal ends its hold.
+    fn pressed(&mut self, hold: u64, pressed: Result<bool, String>) -> Reply {
+        match pressed {
+            Ok(true) => Ok(Vec::new()),
+            Ok(false) => Err(HOLD_OVER.into()),
+            Err(e) => {
+                self.end_hold(hold);
+                Err(e)
+            }
+        }
+    }
+
+    /// Why a press cannot move the arm now, if it cannot.
+    fn press_refused(&self, holding: bool) -> Option<String> {
+        if self.latched {
+            Some("Stop is latched: clear it first".to_string())
+        } else if self.check.is_some() {
+            Some("end the calibration check first".into())
+        } else if let Some(why) = self.gate.as_ref().and_then(|g| g.jog.latched()) {
+            // held since the latch, not under torque on: the latch is the news
+            Some(format!("{why}; clear it first"))
+        } else {
+            match &self.link {
+                Some(Link::Arm(b)) if !(b.is_enabled() && holding) => {
+                    Some("turn the torque on first".into())
+                }
+                Some(Link::Arm(_)) if !self.all_hold => {
+                    Some("a motor's torque went off: turn the torque on again".into())
+                }
+                Some(Link::Arm(_)) if self.gate.is_none() => Some(
+                    self.gate_error
+                        .clone()
+                        .unwrap_or_else(|| "the arm is not read yet: try again".into()),
+                ),
+                Some(Link::Arm(_)) => None,
+                Some(Link::Calibrating { .. }) => {
+                    Some("finish or cancel the calibration first".into())
+                }
+                _ => Some("calibrate the arm first".into()),
+            }
+        }
+    }
+
+    /// The jog speed, °/s: the gate's ceiling, the servos' cap and the jog's
+    /// own, set together (the gate's lowered first, raised last, so no goal
+    /// outruns the servos meanwhile).
+    fn jog_speed(&mut self, deg_per_s: f64) -> Reply {
+        if !(JOG_SPEED_MIN_DEG..=JOG_SPEED_MAX_DEG).contains(&deg_per_s) {
+            return Err(format!(
+                "the jog speed goes from {JOG_SPEED_MIN_DEG} to {JOG_SPEED_MAX_DEG}°/s"
+            ));
+        }
+        let Some(Link::Arm(b)) = self.link.as_mut() else {
+            return Err("calibrate the arm first".into());
+        };
+        let v = deg_per_s.to_radians();
+        if let Some(g) = &mut self.gate {
+            let lower = g.monitor.ceiling().map_or(v, |c| c.min(v));
+            g.monitor.set_ceiling(Some(lower)).map_err(err)?;
+            b.set_speed_cap(Some(v)).map_err(err)?;
+            g.monitor.set_ceiling(Some(v)).map_err(err)?;
+            g.jog.set_speed(v)?;
+        }
+        self.jog_speed_deg = deg_per_s;
+        Ok(Vec::new())
+    }
+
+    fn stop(&mut self) -> Reply {
+        // latch first: whatever fails below, nothing is accepted after a Stop
+        self.latched = true;
+        self.stop_jog();
+        self.check = None;
+        if matches!(self.link(), Link::Calibrating { .. }) {
+            self.abort_calibration();
+        }
+        match self.link() {
+            // motors that hold keep holding where they are; a limp arm stays limp
+            Link::Arm(b) => b.estop().map(|()| Vec::new()).map_err(err),
+            // nothing drives an uncalibrated arm: it stays as it is
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn calibrate_start(&mut self) -> Reply {
+        let (mut bus, prev) = match self.link.take().expect("a link between moves") {
+            l @ Link::Calibrating { .. } => {
+                self.link = Some(l);
+                return Err("a calibration is under way already".into());
+            }
+            Link::Arm(mut b) => {
+                let prev = *b.calibration();
+                // the servos' top speed back, for whatever drives them next
+                uncap(&mut b);
+                (b.into_bus(), Some(prev))
+            }
+            Link::Uncalibrated(bus) => (bus, None),
+        };
+        self.reset_gate();
+        self.check = None;
+        match Calibrator::start(&mut bus) {
+            Ok(cal) => {
+                self.calib_rows = None;
+                self.calib_error = None;
+                self.notice = None;
+                self.link = Some(Link::Calibrating {
+                    bus,
+                    cal,
+                    prev,
+                    middle_set: false,
+                });
+                Ok(Vec::new())
+            }
+            Err(e) => {
+                // part of it may have gone through (factory calibration): undo;
+                // what the motors' torque is now is not known
+                self.restore(bus, prev, false);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn calibrate_finish(&mut self, stamp: &str) -> Reply {
+        let Link::Calibrating {
+            bus,
+            cal,
+            middle_set,
+            ..
+        } = self.link()
+        else {
+            return Err("start a calibration first".into());
+        };
+        if !*middle_set {
+            return Err("set the middle first".into());
+        }
+        // a failure leaves the recording as it was: finishing can be tried again
+        let new = cal.finish(bus).map_err(err)?;
+        let Some(Link::Calibrating { bus, .. }) = self.link.take() else {
+            unreachable!("matched above");
+        };
+        self.calib_rows = None;
+        self.calib_error = None;
+        // kept at once in a file of its own: nothing after this can lose it
+        let kept = match &self.calib_dir {
+            Some(dir) => crate::calib_files::autosave(dir, stamp, &new).map(Some),
+            None => Ok(None),
+        };
+        self.attach(bus, new);
+        if matches!(self.link, Some(Link::Arm(_))) {
+            self.unsaved = true;
+            match kept {
+                Ok(file) => self.file = file,
+                Err(e) => {
+                    self.file = None;
+                    self.notice = Some(format!(
+                        "the calibration could not be kept in a file ({e}): save it"
+                    ));
+                }
+            }
+        } else if let (Ok(Some(path)), Some(n)) = (&kept, &self.notice) {
+            // the motors hold it but it would not connect: its file is the way back
+            self.notice = Some(format!("{n}; it is kept in {}", path.display()));
+        }
+        Ok(Vec::new())
+    }
+
+    /// Write a saved calibration file to the motors: the way back from an arm
+    /// left uncalibrated.
+    fn calibration_write(&mut self, path: PathBuf, holding: bool) -> Reply {
+        if !matches!(self.link(), Link::Uncalibrated(_)) {
+            return Err("only an uncalibrated arm takes a file this way".into());
+        }
+        if holding {
+            return Err(
+                "turn the torque off first (support the arm): a new calibration under \
+                        torque would move it"
+                    .into(),
+            );
+        }
+        let cal = load(&path)?;
+        let Link::Uncalibrated(bus) = self.link() else {
+            unreachable!("matched above");
+        };
+        cal.write_to(bus).map_err(err)?;
+        bus.reset_turn_count().map_err(err)?;
+        let Some(Link::Uncalibrated(bus)) = self.link.take() else {
+            unreachable!("matched above");
+        };
+        self.attach(bus, cal);
+        if matches!(self.link, Some(Link::Arm(_))) {
+            self.file = Some(path);
+            self.unsaved = false;
+        }
+        Ok(Vec::new())
+    }
+
+    /// Undo a calibration under way: the motors get back what they held, turn
+    /// counts cleared, and the session goes back to the arm (or to an
+    /// uncalibrated one, if there was nothing to go back to or it failed).
+    fn abort_calibration(&mut self) {
+        let Some(Link::Calibrating { bus, prev, .. }) = self.link.take() else {
+            unreachable!("only while calibrating");
+        };
+        self.restore(bus, prev, true);
+    }
+
+    /// The motors get `prev` back, turn counts cleared, and the bus becomes the
+    /// arm again; with nothing to give back, or a failure, an uncalibrated arm.
+    /// `limp`: every motor is known to have let go (a calibration under way:
+    /// `Calibrator::start` let them all go), so one that does not answer now
+    /// is limp too.
+    fn restore(&mut self, mut bus: FeetechBus, prev: Option<So101Calibration>, limp: bool) {
+        self.calib_rows = None;
+        self.calib_error = None;
+        // limp first: a turn count is cleared only on a limp motor (one that
+        // holds would drive a whole turn to its goal), and a calibration is
+        // written only to a limp arm
+        let limp = bus.set_torque(false).is_ok() || limp;
+        let written = match &prev {
+            Some(p) if limp => p.write_to(&mut bus).is_ok(),
+            _ => false,
+        };
+        // a turn kept from a joint moved across its encoder's zero is cleared
+        // on every motor, whatever else failed: another tool's first goal
+        // would drive that joint a whole turn (#5324)
+        let turns = limp && bus.reset_turn_count().is_ok();
+        match prev {
+            Some(prev) if written && turns => self.attach(bus, prev),
+            _ => self.uncalibrated(bus, LEFT_UNCALIBRATED.into()),
+        }
+    }
+
+    /// The bus becomes an uncalibrated arm, saying why: no calibration, so no
+    /// file holds it and there is nothing to save.
+    fn uncalibrated(&mut self, bus: FeetechBus, why: String) {
+        self.link = Some(Link::Uncalibrated(bus));
+        self.file = None;
+        self.unsaved = false;
+        self.notice = Some(why);
+        self.left_uncalibrated = true;
+    }
+
+    /// The bus becomes the arm with `cal`; refused, it stays an uncalibrated
+    /// arm, with the port kept.
+    fn attach(&mut self, bus: FeetechBus, cal: So101Calibration) {
+        match FeetechBackend::on_bus(bus, cal, self.arm.as_ref()) {
+            // latched only inside `stop`, which latches the new backend itself
+            Ok(b) => {
+                if let Some(slot) = &self.virtual_cache {
+                    if let Ok(mut slot) = slot.lock() {
+                        if let Some((_, held)) = slot.as_mut() {
+                            *held = cal;
+                        }
+                    }
+                }
+                self.link = Some(Link::Arm(b));
+                // a new backend gets a gate of its own (leaving the arm reset
+                // it already; this holds whatever else makes one)
+                self.reset_gate();
+                // calibrated: an earlier "left uncalibrated" is over
+                self.notice = None;
+                self.left_uncalibrated = false;
+            }
+            Err((e, bus)) => self.uncalibrated(*bus, format!("{LEFT_UNCALIBRATED} ({e})")),
+        }
+    }
+
+    /// The hardware doctor on the session's own bus, against its calibration if
+    /// it has one.
+    pub(crate) fn doctor(&mut self) -> Vec<HwFindingDto> {
+        let r = match self.link() {
+            Link::Arm(b) => {
+                let cal = *b.calibration();
+                diagnose(b.bus_mut(), Some(&cal))
+            }
+            Link::Uncalibrated(bus) | Link::Calibrating { bus, .. } => diagnose(bus, None),
+        };
+        match r {
+            Ok(r) => findings_dto(r),
+            Err(e) => vec![crate::hw::finding_h001(e.to_string())],
+        }
+    }
+
+    /// The session is ending: a calibration under way is undone. Says so if the
+    /// arm is left uncalibrated.
+    pub(crate) fn close(&mut self) -> Option<String> {
+        if matches!(self.link, Some(Link::Calibrating { .. })) {
+            self.abort_calibration();
+        }
+        // the arm is left as it is: under torque on, held where it is (no
+        // goal left ahead of it, jogged or lagging), and the servos at their
+        // top speed again: a cap left in them would slow whatever drives them
+        // next (LeRobot never writes it)
+        if let Some(Link::Arm(b)) = self.link.as_mut() {
+            uncap(b);
+        }
+        // also when it happened earlier (a cancel, a Stop): the notice said it
+        // then, the end says it again
+        self.left_uncalibrated.then(|| {
+            self.notice
+                .clone()
+                .unwrap_or_else(|| LEFT_UNCALIBRATED.to_string())
+        })
+    }
+}
+
+/// The servos' top speed back, once each holding one's goal is where it is: a
+/// goal left ahead of a joint (a jog's, or one it lags) would be run to at full
+/// speed. A hold that fails leaves the cap in.
+fn uncap(b: &mut FeetechBackend) {
+    if b.disable().is_ok() {
+        let _ = b.release_speed_cap();
+    }
+}
+
+fn load(path: &Path) -> Result<So101Calibration, String> {
+    caliper::hal::Calibration::load(path)
+        .and_then(|c| So101Calibration::new(&c))
+        .map_err(|e| format!("the calibration file {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use caliper::hal::calibrate_virtual;
+
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("caliper-hw-link-{tag}-{nanos}"))
+    }
+
+    /// A calibrated virtual arm's link, as a session holds it.
+    fn arm_link(dir: Option<PathBuf>) -> (VirtualArm, So101Calibration, LinkState) {
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let l = LinkState::new(Link::Arm(b), Some(arm.clone()), None, dir);
+        (arm, cal, l)
+    }
+
+    /// The session thread's work for `secs`: the arm stepped every 10 ms and
+    /// read, the recording or check sampled every 50 ms.
+    fn run_for(l: &mut LinkState, secs: f64) {
+        for k in 0..(secs / 0.01) as usize {
+            l.step(0.01).unwrap();
+            l.read().unwrap();
+            if k % 5 == 0 {
+                l.sample();
+            }
+        }
+    }
+
+    fn ok(l: &mut LinkState, req: HwRequest) {
+        if let Err(e) = l.serve(req.clone(), false) {
+            panic!("{req:?}: {e}");
+        }
+    }
+
+    fn refused(l: &mut LinkState, req: HwRequest) -> String {
+        l.serve(req, false).unwrap_err()
+    }
+
+    /// Every joint with stops taken to `to` by hand, and there.
+    fn hand_all(l: &mut LinkState, to: HandTo) {
+        for slot in (0..6).filter(|&s| s != WRIST_ROLL) {
+            ok(l, HwRequest::Hand { slot, to });
+        }
+        run_for(l, 2.5);
+    }
+
+    fn holds(arm: &VirtualArm, cal: &So101Calibration) -> bool {
+        let mut bus = FeetechBus::virtual_so101(arm);
+        cal.differences(&mut bus).unwrap().is_empty()
+    }
+
+    /// A calibration no motor of `arm_link`'s arm holds: its pan's stops are
+    /// elsewhere.
+    fn another_calibration() -> So101Calibration {
+        let other = VirtualArm::so101();
+        other.set_stops(0, -90.0, 90.0);
+        calibrate_virtual(&other).unwrap()
+    }
+
+    /// The calibration the link's arm is connected with.
+    fn held(l: &LinkState) -> So101Calibration {
+        match &l.link {
+            Some(Link::Arm(b)) => *b.calibration(),
+            _ => panic!("not an arm: {}", l.link_name()),
+        }
+    }
+
+    fn limp(arm: &VirtualArm) -> bool {
+        (0..6).all(|i| !arm.snapshot(i).torque_on)
+    }
+
+    fn start_recording(l: &mut LinkState) {
+        ok(l, HwRequest::CalibrateStart);
+        hand_all(l, HandTo::Middle);
+        ok(l, HwRequest::CalibrateMiddle);
+    }
+
+    // ===== jogging =====
+
+    fn so101_limits() -> Vec<Option<(f64, f64)>> {
+        static LIMITS: std::sync::OnceLock<Vec<Option<(f64, f64)>>> = std::sync::OnceLock::new();
+        LIMITS
+            .get_or_init(|| {
+                let p = PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../oracle/fixtures/robots/so101.urdf"
+                ));
+                caliper::model::Model::from_urdf(&p)
+                    .expect("the SO-101 loads")
+                    .limits
+            })
+            .clone()
+    }
+
+    /// A calibrated virtual arm under the session's torque on, read once (its
+    /// jog made).
+    fn jog_link() -> (VirtualArm, LinkState) {
+        let (arm, _, mut l) = arm_link(None);
+        l.set_model_limits(so101_limits());
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(l.jog().is_some(), "{:?}", l.gate_error);
+        (arm, l)
+    }
+
+    /// `n` loops of the session thread: the arm stepped 10 ms, read, the jog's tick.
+    fn tick(l: &mut LinkState, n: usize) {
+        for _ in 0..n {
+            l.step(0.01).unwrap();
+            let q = l.read().unwrap().q.unwrap();
+            l.jog_tick(0.01, &q, true);
+        }
+    }
+
+    fn press(l: &mut LinkState, hold: u64, joint: usize, dir: i8) -> Reply {
+        l.serve(HwRequest::Jog { hold, joint, dir }, true)
+    }
+
+    /// Hold `hold` for `secs`, pressed again every 0.1 s as the UI does; the
+    /// first refusal ends it.
+    fn hold_for(l: &mut LinkState, hold: u64, joint: usize, dir: i8, secs: f64) -> Reply {
+        for k in 0..(secs / 0.01).round() as usize {
+            if k % 10 == 0 {
+                press(l, hold, joint, dir)?;
+            }
+            tick(l, 1);
+        }
+        Ok(Vec::new())
+    }
+
+    fn deg(arm: &VirtualArm) -> [f64; 6] {
+        std::array::from_fn(|i| arm.joint_deg(i))
+    }
+
+    fn goal_speeds(arm: &VirtualArm) -> Vec<i64> {
+        FeetechBus::virtual_so101(arm)
+            .sync_read_register("goal_speed")
+            .unwrap()
+    }
+
+    fn assert_still(before: [f64; 6], after: [f64; 6], but: Option<usize>, tol: f64) {
+        for i in (0..6).filter(|&i| Some(i) != but) {
+            assert!(
+                (after[i] - before[i]).abs() < tol,
+                "joint {i}: {before:?} -> {after:?}"
+            );
+        }
+    }
+
+    // Held, a joint turns at the jog speed and no other joint moves; let go,
+    // it stops at once (within the servo's lag), and the hold stays over.
+    #[test]
+    fn a_held_jog_moves_at_the_speed_and_stops_when_let_go() {
+        let (arm, mut l) = jog_link();
+        let d0 = deg(&arm);
+        hold_for(&mut l, 1, 0, 1, 1.0).unwrap();
+        assert_eq!(l.jog().unwrap().joint, Some(0));
+        let d1 = deg(&arm);
+        let moved = d1[0] - d0[0];
+        assert!((25.0..31.0).contains(&moved), "{moved}°");
+        assert_still(d0, d1, Some(0), 0.3);
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        assert_eq!(l.jog().unwrap().joint, None);
+        tick(&mut l, 100);
+        let coasted = deg(&arm)[0] - d1[0];
+        assert!((0.0..1.5).contains(&coasted), "{coasted}°");
+        assert_eq!(press(&mut l, 1, 0, 1).unwrap_err(), HOLD_OVER);
+        // and the other way
+        let d2 = deg(&arm);
+        hold_for(&mut l, 2, 0, -1, 0.5).unwrap();
+        assert!(deg(&arm)[0] < d2[0] - 10.0);
+    }
+
+    // A press not renewed (the UI gone, a lost release) ends after the
+    // heartbeat; its hold is over.
+    #[test]
+    fn a_press_not_renewed_ends_after_the_heartbeat() {
+        let (arm, mut l) = jog_link();
+        press(&mut l, 1, 2, 1).unwrap();
+        tick(&mut l, 25);
+        assert_eq!(l.jog().unwrap().joint, Some(2));
+        tick(&mut l, 10);
+        assert_eq!(l.jog().unwrap().joint, None, "0.35 s without a press");
+        let d = deg(&arm);
+        tick(&mut l, 100);
+        assert!((deg(&arm)[2] - d[2]).abs() < 1.5);
+        assert_eq!(press(&mut l, 1, 2, 1).unwrap_err(), HOLD_OVER);
+    }
+
+    // Stop mid-jog: no goal after it, and presses are refused until cleared.
+    #[test]
+    fn stop_mid_jog_sends_no_further_goal() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, 1, 1, 0.3).unwrap();
+        ok(&mut l, HwRequest::Stop);
+        assert_eq!(l.jog().unwrap().joint, None, "ended by the Stop itself");
+        let goal = arm.snapshot(1).goal;
+        press(&mut l, 1, 1, 1).unwrap_err();
+        tick(&mut l, 30);
+        assert_eq!(arm.snapshot(1).goal, goal);
+        let e = press(&mut l, 2, 1, 1).unwrap_err();
+        assert!(e.contains("Stop"), "{e}");
+    }
+
+    // A joint moved by hand while the arm was limp is not pulled back when
+    // the torque comes on and another joint jogs: the jog anchors where the
+    // arm is, not at its last goal.
+    #[test]
+    fn a_joint_moved_by_hand_while_limp_is_not_pulled_back() {
+        let (arm, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 20);
+        assert_eq!(l.jog().unwrap().joint, Some(0));
+        ok(&mut l, HwRequest::TorqueOff);
+        assert_eq!(
+            l.jog().unwrap().joint,
+            None,
+            "ended by the torque off itself"
+        );
+        let e0 = arm.joint_deg(2);
+        arm.hand_to(2, e0 + 30.0, 150.0);
+        tick(&mut l, 100);
+        arm.let_go(2);
+        let e1 = arm.joint_deg(2);
+        assert!(e1 > e0 + 25.0, "moved by hand: {e0} -> {e1}");
+        ok(&mut l, HwRequest::TorqueOn);
+        let d = deg(&arm);
+        hold_for(&mut l, 2, 0, -1, 0.5).unwrap();
+        assert_still(d, deg(&arm), Some(0), 0.5);
+        assert_eq!(l.jog().unwrap().latched, None);
+    }
+
+    // Holding still, nothing latches (the lag is measured against the
+    // anchor, not a stale goal).
+    #[test]
+    fn holding_still_never_latches() {
+        let (arm, mut l) = jog_link();
+        let d = deg(&arm);
+        tick(&mut l, 500);
+        assert_eq!(l.jog().unwrap().latched, None);
+        assert_still(d, deg(&arm), None, 0.3);
+    }
+
+    // A joint that cannot follow (an obstacle) latches the jog: the arm is
+    // held where it is (no goal ahead to strain at), presses are refused, and
+    // a hold refused is over. Clear: nothing moves until a new press, which
+    // then works.
+    #[test]
+    fn a_blocked_joint_latches_and_is_held_where_it_is() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        let e = hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
+        assert!(e.contains("clear it first"), "{e}");
+        let why = l.jog().unwrap().latched.unwrap();
+        assert!(why.contains("joint 1"), "{why}");
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() <= 2, "held where it is: {s:?}");
+        assert!(!l.is_enabled());
+        let e = press(&mut l, 2, 3, 1).unwrap_err();
+        assert!(e.contains("clear it first"), "{e}");
+        // the arm holds (the latch held it): Clear puts it under torque on again
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert_eq!(press(&mut l, 2, 3, 1).unwrap_err(), HOLD_OVER);
+        assert!(l.is_enabled(), "Clear holds it under torque again");
+        tick(&mut l, 1);
+        let d = deg(&arm);
+        tick(&mut l, 50);
+        assert_still(d, deg(&arm), None, 0.3);
+        hold_for(&mut l, 3, 0, -1, 0.5).unwrap();
+        let d1 = deg(&arm);
+        assert!(
+            d1[0] < d[0] - 10.0,
+            "back off the obstacle: {} -> {}",
+            d[0],
+            d1[0]
+        );
+        assert_still(d, d1, Some(0), 0.5);
+        assert_eq!(l.jog().unwrap().latched, None);
+    }
+
+    // A press refused before the jog sees it (torque off, a check) ends its
+    // hold too: a heartbeat of it coming late does not start it.
+    #[test]
+    fn a_refused_press_is_over() {
+        let (_, mut l) = jog_link();
+        ok(&mut l, HwRequest::TorqueOff);
+        let e = press(&mut l, 5, 0, 1).unwrap_err();
+        assert!(e.contains("torque on"), "{e}");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert_eq!(press(&mut l, 5, 0, 1).unwrap_err(), HOLD_OVER);
+        ok(&mut l, HwRequest::CheckStart);
+        let e = press(&mut l, 6, 0, 1).unwrap_err();
+        assert!(e.contains("check"), "{e}");
+        ok(&mut l, HwRequest::CheckEnd);
+        // the check left it limp: torque on again
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert_eq!(press(&mut l, 6, 0, 1).unwrap_err(), HOLD_OVER);
+        press(&mut l, 7, 0, 1).unwrap();
+    }
+
+    // The speed: the servos' cap and the jog's own together; out of range,
+    // refused and kept as it was.
+    #[test]
+    fn the_jog_speed_sets_the_servos_cap_and_the_jog() {
+        let (arm, mut l) = jog_link();
+        // 30°/s, in encoder steps (2π per 4096)
+        assert!(
+            (340..=342).contains(&goal_speeds(&arm)[0]),
+            "{:?}",
+            goal_speeds(&arm)
+        );
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 60.0 });
+        assert!(
+            (681..=683).contains(&goal_speeds(&arm)[0]),
+            "{:?}",
+            goal_speeds(&arm)
+        );
+        for bad in [4.0, 91.0, f64::NAN] {
+            refused(&mut l, HwRequest::JogSpeed { deg_per_s: bad });
+        }
+        assert_eq!(l.jog().unwrap().speed_deg, 60.0);
+        let d = deg(&arm);
+        hold_for(&mut l, 1, 0, -1, 1.0).unwrap();
+        let moved = d[0] - deg(&arm)[0];
+        assert!((52.0..61.0).contains(&moved), "{moved}°");
+    }
+
+    // At the slowest speed a whole joint's travel never latches (the servos'
+    // cap is floored to whole steps, a little under the jog's), and the jog
+    // stops at the soft limit: 3° inside the recorded stop and the model's.
+    #[test]
+    fn the_slowest_jog_crosses_a_whole_joint_and_stops_at_the_soft_limit() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 5.0 });
+        let hi = so101_limits()[0].unwrap().1.to_degrees();
+        let secs = (hi - arm.joint_deg(0)) / 5.0 + 3.0;
+        hold_for(&mut l, 1, 0, 1, secs).unwrap();
+        assert_eq!(l.jog().unwrap().latched, None);
+        let end = arm.joint_deg(0);
+        assert!(
+            end <= hi - 2.5 && end > hi - 4.0,
+            "{end}° (model limit {hi}°)"
+        );
+    }
+
+    fn move_to(l: &mut LinkState, hold: u64, target: &[f64]) -> Reply {
+        l.serve(
+            HwRequest::MoveTo {
+                hold,
+                target: target.to_vec(),
+            },
+            true,
+        )
+    }
+
+    /// Hold a "go to" `target` for `secs`, pressed again every 0.1 s.
+    fn go_for(l: &mut LinkState, hold: u64, target: &[f64], secs: f64) -> Reply {
+        for k in 0..(secs / 0.01).round() as usize {
+            if k % 10 == 0 {
+                move_to(l, hold, target)?;
+            }
+            tick(l, 1);
+        }
+        Ok(Vec::new())
+    }
+
+    fn q_now(l: &mut LinkState) -> Vec<f64> {
+        l.read().unwrap().q.unwrap()
+    }
+
+    // Held, Go to takes the arm joints to the pose on one straight line at the
+    // jog speed (the farthest joint at it, the others in proportion); the
+    // gripper stays as it is; the deck is told it is there.
+    #[test]
+    fn a_held_go_to_reaches_the_pose_on_one_line_and_leaves_the_gripper() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        let mut target = q0.clone();
+        target[0] += 0.5;
+        target[2] -= 0.25;
+        target[5] += 0.3;
+        go_for(&mut l, 1, &target, 0.5).unwrap();
+        let q = q_now(&mut l);
+        let (pan, elbow) = (q[0] - q0[0], q[2] - q0[2]);
+        // 30°/s for 0.5 s, less the servo's lag
+        assert!(pan > 0.2 && pan <= 0.5 * 30f64.to_radians() + 0.01, "{pan}");
+        assert!(
+            (elbow + 0.5 * pan).abs() < 1f64.to_radians(),
+            "{pan} {elbow}"
+        );
+        assert!(!l.jog().unwrap().target.unwrap().arrived);
+        go_for(&mut l, 1, &target, 1.0).unwrap();
+        let q = q_now(&mut l);
+        for i in 0..5 {
+            assert!(
+                (q[i] - target[i]).abs() < 0.5f64.to_radians(),
+                "joint {i}: {q:?} {target:?}"
+            );
+        }
+        assert!(
+            (q[5] - q0[5]).abs() < 0.3f64.to_radians(),
+            "the gripper moved: {q:?}"
+        );
+        assert_eq!(
+            l.jog().unwrap().target,
+            Some(TargetDto {
+                arrived: true,
+                short: vec![]
+            })
+        );
+        assert_eq!(l.jog().unwrap().joint, None);
+    }
+
+    // A tip drag is ONE hold whose target moves: its first press is where the
+    // arm is (there at once), the next ones new targets on the same hold. An
+    // arrived target must not end the hold: each new one moves the arm again.
+    #[test]
+    fn one_hold_retargeted_follows_each_new_target() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        go_for(&mut l, 7, &q0, 0.2).unwrap();
+        assert!(l.jog().unwrap().target.unwrap().arrived);
+        let mut want = q0.clone();
+        for k in 1..=3 {
+            want[1] = q0[1] + 0.05 * f64::from(k);
+            want[3] = q0[3] - 0.03 * f64::from(k);
+            move_to(&mut l, 7, &want).unwrap();
+            tick(&mut l, 1);
+            assert!(!l.jog().unwrap().target.unwrap().arrived, "target {k}");
+            // moved after a pause: paced over at most 1.5 heartbeats (jog.rs)
+            go_for(&mut l, 7, &want, 0.7).unwrap();
+            let q = q_now(&mut l);
+            assert!(
+                (q[1] - want[1]).abs() < 0.5f64.to_radians()
+                    && (q[3] - want[3]).abs() < 0.5f64.to_radians(),
+                "target {k}: {q:?} {want:?}"
+            );
+        }
+        // and a target back where it started, same hold
+        go_for(&mut l, 7, &q0, 0.9).unwrap();
+        assert!((q_now(&mut l)[1] - q0[1]).abs() < 0.5f64.to_radians());
+        assert!(l.jog().unwrap().target.unwrap().arrived);
+    }
+
+    // A pose past a joint's soft limit: that joint stops at the limit, and
+    // the deck is told which joint stops short.
+    #[test]
+    fn a_pose_past_the_soft_limits_stops_at_them_and_says_which() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        let hi = so101_limits()[0].unwrap().1;
+        let mut target = q_now(&mut l);
+        target[0] = hi + 0.2;
+        let secs = (hi.to_degrees() - arm.joint_deg(0)) / 90.0 + 1.0;
+        go_for(&mut l, 1, &target, secs).unwrap();
+        let end = arm.joint_deg(0);
+        let hi = hi.to_degrees();
+        assert!(
+            end <= hi - 2.5 && end > hi - 4.0,
+            "{end}° (model limit {hi}°)"
+        );
+        assert_eq!(
+            l.jog().unwrap().target,
+            Some(TargetDto {
+                arrived: true,
+                short: vec![0]
+            })
+        );
+    }
+
+    // Let go on the way: the arm stops there, and that hold is over.
+    #[test]
+    fn a_go_to_let_go_stops_where_it_is() {
+        let (arm, mut l) = jog_link();
+        let mut target = q_now(&mut l);
+        target[0] += 0.5;
+        go_for(&mut l, 1, &target, 0.3).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        assert_eq!(l.jog().unwrap().target, None);
+        tick(&mut l, 10);
+        let d = deg(&arm);
+        tick(&mut l, 50);
+        assert_still(d, deg(&arm), None, 0.1);
+        assert_eq!(move_to(&mut l, 1, &target).unwrap_err(), HOLD_OVER);
+    }
+
+    // A late press of a hold that is over changes nothing the deck is told:
+    // the go-to held keeps its own short joints.
+    #[test]
+    fn a_late_go_to_does_not_change_what_the_held_one_says() {
+        let (_, mut l) = jog_link();
+        let here = q_now(&mut l);
+        let mut far = here.clone();
+        far[0] = 10.0;
+        move_to(&mut l, 1, &far).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        move_to(&mut l, 2, &here).unwrap();
+        tick(&mut l, 1);
+        assert_eq!(move_to(&mut l, 1, &far).unwrap_err(), HOLD_OVER);
+        assert_eq!(l.jog().unwrap().target.unwrap().short, Vec::<usize>::new());
+    }
+
+    // A refused go-to (torque off, not a pose) ends its hold: its heartbeats
+    // start nothing once it could go.
+    #[test]
+    fn a_refused_go_to_is_over() {
+        let (_, mut l) = jog_link();
+        let target = q_now(&mut l);
+        ok(&mut l, HwRequest::TorqueOff);
+        let e = move_to(&mut l, 1, &target).unwrap_err();
+        assert!(e.contains("torque on"), "{e}");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert_eq!(move_to(&mut l, 1, &target).unwrap_err(), HOLD_OVER);
+        move_to(&mut l, 2, &target[..5]).unwrap_err();
+        assert_eq!(move_to(&mut l, 2, &target).unwrap_err(), HOLD_OVER);
+        move_to(&mut l, 3, &[f64::NAN; 6]).unwrap_err();
+        assert_eq!(move_to(&mut l, 3, &target).unwrap_err(), HOLD_OVER);
+        // an infinity (the clamp would make it a limit), a NaN the gripper
+        // would never use: not poses either
+        let mut inf = target.clone();
+        inf[0] = f64::INFINITY;
+        move_to(&mut l, 4, &inf).unwrap_err();
+        let mut nan = target.clone();
+        nan[5] = f64::NAN;
+        move_to(&mut l, 5, &nan).unwrap_err();
+        assert_eq!(l.jog().unwrap().target, None, "nothing held");
+        move_to(&mut l, 6, &target).unwrap();
+    }
+
+    // A joint that does not follow latches a go-to as it does a jog: held
+    // where it is, the go-to over.
+    #[test]
+    fn a_blocked_joint_latches_a_go_to() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        let mut target = q_now(&mut l);
+        target[0] += 0.6;
+        let e = go_for(&mut l, 1, &target, 2.0).unwrap_err();
+        assert!(e.contains("clear it first"), "{e}");
+        let jog = l.jog().unwrap();
+        assert!(jog.latched.is_some());
+        assert_eq!(jog.target, None);
+        assert!(!l.is_enabled(), "held by the latch, not under torque on");
+    }
+
+    /// The gate's last goal against the pose read now, degrees, per joint.
+    fn anchor_gap(l: &mut LinkState) -> f64 {
+        let q = l.read().unwrap().q.unwrap();
+        let last = l.gate.as_ref().unwrap().monitor.last().to_vec();
+        last.iter()
+            .zip(&q)
+            .map(|(a, b)| (a - b).abs().to_degrees())
+            .fold(0.0, f64::max)
+    }
+
+    // Requests are served several per loop: torque off and on again, or a
+    // check started and ended, between two ticks still end the press and
+    // re-anchor the gate where the arm is (a jog's last goal is ahead of the
+    // arm by its lag; a check leaves it limp).
+    #[test]
+    fn a_torque_change_between_two_ticks_ends_the_press_and_re_anchors() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        hold_for(&mut l, 1, 0, 1, 0.4).unwrap();
+        assert!(
+            anchor_gap(&mut l) > 1.0,
+            "a lag to lose: {}",
+            anchor_gap(&mut l)
+        );
+        ok(&mut l, HwRequest::TorqueOff);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(anchor_gap(&mut l) < 0.2, "{}", anchor_gap(&mut l));
+        // a check started and ended in one batch
+        press(&mut l, 2, 0, 1).unwrap();
+        tick(&mut l, 5);
+        ok(&mut l, HwRequest::CheckStart);
+        assert_eq!(l.jog().unwrap().joint, None, "ended by the check itself");
+        ok(&mut l, HwRequest::CheckEnd);
+        ok(&mut l, HwRequest::TorqueOn);
+        let d = deg(&arm);
+        tick(&mut l, 20);
+        assert_eq!(l.jog().unwrap().joint, None);
+        assert_still(d, deg(&arm), None, 0.3);
+        assert_eq!(press(&mut l, 2, 0, 1).unwrap_err(), HOLD_OVER);
+        // torque on again while jogging: the press ends there too
+        press(&mut l, 3, 0, 1).unwrap();
+        tick(&mut l, 5);
+        ok(&mut l, HwRequest::TorqueOn);
+        assert_eq!(l.jog().unwrap().joint, None);
+    }
+
+    // Ending the session right after letting go: the arm is held where it
+    // is, not left to finish its lag at the servos' top speed.
+    #[test]
+    fn the_session_ending_just_after_a_jog_holds_the_arm_where_it_is() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        hold_for(&mut l, 1, 0, 1, 0.4).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() > 10, "a lag to lose: {s:?}");
+        assert_eq!(l.close(), None);
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() <= 2, "{s:?}");
+        assert_eq!(goal_speeds(&arm), [0; 6]);
+    }
+
+    // The gate holds every goal to its own cap over the tick's time: a jog
+    // asking more (its speed left higher by a speed change cut off part-way)
+    // goes no faster than the cap.
+    #[test]
+    fn the_gate_holds_a_faster_jog_to_its_cap() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        let g = l.gate.as_mut().unwrap();
+        g.monitor.set_ceiling(Some(10f64.to_radians())).unwrap();
+        let d = deg(&arm);
+        hold_for(&mut l, 1, 0, 1, 1.0).unwrap();
+        let moved = deg(&arm)[0] - d[0];
+        assert!((8.0..11.0).contains(&moved), "{moved}°");
+    }
+
+    // A hold refused or let go of while there is no gate (calibrating), or
+    // before a calibration made a new one, stays over with the new gate.
+    #[test]
+    fn a_hold_over_stays_over_across_calibrations() {
+        let (_, mut l) = jog_link();
+        // ended by the heartbeat: only the jog knew it
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 35);
+        assert_eq!(l.jog().unwrap().joint, None);
+        ok(&mut l, HwRequest::CalibrateStart);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert_eq!(press(&mut l, 1, 0, 1).unwrap_err(), HOLD_OVER);
+        // refused, and let go of, with no gate at all
+        ok(&mut l, HwRequest::CalibrateStart);
+        press(&mut l, 2, 0, 1).unwrap_err();
+        ok(&mut l, HwRequest::JogRelease { hold: 3 });
+        ok(&mut l, HwRequest::CalibrateCancel);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        for hold in 1..=3 {
+            assert_eq!(press(&mut l, hold, 0, 1).unwrap_err(), HOLD_OVER, "{hold}");
+        }
+        press(&mut l, 4, 0, 1).unwrap();
+    }
+
+    // Clear after a latch: the torque goes on again only if the latch still
+    // holds the arm (not after a torque off, whatever the flags read), and a
+    // torque on that fails leaves it latched.
+    #[test]
+    fn clear_takes_the_arm_back_only_from_the_latch() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
+        assert!(l.jog().unwrap().latched.is_some());
+        ok(&mut l, HwRequest::TorqueOff);
+        // torque flags not known count as holding: still no torque on
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(limp(&arm));
+        assert!(!l.is_enabled());
+        assert_eq!(l.jog().unwrap().latched, None);
+        // latched again, then a motor gone when Clear tries
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        hold_for(&mut l, 2, 0, 1, 2.0).unwrap_err();
+        assert!(l.jog().unwrap().latched.is_some());
+        arm.set_mute(3, true);
+        l.serve(HwRequest::JogClear, true).unwrap_err();
+        assert!(
+            l.jog().unwrap().latched.is_some(),
+            "kept: the arm was not taken back"
+        );
+        arm.set_mute(3, false);
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(l.is_enabled());
+    }
+
+    // A motor whose torque went off by itself (an overload trip) stops the
+    // jog, and presses are refused: no goal drives it on again.
+    #[test]
+    fn a_motor_that_let_go_stops_the_jog() {
+        let (_, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 5);
+        l.step(0.01).unwrap();
+        let q = l.read().unwrap().q.unwrap();
+        l.jog_tick(0.01, &q, false);
+        assert_eq!(l.jog().unwrap().joint, None);
+        let e = press(&mut l, 2, 0, 1).unwrap_err();
+        assert!(e.contains("torque went off"), "{e}");
+    }
+
+    // A press still held when its gate goes (a calibration started, a new
+    // backend) is over with it: its heartbeats move nothing afterwards.
+    #[test]
+    fn a_press_held_when_its_gate_goes_stays_over() {
+        let (_, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 5);
+        ok(&mut l, HwRequest::CalibrateStart);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert_eq!(press(&mut l, 1, 0, 1).unwrap_err(), HOLD_OVER);
+        press(&mut l, 2, 0, 1).unwrap();
+    }
+
+    // The torque flags are read again after every request: a torque on counts
+    // for the press right behind it, before the next tick.
+    #[test]
+    fn a_torque_on_counts_for_the_press_right_behind_it() {
+        let (_, mut l) = jog_link();
+        ok(&mut l, HwRequest::TorqueOff);
+        l.step(0.01).unwrap();
+        let q = l.read().unwrap().q.unwrap();
+        l.jog_tick(0.01, &q, false);
+        ok(&mut l, HwRequest::TorqueOn);
+        l.set_all_hold(true);
+        press(&mut l, 1, 0, 1).unwrap();
+    }
+
+    // A motor that lets go while the jog is latched (an overload trip): Clear
+    // takes nothing back, the tripped motor stays off, the latch goes.
+    #[test]
+    fn clear_does_not_take_back_a_motor_that_let_go() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
+        assert!(l.jog().unwrap().latched.is_some());
+        // motor 4 trips: it boots again with its torque off
+        arm.set_plugged(3, false);
+        arm.set_plugged(3, true);
+        assert!(!arm.snapshot(3).torque_on);
+        l.set_all_hold(false);
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(!arm.snapshot(3).torque_on, "taken back by Clear");
+        assert!(!l.is_enabled());
+        assert_eq!(l.jog().unwrap().latched, None);
+    }
+
+    // Limits that leave a joint no range: no gate, said in the notice and to
+    // every press.
+    #[test]
+    fn a_gate_that_cannot_be_made_says_why() {
+        let (_, _, mut l) = arm_link(None);
+        l.set_model_limits(vec![Some((0.0, 0.01)); 6]);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(l.jog().is_none());
+        let n = l.notice().unwrap();
+        assert!(n.contains("jogging is off"), "{n}");
+        let e = press(&mut l, 1, 0, 1).unwrap_err();
+        assert!(e.contains("jogging is off"), "{e}");
+    }
+
+    // Torque off, a calibration and the end of the session give the servos
+    // their top speed back (a cap left in them would slow whatever drives
+    // them next); torque on writes the cap again.
+    #[test]
+    fn the_servos_get_their_top_speed_back() {
+        let (arm, mut l) = jog_link();
+        assert!(goal_speeds(&arm).iter().all(|&s| s > 0));
+        ok(&mut l, HwRequest::TorqueOff);
+        assert_eq!(goal_speeds(&arm), [0; 6]);
+        ok(&mut l, HwRequest::TorqueOn);
+        assert!(goal_speeds(&arm).iter().all(|&s| s > 0));
+        ok(&mut l, HwRequest::CalibrateStart);
+        assert_eq!(goal_speeds(&arm), [0; 6]);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        tick(&mut l, 1);
+        assert_eq!(l.jog().unwrap().latched, None);
+        ok(&mut l, HwRequest::TorqueOn);
+        assert!(goal_speeds(&arm).iter().all(|&s| s > 0));
+        // the session ending mid-jog: held where it is, at top speed
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 20);
+        assert_eq!(l.close(), None);
+        assert_eq!(goal_speeds(&arm), [0; 6]);
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() <= 2, "held where it is: {s:?}");
+    }
+
+    // A calibration started mid-jog: the jogged joint's goal is brought to
+    // where it is before the servos get their top speed back (a goal left
+    // ahead of it would be run to at full speed until the torque goes off).
+    #[test]
+    fn a_calibration_started_mid_jog_holds_before_it_uncaps() {
+        let (arm, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 20);
+        let at = arm.snapshot(0);
+        assert!(at.goal - at.present > 5, "the goal leads: {at:?}");
+        ok(&mut l, HwRequest::CalibrateStart);
+        assert_eq!(goal_speeds(&arm), [0; 6]);
+        // the goal register as the hold left it (the calibration then moves
+        // the homing offset, so the present reads otherwise)
+        let s = arm.snapshot(0);
+        assert!(
+            (s.goal - at.present).abs() <= 2,
+            "held at {} before the cap went: {s:?}",
+            at.present
+        );
+    }
+
+    // A hold that fails as the session ends leaves the cap in: the goal left
+    // ahead of the jogged joint is not run to at full speed.
+    #[test]
+    fn a_failed_hold_at_the_end_leaves_the_cap_in() {
+        // the answers a failing hold uses up, counted on a twin
+        let used = {
+            let (arm, mut l) = jog_link();
+            press(&mut l, 1, 0, 1).unwrap();
+            tick(&mut l, 20);
+            let before = arm.stats().corrupted;
+            arm.corrupt_next(100_000);
+            let Some(Link::Arm(b)) = l.link.as_mut() else {
+                panic!("an arm")
+            };
+            assert!(b.disable().is_err());
+            arm.corrupt_next(0);
+            (arm.stats().corrupted - before) as u32
+        };
+        let (arm, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 20);
+        arm.corrupt_next(used);
+        l.close();
+        assert!(
+            goal_speeds(&arm).iter().all(|&s| s > 0),
+            "{:?}",
+            goal_speeds(&arm)
+        );
+    }
+
+    #[test]
+    fn a_calibration_runs_through_and_is_kept_in_a_file_at_once() {
+        let dir = temp_dir("finish");
+        let (arm, old, l) = arm_link(Some(dir.clone()));
+        // the app's record starts out wrong: only the session can make it right
+        let wrong = another_calibration();
+        assert_ne!(wrong, old);
+        let cache: VirtualCache =
+            std::sync::Arc::new(std::sync::Mutex::new(Some((arm.clone(), wrong))));
+        let mut l = l.keeping(cache.clone());
+        ok(&mut l, HwRequest::CalibrateStart);
+        assert_eq!(l.link_name(), "calibrating");
+        assert!(limp(&arm));
+        assert!(l.read().unwrap().q.is_none(), "no pose while calibrating");
+        assert!(!l.calib().unwrap().middle_set);
+        hand_all(&mut l, HandTo::Middle);
+        ok(&mut l, HwRequest::CalibrateMiddle);
+        assert!(l.calib().unwrap().middle_set);
+        let e = refused(&mut l, HwRequest::CalibrateFinish { stamp: "x".into() });
+        assert!(e.contains("did not move"), "{e}");
+        hand_all(&mut l, HandTo::Low);
+        hand_all(&mut l, HandTo::High);
+        let rows = l.calib().unwrap().rows.unwrap();
+        for (i, r) in rows.iter().enumerate().filter(|(i, _)| *i != WRIST_ROLL) {
+            assert!(r.max - r.min > 1000, "{i}: {r:?}");
+        }
+        ok(
+            &mut l,
+            HwRequest::CalibrateFinish {
+                stamp: "20261207-2300".into(),
+            },
+        );
+        assert_eq!(l.link_name(), "arm");
+        assert!(l.calib().is_none());
+        assert!(l.unsaved());
+        let file = PathBuf::from(l.file().unwrap());
+        assert_eq!(file, dir.join("so101-20261207-2300.json"));
+        let new = held(&l);
+        assert!(holds(&arm, &new));
+        assert_eq!(
+            cache.lock().unwrap().as_ref().unwrap().1,
+            new,
+            "the app knows"
+        );
+        assert_eq!(load(&file).unwrap(), new);
+        // the arm it became holds
+        ok(&mut l, HwRequest::TorqueOn);
+        assert!((0..6).all(|i| arm.snapshot(i).torque_on));
+        // saved where the user chose: no longer unsaved
+        let chosen = dir.join("mine.json");
+        ok(
+            &mut l,
+            HwRequest::CalibrationSave {
+                path: chosen.clone(),
+            },
+        );
+        assert!(!l.unsaved());
+        assert_eq!(l.file().unwrap(), chosen.display().to_string());
+        assert_eq!(load(&chosen).unwrap(), new);
+    }
+
+    // Stop while calibrating: the motors get their calibration back, their
+    // turn counts cleared (the shoulder lift was moved across its encoder's
+    // zero), the arm stays limp and latched; cleared, it holds where it is.
+    #[test]
+    fn stop_mid_calibration_gives_the_motors_back_their_calibration() {
+        let (arm, old, mut l) = arm_link(None);
+        start_recording(&mut l);
+        ok(
+            &mut l,
+            HwRequest::Hand {
+                slot: 1,
+                to: HandTo::High,
+            },
+        );
+        run_for(&mut l, 1.5);
+        assert_ne!(
+            arm.snapshot(1).turns,
+            0,
+            "the lift crossed its encoder's zero"
+        );
+        ok(&mut l, HwRequest::Stop);
+        assert_eq!(l.link_name(), "arm");
+        assert!(l.is_estopped());
+        assert!(
+            matches!(&l.link, Some(Link::Arm(b)) if b.is_estopped()),
+            "the backend made anew keeps the latch"
+        );
+        assert!(holds(&arm, &old));
+        assert_eq!(arm.snapshot(1).turns, 0, "the retained turn was cleared");
+        assert!(limp(&arm), "a limp arm stays limp");
+        let e = refused(&mut l, HwRequest::TorqueOn);
+        assert!(e.contains("Stop"), "{e}");
+        let e = refused(&mut l, HwRequest::CalibrateStart);
+        assert!(e.contains("Stop"), "{e}");
+        let e = refused(&mut l, HwRequest::CheckStart);
+        assert!(e.contains("Stop"), "{e}");
+        ok(&mut l, HwRequest::LetGo { slot: 1 });
+        ok(&mut l, HwRequest::ClearStop);
+        let at = arm.joint_deg(1);
+        ok(&mut l, HwRequest::TorqueOn);
+        run_for(&mut l, 1.0);
+        let now = arm.joint_deg(1);
+        assert!(
+            (now - at).abs() < 1.0,
+            "the lift ran from {at:.1}° to {now:.1}°"
+        );
+    }
+
+    #[test]
+    fn cancel_and_the_session_ending_give_the_old_calibration_back() {
+        for cancel in [true, false] {
+            let (arm, old, mut l) = arm_link(None);
+            start_recording(&mut l);
+            hand_all(&mut l, HandTo::Low);
+            assert!(!holds(&arm, &old), "the recording changed the motors");
+            if cancel {
+                ok(&mut l, HwRequest::CalibrateCancel);
+                assert_eq!(l.link_name(), "arm");
+                assert!(l.notice().is_none());
+            } else {
+                assert_eq!(l.close(), None);
+            }
+            assert!(holds(&arm, &old), "cancel: {cancel}");
+            assert!(limp(&arm));
+            assert_eq!(held(&l), old);
+        }
+    }
+
+    // A restore that fails leaves an uncalibrated arm and says so; writing the
+    // saved file to the motors makes it the arm again.
+    #[test]
+    fn a_failed_restore_leaves_it_uncalibrated_until_its_file_is_written() {
+        let dir = temp_dir("write");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (arm, old, mut l) = arm_link(None);
+        start_recording(&mut l);
+        arm.set_mute(3, true);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        assert_eq!(l.link_name(), "uncalibrated");
+        assert!(l.notice().unwrap().contains("uncalibrated"));
+        arm.set_mute(3, false);
+        let e = refused(&mut l, HwRequest::TorqueOn);
+        assert!(e.contains("calibrate"), "{e}");
+        let file = dir.join("arm.json");
+        old.to_calibration().save(&file).unwrap();
+        let e = l
+            .serve(HwRequest::CalibrationWrite { path: file.clone() }, true)
+            .unwrap_err();
+        assert!(e.contains("torque off"), "{e}");
+        let cache: VirtualCache =
+            std::sync::Arc::new(std::sync::Mutex::new(Some((arm.clone(), old))));
+        // what the app held before is long gone from the motors
+        let mut l = l.keeping(cache.clone());
+        cache.lock().unwrap().as_mut().unwrap().1 = another_calibration();
+        assert_ne!(cache.lock().unwrap().as_ref().unwrap().1, old);
+        ok(&mut l, HwRequest::CalibrationWrite { path: file.clone() });
+        assert_eq!(l.link_name(), "arm");
+        assert_eq!(
+            cache.lock().unwrap().as_ref().unwrap().1,
+            old,
+            "the app knows"
+        );
+        assert!(holds(&arm, &old));
+        assert_eq!(l.file().unwrap(), file.display().to_string());
+        assert!(!l.unsaved());
+        ok(&mut l, HwRequest::TorqueOn);
+    }
+
+    // A start that fails part-way (the first motor's factory calibration
+    // written, the second's write never answered) is undone: the arm again,
+    // holding what it held.
+    #[test]
+    fn a_start_that_fails_part_way_is_undone() {
+        let (arm, old, mut l) = arm_link(None);
+        // the hold and the speed cap read (18 answers), torque off and the
+        // operating mode (12), the first motor's three factory writes; then
+        // the second's homing write, three tries
+        arm.corrupt_after(33, 3);
+        refused(&mut l, HwRequest::CalibrateStart);
+        assert_eq!(l.link_name(), "arm");
+        assert!(holds(&arm, &old));
+        assert!(l.notice().is_none());
+    }
+
+    // A start that fails and cannot be undone leaves an uncalibrated arm,
+    // saying so; the link is never lost.
+    #[test]
+    fn a_start_that_cannot_be_undone_leaves_it_uncalibrated() {
+        let (arm, _, mut l) = arm_link(None);
+        arm.set_mute(2, true);
+        refused(&mut l, HwRequest::CalibrateStart);
+        assert_eq!(l.link_name(), "uncalibrated");
+        assert!(l.notice().unwrap().contains("uncalibrated"));
+        arm.set_mute(2, false);
+        l.read().unwrap();
+    }
+
+    // A notice stays until what it says stops being true: another request
+    // does not clear it before the UI has seen it.
+    #[test]
+    fn a_notice_stays_until_it_no_longer_holds() {
+        let dir = temp_dir("notice");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (arm, old, mut l) = arm_link(None);
+        start_recording(&mut l);
+        arm.set_mute(3, true);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        arm.set_mute(3, false);
+        ok(&mut l, HwRequest::LetGo { slot: 1 });
+        refused(&mut l, HwRequest::TorqueOn);
+        assert!(l.notice().unwrap().contains("uncalibrated"));
+        let file = dir.join("arm.json");
+        old.to_calibration().save(&file).unwrap();
+        ok(&mut l, HwRequest::CalibrationWrite { path: file });
+        assert!(l.notice().is_none(), "calibrated again");
+    }
+
+    // Leaving a calibration with nothing to give back (the arm came
+    // uncalibrated), or with the give-back failing, still clears the turn a
+    // joint kept from crossing its encoder's zero: another tool's first goal
+    // would drive it a whole turn (#5324).
+    // An undo that fails mid-session (a cancel here) is said again when the
+    // session ends, whatever ends it; an arm that connected uncalibrated and
+    // stayed so ends plainly; a calibration given back ends plainly.
+    #[test]
+    fn a_failed_undo_is_said_again_at_the_end() {
+        let (arm, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        arm.corrupt_next(100);
+        let _ = l.serve(HwRequest::CalibrateCancel, false);
+        assert_eq!(l.link_name(), "uncalibrated");
+        let end = l.close().expect("said at the end");
+        assert!(end.starts_with(LEFT_UNCALIBRATED), "{end}");
+        // calibrated again in the same session: the end is plain
+        arm.corrupt_next(0);
+        start_recording(&mut l);
+        hand_all(&mut l, HandTo::Low);
+        hand_all(&mut l, HandTo::High);
+        ok(&mut l, HwRequest::CalibrateFinish { stamp: "x".into() });
+        assert_eq!(l.link_name(), "arm");
+        assert_eq!(l.close(), None);
+
+        let arm = VirtualArm::so101();
+        let mut l = LinkState::new(
+            Link::Uncalibrated(FeetechBus::virtual_so101(&arm)),
+            Some(arm.clone()),
+            None,
+            None,
+        );
+        assert_eq!(l.close(), None);
+
+        let (_, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        assert_eq!(l.link_name(), "arm");
+        assert_eq!(l.close(), None);
+    }
+
+    #[test]
+    fn leaving_a_calibration_clears_the_turns_whatever_else_fails() {
+        for mute in [None, Some(3)] {
+            let arm = VirtualArm::so101();
+            let cal = calibrate_virtual(&arm).unwrap();
+            let link = match mute {
+                // nothing to give back
+                None => Link::Uncalibrated(FeetechBus::virtual_so101(&arm)),
+                Some(_) => Link::Arm(FeetechBackend::virtual_so101(&arm, cal).unwrap()),
+            };
+            let mut l = LinkState::new(link, Some(arm.clone()), None, None);
+            start_recording(&mut l);
+            ok(
+                &mut l,
+                HwRequest::Hand {
+                    slot: 1,
+                    to: HandTo::High,
+                },
+            );
+            run_for(&mut l, 1.5);
+            assert_ne!(
+                arm.snapshot(1).turns,
+                0,
+                "the lift crossed its encoder's zero"
+            );
+            if let Some(m) = mute {
+                arm.set_mute(m, true);
+            }
+            ok(&mut l, HwRequest::CalibrateCancel);
+            assert_eq!(l.link_name(), "uncalibrated", "{mute:?}");
+            assert_eq!(
+                arm.snapshot(1).turns,
+                0,
+                "{mute:?}: the lift's turn was cleared"
+            );
+        }
+    }
+
+    // Dropping to uncalibrated leaves no file and nothing to save.
+    #[test]
+    fn an_arm_left_uncalibrated_has_no_file_and_nothing_unsaved() {
+        let dir = temp_dir("stale");
+        let (arm, _, mut l) = arm_link(Some(dir));
+        start_recording(&mut l);
+        hand_all(&mut l, HandTo::Low);
+        hand_all(&mut l, HandTo::High);
+        ok(&mut l, HwRequest::CalibrateFinish { stamp: "x".into() });
+        assert!(l.unsaved() && l.file().is_some());
+        start_recording(&mut l);
+        arm.set_mute(3, true);
+        ok(&mut l, HwRequest::CalibrateCancel);
+        assert_eq!(l.link_name(), "uncalibrated");
+        assert!(!l.unsaved());
+        assert!(l.file().is_none());
+    }
+
+    // A middle that cannot be set ends the recording: no rows from before.
+    #[test]
+    fn a_middle_that_fails_leaves_no_rows_behind() {
+        let (arm, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        hand_all(&mut l, HandTo::Low);
+        assert!(l.calib().unwrap().rows.is_some());
+        arm.set_mute(2, true);
+        refused(&mut l, HwRequest::CalibrateMiddle);
+        let c = l.calib().unwrap();
+        assert!(!c.middle_set);
+        assert!(c.rows.is_none());
+    }
+
+    // A check that failed part-way cannot be made final.
+    #[test]
+    fn a_failed_check_cannot_be_made_final() {
+        let (arm, _, mut l) = arm_link(None);
+        ok(&mut l, HwRequest::CheckStart);
+        arm.set_mute(2, true);
+        l.sample();
+        arm.set_mute(2, false);
+        assert!(l.check().unwrap().error.is_some());
+        let e = refused(&mut l, HwRequest::CheckDone);
+        assert!(e.contains("start it again"), "{e}");
+        assert!(!l.check().unwrap().final_);
+        ok(&mut l, HwRequest::CheckEnd);
+    }
+
+    // The session ending with a calibration it cannot undo says so.
+    #[test]
+    fn ending_with_a_calibration_it_cannot_undo_says_so() {
+        let (arm, _, mut l) = arm_link(None);
+        start_recording(&mut l);
+        arm.set_mute(0, true);
+        assert!(l.close().unwrap().contains("uncalibrated"));
+    }
+
+    #[test]
+    fn the_check_runs_on_a_limp_arm_and_ends() {
+        let (arm, _, mut l) = arm_link(None);
+        ok(&mut l, HwRequest::TorqueOn);
+        ok(&mut l, HwRequest::CheckStart);
+        assert!(limp(&arm));
+        let e = refused(&mut l, HwRequest::TorqueOn);
+        assert!(e.contains("check"), "{e}");
+        let e = refused(&mut l, HwRequest::CheckStart);
+        assert!(e.contains("under way"), "{e}");
+        hand_all(&mut l, HandTo::Low);
+        hand_all(&mut l, HandTo::High);
+        let live = l.check().unwrap();
+        assert!(!live.final_);
+        for (i, r) in live.rows.iter().enumerate() {
+            assert!(r.low.reached && r.high.reached, "{i}: {r:?}");
+        }
+        ok(&mut l, HwRequest::CheckDone);
+        let fin = l.check().unwrap();
+        assert!(fin.final_);
+        for (i, r) in fin
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != WRIST_ROLL)
+        {
+            for s in [&r.low, &r.high] {
+                assert!(s.error_deg.unwrap().abs() < 3.0, "{i}: {r:?}");
+            }
+        }
+        // final: the arm moving on, or a reading failing, no longer changes it
+        hand_all(&mut l, HandTo::Middle);
+        arm.set_mute(2, true);
+        for _ in 0..3 {
+            l.sample();
+        }
+        arm.set_mute(2, false);
+        assert_eq!(l.check().unwrap(), fin);
+        ok(&mut l, HwRequest::CheckEnd);
+        assert!(l.check().is_none());
+        ok(&mut l, HwRequest::TorqueOn);
+    }
+
+    // A joint that wraps while recording ends the recording: set the middle
+    // again.
+    #[test]
+    fn a_wrap_while_recording_asks_for_the_middle_again() {
+        let (_, _, mut l) = arm_link(None);
+        ok(&mut l, HwRequest::CalibrateStart);
+        // the "middle" set with the pan at its low stop: its travel to the high
+        // one is more than half a turn
+        hand_all(&mut l, HandTo::Low);
+        ok(&mut l, HwRequest::CalibrateMiddle);
+        ok(
+            &mut l,
+            HwRequest::Hand {
+                slot: 0,
+                to: HandTo::High,
+            },
+        );
+        run_for(&mut l, 2.5);
+        let c = l.calib().unwrap();
+        assert!(!c.middle_set);
+        assert!(c.error.unwrap().contains("wrapped"));
+        assert!(c.rows.is_none());
+        let e = refused(&mut l, HwRequest::CalibrateFinish { stamp: "x".into() });
+        assert!(e.contains("middle"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_autosave_says_so_and_leaves_it_unsaved() {
+        // a file where the folder should be
+        let dir = temp_dir("blocked");
+        std::fs::write(&dir, b"").unwrap();
+        let (_, _, mut l) = arm_link(Some(dir));
+        start_recording(&mut l);
+        hand_all(&mut l, HandTo::Low);
+        hand_all(&mut l, HandTo::High);
+        ok(&mut l, HwRequest::CalibrateFinish { stamp: "x".into() });
+        assert_eq!(l.link_name(), "arm");
+        assert!(l.file().is_none());
+        assert!(l.unsaved());
+        assert!(l.notice().unwrap().contains("save it"));
+    }
+
+    #[test]
+    fn what_each_link_refuses() {
+        let (_, _, mut l) = arm_link(None);
+        for (req, why) in [
+            (HwRequest::CalibrateMiddle, "start a calibration"),
+            (HwRequest::CalibrateCancel, "no calibration"),
+            (HwRequest::CheckDone, "no check"),
+            (
+                HwRequest::CalibrationWrite {
+                    path: "/x.json".into(),
+                },
+                "uncalibrated",
+            ),
+            (
+                HwRequest::Hand {
+                    slot: 4,
+                    to: HandTo::Low,
+                },
+                "no stops",
+            ),
+            (
+                HwRequest::Hand {
+                    slot: 6,
+                    to: HandTo::Middle,
+                },
+                "no joint 6",
+            ),
+        ] {
+            let e = refused(&mut l, req.clone());
+            assert!(e.contains(why), "{req:?}: {e}");
+        }
+        ok(&mut l, HwRequest::CalibrateStart);
+        for (req, why) in [
+            (HwRequest::TorqueOn, "calibration first"),
+            (HwRequest::Doctor, "calibration first"),
+            (HwRequest::CalibrateStart, "under way"),
+            (HwRequest::CheckStart, "calibrate"),
+            (
+                HwRequest::CalibrationSave {
+                    path: "/x.json".into(),
+                },
+                "calibrate first",
+            ),
+        ] {
+            let e = refused(&mut l, req.clone());
+            assert!(e.contains(why), "{req:?}: {e}");
+        }
+        // a real arm has no hand
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut real = LinkState::new(Link::Arm(b), None, None, None);
+        let e = refused(
+            &mut real,
+            HwRequest::Hand {
+                slot: 0,
+                to: HandTo::Low,
+            },
+        );
+        assert!(e.contains("yourself"), "{e}");
+    }
+}

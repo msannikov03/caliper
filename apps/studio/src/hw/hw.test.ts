@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyHwEvent,
   connectBlocker,
+  connectNote,
   hwControls,
   hwEndedPatch,
   hwFlushFate,
@@ -40,6 +41,13 @@ const info = (p: Partial<HwInfo> = {}): HwInfo => ({
 });
 
 const event = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
+  link: "arm",
+  calib: null,
+  check: null,
+  jog: null,
+  file: null,
+  unsaved: false,
+  notice: null,
   sessionId: 3,
   tick: 10,
   t: 0.1,
@@ -225,11 +233,15 @@ describe("readouts", () => {
   });
 
   it("says what Connect is waiting for", () => {
-    expect(connectBlocker(VIRTUAL_PORT, null, false)).toContain("load the SO-101");
-    expect(connectBlocker(null, null, true)).toBe("pick a port");
-    expect(connectBlocker("/dev/ttyACM0", null, true)).toContain("calibration file");
-    expect(connectBlocker("/dev/ttyACM0", "/x/cal.json", true)).toBeNull();
-    expect(connectBlocker(VIRTUAL_PORT, null, true)).toBeNull();
+    expect(connectBlocker(VIRTUAL_PORT, false)).toContain("load the SO-101");
+    expect(connectBlocker(null, true)).toBe("pick a port");
+    // a real arm without its file connects too: uncalibrated, to calibrate it
+    expect(connectBlocker("/dev/ttyACM0", true)).toBeNull();
+    expect(connectBlocker(VIRTUAL_PORT, true)).toBeNull();
+    expect(connectNote("/dev/ttyACM0", null)).toContain("uncalibrated");
+    expect(connectNote("/dev/ttyACM0", "/x/cal.json")).toBeNull();
+    expect(connectNote(VIRTUAL_PORT, null)).toBeNull();
+    expect(connectNote(null, null)).toBeNull();
   });
 
   it("recognises the SO-101 as the backend does", () => {
@@ -240,3 +252,49 @@ describe("readouts", () => {
     expect(isSo101(null)).toBe(false);
   });
 });
+
+describe("the controls while calibrating, checking, uncalibrated", () => {
+  const limp = { holding: false, enabled: false, motors: motors([false, false, false, false, false, false]) };
+  it("keep the torque off with the reason, and say there is no pose", () => {
+    const cal = hwControls(info({ ...limp, link: "calibrating" }));
+    expect(cal.label).toBe("Calibrating");
+    expect(cal.torque).toMatchObject({ label: "Torque on", disabled: true });
+    expect(cal.torque.title).toContain("calibration");
+    expect(cal.doctor.disabled).toBe(true);
+    expect(cal.detail).toContain("No pose");
+    const un = hwControls(info({ ...limp, link: "uncalibrated" }));
+    expect(un.label).toBe("Uncalibrated");
+    expect(un.torque.disabled).toBe(true);
+    // the doctor runs on an uncalibrated arm: it is how to find out why
+    expect(un.doctor.disabled).toBe(false);
+    const chk = hwControls(info({ ...limp, link: "arm", check: { final: false, rows: [], error: null } }));
+    expect(chk.label).toBe("Checking");
+    expect(chk.torque.disabled).toBe(true);
+    expect(chk.torque.title).toContain("check");
+    expect(chk.detail).toBeNull();
+  });
+
+  it("letting go is never held back", () => {
+    const c = hwControls(info({ link: "uncalibrated", holding: true, motors: motors([true, true, true, true, true, true]) }));
+    expect(c.torque).toMatchObject({ label: "Torque off", disabled: false });
+  });
+
+  it("the latch still outranks them", () => {
+    expect(hwControls(info({ ...limp, link: "calibrating", estopped: true })).label).toBe("Stopped · limp");
+  });
+});
+
+describe("an end that left the arm uncalibrated", () => {
+  it("does not say the arm is left as it was", () => {
+    const p = hwEndedPatch({
+      sessionId: 3,
+      reason: "error: elbow_flex (id 3) did not answer; the arm is left uncalibrated: calibrate it again",
+      findings: [],
+    });
+    expect(p.hwError).toContain("left uncalibrated");
+    expect(p.hwError).not.toContain("as it was");
+    const lost = hwEndedPatch({ sessionId: 3, reason: "error: elbow_flex (id 3) did not answer", findings: [] });
+    expect(lost.hwError).toContain("It is left as it was");
+  });
+});
+

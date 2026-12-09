@@ -448,3 +448,21 @@
 .plan-report dd.bad {
   color: var(--danger);
 }
+
+/* the real arm's jog speed */
+.deck-speed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.deck-speed input {
+  width: 110px;
+}
+.deck-speed .mono {
+  min-width: 4.5em;
+}
+
+/* the jog latched: why, while the arm holds where it is */
+.deck-latch {
+  color: var(--danger);
+}

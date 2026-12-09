@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -19,10 +19,11 @@ vi.mock("@xyflow/react", () => ({
 }));
 
 import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
-import { _flushHw, _resetHw } from "./hwSlice";
-import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwStateEvent } from "./hw";
+import { _flushHw, _resetHw, goToNote, hwCanJog } from "./hwSlice";
+import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwInfo, type HwStateEvent } from "./hw";
 import wire from "./wire.fixture.json";
 
 const mockInvoke = vi.mocked(invoke);
@@ -42,6 +43,13 @@ const ROBOT = {
 const Q0 = [0, 0, 0, 0, 0, 0];
 
 const state = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
+  link: "arm",
+  calib: null,
+  check: null,
+  jog: null,
+  file: null,
+  unsaved: false,
+  notice: null,
   sessionId: 7,
   tick: 1,
   t: 0.01,
@@ -441,6 +449,87 @@ describe("a connected arm", () => {
     expect(s.hwBusy).toBe(false);
   });
 
+  // An event and a command's reply are not ordered: the end can land after
+  // the disconnect's reply, and it may say the arm is left uncalibrated.
+  it("a disconnect's end that lands after its reply still says what it says", async () => {
+    vi.useFakeTimers();
+    try {
+      let done = false;
+      const d = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done = true));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useStore.getState().hw).not.toBeNull();
+      emit("hw://ended", {
+        sessionId: 7,
+        reason: "error: the arm is left uncalibrated: write a saved file to its motors",
+        findings: [],
+      });
+      // the end ends the wait: no time passes
+      await vi.advanceTimersByTimeAsync(0);
+      expect(done).toBe(true);
+      await d;
+      const s = useStore.getState();
+      expect(s.hw).toBeNull();
+      expect(s.hwError).toContain("left uncalibrated");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("two disconnects in one wait share it: the end lets both go at once", async () => {
+    vi.useFakeTimers();
+    try {
+      const done = [false, false];
+      const d1 = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done[0] = true));
+      await vi.advanceTimersByTimeAsync(0);
+      const d2 = useStore
+        .getState()
+        .disconnectHw()
+        .then(() => (done[1] = true));
+      await vi.advanceTimersByTimeAsync(0);
+      emit("hw://ended", { sessionId: 7, reason: "stopped", findings: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(done).toEqual([true, true]);
+      await Promise.all([d1, d2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // a wait cut short by a reset (between tests) tears nothing down: the
+  // session there may be a new one under the same id
+  it("a wait ended by a reset tears nothing down", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = useStore.getState().disconnectHw();
+      await vi.advanceTimersByTimeAsync(0);
+      const hw = useStore.getState().hw;
+      _resetHw();
+      useStore.setState({ hw });
+      await d;
+      expect(useStore.getState().hw).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a disconnect whose end never lands tears down by itself", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = useStore.getState().disconnectHw();
+      await vi.advanceTimersByTimeAsync(600);
+      await d;
+      expect(useStore.getState().hw).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a disconnect clears the old session's findings and error", async () => {
     useStore.setState({ hwFindings: [], hwError: "stale" });
     await useStore.getState().disconnectHw();
@@ -482,5 +571,578 @@ describe("a connected arm", () => {
     mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_doctor" ? [] : undefined));
     await useStore.getState().hwDoctor();
     expect(useStore.getState().hwFindings).toEqual([]);
+  });
+});
+
+describe("what a held go-to says", () => {
+  const names = ["shoulder_pan", "shoulder_lift", "elbow_flex"];
+  it("going, there, and the joints that stop short", () => {
+    expect(goToNote({ arrived: false, short: [] }, names)).toBe("going…");
+    expect(goToNote({ arrived: true, short: [] }, names)).toBe("there · let go");
+    expect(goToNote({ arrived: false, short: [1] }, names)).toBe("shoulder_lift stops short: past the arm's range");
+    expect(goToNote({ arrived: true, short: [0, 2] }, names)).toBe(
+      "shoulder_pan, elbow_flex stop short: past the arm's range · there",
+    );
+    expect(goToNote({ arrived: false, short: [7] }, names)).toMatch(/^joint 8 stops short/);
+  });
+});
+
+describe("dragging the tip of a real arm", () => {
+  const AT = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+  const POSE = Array.from({ length: 16 }, (_, i) => (i % 5 === 0 ? 1 : 0));
+  let solution = AT;
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    solution = AT;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_move_to") return true;
+      if (cmd === "solve_ik_governed") return { q: solution, success: true, residual: 0 };
+      return undefined;
+    });
+    useStore.setState((st) => ({
+      robot: { ...ROBOT, frames: [{ name: "moving_jaw" }], tip: 0 } as unknown as RobotInfo,
+      q: AT,
+      hw: {
+        ...st.hw!,
+        seen: true,
+        link: "arm",
+        holding: true,
+        enabled: true,
+        estopped: false,
+        check: null,
+        jog: { speedDeg: 30, latched: null, joint: null, target: null },
+      },
+    }));
+  });
+  afterEach(() => {
+    useStore.getState().hwDragEnd();
+    vi.useRealTimers();
+  });
+  const moves = () => invoked("hw_move_to").map(([, a]) => a as { hold: number; target: number[] });
+
+  it("starts only when the arm can move now", () => {
+    useStore.setState((st) => ({ hw: { ...st.hw!, enabled: false } }));
+    useStore.getState().hwDragStart();
+    expect(moves()).toHaveLength(0);
+  });
+
+  it("holds where the arm is, solves with the gripper locked off the last target, then follows", async () => {
+    useStore.getState().hwDragStart();
+    expect(moves()[0]).toEqual({ sessionId: 7, hold: moves()[0].hold, target: AT });
+    solution = AT.map((x, i) => (i === 5 ? 1.2 : x + 0.05));
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invoked("solve_ik_governed")[0][1]).toEqual({
+      req: { target: POSE, seed: AT, frame: "moving_jaw", locked: [5], positionFirst: true },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    const last = moves()[moves().length - 1];
+    expect(last.target).toEqual(AT.map((x, i) => (i === 5 ? x : x + 0.05)));
+    expect(new Set(moves().map((m) => m.hold)).size).toBe(1);
+    useStore.getState().hwDragEnd();
+    expect(invoked("hw_jog_release")).toEqual([["hw_jog_release", { sessionId: 7, hold: last.hold }]]);
+    const n = moves().length;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(moves()).toHaveLength(n);
+  });
+
+  it("a pointer let go anywhere, the window's focus or a hidden tab end the drag", () => {
+    const ends: (() => void)[] = [
+      () => window.dispatchEvent(new Event("pointerup")),
+      () => window.dispatchEvent(new Event("pointercancel")),
+      () => window.dispatchEvent(new Event("blur")),
+      () => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      },
+    ];
+    for (const [k, end] of ends.entries()) {
+      useStore.getState().hwDragStart();
+      end();
+      expect(invoked("hw_jog_release"), `way ${k}`).toHaveLength(k + 1);
+    }
+  });
+
+  it("listens for a let go in the capture phase, and takes every listener away when it ends", () => {
+    const on = vi.spyOn(window, "addEventListener");
+    const off = vi.spyOn(window, "removeEventListener");
+    const docOff = vi.spyOn(document, "removeEventListener");
+    useStore.getState().hwDragStart();
+    const up = on.mock.calls.find(([t]) => t === "pointerup")!;
+    expect(up[2]).toBe(true);
+    expect(on.mock.calls.find(([t]) => t === "pointercancel")![2]).toBe(true);
+    useStore.getState().hwDragEnd();
+    // removed as added: the same function, the same phase
+    expect(off.mock.calls).toContainEqual(["pointerup", up[1], true]);
+    expect(docOff.mock.calls.map(([t]) => t)).toContain("visibilitychange");
+    on.mockRestore();
+    off.mockRestore();
+    docOff.mockRestore();
+  });
+
+  it("onEnd runs once, however the drag ends: let go, blur, the session ending, the hold dying; at once if it cannot start", async () => {
+    const ends: [string, () => Promise<unknown> | void][] = [
+      ["drag end", () => useStore.getState().hwDragEnd()],
+      ["blur", () => void window.dispatchEvent(new Event("blur"))],
+      ["a second start", () => useStore.getState().hwDragStart()],
+      [
+        "the hold dying",
+        () => {
+          mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? false : undefined));
+          return vi.advanceTimersByTimeAsync(100);
+        },
+      ],
+    ];
+    for (const [way, end] of ends) {
+      const onEnd = vi.fn();
+      useStore.getState().hwDragStart(onEnd);
+      await end();
+      expect(onEnd, way).toHaveBeenCalledTimes(1);
+      useStore.getState().hwDragEnd();
+      window.dispatchEvent(new Event("pointerup"));
+      expect(onEnd, way).toHaveBeenCalledTimes(1);
+      useStore.getState().hwDragEnd();
+    }
+    const onEnd = vi.fn();
+    useStore.setState((st) => ({ hw: { ...st.hw!, enabled: false } }));
+    useStore.getState().hwDragStart(onEnd);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("the hold dying on its own takes the listeners away (no let go needed)", async () => {
+    const off = vi.spyOn(window, "removeEventListener");
+    useStore.getState().hwDragStart();
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? false : undefined));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(off.mock.calls.map(([t]) => t)).toEqual(expect.arrayContaining(["pointerup", "pointercancel", "blur"]));
+    expect(invoked("hw_jog_release")).toHaveLength(1);
+    off.mockRestore();
+  });
+
+  it("the leash is against the arm as it is now: a frame held back goes once the arm has caught up", async () => {
+    const d = (x: number) => (x * Math.PI) / 180;
+    const s1 = AT.map((x, i) => (i === 1 ? x + d(15) : x));
+    const s2 = s1.map((x, i) => (i === 1 ? x + d(18) : x)); // 33° ahead of AT
+    useStore.getState().hwDragStart();
+    solution = s1;
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(0);
+    solution = s2;
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(moves()[moves().length - 1].target).toEqual(s1);
+    useStore.setState({ q: s1 }); // the arm read where s1 is
+    await vi.advanceTimersByTimeAsync(200);
+    expect(moves()[moves().length - 1].target).toEqual(s2);
+  });
+
+  describe("a Cartesian jog (the tool along a base axis, hold-to-run)", () => {
+    const TOOL = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.2, 0, 0.1, 1];
+    const solves = () =>
+      invoked("solve_ik_governed").map(([, a]) => (a as { req: { target: number[] } }).req.target);
+    beforeEach(() => useStore.setState({ frames: [TOOL] }));
+
+    it("holds where the arm is at once, then asks for the tool moved along the axis at the tool speed", async () => {
+      useStore.getState().hwCartStart(2, 1);
+      expect(moves()[0].target).toEqual(AT);
+      expect(solves()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(200);
+      // 30°/s → 50 mm/s: 4 ticks of 50 ms = 10 mm up
+      expect(solves()).toHaveLength(4);
+      expect(solves()[3][14]).toBeCloseTo(0.11, 12);
+      expect(solves()[3].slice(0, 14)).toEqual(TOOL.slice(0, 14));
+      expect(new Set(moves().map((m) => m.hold)).size).toBe(1);
+      useStore.getState().hwDragEnd();
+      expect(invoked("hw_jog_release")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(solves(), "the timer stopped").toHaveLength(4);
+    });
+
+    it("at the jog speed set, the other way", async () => {
+      useStore.setState({ hwJogSpeed: 90 });
+      useStore.getState().hwCartStart(0, -1);
+      await vi.advanceTimersByTimeAsync(100);
+      // 90°/s → 150 mm/s: 2 ticks = 15 mm along −x
+      expect(solves()[1][12]).toBeCloseTo(0.2 - 0.015, 12);
+    });
+
+    it("a let go anywhere stops it, as a drag", async () => {
+      const onEnd = vi.fn();
+      useStore.getState().hwCartStart(1, 1, onEnd);
+      await vi.advanceTimersByTimeAsync(100);
+      window.dispatchEvent(new Event("pointerup"));
+      expect(onEnd).toHaveBeenCalledTimes(1);
+      const n = solves().length;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(solves()).toHaveLength(n);
+    });
+
+    it("ended, its timer is gone: a tip drag started after gets none of its frames", async () => {
+      useStore.getState().hwCartStart(2, 1);
+      await vi.advanceTimersByTimeAsync(100);
+      useStore.getState().hwDragEnd();
+      useStore.getState().hwDragStart();
+      const n = solves().length;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(solves()).toHaveLength(n);
+      // and a second jog's timer replaces the first's
+      useStore.getState().hwCartStart(0, 1);
+      useStore.getState().hwCartStart(1, 1);
+      await vi.advanceTimersByTimeAsync(100);
+      const after = solves().slice(n);
+      expect(after.length).toBeGreaterThan(0);
+      expect(after.every((t) => t[12] === TOOL[12] && t[13] > TOOL[13])).toBe(true);
+    });
+
+    it("nothing without the tool's pose or an arm that can move; onEnd at once", async () => {
+      for (const p of [{ frames: [] }, { hw: { ...useStore.getState().hw!, enabled: false } }]) {
+        const before = useStore.getState();
+        useStore.setState(p as never);
+        const onEnd = vi.fn();
+        useStore.getState().hwCartStart(2, 1, onEnd);
+        expect(onEnd).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(moves()).toHaveLength(0);
+        expect(solves()).toHaveLength(0);
+        useStore.setState({ frames: before.frames, hw: before.hw });
+      }
+    });
+  });
+
+  it("the session ending ends the drag", async () => {
+    const onEnd = vi.fn();
+    useStore.getState().hwDragStart(onEnd);
+    // no end event here: the disconnect tears down once its wait for one runs out
+    const d = useStore.getState().disconnectHw();
+    await vi.advanceTimersByTimeAsync(600);
+    await d;
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    useStore.getState().hwDragTo([1]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invoked("solve_ik_governed")).toHaveLength(0);
+  });
+
+  it("a second start lets the first drag go; an end takes its listeners away", async () => {
+    const off = vi.spyOn(window, "removeEventListener");
+    useStore.getState().hwDragStart();
+    const first = moves()[0].hold;
+    useStore.getState().hwDragStart();
+    expect(invoked("hw_jog_release")).toEqual([["hw_jog_release", { sessionId: 7, hold: first }]]);
+    expect(off.mock.calls.map(([t]) => t)).toEqual(expect.arrayContaining(["pointerup", "pointercancel", "blur"]));
+    const n = moves().length;
+    await vi.advanceTimersByTimeAsync(300);
+    // only the second hold presses on
+    expect(new Set(moves().slice(n).map((m) => m.hold))).toEqual(new Set([moves()[n - 1].hold]));
+    expect(moves()[n - 1].hold).not.toBe(first);
+    off.mockRestore();
+  });
+
+  it("a frame that would swing the arm far is not followed, and says why", async () => {
+    useStore.getState().hwDragStart();
+    solution = AT.map((x, i) => (i === 1 ? x + 1.0 : x));
+    useStore.getState().hwDragTo(POSE);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(useStore.getState().hwError).toMatch(/big swing/);
+    expect(moves()[moves().length - 1].target).toEqual(AT);
+  });
+});
+
+describe("jogging", () => {
+  beforeEach(async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+  });
+
+  it("a press names its session and hold, goes out while a request is, and leaves busy alone", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_jog" ? true : undefined));
+    useStore.setState({ hwBusy: true });
+    expect(await useStore.getState().hwJogPress(3, 2, -1)).toBe(true);
+    // as the backend reads it (pinned in the wire fixture)
+    expect(invoked("hw_jog")[0][1]).toEqual(wire.jogReq);
+    expect(useStore.getState().hwBusy).toBe(true);
+    useStore.getState().hwJogRelease(3);
+    expect(invoked("hw_jog_release")[0][1]).toEqual({ sessionId: 7, hold: 3 });
+  });
+
+  it("a go-to press names its session, hold and pose, and leaves busy alone; refused, it is not on", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_move_to" ? true : undefined));
+    useStore.setState({ hwBusy: true });
+    expect(await useStore.getState().hwMovePress(4, [0, 0.5, -0.25, 0, 0, 0])).toBe(true);
+    // as the backend reads it (pinned in the wire fixture)
+    expect(invoked("hw_move_to")[0][1]).toEqual(wire.moveReq);
+    expect(useStore.getState().hwBusy).toBe(true);
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_move_to") throw "turn the torque on first";
+      return undefined;
+    });
+    expect(await useStore.getState().hwMovePress(5, [0, 0, 0, 0, 0, 0])).toBe(false);
+    expect(useStore.getState().hwError).toContain("torque on");
+  });
+
+  it("a press answered false, refused, or for a session that ended is not on", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "hw_jog" ? false : undefined));
+    expect(await useStore.getState().hwJogPress(1, 0, 1)).toBe(false);
+    expect(useStore.getState().hwError).toBeNull();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_jog") throw "joint 2 is 8.6° from where it was sent; clear it first";
+      return undefined;
+    });
+    expect(await useStore.getState().hwJogPress(2, 0, 1)).toBe(false);
+    expect(useStore.getState().hwError).toContain("clear it first");
+    // the session ends while the press is out: not on, and no error for whatever comes next
+    let answer!: (on: boolean) => void;
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === "hw_jog" ? new Promise((r) => (answer = r as (on: boolean) => void)) : Promise.resolve(undefined),
+    );
+    useStore.setState({ hwError: null });
+    const out = useStore.getState().hwJogPress(4, 0, 1);
+    useStore.setState({ hw: null });
+    answer(true);
+    expect(await out).toBe(false);
+  });
+
+  it("without a session nothing is sent", async () => {
+    useStore.setState({ hw: null });
+    expect(await useStore.getState().hwJogPress(1, 0, 1)).toBe(false);
+    useStore.getState().hwJogRelease(1);
+    await useStore.getState().hwSetJogSpeed(60);
+    expect(mockInvoke.mock.calls.filter(([c]) => String(c).startsWith("hw_jog"))).toHaveLength(0);
+  });
+
+  it("a release lost on the way is no error", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_jog_release") throw "gone";
+      return undefined;
+    });
+    useStore.getState().hwJogRelease(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("the speed is clamped and stepped, and kept only once the session took it", async () => {
+    expect(useStore.getState().hwJogSpeed).toBe(30);
+    // not a speed: the default, which it already is, so nothing goes out
+    await useStore.getState().hwSetJogSpeed(Number.NaN);
+    expect(invoked("hw_jog_speed")).toHaveLength(0);
+    await useStore.getState().hwSetJogSpeed(47);
+    expect(invoked("hw_jog_speed")[0][1]).toEqual(wire.jogSpeedReq);
+    expect(useStore.getState().hwJogSpeed).toBe(45);
+    await useStore.getState().hwSetJogSpeed(1000);
+    expect(useStore.getState().hwJogSpeed).toBe(90);
+    await useStore.getState().hwSetJogSpeed(1);
+    expect(useStore.getState().hwJogSpeed).toBe(5);
+    // the same speed again: not sent
+    await useStore.getState().hwSetJogSpeed(5);
+    expect(invoked("hw_jog_speed")).toHaveLength(3);
+    // refused, or busy: the speed on screen stays the session's
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "hw_jog_speed") throw "not while calibrating";
+      return undefined;
+    });
+    await useStore.getState().hwSetJogSpeed(60);
+    expect(useStore.getState().hwJogSpeed).toBe(5);
+    useStore.setState({ hwBusy: true });
+    await useStore.getState().hwSetJogSpeed(70);
+    expect(useStore.getState().hwJogSpeed).toBe(5);
+    expect(invoked("hw_jog_speed")).toHaveLength(4);
+  });
+
+  it("a new connect starts at the default speed", async () => {
+    useStore.setState({ hwJogSpeed: 80 });
+    await useStore.getState().disconnectHw();
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    expect(useStore.getState().hwJogSpeed).toBe(30);
+  });
+
+  it("clearing a jog latch names the session", async () => {
+    await useStore.getState().hwJogClear();
+    expect(invoked("hw_jog_clear")[0][1]).toEqual({ sessionId: 7 });
+  });
+});
+
+describe("calibrating and checking", () => {
+  beforeEach(async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    emit("hw://state", state());
+    flush();
+  });
+
+  it("every wizard request names the session, with what the backend reads", async () => {
+    mockInvoke.mockImplementation(async () => null);
+    const s = useStore.getState();
+    await s.hwCalibrateStart();
+    await s.hwCalibrateMiddle();
+    await s.hwCalibrateFinish();
+    await s.hwCalibrateCancel();
+    await s.hwCheckStart();
+    await s.hwCheckDone();
+    await s.hwCheckEnd();
+    await s.hwHand(2, "low");
+    await s.hwLetGo(2);
+    for (const cmd of [
+      "hw_calibrate_start",
+      "hw_calibrate_middle",
+      "hw_calibrate_cancel",
+      "hw_check_start",
+      "hw_check_done",
+      "hw_check_end",
+    ]) {
+      expect(invoked(cmd)[0][1]).toEqual({ sessionId: 7 });
+    }
+    // as the backend reads it (pinned in the wire fixture)
+    expect(invoked("hw_hand")[0][1]).toEqual(wire.handReq);
+    expect(invoked("hw_let_go")[0][1]).toEqual({ slot: 2, sessionId: 7 });
+    // the file is named with the local time, minutes
+    const fin = invoked("hw_calibrate_finish")[0][1] as { stamp: string; sessionId: number };
+    expect(fin.sessionId).toBe(7);
+    expect(fin.stamp).toMatch(/^\d{8}-\d{4}$/);
+  });
+
+  it("every joint by hand goes one at a time, the wrist roll only to its middle", async () => {
+    mockInvoke.mockImplementation(async () => null);
+    await useStore.getState().hwHand("all", "low");
+    expect(invoked("hw_hand").map(([, a]) => (a as { slot: number }).slot)).toEqual([0, 1, 2, 3, 5]);
+    mockInvoke.mockClear();
+    await useStore.getState().hwHand("all", "middle");
+    expect(invoked("hw_hand").map(([, a]) => (a as { slot: number }).slot)).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it("a command that answers nothing counts as done, whatever the bridge hands back for it", async () => {
+    mockInvoke.mockImplementation(async () => undefined);
+    await useStore.getState().hwHand("all", "high");
+    expect(invoked("hw_hand")).toHaveLength(5);
+  });
+
+  it("every joint by hand stops at the first refusal, and shows it", async () => {
+    mockInvoke.mockImplementation(async (cmd: string, a?: unknown) => {
+      if (cmd === "hw_hand" && (a as { slot: number }).slot === 1) throw "that arm session has ended";
+      return null;
+    });
+    await useStore.getState().hwHand("all", "high");
+    expect(invoked("hw_hand")).toHaveLength(2);
+    expect(useStore.getState().hwError).toContain("ended");
+  });
+
+  it("saves where the user chooses, offering the kept file's name", async () => {
+    emit("hw://state", state({ file: "/data/calibrations/so101-20261207-2300.json", unsaved: true }));
+    flush();
+    vi.mocked(save).mockResolvedValueOnce("/arms/left.json");
+    mockInvoke.mockImplementation(async () => null);
+    await useStore.getState().hwSaveCalibration();
+    expect(vi.mocked(save).mock.calls[0][0]).toMatchObject({ defaultPath: "so101-20261207-2300.json" });
+    expect(invoked("hw_calibration_save")[0][1]).toEqual({ path: "/arms/left.json", sessionId: 7 });
+    // cancelled: nothing is sent
+    vi.mocked(save).mockResolvedValueOnce(null);
+    await useStore.getState().hwSaveCalibration();
+    expect(invoked("hw_calibration_save")).toHaveLength(1);
+  });
+
+  it("one file dialog at a time; Stop still goes out while it is open", async () => {
+    vi.mocked(save).mockClear();
+    vi.mocked(open).mockClear();
+    let choose: (p: string | null) => void = () => {};
+    vi.mocked(save).mockImplementationOnce(() => new Promise((r) => (choose = r)));
+    mockInvoke.mockImplementation(async () => null);
+    const first = useStore.getState().hwSaveCalibration();
+    expect(useStore.getState().hwBusy).toBe(true);
+    // a second click (or Enter on the focused button) opens nothing
+    await useStore.getState().hwSaveCalibration();
+    await useStore.getState().hwWriteCalibration();
+    expect(vi.mocked(save)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(open)).not.toHaveBeenCalled();
+    await useStore.getState().hwStop();
+    expect(invoked("hw_stop")).toHaveLength(1);
+    choose(null); // cancelled
+    await first;
+    expect(useStore.getState().hwBusy).toBe(false);
+    expect(invoked("hw_calibration_save")).toHaveLength(0);
+  });
+
+  it("a dialog that fails lets go of the busy flag", async () => {
+    vi.mocked(open).mockRejectedValueOnce(new Error("no portal"));
+    await expect(useStore.getState().hwWriteCalibration()).rejects.toThrow("no portal");
+    expect(useStore.getState().hwBusy).toBe(false);
+  });
+
+  it("writes a chosen file to an uncalibrated arm", async () => {
+    vi.mocked(open).mockResolvedValueOnce("/arms/left.json");
+    mockInvoke.mockImplementation(async () => null);
+    await useStore.getState().hwWriteCalibration();
+    expect(invoked("hw_calibration_write")[0][1]).toEqual({ path: "/arms/left.json", sessionId: 7 });
+  });
+
+  it("no pose without a calibration: the model keeps where it was", () => {
+    emit("hw://state", state({ link: "calibrating", q: null, qd: null, frames: null }));
+    flush();
+    const s = useStore.getState();
+    expect(s.q).toEqual(state().q);
+    expect(s.hw?.link).toBe("calibrating");
+  });
+
+  it("forgets a remembered file", () => {
+    useStore.setState({ hwCalibration: "/c/arm.json" });
+    useStore.getState().clearHwCalibration();
+    expect(useStore.getState().hwCalibration).toBeNull();
+  });
+});
+
+describe("a real arm's calibration file", () => {
+  beforeEach(async () => {
+    useStore.setState({ hwPort: "/dev/ttyACM0", hwCalibration: "/c/old.json" });
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+  });
+
+  it("is the new one once the session keeps it in a file: the next connect uses it", () => {
+    emit("hw://state", state({ file: "/c/old.json" }));
+    flush();
+    expect(useStore.getState().hwCalibration).toBe("/c/old.json");
+    emit("hw://state", state({ file: "/data/calibrations/so101-x.json", unsaved: true }));
+    flush();
+    expect(useStore.getState().hwCalibration).toBe("/data/calibrations/so101-x.json");
+  });
+});
+
+describe("the virtual arm's calibration", () => {
+  it("is never remembered as a file to connect a real arm with", async () => {
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    emit("hw://state", state({ file: "/data/calibrations/so101-x.json", unsaved: true }));
+    flush();
+    expect(useStore.getState().hwCalibration).toBeNull();
+  });
+});
+
+describe("hwCanJog", () => {
+  const info = (p: Partial<HwStateEvent> = {}): HwInfo => {
+    const e = state({
+      holding: true,
+      enabled: true,
+      jog: { speedDeg: 30, latched: null, joint: null, target: null },
+      ...p,
+    });
+    return { ...e, port: VIRTUAL_PORT, seen: true } as unknown as HwInfo;
+  };
+  const motors = (on: Array<boolean | null>) =>
+    state().motors.map((m, i) => ({ ...m, torqueOn: on[i] }));
+
+  it("jogs under torque on", () => {
+    expect(hwCanJog(info({ motors: motors(Array(6).fill(true)) }))).toBe(true);
+  });
+
+  // the session refuses a press once a motor's torque is read off: the
+  // buttons say so rather than answer with an error
+  it("not with a motor that let go by itself", () => {
+    expect(hwCanJog(info({ motors: motors([true, true, false, true, true, true]) }))).toBe(false);
+  });
+
+  it("an unread flag is not a motor that let go", () => {
+    expect(hwCanJog(info({ motors: motors([true, true, null, true, true, true]) }))).toBe(true);
   });
 });

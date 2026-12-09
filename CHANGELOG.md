@@ -108,6 +108,113 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   loading another robot disconnects, leaving the arm as it is. **Tested
   against the virtual arm only.**
 
+### Changed
+- Studio (backend; no UI yet): the hardware session calibrates and checks the
+  arm. A real arm connects without a calibration file too (its motors scanned:
+  six STS3215s), as an uncalibrated arm: readings, no pose. Calibrating follows
+  LeRobot's steps (start: the arm goes limp; set the middle; each joint to both
+  stops; finish), with the recording's rows on the state event. Finishing writes
+  the calibration to the motors and keeps it at once in a new file in the app's
+  data folder (`calibrations/so101-<time>.json`, never over another); "save as"
+  copies it where the user chooses. Every other way out (cancel, Stop,
+  disconnecting, another connect, quitting, a lost arm) gives the motors back the
+  calibration they held, turn counts cleared; if that fails, the arm is left
+  uncalibrated and the session says so, and a saved file can be written to its
+  motors. The calibration check runs on a limp arm, with live and final rows.
+  On the virtual arm a hand takes a joint to either stop or its middle. The Stop
+  latch belongs to the session and holds across all of it. An arm lost
+  mid-calibration ends the session saying it is left uncalibrated, and so does
+  any session that left it so earlier (a failed undo). A Stop pressed just
+  before a disconnect is still carried out. **Tested against the virtual arm
+  only.**
+- Studio: calibrating and checking the arm, in the Arm card. A real arm
+  connects without its calibration file too (uncalibrated; "×" forgets a
+  remembered file), and the card then offers to calibrate it or to write a
+  saved file to its motors. The wizard follows LeRobot's steps (the arm goes
+  limp, every joint to its middle, each joint to both stops, finish), with
+  each joint's recorded travel on a gauge; finishing is offered once every
+  joint has moved 10° or more. The check takes each joint to both stops again
+  and reads each stop's error, naming a horn that slipped by whole teeth. On
+  the virtual arm a hand moves the joints (low · mid · high per joint, or all
+  at once). On a real arm, calibrating, and a check while the arm holds, ask
+  for a second click: the arm goes limp. A finished calibration is kept in the
+  app's data folder at once; the card asks to save it elsewhere, and asks
+  twice before disconnecting from one that is in no file. The doctor's button
+  is now "Doctor" (the check is the calibration's).
+- Studio: moving the real arm, safely. A calibrated arm under torque on is
+  moved by holding a joint's − or + in the deck (the UI renews the press every
+  0.1 s; one not renewed for 0.3 s ends); letting go stops it, as do the
+  pointer leaving the button, a context menu, the window losing focus, a
+  hidden tab, Stop and torque off. It stops at its last goal, which the
+  joint lags a little (on the virtual arm under 1° at 30°/s, about 2° at
+  90°/s). Speed 30°/s to start, 5 to 90°/s on a
+  slider; the servos themselves are capped. No goal goes within 3° of a
+  joint's recorded stops or past the model's limits; a joint resting on a
+  stop may stay or come in, never go further out. A joint 10° or more from
+  where it was sent (an obstacle) stops the jog, and the arm is held where it
+  is until Clear. A motor that lets go by itself (an overload trip) while
+  no jog moves keeps the jog off until the torque is turned on again, a
+  failed read in between included; mid-jog, the jog's next goal may turn it
+  on again before it is seen (unverified on a real servo), and the 10° check
+  is the stop. Torque off, a calibration and disconnecting put the servos back
+  to their top speed, for whatever drives them next, once each holding one
+  is held where it is (a hold that fails leaves the cap in). **Tested against
+  the virtual arm only**; the 10° is a placeholder until a real arm's sag
+  under load is measured.
+- Studio: going to a saved pose, or home, on the real arm. With the arm under
+  torque on, each pose in Motion has a Go to button, and the deck a Go home
+  button: held, the arm joints head for the pose on one straight line in joint
+  space (the joint farthest off at the jog speed, the others in proportion, all
+  arriving together); let go, the arm stops where it is, as a jog does. The
+  gripper stays as it is. A joint the pose takes past its soft limits stops at
+  them, and the deck names it. The move is not checked for collisions. **Tested
+  against the virtual arm only.**
+- Studio: dragging the real arm's tip. In Jog, with the arm under torque on,
+  the tip handle shows again, and dragging it moves the arm, hold-to-run: from
+  drag start to drag end the arm follows the dragged pose at the jog speed,
+  through the same limits as a jog, and stops where it is let go (or when the
+  pointer is let go anywhere, the window loses focus or the tab is hidden).
+  Each drag frame is solved by the governed IK, seeded off the last solution,
+  with the gripper locked: a drag never opens or closes it. With five joints
+  left, the tip goes where it is dragged and turns only as the arm must
+  (position first: `solve_ik_governed` takes `positionFirst`; a sideways drag
+  turns the tip with the pan). A frame that would swing an arm joint more than
+  20° (IK flipping to another branch near a singularity) is not followed, and
+  the Arm card says so; and the target never leads the arm itself by more than
+  30° on a joint (frames that add up, a drag faster than the arm, a joint held
+  at its limit wait until the arm catches up), so a let-go arm goes at most
+  that far on its own. The arm follows the moving target at the target's own
+  pace (each new target paced to arrive after the next one is due, never
+  faster than the jog speed), not in bursts of the full speed with stops
+  between. **Tested in parts:** the IK on the SO-101 model, one
+  hold retargeted on the virtual arm, the drag logic and its wiring in unit
+  tests, and the drag driven in the running app (Linux, virtual arm); not on
+  a real arm.
+- Studio: Cartesian jog. In Jog, the Tool card has x−/x+/y−/y+/z−/z+: held,
+  the tool moves along that base axis, aiming at 50 mm/s for the 30°/s jog
+  speed (in proportion to the Speed slider). With the real arm under torque
+  it is the arm, hold-to-run, through the tip drag's path (governed IK
+  position first, the gripper kept, the 20° jump guard and the 30° leash,
+  the same limits);
+  with no arm, the model is posed. Each step is the pose at the press moved by
+  speed × time held, counted in timer ticks, so a slowed window moves it
+  slower, never further. **Tested in unit tests and driven in the running app
+  (Linux, virtual arm and the model; there 34 mm/s, as the test VM's timers
+  run slow); not on a real arm.**
+- `caliper-hal` (`feetech`): `So101Calibration::soft_limits`;
+  `OutsideLimits::HoldOrInward` on `SafetyConfig`; `SafetyMonitor::lag` and
+  `set_ceiling`;
+  `FeetechBackend::set_speed_cap` / `release_speed_cap` (the servos' goal
+  speed); `SafetyBackend::into_inner`, and `set_speed_cap` on a gated SO-101
+  (one cap for the gate and the servos).
+
+### Changed (breaking)
+- `caliper_hal::SafetyConfig` has a new public field, `outside:
+  OutsideLimits`: what the monitor does with a joint anchored outside its
+  position limits. A struct literal must add `outside:
+  OutsideLimits::WalkIn` (the behaviour so far); `SafetyConfig::from_model`
+  sets it.
+
 ### Fixed
 - Collision: a link on a root joint is adjacent to the base, like any parent
   and child link, so the pair is no longer checked. The SO-101's shoulder sits

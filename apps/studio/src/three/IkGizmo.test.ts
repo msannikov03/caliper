@@ -8,7 +8,7 @@
 // is not.
 
 import { describe, it, expect, vi } from "vitest";
-import { releaseDrag } from "./IkGizmo";
+import { gizmoRole, releaseDrag } from "./IkGizmo";
 import type { DragRefs } from "./IkGizmo";
 
 /** Drag refs as the component holds them mid-drag. */
@@ -74,5 +74,24 @@ describe("releaseDrag — a drag that never gets its onDragEnd", () => {
 
     expect(controls.enabled).toBe(false);
     expect(refs.raf.current).toBe(0);
+  });
+});
+
+describe("gizmoRole — what the handle does", () => {
+  const base = { robot: true, tip: true, playing: false, mode: "jog", live: false, armOwns: false, armDrags: false };
+  it("poses the robot with no arm; retargets a live sim session; hidden in simulate without one or in playback", () => {
+    expect(gizmoRole(base)).toBe("pose");
+    expect(gizmoRole({ ...base, mode: "simulate", live: true })).toBe("live");
+    expect(gizmoRole({ ...base, mode: "simulate" })).toBe("hidden");
+    expect(gizmoRole({ ...base, playing: true })).toBe("hidden");
+    expect(gizmoRole({ ...base, tip: false })).toBe("hidden");
+  });
+  it("with an arm connected: drags it only when it can move, else hidden (the arm owns the pose)", () => {
+    expect(gizmoRole({ ...base, armOwns: true, armDrags: true })).toBe("arm");
+    expect(gizmoRole({ ...base, armOwns: true })).toBe("hidden");
+    // an arm that can move, in playback: nothing
+    expect(gizmoRole({ ...base, armOwns: true, armDrags: true, playing: true })).toBe("hidden");
+    // never a live sim drive while an arm owns the pose
+    expect(gizmoRole({ ...base, armOwns: true, mode: "simulate", live: true })).toBe("hidden");
   });
 });

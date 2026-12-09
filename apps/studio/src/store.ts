@@ -353,7 +353,9 @@ export interface StudioState extends HwSlice {
   setJoint: (i: number, v: number) => void;
   refreshFrames: () => Promise<void>;
   refreshAnalysis: () => Promise<void>;
-  solveIkGoverned: (targetColMajor: Mat4, snap: boolean) => Promise<void>;
+  /** `positionFirst`: the tool where it is asked, turned as little as the
+   *  joints allow (lib.rs governed_ik) — the Cartesian jog's solve. */
+  solveIkGoverned: (targetColMajor: Mat4, snap: boolean, opts?: { positionFirst?: boolean }) => Promise<void>;
 
   // motion (Phase 3)
   traj: TrajectoryDto | null;
@@ -979,7 +981,7 @@ export const useStore = create<StudioState>((set, get) => ({
     }
   },
 
-  async solveIkGoverned(targetColMajor, snap) {
+  async solveIkGoverned(targetColMajor, snap, opts) {
     const { q, robot } = get();
     const m = get().mode;
     if (!robot || get().playing || m === "simulate" || m === "graph" || m === "data") return; // gizmo inert
@@ -989,7 +991,12 @@ export const useStore = create<StudioState>((set, get) => ({
     set({ _reqId: reqId });
     try {
       let res = await invoke<IkSolution>("solve_ik_governed", {
-        req: { target: targetColMajor, seed: q, frame: frameName },
+        req: {
+          target: targetColMajor,
+          seed: q,
+          frame: frameName,
+          ...(opts?.positionFirst ? { positionFirst: true } : {}),
+        },
       });
       if (get()._reqId !== reqId) return; // out-of-order drag reply (skip the snap too)
       if (snap && res.success) {

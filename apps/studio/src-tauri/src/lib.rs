@@ -5101,13 +5101,35 @@ mod tests {
         let (a, b) = (vec![0.0, pi - 0.5, pi + 0.5], vec![0.0, pi + 0.5, pi - 0.5]);
         let cm = CollisionModel::new(std::sync::Arc::new(arm.clone()), WorldScene::new(), 0.0);
         assert!(!cm.query(&a).unwrap().has_collision() && !cm.query(&b).unwrap().has_collision());
-        let e = path_collision(&arm, &[a, b]).unwrap_err();
+        let e = path_collision(&arm, &[a.clone(), b]).unwrap_err();
         assert!(
             e.contains("into itself")
                 && e.contains("l1")
                 && e.contains("between its poses 0 and 1"),
             "{e}"
         );
+        // the fold entered within the plan's last degree: only the check at
+        // its end sees it
+        let mid = [0.0, pi, pi];
+        let at =
+            |f: f64| -> Vec<f64> { a.iter().zip(&mid).map(|(x, y)| x + (y - x) * f).collect() };
+        let (mut clear, mut hit) = (0.0, 1.0);
+        for _ in 0..40 {
+            let f = (clear + hit) / 2.0;
+            if cm.query(&at(f)).unwrap().has_collision() {
+                hit = f;
+            } else {
+                clear = f;
+            }
+        }
+        // 0.4° each side of the edge (the line turns two joints 0.5 rad per unit)
+        let d = 0.4f64.to_radians() / 0.5;
+        let (from, into) = (at(clear - d), at(hit + d));
+        assert!(
+            !cm.query(&from).unwrap().has_collision() && cm.query(&into).unwrap().has_collision()
+        );
+        let e = path_collision(&arm, &[from, into]).unwrap_err();
+        assert!(e.contains("at its end"), "{e}");
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
         let home = vec![0.0; 6];
         let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
@@ -5119,15 +5141,17 @@ mod tests {
         assert!(path_collision(&m, &[home.clone(), vec![0.0; 5]])
             .unwrap_err()
             .contains("pose 1"));
-        let far = vec![1e4, 0.0, 0.0, 0.0, 0.0, 0.0];
-        assert!(path_collision(&m, &[home.clone(), far])
-            .unwrap_err()
-            .contains("too long"));
         // the SO-101 without its meshes (the zoo's): nothing to check with
         let bare = so101();
-        assert!(path_collision(&bare, &[home.clone(), home])
+        assert!(path_collision(&bare, &[home.clone(), home.clone()])
             .unwrap_err()
             .contains("no collision shapes"));
+        // too long a path is refused before anything is checked (on the bare
+        // model, so a missing cap fails here at once, not after minutes)
+        let far = vec![1e4, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(path_collision(&bare, &[home, far])
+            .unwrap_err()
+            .contains("too long"));
     }
 
     #[test]

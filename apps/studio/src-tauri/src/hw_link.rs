@@ -95,6 +95,8 @@ struct ArmGate {
     soft: Vec<(f64, f64)>,
     /// The joints the "go to" held takes past its soft limits.
     short: Vec<usize>,
+    /// The pose read at the last tick.
+    measured: Vec<f64>,
 }
 
 impl ArmGate {
@@ -133,6 +135,7 @@ impl ArmGate {
             latch_held: false,
             soft: soft.to_vec(),
             short: Vec::new(),
+            measured: q.to_vec(),
         })
     }
 }
@@ -148,6 +151,21 @@ pub struct JogDto {
     pub(crate) joint: Option<usize>,
     /// The pose a held "go to" heads for, if one is held.
     pub(crate) target: Option<TargetDto>,
+    /// The plan loaded to run, if one is.
+    pub(crate) run: Option<RunDto>,
+}
+
+/// A plan loaded to run on the arm, as the UI shows it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDto {
+    pub(crate) id: u64,
+    /// How far along, s of the plan's own timing.
+    pub(crate) t: f64,
+    /// s of the plan's own timing.
+    pub(crate) duration: f64,
+    /// Its button is held.
+    pub(crate) running: bool,
 }
 
 /// A held "go to", as the UI shows it.
@@ -389,6 +407,12 @@ impl LinkState {
                 arrived,
                 short: g.short.clone(),
             }),
+            run: g.jog.run().map(|r| RunDto {
+                id: r.id,
+                t: r.t,
+                duration: r.duration,
+                running: r.running,
+            }),
         })
     }
 
@@ -566,6 +590,8 @@ impl LinkState {
         let Some(g) = self.gate.as_mut() else {
             return;
         };
+        g.measured.clear();
+        g.measured.extend_from_slice(q);
         if !can {
             g.armed = false;
             g.jog.stop();
@@ -822,6 +848,13 @@ impl LinkState {
             }
             HwRequest::Jog { hold, joint, dir } => self.jog_press(hold, joint, dir, holding),
             HwRequest::MoveTo { hold, target } => self.move_press(hold, target, holding),
+            HwRequest::RunLoad {
+                id,
+                samples,
+                dt,
+                drive,
+            } => self.run_load(id, samples, dt, drive),
+            HwRequest::Run { hold, id } => self.run_press(hold, id, holding),
             HwRequest::JogRelease { hold } => {
                 self.end_hold(hold);
                 Ok(Vec::new())
@@ -907,6 +940,42 @@ impl LinkState {
         if pressed == Ok(true) {
             g.short = short;
         }
+        self.pressed(hold, pressed)
+    }
+
+    /// A plan loaded to run (nothing moves): its driven joints held to the soft
+    /// limits. Refused before the arm is read, and while anything is held.
+    fn run_load(&mut self, id: u64, samples: Vec<Vec<f64>>, dt: f64, drive: Vec<bool>) -> Reply {
+        if !matches!(self.link, Some(Link::Arm(_))) {
+            return Err("calibrate the arm first".into());
+        }
+        let Some(g) = self.gate.as_mut() else {
+            return Err(self
+                .gate_error
+                .clone()
+                .unwrap_or_else(|| "the arm is not read yet: try again".into()));
+        };
+        g.jog.load(id, samples, dt, drive, &g.soft)?;
+        Ok(Vec::new())
+    }
+
+    /// The run of plan `id` pressed: refused as any press, and off the plan.
+    fn run_press(&mut self, hold: u64, id: u64, holding: bool) -> Reply {
+        if let Some(why) = self.press_refused(holding) {
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let Some(g) = self.gate.as_mut() else {
+            unreachable!("refused without a gate");
+        };
+        // a driven joint goes on from the gate's last goal; not anchored yet,
+        // from the pose read, which the gate anchors at
+        let start = if g.armed {
+            g.monitor.last().to_vec()
+        } else {
+            g.measured.clone()
+        };
+        let pressed = g.jog.press_run(hold, id, &start, &g.measured);
         self.pressed(hold, pressed)
     }
 
@@ -1739,6 +1808,186 @@ mod tests {
         tick(&mut l, 1);
         assert_eq!(move_to(&mut l, 1, &far).unwrap_err(), HOLD_OVER);
         assert_eq!(l.jog().unwrap().target.unwrap().short, Vec::<usize>::new());
+    }
+
+    // ===== a plan run on the arm =====
+
+    /// A plan from `q0`, the arm joints eased along `delta` (rad) over `n`
+    /// poses 20 ms apart, the gripper still: a moveJ's shape.
+    fn eased(q0: &[f64], delta: [f64; 5], n: usize) -> Vec<Vec<f64>> {
+        (0..n)
+            .map(|k| {
+                let x = k as f64 / (n - 1) as f64;
+                let s = x * x * (3.0 - 2.0 * x);
+                let mut q = q0.to_vec();
+                for (i, d) in delta.iter().enumerate() {
+                    q[i] += d * s;
+                }
+                q
+            })
+            .collect()
+    }
+
+    const ARM_ONLY: [bool; 6] = [true, true, true, true, true, false];
+
+    fn load_plan(l: &mut LinkState, id: u64, samples: Vec<Vec<f64>>) -> Reply {
+        l.serve(
+            HwRequest::RunLoad {
+                id,
+                samples,
+                dt: 0.02,
+                drive: ARM_ONLY.to_vec(),
+            },
+            true,
+        )
+    }
+
+    fn run(l: &mut LinkState, hold: u64, id: u64) -> Reply {
+        l.serve(HwRequest::Run { hold, id }, true)
+    }
+
+    /// Hold run `id` for `secs`, pressed again every 0.1 s; the first refusal
+    /// ends it. The largest lag of the arm behind its goal on the way, rad.
+    fn run_plan_for(l: &mut LinkState, hold: u64, id: u64, secs: f64) -> Result<f64, String> {
+        let mut lag = 0.0f64;
+        for k in 0..(secs / 0.01).round() as usize {
+            if k % 10 == 0 {
+                run(l, hold, id)?;
+            }
+            tick(l, 1);
+            let q = q_now(l);
+            let last = l.gate.as_ref().unwrap().monitor.last().to_vec();
+            lag = lag.max(
+                q.iter()
+                    .zip(&last)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max),
+            );
+        }
+        Ok(lag)
+    }
+
+    // Held, a plan runs on the virtual arm to its end at the jog speed (30°/s
+    // on its fastest joint): the arm follows within a few degrees, nothing
+    // latches, the gripper stays, and the deck is told how far along it is.
+    #[test]
+    fn a_plan_runs_on_the_arm_to_its_end() {
+        let (arm, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        let plan = eased(&q0, [0.4, -0.2, 0.25, 0.2, 0.3], 25);
+        let end = plan[24].clone();
+        load_plan(&mut l, 3, plan).unwrap();
+        let r = l.jog().unwrap().run.unwrap();
+        assert!(r.id == 3 && r.t == 0.0 && !r.running && (r.duration - 0.48).abs() < 1e-12);
+        let grip = arm.joint_deg(5);
+        // 0.4 rad eased over 0.48 s peaks near 1.25 rad/s: at 30°/s, ~1 s
+        let lag = run_plan_for(&mut l, 1, 3, 1.5).unwrap();
+        assert!(lag < 3f64.to_radians(), "lag {:.2}°", lag.to_degrees());
+        let r = l.jog().unwrap().run.unwrap();
+        assert!(r.running && r.t == r.duration, "{r:?}");
+        assert_eq!(l.jog().unwrap().latched, None);
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        let q = q_now(&mut l);
+        for i in 0..5 {
+            assert!(
+                (q[i] - end[i]).abs() < 1f64.to_radians(),
+                "joint {i}: {q:?} vs {end:?}"
+            );
+        }
+        assert!((arm.joint_deg(5) - grip).abs() < 0.5);
+    }
+
+    // Let go mid-run at 90°/s, the reading more than 2° behind its goal, and
+    // held again at once: it goes on (the check is the gate's goal, on the
+    // path, not the reading lagging behind it); the arm then reaches the end.
+    #[test]
+    fn a_run_held_again_at_once_goes_on() {
+        let (_, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        let q0 = q_now(&mut l);
+        let plan = eased(&q0, [0.8, -0.4, 0.5, 0.4, 0.6], 25);
+        load_plan(&mut l, 3, plan).unwrap();
+        run_plan_for(&mut l, 1, 3, 0.4).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        let r = l.jog().unwrap().run.unwrap();
+        assert!(!r.running && r.t > 0.0 && r.t < r.duration);
+        let q = q_now(&mut l);
+        let last = l.gate.as_ref().unwrap().monitor.last().to_vec();
+        let behind = q
+            .iter()
+            .zip(&last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            behind > 2f64.to_radians(),
+            "only {:.2}° behind",
+            behind.to_degrees()
+        );
+        run_plan_for(&mut l, 2, 3, 2.0).unwrap();
+        let r = l.jog().unwrap().run.unwrap();
+        assert_eq!(r.t, r.duration);
+    }
+
+    // A plan run after the gripper was jogged: the gripper (not driven) is
+    // checked by its reading, the one read last, not one from before.
+    #[test]
+    fn a_plan_runs_after_the_gripper_moved() {
+        let (_, mut l) = jog_link();
+        hold_for(&mut l, 1, 5, 1, 0.5).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        let q0 = q_now(&mut l);
+        load_plan(&mut l, 2, eased(&q0, [0.2, 0.0, 0.0, 0.0, 0.0], 10)).unwrap();
+        run_plan_for(&mut l, 2, 2, 1.0).unwrap();
+        let r = l.jog().unwrap().run.unwrap();
+        assert_eq!(r.t, r.duration);
+    }
+
+    // Off the plan's start, a run is refused and its hold is over; a plan
+    // past the soft limits is refused at load, the joint named.
+    #[test]
+    fn a_run_off_its_start_or_past_the_limits_is_refused() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        let mut away = q0.clone();
+        away[1] += 5f64.to_radians();
+        load_plan(&mut l, 1, eased(&away, [0.2, 0.0, 0.0, 0.0, 0.0], 10)).unwrap();
+        let e = run(&mut l, 1, 1).unwrap_err();
+        assert!(
+            e.contains("not at the plan's start") && e.contains("joint 2"),
+            "{e}"
+        );
+        assert_eq!(run(&mut l, 1, 1).unwrap_err(), HOLD_OVER);
+        let hi = so101_limits()[0].unwrap().1;
+        let e = load_plan(&mut l, 2, eased(&q0, [hi - q0[0], 0.0, 0.0, 0.0, 0.0], 10)).unwrap_err();
+        assert!(e.contains("joint 1") && e.contains("past its limit"), "{e}");
+    }
+
+    // Nothing loads while anything is held; a new gate (new limits) drops
+    // the plan loaded; the torque off, a run is refused.
+    #[test]
+    fn a_plan_loads_only_when_nothing_is_held_and_goes_with_its_gate() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        let plan = eased(&q0, [0.2, 0.0, 0.0, 0.0, 0.0], 10);
+        press(&mut l, 1, 0, 1).unwrap();
+        assert!(load_plan(&mut l, 1, plan.clone())
+            .unwrap_err()
+            .contains("let go first"));
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 20);
+        let q0 = q_now(&mut l);
+        load_plan(&mut l, 1, eased(&q0, [0.2, 0.0, 0.0, 0.0, 0.0], 10)).unwrap();
+        ok(&mut l, HwRequest::TorqueOff);
+        assert!(run(&mut l, 2, 1).unwrap_err().contains("torque on"));
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(l.jog().unwrap().run.is_some());
+        l.set_model_limits(so101_limits());
+        tick(&mut l, 1);
+        assert_eq!(l.jog().unwrap().run, None);
+        assert!(run(&mut l, 3, 1).unwrap_err().contains("not loaded"));
     }
 
     // A refused go-to (torque off, not a pose) ends its hold: its heartbeats

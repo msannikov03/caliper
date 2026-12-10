@@ -22,7 +22,7 @@ const ARM = {
   estopped: false,
   check: null,
   motors: [],
-  jog: { speedDeg: 30, latched: null, joint: null, target: null },
+  jog: { speedDeg: 30, latched: null, joint: null, target: null, run: null },
 };
 
 let host: HTMLDivElement;

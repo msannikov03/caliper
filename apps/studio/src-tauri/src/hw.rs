@@ -1242,29 +1242,42 @@ pub async fn hw_run_load(
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     blocking(app, move |st| {
-        // the check takes a while (a pose ~13 ms in a debug build): on a copy,
-        // the model's lock let go
-        let model = {
-            let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
-            guard.clone().ok_or("no robot loaded")?
-        };
-        let checked = crate::path_collision(&model, &samples);
-        let r = checked.and_then(|()| {
-            ask(
-                st,
-                Some(session_id),
-                HwRequest::RunLoad {
-                    id,
-                    samples,
-                    dt,
-                    drive,
-                },
-            )
-            .map(|_| ())
-        });
-        crate::logged("hw_run_load", r)
+        crate::logged(
+            "hw_run_load",
+            run_load_on(st, session_id, id, samples, dt, drive),
+        )
     })
     .await
+}
+
+/// [`hw_run_load`]'s work: the path checked, then (only if clear) the plan
+/// sent to the session.
+fn run_load_on(
+    st: &AppState,
+    session_id: u64,
+    id: u64,
+    samples: Vec<Vec<f64>>,
+    dt: f64,
+    drive: Vec<bool>,
+) -> Result<(), String> {
+    // the check takes a while (a pose ~13 ms in a debug build): on a copy,
+    // the model's lock let go
+    let model = {
+        let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
+        guard.clone().ok_or("no robot loaded")?
+    };
+    crate::path_collision(&model, &samples)?;
+    ask(
+        st,
+        Some(session_id),
+        HwRequest::RunLoad {
+            id,
+            samples,
+            dt,
+            drive,
+        },
+    )
+    .map(|_| ())
 }
 
 /// A press of the run button of plan `id`; as [`hw_move_to`].
@@ -1717,6 +1730,21 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.contains("not the SO-101"), "{e}");
+    }
+
+    // A plan's path into the arm itself is refused before it reaches the
+    // session (here none: a clear one goes on to be told so).
+    #[test]
+    fn a_plan_into_the_arm_itself_is_refused_before_the_session() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let home = vec![0.0; 6];
+        let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
+        let load = |samples| run_load_on(&state, 1, 1, samples, 0.02, vec![true; 6]);
+        let e = load(vec![home.clone(), folded]).unwrap_err();
+        assert!(e.contains("into itself"), "{e}");
+        let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
+        assert_eq!(load(vec![home, near]).unwrap_err(), not_connected());
     }
 
     // A port that will not open: refused, with what the doctor found.

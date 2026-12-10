@@ -2258,13 +2258,16 @@ fn se3_from_12(t: &[f64; 12]) -> Result<Se3, String> {
     )))
 }
 
-/// The most poses a plan's path is checked at: past it the plan is refused,
-/// not checked for minutes (a pose costs ~13 ms in a debug build).
-const PATH_CHECKS_MAX: f64 = 20_000.0;
+/// The most poses a plan's path is checked at (one per degree of travel on
+/// the joint moving farthest): past it the plan is refused. A pose costs ~13
+/// ms in a debug build, so the most is about a minute (well under in a
+/// release build).
+const PATH_CHECKS_MAX: f64 = 5_000.0;
 
 /// Whether the arm stays clear of itself along `samples`, straight between
-/// them: checked at each, and between two at most 1° apart on the joint that
-/// moves farthest. Names the first pose in collision.
+/// them: checked at the first and the last, and between at every degree of
+/// travel (on the joint moving farthest), however the plan's poses are spaced.
+/// Names the first pose in collision.
 pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), String> {
     let n = model.ndof;
     for (k, q) in samples.iter().enumerate() {
@@ -2272,19 +2275,21 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             return Err(format!("the plan's pose {k} is not {n} joint values"));
         }
     }
+    let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+        return Ok(());
+    };
     let step = 1f64.to_radians();
-    let pieces = |a: &[f64], b: &[f64]| {
-        let far = a
-            .iter()
+    let far = |a: &[f64], b: &[f64]| {
+        a.iter()
             .zip(b)
             .map(|(x, y)| (y - x).abs())
-            .fold(0.0, f64::max);
-        (far / step).ceil().max(1.0)
+            .fold(0.0, f64::max)
     };
-    let total: f64 = samples.windows(2).map(|w| pieces(&w[0], &w[1])).sum();
-    if total > PATH_CHECKS_MAX {
+    let travel: f64 = samples.windows(2).map(|w| far(&w[0], &w[1])).sum();
+    let checks = (travel / step).floor() + 2.0;
+    if checks > PATH_CHECKS_MAX {
         return Err(format!(
-            "the plan is too long to check for collisions ({total:.0} poses, {PATH_CHECKS_MAX:.0} at most)"
+            "the plan is too long to check for collisions ({checks:.0} poses, {PATH_CHECKS_MAX:.0} at most)"
         ));
     }
     let cm = CollisionModel::new(Arc::new(model.clone()), WorldScene::new(), 0.0);
@@ -2303,14 +2308,19 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             None => Ok(()),
         }
     };
-    let Some(first) = samples.first() else {
-        return Ok(());
-    };
     check(first, "at its start")?;
+    // travel since the pose last checked: each joint moves at most that much
+    // between two checks
+    let mut since = 0.0;
     for (k, w) in samples.windows(2).enumerate() {
-        let m = pieces(&w[0], &w[1]) as usize;
-        for i in 1..=m {
-            let f = i as f64 / m as f64;
+        let d = far(&w[0], &w[1]);
+        if d <= 0.0 {
+            continue;
+        }
+        let mut f = 0.0;
+        while since + (1.0 - f) * d >= step {
+            f += (step - since) / d;
+            since = 0.0;
             let q: Vec<f64> = w[0]
                 .iter()
                 .zip(&w[1])
@@ -2318,8 +2328,9 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
                 .collect();
             check(&q, &format!("between its poses {k} and {}", k + 1))?;
         }
+        since += (1.0 - f) * d;
     }
-    Ok(())
+    check(last, "at its end")
 }
 
 fn scene_from(ground: Option<f64>, boxes: Option<Vec<([f64; 3], [f64; 3])>>) -> WorldScene {

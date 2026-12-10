@@ -363,9 +363,12 @@ impl Jog {
 
     /// Press (or keep pressing) the run button of the plan `id` as part of
     /// hold `hold`. A new hold goes only if every joint is within [`RUN_TOL`]
-    /// of the plan where it stopped (at first, its start): a driven joint by
-    /// `start`, the gate's goal it will start from; a joint the plan does not
-    /// drive by `measured`. As [`press`](Jog::press) otherwise.
+    /// of the plan where it stopped: at its start, by `measured`, the pose
+    /// read (the plan was made from it; a servo resting short of its goal is
+    /// no reason to refuse); going on from where it stopped, a driven joint by
+    /// `start`, the gate's goal it goes on from (left on the path by the run: a
+    /// reading lagging at speed is no reason to refuse either), the others by
+    /// `measured`. As [`press`](Jog::press) otherwise.
     pub fn press_run(
         &mut self,
         hold: u64,
@@ -400,8 +403,13 @@ impl Jog {
             return Err("the plan has run to its end: plan again".into());
         }
         let at = run.at(run.t);
+        let resume = run.t > 0.0;
         for j in 0..n {
-            let from = if run.drive[j] { start[j] } else { measured[j] };
+            let from = if resume && run.drive[j] {
+                start[j]
+            } else {
+                measured[j]
+            };
             let off = (at[j] - from).abs();
             // a NaN reading is refused, not passed
             if off.is_nan() || off > RUN_TOL {
@@ -1366,34 +1374,45 @@ mod tests {
             e.contains("left the plan's path") && e.contains("joint 3"),
             "{e}"
         );
-        // where it stopped: on from there
-        assert_eq!(j.press_run(3, 9, &last, &last), Ok(true));
+        // going on, the gripper (not driven) is checked by its reading
+        let mut grip = last.clone();
+        grip[5] += 3f64.to_radians();
+        let e = j.press_run(3, 9, &last, &grip).unwrap_err();
+        assert!(e.contains("joint 6"), "{e}");
+        // and a driven joint by its goal, where the run left it: a reading
+        // 3° behind (the arm lagging at speed), the gripper's goal 3° off,
+        // and it goes on from there
+        let mut goals = last.clone();
+        goals[5] = grip[5];
+        assert_eq!(j.press_run(4, 9, &goals, &moved), Ok(true));
         let g = goal(j.tick(0.01, &last, &last));
         assert!(j.run().unwrap().t > t && on_path(&g));
     }
 
-    // A run starts only within 2° of the plan's start, every joint: a driven
-    // one by the goal it starts from, the others (here the gripper) by their
-    // reading. A renewed hold is not checked again.
+    // A run starts only within 2° of the plan's start, every joint by its
+    // reading (the plan was made from it): goals the servos rest short of do
+    // not refuse it. A renewed hold is not checked again.
     #[test]
     fn a_run_starts_only_at_the_plans_start() {
         let mut j = loaded();
         let p = plan();
         let mut off = p[0].clone();
         off[0] += 2.5f64.to_radians();
-        let e = j.press_run(1, 9, &off, &p[0]).unwrap_err();
+        let e = j.press_run(1, 9, &p[0], &off).unwrap_err();
         assert!(
             e.contains("not at the plan's start") && e.contains("joint 1"),
             "{e}"
         );
-        // the gripper: its goal may be anywhere, its reading may not
         let mut grip = p[0].clone();
         grip[5] += 3f64.to_radians();
         assert!(j
             .press_run(2, 9, &p[0], &grip)
             .unwrap_err()
             .contains("joint 6"));
-        assert_eq!(j.press_run(3, 9, &grip, &p[0]), Ok(true));
+        // the goals 2.5° and 3° off, the reading on the plan: it goes
+        let mut goals = off.clone();
+        goals[5] = grip[5];
+        assert_eq!(j.press_run(3, 9, &goals, &p[0]), Ok(true));
         // renewed: not checked again
         assert_eq!(j.press_run(3, 9, &off, &off), Ok(true));
         // a joint whose reading is not a number is not within anything

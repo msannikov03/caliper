@@ -1929,6 +1929,22 @@ mod tests {
         assert_eq!(r.t, r.duration);
     }
 
+    // The flow the deck has: jog the shoulder lift, let go, the arm settles;
+    // plan from the pose read, and run it. Whatever the servo rests short of
+    // its goal, the start is checked by the reading, which the plan is from.
+    #[test]
+    fn a_plan_from_the_reading_runs_after_a_jog() {
+        let (_, mut l) = jog_link();
+        hold_for(&mut l, 1, 1, -1, 0.6).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 100);
+        let q0 = q_now(&mut l);
+        load_plan(&mut l, 4, eased(&q0, [0.2, 0.2, -0.2, 0.0, 0.0], 12)).unwrap();
+        run_plan_for(&mut l, 2, 4, 1.5).unwrap();
+        let r = l.jog().unwrap().run.unwrap();
+        assert_eq!(r.t, r.duration);
+    }
+
     // A plan run after the gripper was jogged: the gripper (not driven) is
     // checked by its reading, the one read last, not one from before.
     #[test]

@@ -44,6 +44,7 @@ mod hw_link;
 mod jog;
 mod live;
 mod policy;
+mod run_report;
 
 /// Loaded robot, shared across commands. `None` until `robot_info` succeeds.
 #[derive(Default)]
@@ -2919,7 +2920,7 @@ fn graphs_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// Replace `path` with `bytes` without ever truncating the old file first: the
 /// bytes go to `<name>.partial` in the same folder, then a rename swaps it in.
 /// A failed write (disk full, permissions) leaves the previous file intact.
-fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".partial");
     let tmp = path.with_file_name(name);
@@ -4112,6 +4113,8 @@ pub fn run() {
             hw::hw_move_to,
             hw::hw_run_load,
             hw::hw_run,
+            hw::hw_run_report,
+            hw::hw_run_export,
             hw::hw_jog_release,
             hw::hw_jog_speed,
             hw::hw_jog_clear,

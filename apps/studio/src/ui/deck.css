@@ -499,6 +499,73 @@
   color: var(--danger);
 }
 
+/* last plan | last run: the switch, when a run was reported */
+.report-tabs {
+  display: flex;
+  gap: 2px;
+}
+.report-tabs button {
+  padding: 1px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.report-tabs button[aria-selected="true"] {
+  background: var(--base);
+  color: var(--text);
+}
+.run-sum {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.run-errors {
+  width: 100%;
+  margin: 6px 0 8px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.run-errors th {
+  font-weight: normal;
+  color: var(--muted);
+  text-align: right;
+  padding: 0 0 2px 8px;
+}
+.run-errors th:first-child {
+  text-align: left;
+  padding-left: 0;
+}
+.run-errors td {
+  text-align: right;
+  padding: 1px 0 1px 8px;
+  color: var(--text);
+}
+.run-errors td:first-child {
+  text-align: left;
+  padding-left: 0;
+}
+.run-joint {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+}
+.run-errors tr.sel .run-joint {
+  color: var(--accent);
+}
+/* in the pose column's place, at its height */
+.run-chart {
+  min-width: 0;
+  min-height: 0;
+}
+
 /* the real arm's jog speed */
 .deck-speed {
   display: flex;

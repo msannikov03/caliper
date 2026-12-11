@@ -31,9 +31,13 @@ import {
   hwJogLatch,
   hwMoveBlocked,
   hwOwnsPose,
+  hwRunExportBlocked,
   hwRunView,
   hwTarget,
 } from "../hw/hwSlice";
+import type { HwRunReport } from "../hw/hw";
+import { GRIPPER } from "../hw/tipDrag";
+import { EpisodeChart } from "../data/EpisodeChart";
 import { holdToRun } from "../hw/holdToRun";
 import { Icon } from "./icons";
 import {
@@ -699,17 +703,10 @@ function PlanReport() {
   const robot = useStore((s) => s.robot);
   const report = useStore((s) => s.traj?.report ?? null);
   if (!robot) return null;
-  if (!report)
-    return (
-      <div className="plan-report empty">
-        <span className="deck-label">Last plan</span>
-        <p>Plan a move to a pose (or home) to see its cycle time, conditioning and limit use.</p>
-      </div>
-    );
+  if (!report) return <p>Plan a move to a pose (or home) to see its cycle time, conditioning and limit use.</p>;
   const jointName = (i: number) => (i >= 0 ? robot.jointNames[i] : "—");
   return (
-    <div className="plan-report">
-      <span className="deck-label">Last plan</span>
+    <>
       <dl>
         <dt>cycle time</dt>
         <dd className="mono">{report.cycleTime.toFixed(3)} s</dd>
@@ -734,6 +731,157 @@ function PlanReport() {
           </>
         )}
       </dl>
+    </>
+  );
+}
+
+const deg = (rad: number) => ((rad * 180) / Math.PI).toFixed(2);
+
+/** The joint a run's report opens on: the one that lagged most. */
+export function worstJoint(r: HwRunReport): number {
+  let at = 0;
+  r.joints.forEach((j, i) => {
+    if (j.max > r.joints[at].max) at = i;
+  });
+  return at;
+}
+
+/** The last plan's numbers, or (once a plan ran on the arm) the last run's:
+ *  a switch between the two, the run's shown as each report lands. */
+function ReportCard({
+  view,
+  onView,
+  joint,
+  onJoint,
+  chart,
+  onChart,
+}: {
+  view: "plan" | "run";
+  onView: (v: "plan" | "run") => void;
+  joint: number;
+  onJoint: (i: number) => void;
+  chart: boolean;
+  onChart: () => void;
+}) {
+  const robot = useStore((s) => s.robot);
+  const run = useStore((s) => s.hwRunReport);
+  const empty = useStore((s) => !s.traj?.report);
+  if (!robot) return null;
+  const showRun = view === "run" && run !== null;
+  return (
+    <div className={`plan-report${!showRun && empty ? " empty" : ""}`}>
+      {run ? (
+        <div className="report-tabs" role="tablist" aria-label="report">
+          <button role="tab" aria-selected={!showRun} onClick={() => onView("plan")}>
+            Last plan
+          </button>
+          <button role="tab" aria-selected={showRun} onClick={() => onView("run")}>
+            Last run
+          </button>
+        </div>
+      ) : (
+        <span className="deck-label">Last plan</span>
+      )}
+      {showRun ? (
+        <RunReport report={run} joint={joint} onJoint={onJoint} chart={chart} onChart={onChart} />
+      ) : (
+        <PlanReport />
+      )}
+    </div>
+  );
+}
+
+/** How far each joint was from where it was sent, over the run's holds (the
+ *  goal against the reading, the arm's lag): the largest, the RMS, and when
+ *  the largest was. A joint picked here is the chart's. */
+function RunReport({
+  report: r,
+  joint,
+  onJoint,
+  chart,
+  onChart,
+}: {
+  report: HwRunReport;
+  joint: number;
+  onJoint: (i: number) => void;
+  chart: boolean;
+  onChart: () => void;
+}) {
+  const robot = useStore((s) => s.robot)!;
+  const blocked = useStore(hwRunExportBlocked);
+  const busy = useStore((s) => s.hwBusy);
+  const save = useStore((s) => s.hwRunExport);
+  return (
+    <>
+      <p className="run-sum mono">
+        held {r.held.toFixed(1)} s · {r.rows} reads
+      </p>
+      {r.truncated && <p className="run-note bad">the log is full: this covers its first {r.rows} reads</p>}
+      <table className="run-errors">
+        <thead>
+          <tr>
+            <th>error</th>
+            <th>max</th>
+            <th>rms</th>
+            <th title="when the largest was, s held">at</th>
+          </tr>
+        </thead>
+        <tbody>
+          {r.joints.map((j, i) => (
+            <tr key={i} className={i === joint ? "sel" : undefined}>
+              <td>
+                <button
+                  className="run-joint"
+                  aria-pressed={i === joint}
+                  title={i === GRIPPER ? "not driven by a plan: held where it was" : "show it in the chart"}
+                  onClick={() => onJoint(i)}
+                >
+                  {robot.jointNames[i] ?? `joint ${i + 1}`}
+                  {i === GRIPPER && " · held"}
+                </button>
+              </td>
+              <td className="mono">{deg(j.max)}°</td>
+              <td className="mono">{deg(j.rms)}°</td>
+              <td className="mono">{j.atHeld.toFixed(2)} s</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="btn-row">
+        <button className="btn small" aria-pressed={chart} onClick={onChart}>
+          {chart ? "Poses" : "Chart"}
+        </button>
+        <button
+          className="btn small"
+          disabled={blocked !== null || busy}
+          title={blocked ?? "save every read: a .csv table, or .json"}
+          onClick={() => void save()}
+        >
+          Export…
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** One joint over the run's holds: where it was sent against where it read,
+ *  in degrees, against the time held; the largest gap marked. */
+function RunChart({ report: r, joint }: { report: HwRunReport; joint: number }) {
+  const robot = useStore((s) => s.robot)!;
+  const { held, goal, measured } = r.series;
+  const series = useMemo(
+    () => [goal.map((g) => (g[joint] * 180) / Math.PI), measured.map((m) => (m[joint] * 180) / Math.PI)],
+    [goal, measured, joint],
+  );
+  const name = robot.jointNames[joint] ?? `joint ${joint + 1}`;
+  return (
+    <div className="run-chart" aria-label={`${name}: sent against read`}>
+      <EpisodeChart
+        times={held}
+        series={series}
+        labels={[`${name} sent °`, `${name} read °`]}
+        cursorT={r.joints[joint]?.atHeld ?? null}
+      />
     </div>
   );
 }
@@ -826,7 +974,19 @@ function MotionDeck() {
   const moves = blocked === null;
   const target = useStore((s) => hwTarget(s.hw));
   const plans = useStore(hwArmPlans);
+  const run = useStore((s) => s.hwRunReport);
+  // a report landing (a hold of Run ended) is shown, on its worst joint
+  const [view, setView] = useState<"plan" | "run">("plan");
+  const [picked, setPicked] = useState<number | null>(null);
+  const [chart, setChart] = useState(false);
+  const runId = run?.id;
+  useEffect(() => {
+    if (run) setView("run");
+  }, [run]);
+  useEffect(() => setPicked(null), [runId]);
   if (!robot) return null;
+  const joint = picked ?? (run ? worstJoint(run) : 0);
+  const charted = chart && view === "run" && run !== null;
   const go = (q: number[]) => (h: number) => useStore.getState().hwMovePress(h, q);
   const home = new Array(robot.ndof).fill(0);
   let hint: ReactNode = <>plan a jerk-limited move to any of them · {kbd("1")} to jog the joints</>;
@@ -876,6 +1036,9 @@ function MotionDeck() {
         <SavePose />
       </header>
       <div className="motion-body">
+        {charted ? (
+          <RunChart report={run} joint={joint} />
+        ) : (
         <div className="pose-grid">
           {poses.length === 0 && (
             <p className="pose-empty">No saved poses yet. Jog the arm somewhere, then Save pose.</p>
@@ -917,9 +1080,20 @@ function MotionDeck() {
             </div>
           ))}
         </div>
+        )}
         <div className="motion-side">
           {arm && <RunBar />}
-          <PlanReport />
+          <ReportCard
+            view={view}
+            onView={setView}
+            joint={joint}
+            onJoint={(i) => {
+              setPicked(i);
+              setChart(true);
+            }}
+            chart={charted}
+            onChart={() => setChart(!charted)}
+          />
         </div>
       </div>
     </section>

@@ -15,6 +15,9 @@ import {
   type HwFinding,
   type HwJog,
   type HwRun,
+  type HwRunReport,
+  type HwJointError,
+  type HwRunSeries,
   HwTarget,
   type HwMotor,
   type HwPort,
@@ -48,6 +51,9 @@ const STATE = {
 } satisfies Record<keyof HwStateEvent, 1>;
 const JOG = { speedDeg: 1, latched: 1, joint: 1, target: 1, run: 1 } satisfies Record<keyof HwJog, 1>;
 const RUN = { id: 1, t: 1, duration: 1, running: 1, peak: 1 } satisfies Record<keyof HwRun, 1>;
+const REPORT = { id: 1, rows: 1, held: 1, truncated: 1, joints: 1, series: 1 } satisfies Record<keyof HwRunReport, 1>;
+const JOINT_ERROR = { max: 1, rms: 1, atHeld: 1, atT: 1 } satisfies Record<keyof HwJointError, 1>;
+const SERIES = { held: 1, t: 1, goal: 1, measured: 1, starts: 1 } satisfies Record<keyof HwRunSeries, 1>;
 const TARGET = { arrived: 1, short: 1 } satisfies Record<keyof HwTarget, 1>;
 const CALIB = { middleSet: 1, rows: 1, error: 1 } satisfies Record<keyof HwCalib, 1>;
 const RANGE = { min: 1, present: 1, max: 1 } satisfies Record<keyof HwRangeRow, 1>;
@@ -91,6 +97,12 @@ describe("the backend's wire shapes", () => {
     for (const j of [wire.state.jog, wire.checking.jog, wire.moving.jog, wire.running.jog]) expect(keys(j!)).toEqual(keys(JOG));
     expect(keys(wire.moving.jog!.target!)).toEqual(keys(TARGET));
     expect(keys(wire.running.jog!.run!)).toEqual(keys(RUN));
+    expect(keys(wire.runReport)).toEqual(keys(REPORT));
+    for (const j of wire.runReport.joints) expect(keys(j)).toEqual(keys(JOINT_ERROR));
+    expect(keys(wire.runReport.series)).toEqual(keys(SERIES));
+    // per row, one per joint: the chart reads goal[row][joint]
+    expect(wire.runReport.series.goal.map((r) => r.length)).toEqual([2, 2]);
+    expect(wire.runReport.joints).toHaveLength(2);
     for (const f of [...wire.doctor, ...wire.ended.findings, ...wire.refused.findings]) {
       expect(keys(f)).toEqual(keys(FINDING));
     }

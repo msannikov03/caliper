@@ -22,7 +22,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
-import { _flushHw, _resetHw, goToNote, hwCanJog, hwGhostFrames, hwOwnsPose, hwRunView } from "./hwSlice";
+import { _flushHw, _resetHw, goToNote, hwCanJog, hwGhostFrames, hwOwnsPose, hwRunExportBlocked, hwRunView } from "./hwSlice";
 import type { TrajectoryDto } from "../store";
 import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwInfo, type HwStateEvent } from "./hw";
 import wire from "./wire.fixture.json";
@@ -96,6 +96,9 @@ beforeEach(() => {
   _resetHw();
   mockInvoke.mockReset();
   mockListen.mockClear();
+  // each test's dialogs are its own
+  vi.mocked(save).mockClear();
+  vi.mocked(open).mockClear();
   for (const k of Object.keys(handlers)) delete handlers[k];
   useStore.setState({
     robot: ROBOT,
@@ -113,6 +116,8 @@ beforeEach(() => {
     loading: false,
     traj: null,
     simTraj: null,
+    hwRunPlan: null,
+    hwRunReport: null,
   });
 });
 
@@ -823,6 +828,132 @@ describe("a plan run on the arm", () => {
     expect(view().state).toBe("none");
     expect(await useStore.getState().hwRunPress(2)).toBe(false);
     expect(invoked("hw_run")).toHaveLength(0);
+  });
+
+  // what the arm did while Run was held: fetched as each hold ends
+  describe("its report", () => {
+    const REP = (id: number, rows = 3) => ({ id, rows, held: 0.03, truncated: false, joints: [], series: { held: [], t: [], goal: [], measured: [], starts: [] } });
+    const reports = () => invoked("hw_run_report").map(([, a]) => a);
+    const planned = async () => {
+      await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+      const all = loads();
+      return all[all.length - 1].id;
+    };
+    const run = (id: number, p: Record<string, unknown> = {}) => ({ id, t: 0, duration: 0.04, running: false, peak: 1, ...p });
+
+    it("a hold that ends is reported: once, for this plan, from the session's state (not the button)", async () => {
+      answers({ hw_run_report: (a) => REP((a as { id: number }).id) });
+      const id = await planned();
+      onArm(run(id));
+      onArm(run(id, { running: true, t: 0.01 }));
+      expect(reports()).toEqual([]);
+      onArm(run(id, { running: false, t: 0.02 }));
+      expect(reports()).toEqual([{ sessionId: 7, id }]);
+      await vi.waitFor(() => expect(useStore.getState().hwRunReport).toEqual(REP(id)));
+      // nothing new: no fetch
+      onArm(run(id, { running: false, t: 0.02 }));
+      expect(reports()).toHaveLength(1);
+      // a hold begun and ended between two frames shows as the clock moved
+      onArm(run(id, { running: false, t: 0.03 }));
+      expect(reports()).toHaveLength(2);
+      // a hold at the end, where the clock no longer moves: still what the arm did
+      onArm(run(id, { running: true, t: 0.03 }));
+      onArm(run(id, { running: false, t: 0.03 }));
+      expect(reports()).toHaveLength(3);
+    });
+
+    it("another plan's run ending, or the plan dropped, fetches nothing", async () => {
+      answers({ hw_run_report: (a) => REP((a as { id: number }).id) });
+      const id = await planned();
+      onArm(run(id + 1, { running: true }));
+      onArm(run(id + 1, { running: false, t: 0.02 }));
+      onArm(run(id, { running: true }));
+      onArm(null);
+      expect(reports()).toEqual([]);
+    });
+
+    it("only the newest reply is shown; a plan gone meanwhile is not an error, and the report shown stays", async () => {
+      const replies: ((r: unknown) => void)[] = [];
+      answers({ hw_run_report: () => new Promise((ok) => replies.push(ok)) });
+      const id = await planned();
+      onArm(run(id, { running: true }));
+      onArm(run(id, { t: 0.01 }));
+      onArm(run(id, { running: true, t: 0.01 }));
+      onArm(run(id, { t: 0.02 }));
+      expect(replies).toHaveLength(2);
+      replies[1](REP(id, 2));
+      await vi.waitFor(() => expect(useStore.getState().hwRunReport).toEqual(REP(id, 2)));
+      replies[0](REP(id, 1));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useStore.getState().hwRunReport).toEqual(REP(id, 2));
+      // the plan left the arm: refused, quietly
+      answers({ hw_run_report: async () => Promise.reject("this plan is no longer on the arm: plan again") });
+      onArm(run(id, { running: true, t: 0.02 }));
+      onArm(run(id, { t: 0.03 }));
+      expect(reports()).toHaveLength(3);
+      // the same, awaited: settled, and still no error
+      await useStore.getState().hwRunReportFetch(id);
+      expect(reports()).toHaveLength(4);
+      expect(useStore.getState().hwError).toBeNull();
+      expect(useStore.getState().hwRunReport).toEqual(REP(id, 2));
+    });
+
+    it("a reply for a plan replaced meanwhile is not shown", async () => {
+      let reply: (r: unknown) => void = () => {};
+      answers({ hw_run_report: () => new Promise((ok) => (reply = ok)) });
+      const id = await planned();
+      onArm(run(id, { running: true }));
+      onArm(run(id, { t: 0.01 }));
+      const next = await planned();
+      expect(next).not.toBe(id);
+      reply(REP(id));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useStore.getState().hwRunReport).toBeNull();
+    });
+
+    it("Export: a save dialog (a .csv table or .json); the session writes it; cancelled, nothing; another plan on the arm, no dialog", async () => {
+      answers({ hw_run_report: (a) => REP((a as { id: number }).id) });
+      const id = await planned();
+      onArm(run(id, { running: true }));
+      onArm(run(id, { t: 0.02 }));
+      await vi.waitFor(() => expect(useStore.getState().hwRunReport).toEqual(REP(id)));
+      expect(hwRunExportBlocked(useStore.getState())).toBeNull();
+      vi.mocked(save).mockResolvedValueOnce("/runs/a.csv");
+      await useStore.getState().hwRunExport();
+      const opts = vi.mocked(save).mock.calls[0][0]!;
+      expect(opts.defaultPath).toBe(`run-${id}.csv`);
+      expect(opts.filters!.map((f: { extensions: string[] }) => f.extensions)).toEqual([["csv"], ["json"]]);
+      expect(invoked("hw_run_export").map(([, a]) => a)).toEqual([{ sessionId: 7, id, path: "/runs/a.csv" }]);
+      // the backend's own names for it
+      expect(Object.keys(invoked("hw_run_export")[0][1] as object).sort()).toEqual(Object.keys(wire.runExportReq).sort());
+      expect(Object.keys(reports()[0] as object).sort()).toEqual(["id", "sessionId"]);
+      vi.mocked(save).mockResolvedValueOnce(null);
+      await useStore.getState().hwRunExport();
+      expect(invoked("hw_run_export")).toHaveLength(1);
+      // another plan loaded: the report stays, its rows are gone
+      const dialogs = vi.mocked(save).mock.calls.length;
+      const next = await planned();
+      onArm(run(next));
+      expect(useStore.getState().hwRunReport).toEqual(REP(id));
+      expect(hwRunExportBlocked(useStore.getState())).toMatch(/no longer on the arm/);
+      await useStore.getState().hwRunExport();
+      expect(vi.mocked(save).mock.calls.length).toBe(dialogs);
+      expect(invoked("hw_run_export")).toHaveLength(1);
+    });
+
+    it("why an export cannot be made", () => {
+      const s = useStore.getState();
+      expect(hwRunExportBlocked({ ...s, hwRunReport: null })).toBe("no run yet");
+      const r = REP(3) as never;
+      expect(hwRunExportBlocked({ ...s, hw: null, hwRunReport: r })).toMatch(/not connected/);
+      const plan = { id: 3, traj: T, status: "ready" as const, why: null, seen: true, refusal: null };
+      const hw = { ...s.hw!, jog: { ...JOG, run: run(3) } } as HwInfo;
+      expect(hwRunExportBlocked({ hw, hwRunPlan: plan, hwRunReport: r })).toBeNull();
+      expect(hwRunExportBlocked({ hw, hwRunPlan: { ...plan, id: 4 }, hwRunReport: r })).toMatch(/no longer on the arm/);
+      expect(hwRunExportBlocked({ hw: { ...hw, jog: { ...JOG, run: run(4) } } as HwInfo, hwRunPlan: plan, hwRunReport: r })).toMatch(/no longer on the arm/);
+    });
   });
 });
 

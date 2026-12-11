@@ -12,7 +12,14 @@ vi.mock("../store", () => {
   return { useStore };
 });
 
-import { Deck, nudgeJoint } from "./Deck";
+// the chart draws with uPlot (no canvas here): what it is given is the test
+vi.mock("../data/EpisodeChart", () => ({
+  EpisodeChart: (p: { times: number[]; series: number[][]; labels: string[]; cursorT: number | null }) => (
+    <div className="chart-stub" data-props={JSON.stringify(p)} />
+  ),
+}));
+
+import { Deck, nudgeJoint, worstJoint } from "./Deck";
 
 function reset() {
   for (const k of Object.keys(S)) delete S[k];
@@ -673,5 +680,161 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     S.hwRunPlan = { id: 3, traj: { ...T }, status: "ready", why: null, seen: true, refusal: null };
     render();
     expect(bar()).toBeNull();
+  });
+});
+
+describe("the last run's report (what the arm did while Run was held)", () => {
+  const save = vi.fn(async () => {});
+  const T = {
+    duration: 0.4,
+    dt: 0.02,
+    ok: true,
+    report: { cycleTime: 0.4, minSigmaMin: 0.01, velUtil: 0.5, velUtilJoint: 1, accUtil: 0.2, accUtilJoint: 1, limitMargin: null, limitMarginJoint: -1 },
+  };
+  const R = (p: Record<string, unknown> = {}) => ({
+    id: 3,
+    rows: 120,
+    held: 1.2,
+    truncated: false,
+    // joint 3 lagged most
+    joints: [0.01, 0.02, 0.05, 0.01, 0.0, 0.001].map((max, i) => ({ max, rms: max / 2, atHeld: 0.1 * (i + 1), atT: 0.05 * (i + 1) })),
+    series: {
+      held: [0, 0.5, 1.2],
+      t: [0, 0.2, 0.4],
+      goal: [[0, 0, 0, 0, 0, 0], [0, 0, Math.PI / 2, 0, 0, 0], [0, 0, Math.PI, 0, 0, 0]],
+      measured: [[0, 0, 0, 0, 0, 0], [0, 0, Math.PI / 4, 0, 0, 0], [0, 0, Math.PI, 0, 0, 0]],
+      starts: [0],
+    },
+    ...p,
+  });
+  const arm = (runId: number) => ({
+    sessionId: 1,
+    seen: true,
+    link: "arm",
+    holding: true,
+    enabled: true,
+    estopped: false,
+    check: null,
+    motors: [],
+    notice: null,
+    jog: { speedDeg: 30, latched: null, joint: null, target: null, run: { id: runId, t: 0.4, duration: 0.4, running: false, peak: 1 } },
+  });
+  beforeEach(() => {
+    save.mockClear();
+    Object.assign(S, {
+      mode: "motion",
+      poses: [{ name: "pick", q: [0, 0, 0, 0, 0, 0] }],
+      traj: T,
+      hwJogSpeed: 30,
+      hwBusy: false,
+      hw: arm(3),
+      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null },
+      hwRunReport: R(),
+      hwRunExport: save,
+      hwRunPress: vi.fn(async () => true),
+      hwJogRelease: vi.fn(),
+      planMoveJ: vi.fn(),
+      planMoveToPose: vi.fn(),
+      deletePose: vi.fn(),
+    });
+  });
+  const tab = (name: string) =>
+    [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === name)!;
+  const rows = () => [...host.querySelectorAll(".run-errors tbody tr")].map((r) => r.textContent);
+  const button = (name: string) =>
+    [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === name)!;
+  const joints = () => [...host.querySelectorAll<HTMLButtonElement>(".run-joint")];
+  const chart = () => {
+    const el = host.querySelector(".chart-stub");
+    return el ? JSON.parse(el.getAttribute("data-props")!) : null;
+  };
+
+  it("a report landing is shown: per joint the largest error, its RMS and when, in degrees; the gripper said held", () => {
+    render();
+    expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    expect(host.querySelector(".run-sum")?.textContent).toBe("held 1.2 s · 120 reads");
+    expect(rows()).toHaveLength(6);
+    expect(rows()[2]).toBe(`${SO101_JOINTS[2]}2.86°1.43°0.30 s`);
+    expect(rows()[5]).toBe(`${SO101_JOINTS[5]} · held0.06°0.03°0.60 s`);
+    // the joint that lagged most is the one picked
+    expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[2]);
+    expect(host.querySelector(".run-note.bad")).toBeNull();
+  });
+
+  it("the plan's numbers are a switch away; the next report brings the run back; without a run, no switch", () => {
+    render();
+    act(() => tab("Last plan").click());
+    expect(host.textContent).toContain("cycle time");
+    expect(host.querySelector(".run-errors")).toBeNull();
+    S.hwRunReport = R({ rows: 140 });
+    render();
+    expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    S.hwRunReport = null;
+    render();
+    expect(host.querySelector('[role="tab"]')).toBeNull();
+    expect(host.textContent).toContain("Last plan");
+  });
+
+  it("a log that filled up says the report covers its first reads", () => {
+    S.hwRunReport = R({ truncated: true, rows: 60000 });
+    render();
+    expect(host.querySelector(".run-note.bad")?.textContent).toBe("the log is full: this covers its first 60000 reads");
+  });
+
+  it("Chart puts one joint, sent against read in degrees over the time held, where the poses were; the largest gap marked", () => {
+    render();
+    expect(chart()).toBeNull();
+    act(() => button("Chart").click());
+    expect(host.querySelector(".pose-grid")).toBeNull();
+    const c = chart();
+    expect(c.times).toEqual([0, 0.5, 1.2]);
+    expect(c.series[0].map(Math.round)).toEqual([0, 90, 180]);
+    expect(c.series[1].map(Math.round)).toEqual([0, 45, 180]);
+    expect(c.labels).toEqual([`${SO101_JOINTS[2]} sent °`, `${SO101_JOINTS[2]} read °`]);
+    expect(c.cursorT).toBeCloseTo(0.3);
+    // a joint picked in the table is charted
+    act(() => joints()[0].click());
+    expect(chart().labels[0]).toBe(`${SO101_JOINTS[0]} sent °`);
+    expect(chart().cursorT).toBeCloseTo(0.1);
+    act(() => button("Poses").click());
+    expect(chart()).toBeNull();
+    expect(host.querySelector(".pose-grid")).not.toBeNull();
+  });
+
+  it("picking a joint opens its chart; the plan's view closes it; a new run starts on its own worst joint", () => {
+    render();
+    act(() => joints()[1].click());
+    expect(chart().labels[0]).toBe(`${SO101_JOINTS[1]} sent °`);
+    act(() => tab("Last plan").click());
+    expect(chart()).toBeNull();
+    // another plan's run: its worst joint, not the one picked before
+    act(() => tab("Last run").click());
+    S.hwRunReport = R({ id: 5 });
+    render();
+    expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[2]);
+  });
+
+  it("Export saves while its plan is on the arm; another plan loaded, the report stays and says why not", () => {
+    render();
+    expect(button("Export…").disabled).toBe(false);
+    act(() => button("Export…").click());
+    expect(save).toHaveBeenCalledTimes(1);
+    S.hwRunPlan = { id: 4, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hw = arm(4);
+    render();
+    expect(rows()).toHaveLength(6);
+    expect(button("Export…").disabled).toBe(true);
+    expect(button("Export…").title).toMatch(/no longer on the arm/);
+    // busy: off too
+    S.hwBusy = true;
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hw = arm(3);
+    render();
+    expect(button("Export…").disabled).toBe(true);
+  });
+
+  it("the worst joint is the one with the largest max", () => {
+    expect(worstJoint(R() as never)).toBe(2);
+    expect(worstJoint(R({ joints: [{ max: 0.3, rms: 0, atHeld: 0, atT: 0 }, { max: 0.1, rms: 0, atHeld: 0, atT: 0 }] }) as never)).toBe(0);
   });
 });

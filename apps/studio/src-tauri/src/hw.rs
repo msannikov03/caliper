@@ -2230,6 +2230,19 @@ mod tests {
             "drive": [true, true, true, true, true, false],
         });
         let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2 });
+        // a run's report, from a log of two rows on two joints
+        let run_log = crate::jog::RunLog {
+            n: 2,
+            held: vec![0.0, 0.01],
+            t: vec![0.0, 0.004],
+            starts: vec![0],
+            goal: vec![0.0, 1.0, 0.5, 1.0],
+            measured: vec![0.0, 1.0, 0.25, 1.0],
+            truncated: false,
+        };
+        let run_report = crate::run_report::report(2, &run_log, REPORT_POINTS);
+        let run_export_req =
+            serde_json::json!({ "sessionId": 7, "id": 2, "path": "/tmp/run-2.csv" });
         let wire = serde_json::json!({
             "state": state,
             "moving": moving,
@@ -2249,6 +2262,8 @@ mod tests {
             "moveReq": move_req,
             "runLoadReq": run_load_req,
             "runReq": run_req,
+            "runReport": run_report,
+            "runExportReq": run_export_req,
         });
         let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
         if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {

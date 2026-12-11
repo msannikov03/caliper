@@ -200,23 +200,35 @@ function HoldButton({
   // pressed by a Space let go on it (or by an Enter repeating on it), which
   // cleared the Stop just latched (WebKitGTK, driven 11 Dec). Taken at the
   // window before any button sees it; the release ends the hold.
-  const keyCatch = useRef<((e: globalThis.KeyboardEvent) => void) | null>(null);
+  // A release that never comes here (the window lost the focus meanwhile)
+  // must not leave it armed: the next Space let go would be swallowed, a
+  // keyboard Stop among them. So it also ends on the window's blur, on a
+  // fresh press of its key (proof the release was missed; that press is let
+  // through), and when the button goes.
+  const keyCatch = useRef<(() => void) | null>(null);
   const catchKey = (key: string) => {
     if (keyCatch.current) return;
+    const done = () => {
+      window.removeEventListener("keyup", on, true);
+      window.removeEventListener("keydown", on, true);
+      window.removeEventListener("blur", done);
+      keyCatch.current = null;
+    };
     const on = (ev: globalThis.KeyboardEvent) => {
-      if (ev.key !== key || (ev.type === "keydown" && !ev.repeat)) return;
+      if (ev.key !== key) return;
+      if (ev.type === "keydown" && !ev.repeat) return done();
       ev.preventDefault();
       ev.stopPropagation();
       if (ev.type !== "keyup") return;
-      window.removeEventListener("keyup", on, true);
-      window.removeEventListener("keydown", on, true);
-      keyCatch.current = null;
+      done();
       hold.stop();
     };
-    keyCatch.current = on;
+    keyCatch.current = done;
     window.addEventListener("keyup", on, true);
     window.addEventListener("keydown", on, true);
+    window.addEventListener("blur", done);
   };
+  useEffect(() => () => keyCatch.current?.(), []);
   useEffect(() => {
     const stop = () => hold.stop();
     const hidden = () => {

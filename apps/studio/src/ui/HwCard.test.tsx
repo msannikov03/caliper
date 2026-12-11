@@ -245,7 +245,11 @@ describe("a connected arm", () => {
     expect(key("keydown", " ", true)).toBe(true);
     expect(key("keyup", " ")).toBe(true);
     expect(key("keydown", "Enter", true)).toBe(true);
-    // pressed here: the button's own
+    // pressed here: the button's own, but never its repeats (an Enter held on
+    // Stop would Stop, then Clear)
+    expect(key("keydown", "Enter")).toBe(false);
+    expect(key("keydown", "Enter", true)).toBe(true);
+    expect(key("keyup", "Enter")).toBe(false);
     expect(key("keydown", " ")).toBe(false);
     expect(key("keyup", " ")).toBe(false);
     act(() => clear.click());

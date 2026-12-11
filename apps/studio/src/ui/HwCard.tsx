@@ -160,7 +160,8 @@ function Connected() {
   // Clear stop by the keyboard only from a key pressed on it: a Space or
   // Enter held since another button (a hold, with Stop clicked meanwhile)
   // repeats onto it and is let go on it, which pressed it. Those key events
-  // do nothing here; a click (mouse, assistive tech) is a click.
+  // do nothing here; a click (mouse, assistive tech) is a click. No repeat
+  // presses it either: an Enter held on Stop would Stop, then Clear.
   const keyed = useRef(false);
   const isKey = (k: string) => k === " " || k === "Enter";
   // a real arm drops when let go: Torque off asks twice
@@ -231,8 +232,8 @@ function Connected() {
           title={c.stop.clear ? "clear the latch (the arm keeps holding)" : "hold the arm where it is, and latch"}
           onKeyDown={(e) => {
             if (!isKey(e.key)) return;
-            if (!e.repeat) keyed.current = true;
-            else if (!keyed.current) e.preventDefault();
+            if (e.repeat) e.preventDefault();
+            else keyed.current = true;
           }}
           onKeyUp={(e) => {
             if (isKey(e.key) && !keyed.current) e.preventDefault();

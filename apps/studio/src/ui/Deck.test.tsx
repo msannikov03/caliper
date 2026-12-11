@@ -628,6 +628,44 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     other.remove();
   });
 
+  // a release that never reaches the window must not leave the catch armed:
+  // the next Space let go (a keyboard Stop) would be swallowed
+  it("a missed release does not leave the catch armed: the window's blur, a fresh press, or the button going ends it", () => {
+    const down = () =>
+      act(() => {
+        runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      });
+    const upOnBody = () => {
+      const e = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+      act(() => {
+        document.body.dispatchEvent(e);
+      });
+      return e.defaultPrevented;
+    };
+    render();
+    // the window loses the focus mid-hold
+    down();
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(upOnBody()).toBe(false);
+    // a fresh press of the key proves the release was missed: let through, and
+    // the catch it arms is its own
+    down();
+    const fresh = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      document.body.dispatchEvent(fresh);
+    });
+    expect(fresh.defaultPrevented).toBe(false);
+    expect(upOnBody()).toBe(false);
+    // the button goes mid-hold
+    down();
+    S.hwRunPlan = null;
+    render();
+    expect(runBtn()).toBeNull();
+    expect(upOnBody()).toBe(false);
+  });
+
   it("no plan for this arm, or another on screen: no Run bar", () => {
     S.hwRunPlan = null;
     render();

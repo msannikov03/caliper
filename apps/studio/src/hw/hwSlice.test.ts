@@ -703,6 +703,13 @@ describe("a plan run on the arm", () => {
     expect(invoked("hw_run")[0][1]).toEqual({ ...wire.runReq, id: load.id });
   });
 
+  it("the see-through arm is the arm's plan in Motion only: no arm, the solid robot plays it", () => {
+    const at = { mode: "motion" as const, hw: useStore.getState().hw, hwConnecting: false, traj: T, playhead: 0.02 };
+    expect(hwGhostFrames(at)).toBe(T.frames[1]);
+    expect(hwGhostFrames({ ...at, hw: null })).toBeNull();
+    expect(hwGhostFrames({ ...at, mode: "jog" })).toBeNull();
+  });
+
   it("to a saved pose: a joint move from the reading, the gripper held", async () => {
     useStore.setState({ poses: [{ name: "pick", q: [0.5, 0.5, 0.5, 0.5, 0.5, 0.9] }] });
     await useStore.getState().planMoveToPose("pick");

@@ -523,6 +523,13 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(release).toHaveBeenCalledWith(hold);
   });
 
+  it("the run's speed is set here (going to Jog for it would drop the plan)", () => {
+    S.hwBusy = false;
+    render();
+    const slider = host.querySelector<HTMLInputElement>('.run-bar input[aria-label="jog speed, degrees per second"]');
+    expect(slider?.value).toBe("30");
+  });
+
   it("running, stopped part way, done: progress from the arm's own clock", () => {
     S.hw = arm(run({ t: 1, running: true }));
     render();

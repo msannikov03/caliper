@@ -433,6 +433,13 @@
   justify-content: space-between;
   gap: 8px;
 }
+.run-bar .deck-speed {
+  margin-top: 8px;
+}
+.run-bar .deck-speed input {
+  flex: 1;
+  width: auto;
+}
 .run-track {
   margin-top: 8px;
   height: 4px;

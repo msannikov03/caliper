@@ -260,7 +260,7 @@ function HoldButton({
  *  session when it is let go, wherever the pointer is then; the speed shown is
  *  otherwise always the session's (a drag the slider was disabled in is
  *  dropped, never left on screen unsent). */
-function JogSpeed() {
+function JogSpeed({ title = "how fast a held − / + turns its joint" }: { title?: string }) {
   const speed = useStore((s) => s.hwJogSpeed);
   const busy = useStore((s) => s.hwBusy);
   const [draft, setDraft] = useState<number | null>(null);
@@ -295,7 +295,7 @@ function JogSpeed() {
   }, [busy]);
   const shown = draft ?? speed;
   return (
-    <label className="deck-speed" title="how fast a held − / + turns its joint">
+    <label className="deck-speed" title={title}>
       <span className="deck-label">Speed</span>
       <input
         type="range"
@@ -753,6 +753,8 @@ function RunBar() {
           Run
         </HoldButton>
       </div>
+      {/* the run's speed, here too: going to Jog for it would drop the plan */}
+      <JogSpeed title="how fast the run goes: its fastest joint at this speed, never faster than the plan" />
       <div
         className="run-track"
         role="progressbar"

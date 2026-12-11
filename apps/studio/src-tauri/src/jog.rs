@@ -319,6 +319,18 @@ impl Jog {
             for (j, (&x, &(lo, hi))) in q.iter().zip(limits).enumerate() {
                 if drive[j] && !(lo..=hi).contains(&x) {
                     let edge = if x < lo { lo } else { hi };
+                    // where it starts is where the arm is (a plan is made from
+                    // its reading): a joint resting in its soft margin, on a
+                    // stop say, is not something the plan does
+                    if k == 0 {
+                        return Err(format!(
+                            "joint {} reads {:.1}°, past its soft limit at {:.1}°: \
+                             jog it inward (or Go to a pose), then plan again",
+                            j + 1,
+                            x.to_degrees(),
+                            edge.to_degrees()
+                        ));
+                    }
                     return Err(format!(
                         "the plan takes joint {} to {:.1}°, past its limit at {:.1}° \
                          ({:.2} s into the plan)",
@@ -1482,6 +1494,22 @@ mod tests {
         assert!(load(&mut j, plan()[..1].to_vec(), DT, ARM.to_vec()).contains("two poses"));
         assert!(load(&mut j, plan(), DT, vec![true; 5]).contains("for 6 joints"));
         assert!(load(&mut j, plan(), DT, vec![false; 6]).contains("no joint"));
+        // past the limit later in the plan: the plan takes it there; at its
+        // start: the arm is there already (resting in its soft margin)
+        let mut out = plan();
+        out[3][1] = -1.9;
+        let e = load(&mut j, out, DT, ARM.to_vec());
+        assert!(
+            e.contains("takes joint 2") && e.contains("0.06 s into"),
+            "{e}"
+        );
+        let mut rest = plan();
+        rest[0][1] = -1.85;
+        let e = load(&mut j, rest, DT, ARM.to_vec());
+        assert!(
+            e.contains("joint 2 reads -106.0°") && e.contains("jog it inward"),
+            "{e}"
+        );
         let mut short = plan();
         short[2].pop();
         assert!(load(&mut j, short, DT, ARM.to_vec()).contains("pose 2"));

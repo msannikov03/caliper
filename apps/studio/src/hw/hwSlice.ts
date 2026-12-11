@@ -291,6 +291,12 @@ export interface HwRunPlan {
   traj: TrajectoryDto;
   status: "checking" | "ready" | "refused";
   why: string | null;
+  /** the session's state has carried this plan's id: missing from it later,
+   *  the arm let the plan go */
+  seen: boolean;
+  /** why the last press of Run was refused (off the plan's start or path,
+   *  latched…), until one goes through */
+  refusal: string | null;
 }
 
 /** A plan can be made for the arm now: Motion, the arm calibrated and read
@@ -303,8 +309,12 @@ export function hwArmPlans(s: Pick<StudioState, "hw" | "hwConnecting" | "mode">)
 /** The plan for a connected arm, in Motion: the robot's frames at the
  *  playhead, drawn see-through while the solid robot stays the arm's reading.
  *  Null otherwise. */
-export function hwGhostFrames(s: Pick<StudioState, "mode" | "hw" | "hwConnecting" | "traj" | "playhead">): Mat4[] | null {
+export function hwGhostFrames(
+  s: Pick<StudioState, "mode" | "hw" | "hwConnecting" | "traj" | "playhead" | "hwRunPlan" | "hwJogSpeed">,
+): Mat4[] | null {
   if (s.mode !== "motion" || !hwOwnsPose(s) || !s.traj) return null;
+  // run to its end, the arm is where the plan ends: nothing left to show
+  if (hwRunView(s).state === "done") return null;
   const tr = s.traj;
   return tr.frames[frameIndexAt(s.playhead, tr.dt, tr.frames.length)] ?? null;
 }
@@ -315,7 +325,7 @@ export type HwRunView =
   | { state: "checking" }
   | { state: "refused"; why: string }
   | { state: "dropped" }
-  | { state: "ready" | "running" | "done"; pct: number; secs: number };
+  | { state: "ready" | "running" | "done"; pct: number; secs: number; refusal: string | null };
 
 /** The Run bar's state for the plan on screen: none (no plan, or one not
  *  loaded for this arm), its load (checking, refused), dropped by the arm (a
@@ -327,14 +337,15 @@ export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hw
   if (p.status === "checking") return { state: "checking" };
   if (p.status === "refused") return { state: "refused", why: p.why ?? "refused" };
   const run = s.hw?.jog?.run;
-  if (!run || run.id !== p.id) return { state: "dropped" };
+  // loaded, but no state since has said so: still on its way
+  if (!run || run.id !== p.id) return p.seen ? { state: "dropped" } : { state: "checking" };
   // the session's own rate: the fastest joint at the jog speed, never faster
   // than the plan
   const rate = Math.min(1, (s.hwJogSpeed * Math.PI) / 180 / run.peak);
   const left = Math.max(0, run.duration - run.t);
   const pct = run.duration > 0 ? Math.min(1, run.t / run.duration) : 1;
   const state = left <= 0 ? "done" : run.running ? "running" : "ready";
-  return { state, pct, secs: rate > 0 ? left / rate : 0 };
+  return { state, pct, secs: rate > 0 ? left / rate : 0, refusal: state === "ready" ? p.refusal : null };
 }
 
 /** The "go to" held, if one is: arrived or not, and the joints that stop short. */
@@ -496,9 +507,13 @@ function flush(get: Get, set: Set): void {
       if (adopt) remember(CAL_KEY, file);
       // bump _reqId as playback does: an in-flight get_frames / solve_ik reply
       // must not paint over the arm
+      // the plan loaded to run, once the session's state carries it
+      const rp = get().hwRunPlan;
+      const carried = rp && !rp.seen && ev!.jog?.run?.id === rp.id;
       set({
         ...hwStatePatch(cur!, ev!),
         ...(adopt ? { hwCalibration: file } : {}),
+        ...(carried ? { hwRunPlan: { ...rp, seen: true } } : {}),
         _reqId: get()._reqId + 1,
       });
       const now = performance.now();
@@ -848,26 +863,41 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       if (!traj.ok) {
         // the planner stopped short: what it has is not the move asked for
         const why = "the planner stopped short of the goal: this plan is not run";
-        set({ hwRunPlan: { id, traj, status: "refused", why } });
+        set({ hwRunPlan: { id, traj, status: "refused", why, seen: false, refusal: null } });
         return;
       }
-      set({ hwRunPlan: { id, traj, status: "checking", why: null } });
+      set({ hwRunPlan: { id, traj, status: "checking", why: null, seen: false, refusal: null } });
       // a Motion plan runs the arm joints; the gripper stays, as with Go to
       const drive = traj.q[0].map((_, i) => i !== GRIPPER);
       const mine = () => still(get, sid) && get().hwRunPlan?.id === id;
       try {
         await invoke("hw_run_load", { sessionId: sid, id, samples: traj.q, dt: traj.dt, drive });
-        if (mine()) set({ hwRunPlan: { id, traj, status: "ready", why: null } });
+        if (mine()) set({ hwRunPlan: { ...get().hwRunPlan!, status: "ready" } });
       } catch (e) {
-        if (mine()) set({ hwRunPlan: { id, traj, status: "refused", why: String(e) } });
+        if (mine()) set({ hwRunPlan: { ...get().hwRunPlan!, status: "refused", why: String(e) } });
       }
     },
 
-    hwRunPress(hold) {
+    async hwRunPress(hold) {
       const s = get();
       const v = hwRunView(s);
-      if ((v.state !== "ready" && v.state !== "running") || !s.hwRunPlan) return Promise.resolve(false);
-      return pressOut(get, set, "hw_run", { hold, id: s.hwRunPlan.id });
+      const plan = s.hwRunPlan;
+      const sid = s.hw?.sessionId;
+      if ((v.state !== "ready" && v.state !== "running") || !plan || sid === undefined) return false;
+      // a press refused is said in the Run bar too (and in the Arm card, as any)
+      const note = (refusal: string | null) => {
+        const cur = get().hwRunPlan;
+        if (still(get, sid) && cur?.id === plan.id && cur.refusal !== refusal) set({ hwRunPlan: { ...cur, refusal } });
+      };
+      try {
+        const on = await invoke<boolean>("hw_run", { sessionId: sid, hold, id: plan.id });
+        if (on === true) note(null);
+        return still(get, sid) && on === true;
+      } catch (e) {
+        if (still(get, sid)) set({ hwError: String(e) });
+        note(String(e));
+        return false;
+      }
     },
 
     hwJogRelease(hold) {

@@ -678,11 +678,12 @@ describe("a plan run on the arm", () => {
     expect(s.playing).toBe(true); // the preview plays
     const [load] = loads();
     expect(load).toEqual({ sessionId: 7, id: load.id, samples: T.q, dt: 0.02, drive: [true, true, true, true, true, false] });
-    expect(s.hwRunPlan).toEqual({ id: load.id, traj: T, status: "ready", why: null });
-    // loaded, as the arm says
-    expect(view().state).toBe("dropped");
+    expect(s.hwRunPlan).toEqual({ id: load.id, traj: T, status: "ready", why: null, seen: false, refusal: null });
+    // loaded, but no state has carried it yet: still on its way, not "dropped"
+    expect(view().state).toBe("checking");
     onArm({ id: load.id, t: 0, duration: 0.04, running: false, peak: 1 });
     expect(view().state).toBe("ready");
+    expect(useStore.getState().hwRunPlan!.seen).toBe(true);
     expect(await useStore.getState().hwRunPress(5)).toBe(true);
     expect(invoked("hw_run")[0][1]).toEqual({ sessionId: 7, hold: 5, id: load.id });
     // the preview goes where the plan goes; the 3D arm stays the reading
@@ -691,6 +692,31 @@ describe("a plan run on the arm", () => {
     expect(hwGhostFrames(s)).toBe(T.frames[2]);
     expect(s.q).toEqual(READ);
     expect(s.frames).toEqual(frames);
+    // run to its end: the arm is where the plan ends, the preview goes
+    onArm({ id: load.id, t: 0.04, duration: 0.04, running: false, peak: 1 });
+    expect(view().state).toBe("done");
+    expect(hwGhostFrames(useStore.getState())).toBeNull();
+    // a state without it (a new calibration: a new gate): the arm let it go
+    onArm(null);
+    expect(view().state).toBe("dropped");
+  });
+
+  it("a press refused is said in the Run bar until one goes through", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const why = "the arm is not at the plan's start (joint 2 is 5.0° off): plan from where it is";
+    answers({
+      hw_run: () => {
+        throw why;
+      },
+    });
+    expect(await useStore.getState().hwRunPress(1)).toBe(false);
+    expect(view()).toMatchObject({ state: "ready", refusal: why });
+    expect(useStore.getState().hwError).toBe(why);
+    answers();
+    expect(await useStore.getState().hwRunPress(2)).toBe(true);
+    expect(view()).toMatchObject({ state: "ready", refusal: null });
   });
 
   it("the load and a press go as the backend reads them (pinned in the wire fixture)", async () => {
@@ -704,7 +730,15 @@ describe("a plan run on the arm", () => {
   });
 
   it("the see-through arm is the arm's plan in Motion only: no arm, the solid robot plays it", () => {
-    const at = { mode: "motion" as const, hw: useStore.getState().hw, hwConnecting: false, traj: T, playhead: 0.02 };
+    const at = {
+      mode: "motion" as const,
+      hw: useStore.getState().hw,
+      hwConnecting: false,
+      traj: T,
+      playhead: 0.02,
+      hwRunPlan: null,
+      hwJogSpeed: 30,
+    };
     expect(hwGhostFrames(at)).toBe(T.frames[1]);
     expect(hwGhostFrames({ ...at, hw: null })).toBeNull();
     expect(hwGhostFrames({ ...at, mode: "jog" })).toBeNull();

@@ -733,6 +733,10 @@ function RunBar() {
       const at = Math.round(pct * 100);
       if (v.state === "done") note = "done · plan again for another run";
       else if (v.state === "running") note = `${at}% · ${v.secs.toFixed(1)} s left`;
+      else if (v.refusal) {
+        note = v.refusal;
+        bad = true;
+      }
       else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
       else note = `about ${v.secs.toFixed(1)} s at ${hwJogSpeed}°/s · hold Run, let go to stop`;
     }

@@ -494,7 +494,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
       traj: T,
       hwJogSpeed: 30,
       hw: arm(run()),
-      hwRunPlan: { id: 3, traj: T, status: "ready", why: null },
+      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null },
       hwRunPress: press,
       hwJogRelease: release,
       planMoveJ: vi.fn(),
@@ -553,22 +553,31 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
   });
 
   it("checking, refused (why), or dropped by the arm: Run is off", () => {
-    S.hwRunPlan = { id: 3, traj: T, status: "checking", why: null };
+    S.hwRunPlan = { id: 3, traj: T, status: "checking", why: null, seen: false, refusal: null };
     render();
     expect(note()).toMatch(/checking its path/);
     expect(runBtn().disabled).toBe(true);
     const why = "the arm reads as touching itself where the plan starts (a and b): jog it clear, then plan again";
-    S.hwRunPlan = { id: 3, traj: T, status: "refused", why };
+    S.hwRunPlan = { id: 3, traj: T, status: "refused", why, seen: false, refusal: null };
     render();
     expect(note()).toBe(why);
     expect(host.querySelector(".run-note.bad")).not.toBeNull();
     expect(runBtn().disabled).toBe(true);
     // ready here, but the arm holds another plan (or none): not this one to run
-    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null };
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null };
     S.hw = arm(run({ id: 4 }));
     render();
     expect(note()).toMatch(/no longer on the arm/);
     expect(runBtn().disabled).toBe(true);
+  });
+
+  it("a press refused says why in the bar, Run still there to try again", () => {
+    const why = "the arm left the plan's path (joint 1 is 3.0° off): plan again";
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: why };
+    render();
+    expect(note()).toBe(why);
+    expect(host.querySelector(".run-note.bad")).not.toBeNull();
+    expect(runBtn().disabled).toBe(false);
   });
 
   it("an arm that cannot move now: Run is off and says why", () => {
@@ -582,7 +591,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     S.hwRunPlan = null;
     render();
     expect(bar()).toBeNull();
-    S.hwRunPlan = { id: 3, traj: { ...T }, status: "ready", why: null };
+    S.hwRunPlan = { id: 3, traj: { ...T }, status: "ready", why: null, seen: true, refusal: null };
     render();
     expect(bar()).toBeNull();
   });

@@ -195,6 +195,28 @@ function HoldButton({
   useEffect(() => {
     if (disabled) hold.stop();
   }, [disabled, hold]);
+  // A key hold's release, and its repeats, wherever the focus is by then:
+  // Stop clicked mid-hold takes the focus, and a button with the focus is
+  // pressed by a Space let go on it (or by an Enter repeating on it), which
+  // cleared the Stop just latched (WebKitGTK, driven 11 Dec). Taken at the
+  // window before any button sees it; the release ends the hold.
+  const keyCatch = useRef<((e: globalThis.KeyboardEvent) => void) | null>(null);
+  const catchKey = (key: string) => {
+    if (keyCatch.current) return;
+    const on = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key !== key || (ev.type === "keydown" && !ev.repeat)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.type !== "keyup") return;
+      window.removeEventListener("keyup", on, true);
+      window.removeEventListener("keydown", on, true);
+      keyCatch.current = null;
+      hold.stop();
+    };
+    keyCatch.current = on;
+    window.addEventListener("keyup", on, true);
+    window.addEventListener("keydown", on, true);
+  };
   useEffect(() => {
     const stop = () => hold.stop();
     const hidden = () => {
@@ -242,7 +264,9 @@ function HoldButton({
         if (!isKey(e)) return;
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) hold.start();
+        if (e.repeat) return;
+        catchKey(e.key);
+        hold.start();
       }}
       onKeyUp={(e: KeyboardEvent) => {
         if (!isKey(e)) return;
@@ -737,8 +761,11 @@ function RunBar() {
         note = v.refusal;
         bad = true;
       }
+      // Run is off: why, not "hold Run"
+      else if (blocked !== null) note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
       else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
-      else note = `about ${v.secs.toFixed(1)} s at ${hwJogSpeed}°/s · hold Run, let go to stop`;
+      // the fastest joint peaks at the speed: a smooth move averages less
+      else note = `about ${v.secs.toFixed(1)} s, its fastest joint peaking at ${hwJogSpeed}°/s · hold Run, let go to stop`;
     }
   }
   const can = (v.state === "ready" || v.state === "running") && blocked === null;
@@ -750,7 +777,8 @@ function RunBar() {
           className="btn primary small"
           label="run the plan"
           disabled={!can}
-          title={blocked ?? "run the plan (hold)"}
+          // no tooltip while it can run: it covered the note under it
+          title={blocked ?? ""}
           press={(h) => useStore.getState().hwRunPress(h)}
         >
           <Icon name="play" size={13} />

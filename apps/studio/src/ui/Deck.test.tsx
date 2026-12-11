@@ -178,8 +178,9 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
 
   it("an arm that cannot move now: Go is there but off, and the deck says why", () => {
     const cases: [Record<string, unknown>, RegExp][] = [
-      [{ enabled: false }, /turn the torque on/],
-      [{ holding: false }, /turn the torque on/],
+      // holding, but not turned on since a Stop or the connect: off, then on
+      [{ enabled: false }, /not turned on since a Stop.*Torque off, then on/],
+      [{ holding: false, enabled: false }, /^turn the torque on/],
       [{ estopped: true, enabled: false }, /Stop is latched/],
       [{ check: { final: false }, enabled: false }, /calibration check/],
       [{ link: "uncalibrated", jog: null }, /calibrate the arm/],
@@ -514,7 +515,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
   it("ready: how long it takes at the jog speed; held, Run presses for the plan; let go, released", () => {
     render();
     // 2 s of plan, its fastest joint 1 rad/s, run at 30°/s: 2 / 0.5236 = 3.8 s
-    expect(note()).toBe("about 3.8 s at 30°/s · hold Run, let go to stop");
+    expect(note()).toBe("about 3.8 s, its fastest joint peaking at 30°/s · hold Run, let go to stop");
     expect(runBtn().disabled).toBe(false);
     fire(runBtn(), "pointerdown");
     expect(press).toHaveBeenCalledTimes(1);
@@ -549,7 +550,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     // fastest joint 0.1 rad/s, under the 30°/s jog speed: the plan's 2 s
     S.hw = arm(run({ peak: 0.1 }));
     render();
-    expect(note()).toBe("about 2.0 s at 30°/s · hold Run, let go to stop");
+    expect(note()).toBe("about 2.0 s, its fastest joint peaking at 30°/s · hold Run, let go to stop");
   });
 
   it("checking, refused (why), or dropped by the arm: Run is off", () => {
@@ -580,11 +581,51 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(runBtn().disabled).toBe(false);
   });
 
-  it("an arm that cannot move now: Run is off and says why", () => {
+  it("an arm that cannot move now: Run is off and says why, not \"hold Run\"", () => {
     S.hw = { ...arm(run()), enabled: false };
     render();
     expect(runBtn().disabled).toBe(true);
-    expect(runBtn().title).toMatch(/torque on/);
+    expect(runBtn().title).toMatch(/Torque off, then on/);
+    expect(note()).toMatch(/^the torque was not turned on/);
+    S.hw = { ...arm(run({ t: 1 })), estopped: true, enabled: false };
+    render();
+    expect(note()).toBe("stopped at 50% · Stop is latched: clear it first");
+  });
+
+  it("no tooltip over the note while Run can run", () => {
+    render();
+    expect(runBtn().title).toBe("");
+  });
+
+  it("a key held on Run: its release and repeats are caught wherever the focus went (Stop clicked mid-hold)", () => {
+    render();
+    act(() => {
+      runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    expect(press).toHaveBeenCalledTimes(1);
+    const hold = (press.mock.calls[0] as unknown as [number])[0];
+    // the focus is on another button now (the Arm card's Stop, turned Clear stop)
+    const other = document.createElement("button");
+    const clicked = vi.fn();
+    other.addEventListener("keyup", clicked);
+    other.addEventListener("keydown", clicked);
+    document.body.appendChild(other);
+    const repeat = new KeyboardEvent("keydown", { key: " ", repeat: true, bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      other.dispatchEvent(repeat);
+      other.dispatchEvent(up);
+    });
+    expect(repeat.defaultPrevented && up.defaultPrevented).toBe(true);
+    expect(clicked).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledWith(hold);
+    // caught once: the next Space is the other button's
+    const next = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      other.dispatchEvent(next);
+    });
+    expect(next.defaultPrevented).toBe(false);
+    other.remove();
   });
 
   it("no plan for this arm, or another on screen: no Run bar", () => {

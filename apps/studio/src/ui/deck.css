@@ -421,6 +421,10 @@
   gap: 8px;
   align-self: start;
 }
+/* full width under the run bar (alone it keeps to its content) */
+.motion-side .plan-report {
+  align-self: stretch;
+}
 .run-bar {
   padding: 10px 14px;
   border-radius: var(--r-lg);

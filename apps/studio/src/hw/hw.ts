@@ -349,6 +349,8 @@ export function hwControls(hw: HwInfo): HwControls {
       ? "No pose without a calibration: the model on screen is not the arm."
       : partly
       ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
+      : hw.holding && !hw.enabled && hw.link === "arm" && !hw.check
+      ? "Holding, but the torque was not turned on since a Stop or the connect: nothing moves it until Torque off, then on (support the arm first)."
       : null;
   // holding (or partly) → offer to let go; limp → offer to hold
   const letGo = hw.holding;

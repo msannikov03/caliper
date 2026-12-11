@@ -230,6 +230,28 @@ describe("a connected arm", () => {
     expect(S.hwClearStop).toHaveBeenCalled();
   });
 
+  it("a Space or Enter held since another button does not clear a Stop; one pressed on it, or a click, does", () => {
+    S.hw = connected({ estopped: true, enabled: false });
+    render(<HwCard />);
+    const clear = button("Clear stop");
+    const key = (type: string, k: string, repeat = false) => {
+      const e = new KeyboardEvent(type, { key: k, repeat, bubbles: true, cancelable: true });
+      act(() => {
+        clear.dispatchEvent(e);
+      });
+      return e.defaultPrevented;
+    };
+    // repeats of a key held elsewhere, then its release: nothing to activate
+    expect(key("keydown", " ", true)).toBe(true);
+    expect(key("keyup", " ")).toBe(true);
+    expect(key("keydown", "Enter", true)).toBe(true);
+    // pressed here: the button's own
+    expect(key("keydown", " ")).toBe(false);
+    expect(key("keyup", " ")).toBe(false);
+    act(() => clear.click());
+    expect(S.hwClearStop).toHaveBeenCalledTimes(1);
+  });
+
   it("offers the doctor only on a limp arm", () => {
     S.hw = connected();
     render(<HwCard />);

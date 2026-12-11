@@ -170,6 +170,20 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   gripper stays as it is. A joint the pose takes past its soft limits stops at
   them, and the deck names it. The move is not checked for collisions. **Tested
   against the virtual arm only.**
+- Studio: running a plan on the real arm. In Motion, with the arm read, each
+  pose has a Plan button and the deck a Plan home: a jerk-limited joint move
+  from where the arm is, the gripper held where it is. The plan plays as a
+  see-through arm (the solid one stays the arm's reading) and is checked for
+  the arm hitting itself on the way: at its start, its end, and every degree
+  of travel between; a plan that starts where the arm already reads as
+  touching itself (a parked arm can) says so, to jog it clear first. Run, held,
+  moves the arm along the plan's path at the jog speed (its fastest joint at
+  that speed, never faster than the plan's own timing); let go, it stops, and
+  held again it goes on from there. A run starts only within 2° of the plan's
+  start and goes on only from its own path; a joint past the soft limits, a
+  plan that stopped short, or one that moves the gripper is refused. The Run
+  bar shows how far along it is and the time left. **Tested against the
+  virtual arm only.**
 - Studio: dragging the real arm's tip. In Jog, with the arm under torque on,
   the tip handle shows again, and dragging it moves the arm, hold-to-run: from
   drag start to drag end the arm follows the dragged pose at the jog speed,

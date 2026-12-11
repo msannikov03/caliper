@@ -136,6 +136,9 @@ pub struct RunState {
     pub duration: f64,
     /// Its button is held.
     pub running: bool,
+    /// Its fastest driven joint, rad/s of its own timing: at a jog speed
+    /// below it, the run takes its time × peak ÷ speed.
+    pub peak: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -444,6 +447,7 @@ impl Jog {
                 .press
                 .as_ref()
                 .is_some_and(|p| p.motion == Motion::Run(r.id)),
+            peak: r.peak,
         })
     }
 
@@ -1263,6 +1267,7 @@ mod tests {
         assert!((79..=81).contains(&sent.len()), "{} ticks", sent.len());
         let r = j.run().unwrap();
         assert!((r.t - r.duration).abs() < 1e-12 && (r.duration - 0.08).abs() < 1e-12);
+        assert!((r.peak - 5.0).abs() < 1e-9, "peak {}", r.peak);
         assert_eq!(j.tick(0.01, &p[4], &p[4]), JogStep::Idle);
     }
 

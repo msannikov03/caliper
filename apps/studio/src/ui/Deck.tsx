@@ -23,7 +23,17 @@ import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
 import { kbd } from "../keys";
-import { JOG_SPEED, goToNote, hwCanJog, hwJogLatch, hwMoveBlocked, hwOwnsPose, hwTarget } from "../hw/hwSlice";
+import {
+  JOG_SPEED,
+  goToNote,
+  hwArmPlans,
+  hwCanJog,
+  hwJogLatch,
+  hwMoveBlocked,
+  hwOwnsPose,
+  hwRunView,
+  hwTarget,
+} from "../hw/hwSlice";
 import { holdToRun } from "../hw/holdToRun";
 import { Icon } from "./icons";
 import {
@@ -692,6 +702,72 @@ function PlanReport() {
   );
 }
 
+/** Run the plan on screen on the arm, hold-to-run: how far along it is and
+ *  how long is left at the jog speed, or why it does not run. Nothing without
+ *  a plan made for this arm. */
+function RunBar() {
+  const hw = useStore((s) => s.hw);
+  const hwRunPlan = useStore((s) => s.hwRunPlan);
+  const traj = useStore((s) => s.traj);
+  const hwJogSpeed = useStore((s) => s.hwJogSpeed);
+  const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed });
+  if (v.state === "none") return null;
+  const blocked = hwMoveBlocked(hw);
+  let note: string;
+  let bad = false;
+  let pct = 0;
+  switch (v.state) {
+    case "checking":
+      note = "checking its path for collisions…";
+      break;
+    case "refused":
+      note = v.why;
+      bad = true;
+      break;
+    case "dropped":
+      note = "this plan is no longer on the arm (its calibration changed): plan again";
+      bad = true;
+      break;
+    default: {
+      pct = v.pct;
+      const at = Math.round(pct * 100);
+      if (v.state === "done") note = "done · plan again for another run";
+      else if (v.state === "running") note = `${at}% · ${v.secs.toFixed(1)} s left`;
+      else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
+      else note = `about ${v.secs.toFixed(1)} s at ${hwJogSpeed}°/s · hold Run, let go to stop`;
+    }
+  }
+  const can = (v.state === "ready" || v.state === "running") && blocked === null;
+  return (
+    <div className="run-bar">
+      <div className="run-head">
+        <span className="deck-label">Run on the arm</span>
+        <HoldButton
+          className="btn primary small"
+          label="run the plan"
+          disabled={!can}
+          title={blocked ?? "run the plan (hold)"}
+          press={(h) => useStore.getState().hwRunPress(h)}
+        >
+          <Icon name="play" size={13} />
+          Run
+        </HoldButton>
+      </div>
+      <div
+        className="run-track"
+        role="progressbar"
+        aria-label="run progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(pct * 100)}
+      >
+        <span style={{ width: `${pct * 100}%` }} />
+      </div>
+      <p className={bad ? "run-note bad" : "run-note"}>{note}</p>
+    </div>
+  );
+}
+
 function MotionDeck() {
   const robot = useStore((s) => s.robot);
   const poses = useStore((s) => s.poses);
@@ -703,6 +779,7 @@ function MotionDeck() {
   const blocked = useStore((s) => hwMoveBlocked(s.hw));
   const moves = blocked === null;
   const target = useStore((s) => hwTarget(s.hw));
+  const plans = useStore(hwArmPlans);
   if (!robot) return null;
   const go = (q: number[]) => (h: number) => useStore.getState().hwMovePress(h, q);
   const home = new Array(robot.ndof).fill(0);
@@ -710,7 +787,8 @@ function MotionDeck() {
   if (arm && target) {
     hint = goToNote(target, robot.jointNames);
   } else if (arm && moves) {
-    hint = "hold Go to move the arm there · let go to stop · a straight line, not checked for collisions · the gripper stays";
+    hint =
+      "hold Go to move the arm straight there, unchecked · Plan makes a move checked for collisions, to Run · the gripper stays";
   } else if (arm) {
     hint = blocked;
   }
@@ -724,10 +802,21 @@ function MotionDeck() {
         <span className="deck-hint">{hint}</span>
         <span className="sp" />
         {arm ? (
-          <HoldButton className="btn" label="go home" disabled={!moves} press={go(home)}>
-            <Icon name="home" size={15} />
-            Go home
-          </HoldButton>
+          <>
+            <HoldButton className="btn" label="go home" disabled={!moves} press={go(home)}>
+              <Icon name="home" size={15} />
+              Go home
+            </HoldButton>
+            <button
+              className="btn"
+              disabled={!plans}
+              title="plan a move home from where the arm is, checked for collisions, to Run"
+              onClick={() => void planMoveJ(home)}
+            >
+              <Icon name="motion" size={15} />
+              Plan home
+            </button>
+          </>
         ) : (
           <button
             className="btn"
@@ -751,10 +840,20 @@ function MotionDeck() {
                 {p.name}
               </span>
               {arm ? (
-                <HoldButton className="btn small" label={`go to ${p.name}`} disabled={!moves} press={go(p.q)}>
-                  <Icon name="motion" size={14} />
-                  Go to
-                </HoldButton>
+                <>
+                  <HoldButton className="btn small" label={`go to ${p.name}`} disabled={!moves} press={go(p.q)}>
+                    <Icon name="motion" size={14} />
+                    Go to
+                  </HoldButton>
+                  <button
+                    className="btn small"
+                    disabled={!plans}
+                    onClick={() => void planMoveToPose(p.name)}
+                    title={`plan a move to ${p.name} from where the arm is, checked for collisions, to Run`}
+                  >
+                    Plan
+                  </button>
+                </>
               ) : (
                 <button className="btn small" onClick={() => void planMoveToPose(p.name)} title={`plan a move to ${p.name}`}>
                   <Icon name="motion" size={14} />
@@ -772,7 +871,10 @@ function MotionDeck() {
             </div>
           ))}
         </div>
-        <PlanReport />
+        <div className="motion-side">
+          {arm && <RunBar />}
+          <PlanReport />
+        </div>
       </div>
     </section>
   );

@@ -26,7 +26,8 @@ import { hasContactEngine, withProp } from "./sim/props";
 import type { PropKind, PropTrack, SimProp } from "./sim/props";
 import { taskInfoFromDto, taskLiveStartFields } from "./sim/task";
 import type { TaskInfo, TaskSpecDto } from "./sim/task";
-import { armMode, endHwNow, hwOwnsPose, hwSlice } from "./hw/hwSlice";
+import { armMode, endHwNow, hwArmPlans, hwOwnsPose, hwSlice } from "./hw/hwSlice";
+import { GRIPPER } from "./hw/tipDrag";
 import type { HwSlice } from "./hw/hwSlice";
 import {
   classifyLiveState,
@@ -1015,7 +1016,8 @@ export const useStore = create<StudioState>((set, get) => ({
   // ---- motion (Phase 3) ----
   async planMoveJ(qGoal) {
     const { q, robot } = get();
-    if (!robot || hwOwnsPose(get())) return; // a connected arm is not planned for (yet)
+    if (!robot) return;
+    if (hwOwnsPose(get())) return planForArm(get, set, qGoal);
     try {
       const traj = await invoke<TrajectoryDto>("plan_move_j", { req: { qStart: q, qGoal } });
       if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
@@ -1027,6 +1029,7 @@ export const useStore = create<StudioState>((set, get) => ({
   },
   async planMoveL(targetColMajor, frame) {
     const { q, robot } = get();
+    // not for an arm: a line's IK is free to turn the gripper, which a run holds
     if (!robot || hwOwnsPose(get())) return;
     const frameName = frame ?? robot.frames[robot.tip].name;
     try {
@@ -1043,7 +1046,12 @@ export const useStore = create<StudioState>((set, get) => ({
   async planMoveToPose(name) {
     const { q, robot } = get();
     if (!robot || get().mode === "simulate") return; // motion-only; sim owns the pose
-    if (hwOwnsPose(get())) return;
+    if (hwOwnsPose(get())) {
+      const pose = get().poses.find((p) => p.name === name);
+      if (pose) return planForArm(get, set, pose.q);
+      set({ error: `unknown pose \`${name}\`` });
+      return;
+    }
     try {
       const traj = await invoke<TrajectoryDto>("plan_move_to_pose", { req: { qStart: q, name } });
       if (hwOwnsPose(get())) return; // an arm connected meanwhile: it owns the pose
@@ -1059,7 +1067,9 @@ export const useStore = create<StudioState>((set, get) => ({
     set({ traj: null, simTraj: null, playing: false, playhead: 0 });
   },
   play() {
-    if (hwOwnsPose(get())) return; // the 3D arm is the real one: nothing to play
+    // an arm's plan plays as its preview (the 3D arm stays the real one, see
+    // _applyTrajAt); while one connects there is none
+    if (get().hwConnecting) return;
     const traj = activeClip(get());
     if (!traj) return;
     base = get().playhead >= traj.duration ? 0 : get().playhead;
@@ -2735,6 +2745,29 @@ function stopClock() {
     rafId = 0;
   }
 }
+/** A plan for the connected arm, from its reading to `goal`: a joint move with
+ *  the gripper held where it is (a run drives the arm joints only). It never
+ *  moves the 3D arm, which stays the real one: it plays as a preview, then is
+ *  loaded to run (hwRunLoad). Dropped if it lands on another arm or after the
+ *  arm stopped taking plans. */
+async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>) => void, goal: number[]) {
+  const s = get();
+  if (!hwArmPlans(s) || goal.length !== s.q.length) return;
+  const sid = s.hw!.sessionId;
+  const qStart = s.q.slice();
+  const qGoal = goal.map((v, i) => (i === GRIPPER ? qStart[i] : v));
+  try {
+    const traj = await invoke<TrajectoryDto>("plan_move_j", { req: { qStart, qGoal } });
+    if (get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
+    stopClock();
+    set({ traj, simTraj: null, playhead: 0, playing: false });
+    get().play();
+    await get().hwRunLoad(traj);
+  } catch (e) {
+    if (get().hw?.sessionId === sid) set({ error: String(e) });
+  }
+}
+
 function tick(get: () => StudioState, set: (p: Partial<StudioState>) => void) {
   const traj = activeClip(get());
   const playing = get().playing;

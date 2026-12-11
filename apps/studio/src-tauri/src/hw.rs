@@ -1913,6 +1913,7 @@ mod tests {
                     t: 0.25,
                     duration: 1.0,
                     running: true,
+                    peak: 2.0,
                 }),
             }),
             ..state.clone()
@@ -2034,6 +2035,15 @@ mod tests {
             "hold": 4,
             "target": [0.0, 0.5, -0.25, 0.0, 0.0, 0.0],
         });
+        // what the UI's hwRunLoad and hwRunPress send, as their tests check
+        let run_load_req = serde_json::json!({
+            "sessionId": 7,
+            "id": 2,
+            "samples": [[0.0, 0.0, 0.0, 0.0, 0.0, 0.1], [0.1, 0.0, 0.0, 0.0, 0.0, 0.1]],
+            "dt": 0.02,
+            "drive": [true, true, true, true, true, false],
+        });
+        let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2 });
         let wire = serde_json::json!({
             "state": state,
             "moving": moving,
@@ -2051,6 +2061,8 @@ mod tests {
             "jogReq": jog_req,
             "jogSpeedReq": jog_speed_req,
             "moveReq": move_req,
+            "runLoadReq": run_load_req,
+            "runReq": run_req,
         });
         let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
         if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {

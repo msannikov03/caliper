@@ -138,6 +138,9 @@ export interface HwRun {
   duration: number;
   /** its button is held */
   running: boolean;
+  /** its fastest driven joint, rad/s of its own timing: at a jog speed below
+   *  it, the run takes its time × peak ÷ speed */
+  peak: number;
 }
 
 /** A held "go to" (hold-to-run, a straight line in joint space). */

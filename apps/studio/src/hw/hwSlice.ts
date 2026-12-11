@@ -13,7 +13,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { IkSolution, StudioState } from "../store";
+import type { IkSolution, Mat4, StudioState, TrajectoryDto } from "../store";
+import { frameIndexAt } from "../sim/props";
 import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
 import { cartSpeed, cartTicker, type Axis, type Dir, type Ticker } from "./cartJog";
 import { baseName } from "../commands";
@@ -111,6 +112,16 @@ export interface HwSlice {
   hwMovePress: (hold: number, target: number[]) => Promise<boolean>;
   /** The jog control let go: hold `hold`, and every one before it, is over. */
   hwJogRelease: (hold: number) => void;
+  /** The plan last loaded to run on the arm, and how its load went. */
+  hwRunPlan: HwRunPlan | null;
+  /** Load `traj` (a Motion plan made from the arm's reading) to run on the
+   *  arm: its path checked for the arm hitting itself, its arm joints against
+   *  the soft limits; the gripper is not driven. Not through the busy flag
+   *  (the check can take a while): Stop and the rest go on meanwhile. */
+  hwRunLoad: (traj: TrajectoryDto) => Promise<void>;
+  /** One press of Run (holdToRun's heartbeat) for the plan on screen, once it
+   *  is loaded. As hwJogPress otherwise; let go with hwJogRelease. */
+  hwRunPress: (hold: number) => Promise<boolean>;
   /** A new jog speed, °/s (clamped to JOG_SPEED); kept once the session took it. */
   hwSetJogSpeed: (degPerS: number) => Promise<void>;
   /** Clear a jog latch (a joint that did not follow). Nothing resumes. */
@@ -273,6 +284,59 @@ export function hwMoveBlocked(hw: HwInfo | null): string | null {
   return hw.notice ?? "the arm cannot be moved yet: see the Arm card";
 }
 
+/** A plan loaded (or being loaded) to run on the arm. `traj` is the store's
+ *  plan it was loaded from: once the store shows another, this one is not run. */
+export interface HwRunPlan {
+  id: number;
+  traj: TrajectoryDto;
+  status: "checking" | "ready" | "refused";
+  why: string | null;
+}
+
+/** A plan can be made for the arm now: Motion, the arm calibrated and read
+ *  (its jog up), so the store's pose is its reading. */
+export function hwArmPlans(s: Pick<StudioState, "hw" | "hwConnecting" | "mode">): boolean {
+  const hw = s.hw;
+  return s.mode === "motion" && !s.hwConnecting && !!hw && hw.seen && hw.link === "arm" && !!hw.jog;
+}
+
+/** The plan for a connected arm, in Motion: the robot's frames at the
+ *  playhead, drawn see-through while the solid robot stays the arm's reading.
+ *  Null otherwise. */
+export function hwGhostFrames(s: Pick<StudioState, "mode" | "hw" | "hwConnecting" | "traj" | "playhead">): Mat4[] | null {
+  if (s.mode !== "motion" || !hwOwnsPose(s) || !s.traj) return null;
+  const tr = s.traj;
+  return tr.frames[frameIndexAt(s.playhead, tr.dt, tr.frames.length)] ?? null;
+}
+
+/** What the Run bar shows for the plan on screen. */
+export type HwRunView =
+  | { state: "none" }
+  | { state: "checking" }
+  | { state: "refused"; why: string }
+  | { state: "dropped" }
+  | { state: "ready" | "running" | "done"; pct: number; secs: number };
+
+/** The Run bar's state for the plan on screen: none (no plan, or one not
+ *  loaded for this arm), its load (checking, refused), dropped by the arm (a
+ *  new link or new limits since), or how far along it is (0–1) and how long
+ *  is left at the jog speed, s. */
+export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hwJogSpeed">): HwRunView {
+  const p = s.hwRunPlan;
+  if (!p || p.traj !== s.traj) return { state: "none" };
+  if (p.status === "checking") return { state: "checking" };
+  if (p.status === "refused") return { state: "refused", why: p.why ?? "refused" };
+  const run = s.hw?.jog?.run;
+  if (!run || run.id !== p.id) return { state: "dropped" };
+  // the session's own rate: the fastest joint at the jog speed, never faster
+  // than the plan
+  const rate = Math.min(1, (s.hwJogSpeed * Math.PI) / 180 / run.peak);
+  const left = Math.max(0, run.duration - run.t);
+  const pct = run.duration > 0 ? Math.min(1, run.t / run.duration) : 1;
+  const state = left <= 0 ? "done" : run.running ? "running" : "ready";
+  return { state, pct, secs: rate > 0 ? left / rate : 0 };
+}
+
 /** The "go to" held, if one is: arrived or not, and the joints that stop short. */
 export function hwTarget(hw: HwInfo | null): HwTarget | null {
   return hw?.jog?.target ?? null;
@@ -304,7 +368,7 @@ export function armMode(m: StudioState["mode"]): boolean {
   return m === "jog" || m === "motion";
 }
 
-export function hwOwnsPose(s: StudioState): boolean {
+export function hwOwnsPose(s: Pick<StudioState, "hw" | "hwConnecting">): boolean {
   // hwConnecting is the live connect only: a forced end clears it at once
   return s.hw !== null || s.hwConnecting;
 }
@@ -470,6 +534,10 @@ function afterSettling(p: Promise<unknown>): void {
 
 /** Still the session `sid`: what a reply says belongs on screen. */
 const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
+
+/** Ids of plans loaded to run, rising: a load that lands late is not taken
+ *  for a newer one. */
+let runSeq = 0;
 
 /** A hold-to-run press out to the session: never waits for busy (like Stop)
  *  and never holds it; on only while the session that took it is still the
@@ -769,6 +837,37 @@ export function hwSlice(set: Set, get: Get): HwSlice {
 
     hwMovePress(hold, target) {
       return pressOut(get, set, "hw_move_to", { hold, target });
+    },
+
+    hwRunPlan: null,
+
+    async hwRunLoad(traj) {
+      const sid = get().hw?.sessionId;
+      if (sid === undefined || traj.q.length === 0) return;
+      const id = ++runSeq;
+      if (!traj.ok) {
+        // the planner stopped short: what it has is not the move asked for
+        const why = "the planner stopped short of the goal: this plan is not run";
+        set({ hwRunPlan: { id, traj, status: "refused", why } });
+        return;
+      }
+      set({ hwRunPlan: { id, traj, status: "checking", why: null } });
+      // a Motion plan runs the arm joints; the gripper stays, as with Go to
+      const drive = traj.q[0].map((_, i) => i !== GRIPPER);
+      const mine = () => still(get, sid) && get().hwRunPlan?.id === id;
+      try {
+        await invoke("hw_run_load", { sessionId: sid, id, samples: traj.q, dt: traj.dt, drive });
+        if (mine()) set({ hwRunPlan: { id, traj, status: "ready", why: null } });
+      } catch (e) {
+        if (mine()) set({ hwRunPlan: { id, traj, status: "refused", why: String(e) } });
+      }
+    },
+
+    hwRunPress(hold) {
+      const s = get();
+      const v = hwRunView(s);
+      if ((v.state !== "ready" && v.state !== "running") || !s.hwRunPlan) return Promise.resolve(false);
+      return pressOut(get, set, "hw_run", { hold, id: s.hwRunPlan.id });
     },
 
     hwJogRelease(hold) {

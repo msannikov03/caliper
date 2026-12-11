@@ -166,6 +166,8 @@ pub struct RunDto {
     pub(crate) duration: f64,
     /// Its button is held.
     pub(crate) running: bool,
+    /// Its fastest driven joint, rad/s of its own timing.
+    pub(crate) peak: f64,
 }
 
 /// A held "go to", as the UI shows it.
@@ -412,6 +414,7 @@ impl LinkState {
                 t: r.t,
                 duration: r.duration,
                 running: r.running,
+                peak: r.peak,
             }),
         })
     }

@@ -521,6 +521,42 @@
     ],
     "sessionId": null
   },
+  "runLoadReq": {
+    "drive": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ],
+    "dt": 0.02,
+    "id": 2,
+    "samples": [
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.1
+      ],
+      [
+        0.1,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.1
+      ]
+    ],
+    "sessionId": 7
+  },
+  "runReq": {
+    "hold": 5,
+    "id": 2,
+    "sessionId": 7
+  },
   "running": {
     "calib": null,
     "check": null,
@@ -554,6 +590,7 @@
       "run": {
         "duration": 1.0,
         "id": 5,
+        "peak": 2.0,
         "running": true,
         "t": 0.25
       },

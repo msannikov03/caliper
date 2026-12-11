@@ -139,7 +139,7 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
 
   it("held, Go to sends the pose with one hold; let go, that hold is released; Go home sends zeros", () => {
     render();
-    expect(hint()).toMatch(/hold Go.*not checked for collisions.*the gripper stays/);
+    expect(hint()).toMatch(/hold Go.*unchecked.*Plan.*checked for collisions.*the gripper stays/);
     fire(btn("go to pick")!, "pointerdown");
     expect(move).toHaveBeenCalledTimes(1);
     const [hold, q] = move.mock.calls[0] as unknown as [number, number[]];
@@ -151,6 +151,20 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
     fire(btn("go home")!, "pointerup");
     expect(plan).not.toHaveBeenCalled();
     expect([...host.querySelectorAll("button")].some((b) => /Move to|Plan to home/.test(b.textContent ?? ""))).toBe(false);
+  });
+
+  it("with the arm read, Plan plans a checked move to the pose or home; until then it is off", () => {
+    render();
+    const planBtn = () => [...host.querySelectorAll<HTMLButtonElement>(".pose-card button")].find((b) => b.textContent === "Plan")!;
+    const planHome = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Plan home")!;
+    act(() => planBtn().click());
+    expect(plan).toHaveBeenCalledWith("pick");
+    act(() => planHome().click());
+    expect(plan).toHaveBeenLastCalledWith([0, 0, 0, 0, 0, 0]);
+    // connected but not read as an arm yet (no jog): nothing to plan from
+    S.hw = { ...arm, jog: null };
+    render();
+    expect(planBtn().disabled && planHome().disabled).toBe(true);
   });
 
   it("a pose saved again under its name: Go sends the new joints", () => {
@@ -451,5 +465,118 @@ describe("jogging a real arm (hold-to-run)", () => {
       end();
       expect(release, `way ${k}`).toHaveBeenCalledTimes(k + 1);
     }
+  });
+});
+
+describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
+  const press = vi.fn(async () => true);
+  const release = vi.fn();
+  const T = { duration: 0.4, dt: 0.02, ok: true };
+  const run = (p: Record<string, unknown> = {}) => ({ id: 3, t: 0, duration: 2, running: false, peak: 1, ...p });
+  const arm = (r: unknown) => ({
+    sessionId: 1,
+    seen: true,
+    link: "arm",
+    holding: true,
+    enabled: true,
+    estopped: false,
+    check: null,
+    motors: [],
+    notice: null,
+    jog: { speedDeg: 30, latched: null, joint: null, target: null, run: r },
+  });
+  beforeEach(() => {
+    press.mockClear();
+    release.mockClear();
+    Object.assign(S, {
+      mode: "motion",
+      poses: [],
+      traj: T,
+      hwJogSpeed: 30,
+      hw: arm(run()),
+      hwRunPlan: { id: 3, traj: T, status: "ready", why: null },
+      hwRunPress: press,
+      hwJogRelease: release,
+      planMoveJ: vi.fn(),
+      planMoveToPose: vi.fn(),
+      deletePose: vi.fn(),
+    });
+  });
+  const bar = () => host.querySelector(".run-bar");
+  const note = () => host.querySelector(".run-note")?.textContent ?? "";
+  const runBtn = () => host.querySelector<HTMLButtonElement>('button[aria-label="run the plan"]')!;
+  const progress = () => Number(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow"));
+  const fire = (el: Element, type: string) =>
+    act(() => {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }));
+    });
+
+  it("ready: how long it takes at the jog speed; held, Run presses for the plan; let go, released", () => {
+    render();
+    // 2 s of plan, its fastest joint 1 rad/s, run at 30°/s: 2 / 0.5236 = 3.8 s
+    expect(note()).toBe("about 3.8 s at 30°/s · hold Run, let go to stop");
+    expect(runBtn().disabled).toBe(false);
+    fire(runBtn(), "pointerdown");
+    expect(press).toHaveBeenCalledTimes(1);
+    const hold = (press.mock.calls[0] as unknown as [number])[0];
+    fire(runBtn(), "pointerup");
+    expect(release).toHaveBeenCalledWith(hold);
+  });
+
+  it("running, stopped part way, done: progress from the arm's own clock", () => {
+    S.hw = arm(run({ t: 1, running: true }));
+    render();
+    expect(note()).toBe("50% · 1.9 s left");
+    expect(progress()).toBe(50);
+    S.hw = arm(run({ t: 1 }));
+    render();
+    expect(note()).toBe("stopped at 50% · hold Run to go on");
+    S.hw = arm(run({ t: 2 }));
+    render();
+    expect(note()).toMatch(/^done/);
+    expect(progress()).toBe(100);
+    expect(runBtn().disabled).toBe(true);
+  });
+
+  it("a plan no faster than its own timing: a slow plan runs in its time", () => {
+    // fastest joint 0.1 rad/s, under the 30°/s jog speed: the plan's 2 s
+    S.hw = arm(run({ peak: 0.1 }));
+    render();
+    expect(note()).toBe("about 2.0 s at 30°/s · hold Run, let go to stop");
+  });
+
+  it("checking, refused (why), or dropped by the arm: Run is off", () => {
+    S.hwRunPlan = { id: 3, traj: T, status: "checking", why: null };
+    render();
+    expect(note()).toMatch(/checking its path/);
+    expect(runBtn().disabled).toBe(true);
+    const why = "the arm reads as touching itself where the plan starts (a and b): jog it clear, then plan again";
+    S.hwRunPlan = { id: 3, traj: T, status: "refused", why };
+    render();
+    expect(note()).toBe(why);
+    expect(host.querySelector(".run-note.bad")).not.toBeNull();
+    expect(runBtn().disabled).toBe(true);
+    // ready here, but the arm holds another plan (or none): not this one to run
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null };
+    S.hw = arm(run({ id: 4 }));
+    render();
+    expect(note()).toMatch(/no longer on the arm/);
+    expect(runBtn().disabled).toBe(true);
+  });
+
+  it("an arm that cannot move now: Run is off and says why", () => {
+    S.hw = { ...arm(run()), enabled: false };
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(runBtn().title).toMatch(/torque on/);
+  });
+
+  it("no plan for this arm, or another on screen: no Run bar", () => {
+    S.hwRunPlan = null;
+    render();
+    expect(bar()).toBeNull();
+    S.hwRunPlan = { id: 3, traj: { ...T }, status: "ready", why: null };
+    render();
+    expect(bar()).toBeNull();
   });
 });

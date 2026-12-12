@@ -1923,14 +1923,22 @@ mod tests {
             let run = s.jog.as_ref().and_then(|j| j.run.as_ref());
             run.is_some_and(|r| r.t >= r.duration)
         };
-        for _ in 0..50 {
-            ask(&state, Some(sid), HwRequest::Run { hold: 1, id: 7 }).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+        // pressed every 40 ms; a stall past the 0.3 s heartbeat ends the hold
+        // (as it must: main's CI runner stalled so, three times) and the run
+        // is held again, as the UI's next press would
+        let mut hold = 1;
+        for _ in 0..125 {
+            if let Err(e) = ask(&state, Some(sid), HwRequest::Run { hold, id: 7 }) {
+                assert_eq!(e, "that hold is over");
+                hold += 1;
+                ask(&state, Some(sid), HwRequest::Run { hold, id: 7 }).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(40));
             if out.states.lock().unwrap().last().is_some_and(at_end) {
                 break;
             }
         }
-        ask(&state, Some(sid), HwRequest::JogRelease { hold: 1 }).unwrap();
+        ask(&state, Some(sid), HwRequest::JogRelease { hold }).unwrap();
         out.until("the run at its end", at_end);
         let log = run_log_of(&state, sid, 7).unwrap();
         let r = crate::run_report::report(7, &log, REPORT_POINTS);
@@ -2377,19 +2385,27 @@ mod tests {
         });
         let d0 = arm.joint_deg(0);
         let pressed = Instant::now();
-        for _ in 0..5 {
-            ask(HwRequest::Jog {
-                hold: 1,
+        // pressed every 40 ms; a stall past the heartbeat ends the hold (as it
+        // must: main's CI runner stalled so, three times): held again, as the
+        // UI's next press would be
+        let mut hold = 1;
+        for _ in 0..12 {
+            let jog = |hold| HwRequest::Jog {
+                hold,
                 joint: 0,
                 dir: 1,
-            })
-            .unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            };
+            if let Err(e) = ask(jog(hold)) {
+                assert_eq!(e, "that hold is over");
+                hold += 1;
+                ask(jog(hold)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
         out.until("jogging the pan", |st| {
             st.jog.as_ref().is_some_and(|j| j.joint == Some(0))
         });
-        ask(HwRequest::JogRelease { hold: 1 }).unwrap();
+        ask(HwRequest::JogRelease { hold }).unwrap();
         let held = pressed.elapsed().as_secs_f64();
         out.until("let go", |st| {
             st.jog.as_ref().is_some_and(|j| j.joint.is_none())
@@ -2399,7 +2415,7 @@ mod tests {
         let moved = arm.joint_deg(0) - d0;
         assert!(
             moved > 8.0 && moved < 30.0 * held + 1.0,
-            "{moved}° in {held:.2} s"
+            "{moved}° in {held:.2} s, {hold} hold(s)"
         );
         s.end(false);
     }

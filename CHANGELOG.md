@@ -134,6 +134,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   says which joints were held from the run itself (a program can drive the
   gripper). **Tested against the virtual arm only**: a gripper that closes on
   something stops the run, as any joint that cannot follow.
+- Studio run report: Export says "saved <file>" beside the button once the
+  session has written it (nothing showed it went through, 12 Dec drive).
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the

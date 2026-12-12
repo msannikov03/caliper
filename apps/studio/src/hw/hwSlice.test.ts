@@ -118,6 +118,7 @@ beforeEach(() => {
     simTraj: null,
     hwRunPlan: null,
     hwRunReport: null,
+    hwRunSaved: null,
   });
 });
 
@@ -1127,6 +1128,8 @@ describe("a plan run on the arm", () => {
       // the backend's own names for it
       expect(Object.keys(invoked("hw_run_export")[0][1] as object).sort()).toEqual(Object.keys(wire.runExportReq).sort());
       expect(Object.keys(reports()[0] as object).sort()).toEqual(["id", "sessionId"]);
+      // said beside Export: the file's name, for this report
+      expect(useStore.getState().hwRunSaved).toEqual({ id, name: "a.csv" });
       vi.mocked(save).mockResolvedValueOnce(null);
       await useStore.getState().hwRunExport();
       expect(invoked("hw_run_export")).toHaveLength(1);
@@ -1139,6 +1142,23 @@ describe("a plan run on the arm", () => {
       await useStore.getState().hwRunExport();
       expect(vi.mocked(save).mock.calls.length).toBe(dialogs);
       expect(invoked("hw_run_export")).toHaveLength(1);
+    });
+
+    it("an export the session refused is not said saved", async () => {
+      answers({
+        hw_run_report: (a) => REP((a as { id: number }).id),
+        hw_run_export: () => {
+          throw "could not write /runs/b.csv: denied";
+        },
+      });
+      const id = await planned();
+      onArm(run(id, { running: true }));
+      onArm(run(id, { t: 0.02 }));
+      await vi.waitFor(() => expect(useStore.getState().hwRunReport).toEqual(REP(id)));
+      vi.mocked(save).mockResolvedValueOnce("/runs/b.csv");
+      await useStore.getState().hwRunExport();
+      expect(useStore.getState().hwRunSaved).toBeNull();
+      expect(useStore.getState().hwError).toMatch(/denied/);
     });
 
     it("why an export cannot be made", () => {

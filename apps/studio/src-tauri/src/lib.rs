@@ -2307,10 +2307,20 @@ fn se3_from_12(t: &[f64; 12]) -> Result<Se3, String> {
 /// release build).
 const PATH_CHECKS_MAX: f64 = 5_000.0;
 
-/// Whether the arm stays clear of itself along `samples`, straight between
-/// them: checked at the first and the last, and between at every degree of
-/// travel (on the joint moving farthest), however the plan's poses are spaced.
-/// Names the first pose in collision.
+/// How far apart a plan for the arm keeps its links, m. A run may start 2°
+/// off its plan and lag up to 10° behind it, so a path that only just clears
+/// contact is refused. A pair already closer where the plan starts (the
+/// SO-101's wrist and moving jaw always are, by design) is held to contact
+/// only.
+const SELF_MARGIN_M: f64 = 0.010;
+
+/// Whether the arm stays clear of itself, and above the surface it stands on
+/// (z = 0), along `samples`, straight between them: checked at the first and
+/// the last, and between at every degree of travel (on the joint moving
+/// farthest), however the plan's poses are spaced. Its links keep
+/// [`SELF_MARGIN_M`] apart. A link on the surface where the plan starts (the
+/// base; a gripper resting on the table) is not held off it. Names the first
+/// pose in collision.
 pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), String> {
     let n = model.ndof;
     for (k, q) in samples.iter().enumerate() {
@@ -2335,17 +2345,39 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             "the plan is too long to check for collisions ({checks:.0} poses, {PATH_CHECKS_MAX:.0} at most)"
         ));
     }
-    let cm = CollisionModel::new(Arc::new(model.clone()), WorldScene::new(), 0.0);
+    let model = Arc::new(model.clone());
+    let cm = CollisionModel::new(model.clone(), WorldScene::new().with_ground(0.0), 0.0);
     if cm.num_colliders() == 0 {
         return Err("the robot has no collision shapes, so a plan's path cannot be checked".into());
     }
+    let wide = CollisionModel::new(model.clone(), WorldScene::new(), SELF_MARGIN_M);
     let name = |f: usize| model.frame_name(f).to_string();
+    let query = |c: &CollisionModel, q: &[f64]| c.query(q).map_err(|e| e.to_string());
+    // already close, or on the surface, where the plan starts (the arm is
+    // there): held to contact only
+    let close: HashSet<_> = query(&wide, first)?.self_pairs.into_iter().collect();
+    let grounded: HashSet<_> = query(&cm, first)?.world_hits.into_iter().collect();
     let check = |q: &[f64], at: &str| -> Result<(), String> {
-        let rep = cm.query(q).map_err(|e| e.to_string())?;
-        match rep.self_pairs.first() {
-            Some(&(a, b)) => Err(format!(
+        let rep = query(&cm, q)?;
+        if let Some(&(a, b)) = rep.self_pairs.first() {
+            return Err(format!(
                 "the plan takes the arm into itself ({} and {}, {at})",
                 name(a),
+                name(b)
+            ));
+        }
+        if let Some(&f) = rep.world_hits.iter().find(|f| !grounded.contains(*f)) {
+            return Err(format!(
+                "the plan takes {} below the surface the arm stands on ({at})",
+                name(f)
+            ));
+        }
+        let near = query(&wide, q)?;
+        match near.self_pairs.iter().find(|p| !close.contains(*p)) {
+            Some(&(a, b)) => Err(format!(
+                "the plan takes {} within {:.0} mm of {} ({at})",
+                name(a),
+                SELF_MARGIN_M * 1000.0,
                 name(b)
             )),
             None => Ok(()),
@@ -5158,9 +5190,12 @@ mod tests {
 
     // A plan's path is checked for the arm hitting itself on the way, not
     // only at its poses: two clear poses with the fold between them are
-    // refused, the pair named. The SO-101 sample (the app's): a plain path
-    // passes, one folding the elbow and wrist in is refused. What is not a
-    // plan, too long a path, or a robot with nothing to check, is refused.
+    // refused, the pair named, once they come within the margin. A pair
+    // already that close where the plan starts is held to contact only. The
+    // SO-101 sample (the app's): a plain path passes, one folding the elbow
+    // and wrist in is refused (its gripper goes below the table first). What
+    // is not a plan, too long a path, or a robot with nothing to check, is
+    // refused.
     #[test]
     fn a_plans_path_is_checked_for_collisions_on_the_way() {
         let arm = load("collide_arm.urdf");
@@ -5170,7 +5205,7 @@ mod tests {
         assert!(!cm.query(&a).unwrap().has_collision() && !cm.query(&b).unwrap().has_collision());
         let e = path_collision(&arm, &[a.clone(), b]).unwrap_err();
         assert!(
-            e.contains("into itself")
+            e.contains("within 10 mm")
                 && e.contains("l1")
                 && e.contains("between its poses 0 and 1"),
             "{e}"
@@ -5195,16 +5230,30 @@ mod tests {
         assert!(
             !cm.query(&from).unwrap().has_collision() && cm.query(&into).unwrap().has_collision()
         );
-        let e = path_collision(&arm, &[from, into]).unwrap_err();
-        assert!(e.contains("at its end"), "{e}");
+        // `from` is within the margin already: held to contact only, so
+        // only the contact at the end is refused, and moving about that close
+        // is not
+        let wide = CollisionModel::new(std::sync::Arc::new(arm.clone()), WorldScene::new(), 0.010);
+        assert!(wide.query(&from).unwrap().has_collision());
+        let e = path_collision(&arm, &[from.clone(), into]).unwrap_err();
+        assert!(e.contains("into itself") && e.contains("at its end"), "{e}");
+        assert_eq!(path_collision(&arm, &[from, at(clear - 2.0 * d)]), Ok(()));
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
         let home = vec![0.0; 6];
         let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
         assert_eq!(path_collision(&m, &[home.clone(), near]), Ok(()));
         let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
-        assert!(path_collision(&m, &[home.clone(), folded.clone()])
-            .unwrap_err()
-            .contains("into itself"));
+        let e = path_collision(&m, &[home.clone(), folded.clone()]).unwrap_err();
+        assert!(e.contains("below the surface the arm stands on"), "{e}");
+        // the gripper below the table where the plan starts (the arm is
+        // there): not held off it; the wrist going below too is refused
+        let low = vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            path_collision(&m, &[low.clone(), vec![0.0, 0.0, 1.05, 0.0, 0.0, 0.0]]),
+            Ok(())
+        );
+        let e = path_collision(&m, &[low, vec![0.0, 0.8, 0.8, 0.5, 0.0, 0.0]]).unwrap_err();
+        assert!(e.contains("wrist_link below the surface"), "{e}");
         // a plan from a folded pose: the arm is there already, not taken there
         let e = path_collision(&m, &[folded.clone(), home.clone()]).unwrap_err();
         assert!(

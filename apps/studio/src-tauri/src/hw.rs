@@ -1920,8 +1920,9 @@ mod tests {
         assert!(e.contains("not the SO-101"), "{e}");
     }
 
-    // A plan's path into the arm itself is refused before it reaches the
-    // session (here none: a clear one goes on to be told so).
+    // A plan's path into the arm itself (here first below its table) is
+    // refused before it reaches the session (here none: a clear one goes on
+    // to be told so).
     #[test]
     fn a_plan_into_the_arm_itself_is_refused_before_the_session() {
         let state = AppState::default();
@@ -1930,7 +1931,7 @@ mod tests {
         let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
         let load = |samples| run_load_on(&state, 1, 1, samples, 0.02, vec![true; 6]);
         let e = load(vec![home.clone(), folded]).unwrap_err();
-        assert!(e.contains("into itself"), "{e}");
+        assert!(e.contains("the plan takes"), "{e}");
         let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
         assert_eq!(load(vec![home, near]).unwrap_err(), not_connected());
     }
@@ -1956,7 +1957,7 @@ mod tests {
             .unwrap();
         let load = |sid, id, samples| run_load_on(&state, sid, id, samples, 0.02, vec![true; 6]);
         let e = load(sid, 9, vec![home.clone(), folded]).unwrap_err();
-        assert!(e.contains("into itself"), "{e}");
+        assert!(e.contains("the plan takes"), "{e}");
         // a late call from the session before: refused, and it does not reset
         // the newest asked on this one
         let e = load(old, 100, vec![home.clone(), near.clone()]).unwrap_err();

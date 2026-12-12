@@ -142,6 +142,13 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   arm's Stop is its own: clearing it there leaves a real arm's.
 
 ### Changed
+- Studio arm: a plan for the arm keeps its links 10 mm apart along its path
+  (a run starts up to 2° off and lags up to 10°), and keeps the arm above the
+  surface it stands on (z = 0, no margin). A pair already that close where the
+  plan starts (the SO-101's wrist and moving jaw always are) is held to contact
+  only, and a link already on the surface there (the base, a gripper on the
+  table) is not held off it. On the SO-101, 10 mm refuses 6.6% of random
+  collision-free poses, mostly the elbow folded onto the shoulder.
 - Studio (backend; no UI yet): the hardware session calibrates and checks the
   arm. A real arm connects without a calibration file too (its motors scanned:
   six STS3215s), as an uncalibrated arm: readings, no pose. Calibrating follows

@@ -198,7 +198,8 @@ struct Servo {
     mute: bool,
     /// Sync writes this servo will miss (noise on the line).
     miss_sync: u32,
-    /// Writes of 0 to its torque flag: each one leaves the joint limp.
+    /// Times its torque went off by a write (0 to its flag, or a RESET): each
+    /// one left the joint limp.
     torque_offs: u64,
 }
 
@@ -495,6 +496,9 @@ impl Servo {
             RESET_TURNS => {
                 // as the firmware's encoder_home_reset: the turns AND the torque
                 self.zero_turns();
+                if self.mem[reg::TORQUE] != 0 {
+                    self.torque_offs += 1;
+                }
                 self.mem[reg::TORQUE] = 0;
                 answers_all.then(|| (self.alarms(), Vec::new()))
             }
@@ -767,7 +771,8 @@ pub struct ServoSnapshot {
     pub overheated: bool,
     /// The joint's true angle from its mechanical middle, degrees.
     pub joint_deg: f64,
-    /// Writes of 0 to its torque flag so far: each one left the joint limp.
+    /// Times its torque went off by a write so far (0 to its flag, or a
+    /// RESET): each one left the joint limp.
     pub torque_offs: u64,
 }
 

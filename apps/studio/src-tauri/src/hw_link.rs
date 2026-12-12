@@ -65,25 +65,39 @@ enum LatchHold {
     Held,
     /// The hold failed (a servo stalled on something can sag the bus): tried
     /// again every [`HOLD_RETRY_S`] until it holds. `why` is the latch's own
-    /// text, given back when it holds.
-    Retry { in_s: f64, why: String },
+    /// text, given back when it holds. `resume`: Clear may put it under torque
+    /// on again; off once a motor is read off (as for Held), the retry going on
+    /// for the motors still on.
+    Retry {
+        in_s: f64,
+        why: String,
+        resume: bool,
+    },
 }
 
 /// Hold the arm where it is for the latch `why`: held, or a retry with the
 /// failure said in the latch's text.
-fn hold_for_latch(b: &mut FeetechBackend, jog: &mut Jog, why: String) -> LatchHold {
+/// The next try is counted from when this one ended: a dead bus's timeouts
+/// must not run the tries back to back (the loop serves Stop between them).
+fn hold_for_latch(b: &mut FeetechBackend, jog: &mut Jog, why: String, resume: bool) -> LatchHold {
+    let t0 = std::time::Instant::now();
     match b.disable() {
         Ok(()) => {
             if jog.latched() != Some(why.as_str()) {
                 jog.fault(why);
             }
-            LatchHold::Held
+            if resume {
+                LatchHold::Held
+            } else {
+                LatchHold::No
+            }
         }
         Err(e) => {
             jog.fault(format!("{why}; holding it failed ({e}): trying again"));
             LatchHold::Retry {
-                in_s: HOLD_RETRY_S,
+                in_s: HOLD_RETRY_S + t0.elapsed().as_secs_f64(),
                 why,
+                resume,
             }
         }
     }
@@ -363,6 +377,9 @@ pub(crate) struct LinkState {
     /// `None` only for the length of a move between links.
     link: Option<Link>,
     latched: bool,
+    /// Stop's hold failed: tried again (seconds to the next try) until it
+    /// holds, or the torque is turned off or on.
+    stop_hold_in: Option<f64>,
     check: Option<Check>,
     calib_rows: Option<[RangeRow; 6]>,
     calib_error: Option<String>,
@@ -417,6 +434,7 @@ impl LinkState {
         LinkState {
             link: Some(link),
             latched: false,
+            stop_hold_in: None,
             check: None,
             calib_rows: None,
             calib_error: None,
@@ -636,10 +654,18 @@ impl LinkState {
     pub(crate) fn set_all_hold(&mut self, all_hold: bool) {
         self.all_hold = all_hold;
         if !all_hold {
+            // it may have been turned while limp: the next torque on clears
+            // the turn counts again
+            if let Some(Link::Arm(b)) = self.link.as_mut() {
+                b.torque_seen_off();
+            }
             if let Some(g) = &mut self.gate {
-                // a retry goes on: it holds only the motors still on
-                if g.hold == LatchHold::Held {
-                    g.hold = LatchHold::No;
+                // a retry goes on (it holds only the motors still on), but
+                // Clear no longer takes the arm back: the torque on does
+                match &mut g.hold {
+                    LatchHold::Held => g.hold = LatchHold::No,
+                    LatchHold::Retry { resume, .. } => *resume = false,
+                    LatchHold::No => {}
                 }
             }
         }
@@ -654,6 +680,16 @@ impl LinkState {
         let Some(Link::Arm(b)) = self.link.as_mut() else {
             return;
         };
+        if let Some(in_s) = &mut self.stop_hold_in {
+            *in_s -= if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+            if *in_s <= 0.0 {
+                let t0 = std::time::Instant::now();
+                self.stop_hold_in = b
+                    .estop()
+                    .err()
+                    .map(|_| HOLD_RETRY_S + t0.elapsed().as_secs_f64());
+            }
+        }
         if self.gate.is_none() && self.gate_error.is_none() {
             let made = match &self.limits {
                 Some(limits) => ArmGate::new(b, limits, self.jog_speed_deg.to_radians(), q),
@@ -672,11 +708,11 @@ impl LinkState {
         };
         g.measured.clear();
         g.measured.extend_from_slice(q);
-        if let LatchHold::Retry { in_s, why } = &mut g.hold {
+        if let LatchHold::Retry { in_s, why, resume } = &mut g.hold {
             *in_s -= if dt.is_finite() { dt.max(0.0) } else { 0.0 };
             if *in_s <= 0.0 {
-                let why = std::mem::take(why);
-                g.hold = hold_for_latch(b, &mut g.jog, why);
+                let (why, resume) = (std::mem::take(why), *resume);
+                g.hold = hold_for_latch(b, &mut g.jog, why, resume);
             }
         }
         if !can {
@@ -691,15 +727,23 @@ impl LinkState {
             }
             g.armed = true;
         }
+        // a servo's alarm latches whatever the jog does: pressed, its next goal
+        // would turn a tripped servo on again; let go against something, its
+        // last goal keeps it pushing
+        let alarm = if g.jog.latched().is_none() {
+            alarm_latch(b.readings())
+        } else {
+            None
+        };
+        if let Some(why) = alarm {
+            g.jog.fault(why.clone());
+            g.armed = false;
+            g.hold = hold_for_latch(b, &mut g.jog, why, true);
+            return;
+        }
         match g.jog.tick(dt, g.monitor.last(), q) {
             JogStep::Idle => {}
             JogStep::Goal(goal) => {
-                if let Some(why) = alarm_latch(b.readings()) {
-                    g.jog.fault(why.clone());
-                    g.armed = false;
-                    g.hold = hold_for_latch(b, &mut g.jog, why);
-                    return;
-                }
                 // the gate's own step: the cap over this tick's time, as the
                 // jog's (a jog asking more, say its speed left higher by a
                 // speed change cut off part-way, is held to the cap)
@@ -715,14 +759,14 @@ impl LinkState {
                         let why = format!("a goal could not be sent ({e})");
                         g.jog.fault(why.clone());
                         g.armed = false;
-                        g.hold = hold_for_latch(b, &mut g.jog, why);
+                        g.hold = hold_for_latch(b, &mut g.jog, why, true);
                     }
                 }
             }
             // held where it is (goal = present): it stops pushing
             JogStep::Latch(why) => {
                 g.armed = false;
-                g.hold = hold_for_latch(b, &mut g.jog, why);
+                g.hold = hold_for_latch(b, &mut g.jog, why, true);
             }
         }
     }
@@ -795,13 +839,19 @@ impl LinkState {
                     let Link::Arm(b) = self.link() else {
                         unreachable!("matched above");
                     };
-                    b.enable().map(|()| Vec::new()).map_err(err)
+                    let r = b.enable().map(|()| Vec::new()).map_err(err);
+                    if r.is_ok() {
+                        // held, goal = present: a Stop's hold still out is done
+                        self.stop_hold_in = None;
+                    }
+                    r
                 }
                 Link::Uncalibrated(_) => Err("calibrate the arm first".into()),
                 Link::Calibrating { .. } => Err("finish or cancel the calibration first".into()),
             },
             HwRequest::TorqueOff => {
                 self.stop_jog();
+                self.stop_hold_in = None;
                 match self.link() {
                     Link::Arm(b) => b.release_torque().map_err(err)?,
                     Link::Uncalibrated(bus) => bus.set_torque(false).map_err(err)?,
@@ -970,10 +1020,20 @@ impl LinkState {
                 // held since the latch, or still trying to (and nothing since
                 // changed the torque): under torque on again, before the latch
                 // goes, so a failure leaves it latched
-                if g.hold != LatchHold::No {
-                    if let Some(Link::Arm(b)) = self.link.as_mut() {
-                        b.enable().map_err(err)?;
+                match g.hold {
+                    LatchHold::Held | LatchHold::Retry { resume: true, .. } => {
+                        if let Some(Link::Arm(b)) = self.link.as_mut() {
+                            b.enable().map_err(err)?;
+                        }
                     }
+                    // a motor let go meanwhile: not taken back by a Clear, and
+                    // the latch stays while its hold is still being tried
+                    LatchHold::Retry { resume: false, .. } => {
+                        return Err("a motor let go while the hold still fails: \
+                                    turn the torque off (support the arm), or on again"
+                            .into());
+                    }
+                    LatchHold::No => {}
                 }
                 g.jog.clear();
                 g.armed = false;
@@ -1150,7 +1210,13 @@ impl LinkState {
         }
         match self.link() {
             // motors that hold keep holding where they are; a limp arm stays limp
-            Link::Arm(b) => b.estop().map(|()| Vec::new()).map_err(err),
+            Link::Arm(b) => {
+                let t0 = std::time::Instant::now();
+                b.estop().map(|()| Vec::new()).map_err(|e| {
+                    self.stop_hold_in = Some(HOLD_RETRY_S + t0.elapsed().as_secs_f64());
+                    format!("{}; trying again", err(e))
+                })
+            }
             // nothing drives an uncalibrated arm: it stays as it is
             _ => Ok(Vec::new()),
         }
@@ -1744,15 +1810,24 @@ mod tests {
             .latched
             .unwrap()
             .contains("holding it failed"));
+        // a motor read off meanwhile: Clear does not take the arm back while
+        // the hold still fails
+        let e = l.serve(HwRequest::JogClear, true).unwrap_err();
+        assert!(
+            e.starts_with("a motor let go while the hold still fails"),
+            "{e}"
+        );
         // it answers again: held at the next try, the latch's own words back
         tick(&mut l, 31);
         let s = arm.snapshot(0);
         assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");
         assert_eq!(l.jog().unwrap().latched.as_deref(), Some(own));
-        // and Clear takes it back
+        // Clear then unlatches only (a motor let go): the torque on takes it back
         l.serve(HwRequest::JogClear, true).unwrap();
-        assert!(l.is_enabled());
+        assert!(!l.is_enabled());
         assert_eq!(l.jog().unwrap().latched, None);
+        ok(&mut l, HwRequest::TorqueOn);
+        assert!(l.is_enabled());
     }
 
     // Clear while the hold is still failing takes the arm back under torque
@@ -1787,6 +1862,91 @@ mod tests {
         assert_eq!(l.jog().unwrap().latched, None);
         let s = arm.snapshot(0);
         assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");
+    }
+
+    /// One loop of the session thread with the torque flags read, as the
+    /// session reads them: a motor read off is seen.
+    fn tick_seen(l: &mut LinkState, n: usize) {
+        for _ in 0..n {
+            l.step(0.01).unwrap();
+            let q = l.read().unwrap().q.unwrap();
+            let all = l.read_torque().map_or(true, |t| t.iter().all(|&on| on));
+            l.jog_tick(0.01, &q, all);
+        }
+    }
+
+    // A Stop whose hold fails is tried again until it holds: a servo is not
+    // left pushing under a latched Stop.
+    #[test]
+    fn a_stop_whose_hold_fails_tries_it_again() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 2.0);
+        let mut k = 0;
+        while arm.snapshot(0).goal - arm.snapshot(0).present < 50 {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick(&mut l, 1);
+            k += 1;
+            assert!(k < 100);
+        }
+        arm.set_mute(0, true);
+        let e = l.serve(HwRequest::Stop, true).unwrap_err();
+        arm.set_mute(0, false);
+        assert!(e.ends_with("; trying again"), "{e}");
+        assert!(arm.snapshot(0).goal - arm.snapshot(0).present > 40);
+        for _ in 0..40 {
+            tick_deaf(&mut l, &arm, 0);
+        }
+        assert!(arm.snapshot(0).goal - arm.snapshot(0).present > 40);
+        tick(&mut l, 31);
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");
+        let e = press(&mut l, 2, 0, -1).unwrap_err();
+        assert!(e.contains("Stop is latched"), "{e}");
+    }
+
+    // A joint let go against something it was sent past pushes at its cap:
+    // its overload latches the jog though nothing is pressed, and the latch's
+    // hold stops it pushing.
+    #[test]
+    fn a_joint_let_go_against_something_latches_on_its_overload() {
+        let (arm, mut l) = jog_link();
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 90.0 });
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap();
+        let at = arm.joint_deg(0);
+        arm.set_stops(0, -115.0, at - 3.0);
+        tick(&mut l, 50);
+        assert_eq!(l.jog().unwrap().joint, None, "let go");
+        assert!(l.jog().unwrap().latched.is_none());
+        assert!(
+            arm.snapshot(0).goal - arm.snapshot(0).present > 20,
+            "pushing"
+        );
+        tick(&mut l, 250);
+        assert_eq!(
+            l.jog().unwrap().latched.as_deref(),
+            Some("joint 1 (shoulder_pan) reports an overload")
+        );
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() <= 2, "held, not pushing: {s:?}");
+    }
+
+    // A motor read off may have been turned while limp: the next Torque On
+    // clears the turn counts again (the full cycle), though every motor reads
+    // on again by then.
+    #[test]
+    fn a_motor_seen_off_gets_the_full_torque_on() {
+        let (arm, mut l) = jog_link();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        probe.set_torque(false).unwrap();
+        tick_seen(&mut l, 1);
+        // turned on again by something else
+        probe.set_torque(true).unwrap();
+        tick_seen(&mut l, 1);
+        let offs = torque_offs(&arm);
+        ok(&mut l, HwRequest::TorqueOn);
+        assert!(torque_offs(&arm).iter().zip(&offs).all(|(a, b)| a > b));
     }
 
     // A Torque Off ends the retry: the arm let go on purpose stays limp.
@@ -1835,12 +1995,17 @@ mod tests {
         );
         assert_still(before, deg(&arm), None, 0.5);
         assert!(!l.is_enabled());
+        // cooled; the torque read sees the tripped motor off: Clear unlatches
+        // only, the torque on takes the arm back through the full cycle
         arm.set_temperature(0, 25.0);
-        tick(&mut l, 2);
-        let offs = torque_offs(&arm);
+        tick_seen(&mut l, 2);
         l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(!l.is_enabled());
+        assert_eq!(l.jog().unwrap().latched, None);
+        let offs = torque_offs(&arm);
+        ok(&mut l, HwRequest::TorqueOn);
         assert!(l.is_enabled());
-        assert!(torque_offs(&arm)[0] > offs[0], "the torque cycle");
+        assert!(torque_offs(&arm)[1] > offs[1], "the torque cycle");
         tick(&mut l, 1);
         hold_for(&mut l, 2, 0, 1, 0.3).unwrap();
         assert!(deg(&arm)[0] > before[0] + 3.0, "jogs again");

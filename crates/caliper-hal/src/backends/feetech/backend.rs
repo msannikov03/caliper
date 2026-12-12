@@ -165,14 +165,22 @@ impl FeetechBackend {
     }
 
     /// Every motor's torque reads on, and the last reading shows none
-    /// overloaded or overheating. A failed read is a no.
-    fn holding_quietly(&mut self) -> bool {
+    /// overloaded or overheating. A torque read that fails is an error, not a
+    /// no: a held arm is not let go on a flag not known.
+    fn holding_quietly(&mut self) -> Result<bool, Error> {
         let quiet = self.readings.len() == 6
             && self
                 .readings
                 .iter()
                 .all(|r| !r.alarms.overload() && !r.alarms.overheating());
-        quiet && matches!(self.read_torque(), Ok(t) if t.len() == 6 && t.iter().all(|&on| on))
+        let t = self.read_torque()?;
+        Ok(quiet && t.len() == 6 && t.iter().all(|&on| on))
+    }
+
+    /// A motor's torque was read off: it may have been turned while limp, so
+    /// the next enable clears the turn counts again (the full cycle).
+    pub fn torque_seen_off(&mut self) {
+        self.held_since_reset = false;
     }
 
     /// The bus, for what the backend does not cover (diagnostics). Writes through
@@ -518,7 +526,7 @@ impl RobotBackend for FeetechBackend {
         // on and the arm never goes limp (a loaded joint would sag, and an
         // error part-way would drop it). Not after an alarm: the torque cycle
         // below is what clears an overload.
-        if self.held_since_reset && self.holding_quietly() {
+        if self.held_since_reset && self.holding_quietly()? {
             self.set_acceleration()?;
             self.write_speed_cap(self.speed_cap)?;
             self.hold()?;
@@ -717,10 +725,16 @@ mod tests {
         b.enable().unwrap();
         assert_eq!(probe.sync_read_register("acceleration").unwrap(), [254; 6]);
 
+        // held since its own enable: the goals only, the torque kept on and
+        // nothing for the acceleration
         let before = arm.stats().writes;
         b.enable().unwrap();
-        // torque and lock off (12), the goal sync write (1), torque and lock on
-        // (12): nothing for the acceleration
+        assert_eq!(arm.stats().writes - before, 1);
+        // let go first: torque and lock off (12), the goal sync write (1),
+        // torque and lock on (12): still nothing for the acceleration
+        b.release_torque().unwrap();
+        let before = arm.stats().writes;
+        b.enable().unwrap();
         assert_eq!(arm.stats().writes - before, 25);
     }
 
@@ -1048,6 +1062,35 @@ mod tests {
         let o = offs(&arm);
         b.enable().unwrap();
         assert!(more(&offs(&arm), &o));
+    }
+
+    // Held since its reset, a torque read that fails refuses the enable: the
+    // arm is not let go on a flag not known (a full cycle starts limp).
+    #[test]
+    fn an_enable_that_cannot_read_a_held_arms_torque_keeps_it_held() {
+        let offs = |arm: &VirtualArm| -> Vec<u64> {
+            (0..6).map(|i| arm.snapshot(i).torque_offs).collect()
+        };
+        let (arm, mut b) = arm();
+        b.enable().unwrap();
+        b.disable().unwrap();
+        // what enable reads before the torque flags, answered
+        let a0 = arm.stats().answers;
+        check_position_mode(&mut b.bus).unwrap();
+        b.read_raw().unwrap();
+        let skip = u32::try_from(arm.stats().answers - a0).unwrap();
+        let o = offs(&arm);
+        arm.corrupt_after(skip, 1000);
+        b.enable().unwrap_err();
+        arm.corrupt_next(0);
+        assert_eq!(offs(&arm), o, "never limp");
+        assert!(!b.is_enabled());
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        assert_eq!(probe.sync_read_register("torque_enable").unwrap(), [1; 6]);
+        // the bus back: kept on, enabled
+        b.enable().unwrap();
+        assert_eq!(offs(&arm), o);
+        assert!(b.is_enabled());
     }
 
     // Letting go of the arm leaves its servos at their top speed for whatever

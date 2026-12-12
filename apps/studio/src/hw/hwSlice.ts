@@ -173,6 +173,8 @@ const RUN_FILTER = [
 
 // ---- module state (one Studio window, one session) ----
 let rafId = 0;
+/** The newest Run hold asked for, of the plan (in the session) keyed. */
+let newestRunHold = { key: "", hold: 0 };
 /** the tip drag on, if one is (tipDrag.ts), and how to stop listening for its end */
 let drag: TipDrag | null = null;
 let dragOff: (() => void) | null = null;
@@ -959,9 +961,16 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       const plan = s.hwRunPlan;
       const sid = s.hw?.sessionId;
       if ((v.state !== "ready" && v.state !== "running") || !plan || sid === undefined) return false;
+      // holds are numbered up: an answer for one older than the newest asked
+      // for says nothing (a late refusal is not put over a newer hold's run)
+      const key = `${sid}:${plan.id}`;
+      if (newestRunHold.key !== key) newestRunHold = { key, hold: 0 };
+      newestRunHold.hold = Math.max(newestRunHold.hold, hold);
+      const older = () => newestRunHold.key === key && hold < newestRunHold.hold;
       // a press refused is said in the Run bar too (and in the Arm card, as any)
       const note = (refusal: string | null) => {
         const cur = get().hwRunPlan;
+        if (older()) return;
         if (!still(get, sid) || cur?.id !== plan.id || cur.refusal === refusal) return;
         // its last refusal, said in the Arm card too, goes when a press is taken
         const said = refusal === null && cur.refusal !== null && get().hwError === cur.refusal;
@@ -972,8 +981,9 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         if (on === true) note(null);
         return still(get, sid) && on === true;
       } catch (e) {
-        // a reply for a plan since replaced is not said (nothing would clear it)
-        if (still(get, sid) && get().hwRunPlan?.id === plan.id) set({ hwError: String(e) });
+        // a reply for a plan since replaced, or an older hold, is not said
+        // (nothing would clear it)
+        if (!older() && still(get, sid) && get().hwRunPlan?.id === plan.id) set({ hwError: String(e) });
         note(String(e));
         return false;
       }

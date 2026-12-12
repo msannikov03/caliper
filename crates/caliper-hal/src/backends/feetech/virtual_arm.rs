@@ -198,6 +198,9 @@ struct Servo {
     mute: bool,
     /// Sync writes this servo will miss (noise on the line).
     miss_sync: u32,
+    /// Times its torque went off by a write (0 to its flag, or a RESET): each
+    /// one left the joint limp.
+    torque_offs: u64,
 }
 
 impl Servo {
@@ -220,6 +223,7 @@ impl Servo {
             plugged: true,
             mute: false,
             miss_sync: 0,
+            torque_offs: 0,
         };
         s.factory_eeprom(id);
         s.flash.copy_from_slice(&s.mem[..reg::EEPROM_END]);
@@ -421,6 +425,7 @@ impl Servo {
             reg::TORQUE => {
                 self.mem[addr] = u8::from(b != 0);
                 if b == 0 {
+                    self.torque_offs += 1;
                     self.overloaded = false;
                     self.at_cap_s = 0.0;
                 }
@@ -491,6 +496,9 @@ impl Servo {
             RESET_TURNS => {
                 // as the firmware's encoder_home_reset: the turns AND the torque
                 self.zero_turns();
+                if self.mem[reg::TORQUE] != 0 {
+                    self.torque_offs += 1;
+                }
                 self.mem[reg::TORQUE] = 0;
                 answers_all.then(|| (self.alarms(), Vec::new()))
             }
@@ -763,6 +771,9 @@ pub struct ServoSnapshot {
     pub overheated: bool,
     /// The joint's true angle from its mechanical middle, degrees.
     pub joint_deg: f64,
+    /// Times its torque went off by a write so far (0 to its flag, or a
+    /// RESET): each one left the joint limp.
+    pub torque_offs: u64,
 }
 
 /// The virtual SO-101 (or any set of virtual STS3215 servos). Cheap to clone: every
@@ -913,6 +924,7 @@ impl VirtualArm {
             overloaded: s.overloaded,
             overheated: s.overheated,
             joint_deg: (s.theta - s.joint.enc_mid) / STEPS_PER_DEG,
+            torque_offs: s.torque_offs,
         }
     }
 

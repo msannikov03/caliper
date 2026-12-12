@@ -745,6 +745,23 @@ describe("a plan run on the arm", () => {
     expect(loads().map((l) => l.samples)).toEqual([T.q]);
   });
 
+  it("a program whose frames were being made when the session changed is not loaded on the new one", async () => {
+    const { graphKey } = await import("../graph/program");
+    const s0 = useStore.getState();
+    const G = { ...traj(), kind: "graph" } as TrajectoryDto;
+    const elsewhere = { ...G, q: G.q.map((q) => q.map((v, i) => (i === 5 ? 0 : v))) } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: elsewhere, key: graphKey(s0.graphNodes, s0.graphEdges, s0.robot?.name), views: 1 } });
+    let made: (f: unknown) => void = () => {};
+    answers({ trajectory_frames: () => new Promise((r) => (made = r)) });
+    const loading = useStore.getState().loadGraphProgram();
+    await Promise.resolve();
+    const hw = useStore.getState().hw!;
+    useStore.setState({ hw: { ...hw, sessionId: hw.sessionId + 1 } });
+    made([[[1]], [[2]], [[3]]]);
+    await loading;
+    expect(loads()).toHaveLength(0);
+  });
+
   it("a plan asked for before a program is loaded is not shown over it", async () => {
     const { graphKey } = await import("../graph/program");
     const s0 = useStore.getState();
@@ -815,6 +832,22 @@ describe("a plan run on the arm", () => {
     expect(await useStore.getState().hwRunPress(2)).toBe(true);
     expect(view()).toMatchObject({ state: "ready", refusal: null });
     // the Arm card said it too: gone with it (it stayed 9 min, driven 11 Dec)
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("a refusal for an older hold, answered after a newer hold went through, is not said", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const why = "the arm is not at the plan's start (joint 2 is 5.0° off): plan from where it is";
+    let refuse: (e: unknown) => void = () => {};
+    answers({ hw_run: () => new Promise<boolean>((_, no) => (refuse = no)) });
+    const older = useStore.getState().hwRunPress(1);
+    answers();
+    expect(await useStore.getState().hwRunPress(2)).toBe(true);
+    refuse(why);
+    expect(await older).toBe(false);
+    expect(view()).toMatchObject({ state: "ready", refusal: null });
     expect(useStore.getState().hwError).toBeNull();
   });
 

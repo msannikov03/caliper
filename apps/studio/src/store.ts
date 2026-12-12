@@ -1055,6 +1055,7 @@ export const useStore = create<StudioState>((set, get) => ({
     const s = get();
     const p = graphProgramFor(s);
     if (!hwArmPlans(s) || !("traj" in p)) return;
+    const sid = s.hw!.sessionId;
     const seq = ++armPlanSeq; // a plan asked for before this one is not shown over it
     const drive = planDrive(p.traj);
     // a gripper it does not drive stays where it is (the session gives it no
@@ -1070,8 +1071,9 @@ export const useStore = create<StudioState>((set, get) => ({
       } catch {
         // kept: only the jaw's frames differ, and the samples loaded are right
       }
-      // a plan or program asked for meanwhile, or the arm gone: not this one
-      if (seq !== armPlanSeq || !hwArmPlans(get())) return;
+      // a plan or program asked for meanwhile, or the arm gone (or another
+      // session's): not this one
+      if (seq !== armPlanSeq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
     }
     stopClock();
     set({ traj, simTraj: null, playhead: 0, playing: false });

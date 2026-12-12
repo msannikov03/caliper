@@ -121,6 +121,9 @@ export interface HwJog {
   speedDeg: number;
   /** why jogging stopped and the arm is held where it is: Clear to go on */
   latched: string | null;
+  /** the latch's hold went through and no motor is known off (false while it
+   *  is tried again, or a motor let go); absent = held */
+  held?: boolean;
   /** the joint being jogged, if one is */
   joint: number | null;
   /** the pose a held "go to" heads for, if one is held */
@@ -419,7 +422,7 @@ export function hwControls(hw: HwInfo): HwControls {
             ? busyLink
             : unread
               ? "reading the motors' torque…"
-              : "hold the arm where it is (nothing moves)",
+              : "hold the arm where it is (a joint resting just past its range is moved to it)",
       };
   const doctorBlocked = hw.holding || unread || hw.link === "calibrating";
   return {

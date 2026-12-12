@@ -49,7 +49,7 @@ const STATE = {
   notice: 1,
   jog: 1,
 } satisfies Record<keyof HwStateEvent, 1>;
-const JOG = { speedDeg: 1, latched: 1, joint: 1, target: 1, run: 1 } satisfies Record<keyof HwJog, 1>;
+const JOG = { speedDeg: 1, latched: 1, held: 1, joint: 1, target: 1, run: 1 } satisfies Record<keyof HwJog, 1>;
 const RUN = { id: 1, t: 1, duration: 1, running: 1, peak: 1, off: 1 } satisfies Record<keyof HwRun, 1>;
 const REPORT = { id: 1, rows: 1, held: 1, truncated: 1, drive: 1, joints: 1, series: 1 } satisfies Record<keyof HwRunReport, 1>;
 const JOINT_ERROR = { max: 1, rms: 1, atHeld: 1, atT: 1 } satisfies Record<keyof HwJointError, 1>;
@@ -140,7 +140,7 @@ describe("the backend's wire shapes", () => {
     expect(checkRowView(2, chk.rows[2]).ok).toBe(false);
     expect(checkRowView(1, chk.rows[1]).detail).toMatch(/one tooth/);
     expect(p.hw.file).toBe("/c/arm.json");
-    expect(p.hw.jog).toEqual({ speedDeg: 30, latched: null, joint: 2, target: null, run: null });
+    expect(p.hw.jog).toEqual({ speedDeg: 30, latched: null, held: true, joint: 2, target: null, run: null });
     expect(hwStatePatch(hw, wire.running as HwStateEvent).hw.jog?.run).toEqual({ id: 5, t: 0.25, duration: 1, running: true, peak: 2, off: null });
     // a "go to" held whose pose the shoulder lift cannot reach
     const moving = hwStatePatch(hw, wire.moving as HwStateEvent).hw;

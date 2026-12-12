@@ -574,7 +574,7 @@ fn run<E: HwEmitter>(
             break "superseded".to_string();
         }
         let started = Instant::now();
-        if started >= torque_due {
+        if torque_read_due(started, torque_due, link.moving()) {
             torque_due = next_torque_read(&mut link, &mut torque, &mut off);
         }
         serve_queued(&inbox, &stop, |req| {
@@ -597,7 +597,14 @@ fn run<E: HwEmitter>(
         match link.read() {
             Ok(st) => {
                 failed = 0;
-                if let Some(q) = &st.q {
+                // ending (Stop's hold is still served after): no goal more
+                let ending = stop.load(Ordering::Acquire)
+                    || robot
+                        .as_ref()
+                        .is_some_and(|(now, mine)| now.load(Ordering::Acquire) != *mine);
+                if let (Some(q), false, true) =
+                    (&st.q, ending, jog_may_tick(link.moving(), &torque))
+                {
                     let now = Instant::now();
                     // a motor known to have let go (an overload trip): no goal
                     // drives it on again
@@ -714,12 +721,26 @@ fn holding(torque: &[Option<bool>]) -> bool {
 /// what was last read off, not on the flags: after a trip, a failed read
 /// leaves the flags unknown, and a goal written then would turn the tripped
 /// motor's torque on again (in position mode, as the reverse-engineered
-/// STS3215 firmware does; not yet checked on a real servo). So a trip is seen
-/// only while no goals go out: mid-jog, the jog's own next goal (every tick)
-/// turns the motor on again before a read sees it off, and the lag check is
-/// what stops a blocked joint.
+/// STS3215 firmware does; not yet checked on a real servo). Mid-jog the flags
+/// are read every tick, before the goal ([`torque_read_due`]), so a motor that
+/// let go is seen before the jog's next goal would turn it on again.
 fn all_hold(off: &[bool]) -> bool {
     !off.contains(&true)
+}
+
+/// Whether to read the motors' torque flags this tick: when due, and every
+/// tick while goals go out (a servo that reset on a voltage dip, or tripped,
+/// is seen off before the next goal would turn it on again).
+fn torque_read_due(now: Instant, due: Instant, moving: bool) -> bool {
+    moving || now >= due
+}
+
+/// Whether the jog may take its step this tick: while goals go out, only on a
+/// torque read that went through this tick (a failed one leaves the flags
+/// unknown, and a goal would turn a servo that reset meanwhile on again). The
+/// time skipped counts toward the press's heartbeat at the next step.
+fn jog_may_tick(moving: bool, torque: &[Option<bool>]) -> bool {
+    !moving || torque.iter().all(Option::is_some)
 }
 
 /// Read the motors' torque flags; say when to read them next. A failed read
@@ -1597,6 +1618,30 @@ mod tests {
         s.end(false);
     }
 
+    // The torque is read every tick while goals go out, before the goal: a
+    // servo that reset (or tripped) mid-jog is seen before the jog's next goal
+    // would turn it on again; otherwise every TORQUE_EVERY.
+    #[test]
+    fn a_moving_jog_takes_no_step_on_a_failed_torque_read() {
+        assert!(jog_may_tick(true, &[Some(true); 6]));
+        let mut t = [Some(true); 6];
+        t[3] = None;
+        assert!(!jog_may_tick(true, &t));
+        assert!(
+            jog_may_tick(false, &t),
+            "idle: the alarm check and retries go on"
+        );
+    }
+
+    #[test]
+    fn the_torque_is_read_every_tick_while_the_arm_is_moved() {
+        let now = Instant::now();
+        let due = now + TORQUE_EVERY;
+        assert!(torque_read_due(now, due, true));
+        assert!(!torque_read_due(now, due, false));
+        assert!(torque_read_due(due, due, false));
+    }
+
     // A motor that loses its torque on its own (a reset on a voltage dip) shows it.
     #[test]
     fn a_motor_that_lets_go_on_its_own_shows_it() {
@@ -2069,6 +2114,7 @@ mod tests {
             jog: Some(JogDto {
                 speed_deg: 30.0,
                 latched: None,
+                held: true,
                 joint: Some(2),
                 target: None,
                 run: None,
@@ -2080,6 +2126,7 @@ mod tests {
             jog: Some(JogDto {
                 speed_deg: 30.0,
                 latched: None,
+                held: true,
                 joint: None,
                 target: Some(TargetDto {
                     arrived: false,
@@ -2094,6 +2141,7 @@ mod tests {
             jog: Some(JogDto {
                 speed_deg: 30.0,
                 latched: None,
+                held: true,
                 joint: None,
                 target: None,
                 run: Some(crate::hw_link::RunDto {
@@ -2166,6 +2214,7 @@ mod tests {
             jog: Some(JogDto {
                 speed_deg: 45.0,
                 latched: Some("joint 2 is 12.0° from where it was sent".into()),
+                held: true,
                 joint: None,
                 target: None,
                 run: None,

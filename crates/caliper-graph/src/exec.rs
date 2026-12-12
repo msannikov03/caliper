@@ -38,9 +38,20 @@ const CONTROL_SETTLE_TICKS: usize = 2000;
 /// Cap on clip rows (decimation target) for Control / GravityDrop rollouts.
 const MAX_CLIP_ROWS: usize = 2000;
 
+/// The most samples a joined clip may have: ten minutes on the 10 ms grid. A
+/// Sequence fed one clip twice doubles it, so a short chain of them would
+/// otherwise grow past any memory.
+pub const MAX_JOIN_ROWS: usize = 60_000;
+
 /// A serde-friendly execution error carrying the failing node id + message.
 #[derive(thiserror::Error, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+// the fields too (`nodeId`), as the Studio reads them: `rename_all` alone
+// renames only the variants
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum GraphError {
     /// The graph did not pass [`validate`]; run never started.
     #[error("graph validation failed (see diagnostics)")]
@@ -146,6 +157,101 @@ pub fn run(doc: &GraphDoc, robot: &Robot) -> Result<GraphResult, GraphError> {
     })
 }
 
+/// How far, rad, the second clip of a [`NodeKind::Sequence`] may start from
+/// where the first ends, on any joint. A move started from an
+/// [`NodeKind::EndConfig`] of the first, or from the same configuration the
+/// first went to, starts there exactly.
+pub const SEQ_TOL: f64 = 1e-6;
+
+/// `first`, then `then` from where it ends, as one clip: `then`'s times go on
+/// from `first`'s last, the sample where they meet kept once (`first`'s).
+/// Refused when either is empty, their joints differ, `then` starts more than
+/// [`SEQ_TOL`] off where `first` ends (the joint farthest off named), or
+/// their time steps differ.
+pub fn join_clips(first: &ClipData, then: &ClipData) -> Result<ClipData, String> {
+    let (Some(end), Some(start)) = (first.qs.last(), then.qs.first()) else {
+        return Err(if first.is_empty() {
+            "the first clip is empty".into()
+        } else {
+            "the second clip is empty".into()
+        });
+    };
+    for c in [first, then] {
+        if c.times.len() != c.qs.len() || c.qds.len() != c.qs.len() {
+            return Err("a clip whose times and poses differ in number".into());
+        }
+    }
+    let n = end.len();
+    if let Some(bad) = first
+        .qs
+        .iter()
+        .chain(&then.qs)
+        .map(Vec::len)
+        .find(|&l| l != n)
+    {
+        return Err(format!("the clips have {n} and {bad} joints"));
+    }
+    let (joint, gap) = end
+        .iter()
+        .zip(start)
+        .map(|(a, b)| (a - b).abs())
+        .enumerate()
+        .fold(
+            (0, 0.0f64),
+            |m, (j, d)| if d > m.1 || d.is_nan() { (j, d) } else { m },
+        );
+    if gap.is_nan() || gap > SEQ_TOL {
+        // a gap under 0.005° (two solves of one pose) is not said as "0.00°"
+        let d = gap.to_degrees();
+        let off = if d >= 0.005 {
+            format!("{d:.2}°")
+        } else {
+            format!("{d:.1e}°")
+        };
+        return Err(format!(
+            "the second clip starts {off} off where the first ends (joint {}): \
+             start it from an End Config of the first",
+            joint + 1
+        ));
+    }
+    // a clip's step: its longest (a baked clip's last step can be shorter,
+    // and so can a joined one's anywhere); a clip of two samples is one short
+    // step, any step is slower than its own
+    let step = |c: &ClipData| {
+        (c.times.len() > 2).then(|| {
+            c.times
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .fold(0.0f64, f64::max)
+        })
+    };
+    if let (Some(a), Some(b)) = (step(first), step(then))
+        && (a - b).abs() > 1e-9
+    {
+        // said to the microsecond: a step summed from shifted times is not exact
+        let us = |x: f64| (x * 1e6).round() / 1e6;
+        return Err(format!(
+            "the clips' time steps differ ({} s and {} s)",
+            us(a),
+            us(b)
+        ));
+    }
+    let rows = first.len() + then.len() - 1;
+    if rows > MAX_JOIN_ROWS {
+        return Err(format!(
+            "the joined clip would have {rows} samples, past the {MAX_JOIN_ROWS} \
+             (ten minutes) a clip may"
+        ));
+    }
+    let shift = first.times.last().copied().unwrap_or(0.0) - then.times[0];
+    let mut out = first.clone();
+    out.times
+        .extend(then.times.iter().skip(1).map(|t| t + shift));
+    out.qs.extend(then.qs.iter().skip(1).cloned());
+    out.qds.extend(then.qds.iter().skip(1).cloned());
+    Ok(out)
+}
+
 /// Bake a [`Trajectory`] into a face-neutral [`ClipData`] by sampling on a uniform
 /// `dt` grid (the last sample lands exactly on the duration).
 pub fn bake_trajectory(traj: &Trajectory, dt: f64) -> ClipData {
@@ -224,6 +330,15 @@ fn eval_node(
             let opts = CartesianMoveOpts::defaults(limits);
             let goal_se3 = try_pose_to_se3(&goal)?;
             let traj = move_l(m, f, &start, &goal_se3, &opts).map_err(|e| e.to_string())?;
+            // cut short (out of reach part-way): not the move asked for, and a
+            // program would run what it has as if it were
+            if !traj.completed {
+                return Err(format!(
+                    "the straight line stops {:.0}% of the way to its goal (out of \
+                     reach past there): move the goal, or use a Move J",
+                    traj.reached.clamp(0.0, 1.0) * 100.0
+                ));
+            }
             Ok(Outcome::Outputs(vec![PortValue::Clip(bake_trajectory(
                 &traj, CLIP_DT,
             ))]))
@@ -300,6 +415,20 @@ fn eval_node(
                 uncovered_frames: cm.uncovered_frames(),
             };
             Ok(Outcome::Outputs(vec![PortValue::Report(report)]))
+        }
+
+        NodeKind::EndConfig {} => {
+            let clip = req_clip(node, "clip", feeder, cache)?;
+            let q = clip.qs.last().ok_or("the clip is empty")?;
+            Ok(Outcome::Outputs(vec![PortValue::Config(q.clone())]))
+        }
+
+        NodeKind::Sequence {} => {
+            let first = req_clip(node, "first", feeder, cache)?;
+            let then = req_clip(node, "then", feeder, cache)?;
+            Ok(Outcome::Outputs(vec![PortValue::Clip(join_clips(
+                &first, &then,
+            )?)]))
         }
 
         NodeKind::View {} => {

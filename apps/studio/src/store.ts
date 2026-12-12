@@ -22,11 +22,12 @@ import { diagnosticsOk } from "./graph/types";
 import type { KindName } from "./graph/spec";
 import { defaultParams, outPortType, inPortTypes, PORT_COLORS, NODE_SPECS } from "./graph/spec";
 import { serializeGraph, parseGraph } from "./graph/serialize";
-import { hasContactEngine, withProp } from "./sim/props";
+import { graphKey, graphProgramFor, type GraphProgram } from "./graph/program";
+import { frameAt, hasContactEngine, withProp } from "./sim/props";
 import type { PropKind, PropTrack, SimProp } from "./sim/props";
 import { taskInfoFromDto, taskLiveStartFields } from "./sim/task";
 import type { TaskInfo, TaskSpecDto } from "./sim/task";
-import { armMode, endHwNow, hwArmPlans, hwOwnsPose, hwSlice } from "./hw/hwSlice";
+import { armMode, endHwNow, hwArmPlans, hwOwnsPose, hwSlice, planDrive } from "./hw/hwSlice";
 import { GRIPPER } from "./hw/tipDrag";
 import type { HwSlice } from "./hw/hwSlice";
 import {
@@ -366,6 +367,9 @@ export interface StudioState extends HwSlice {
   planMoveJ: (qGoal: number[]) => Promise<void>;
   planMoveL: (targetColMajor: Mat4, frame?: string) => Promise<void>;
   planMoveToPose: (name: string) => Promise<void>;
+  /** Motion, the arm connected: the graph's program (graphProgramFor) shown
+   *  as the plan and loaded to run, driving the gripper only if it moves it. */
+  loadGraphProgram: () => Promise<void>;
   clearTraj: () => void;
   play: () => void;
   pause: () => void;
@@ -509,6 +513,9 @@ export interface StudioState extends HwSlice {
   graphEdges: CEdge[];
   graphScopes: GraphScope[]; // last run's extracted Scope series
   graphLive: boolean; // when true, Scope charts stream the last run in (live feel)
+  /** the clip the last run showed, with the graph it came from: Motion runs
+   *  it on the arm while the graph is still that one (graph/program.ts) */
+  graphProgram: GraphProgram | null;
   graphBanner: string | null; // red banner: cycles / type mismatch / run error
   graphSaved: string[]; // saved graph names (list_graphs)
   graphName: string;
@@ -695,6 +702,7 @@ export const useStore = create<StudioState>((set, get) => ({
   graphEdges: [],
   graphScopes: [],
   graphLive: false,
+  graphProgram: null,
   graphBanner: null,
   graphSaved: [],
   graphName: "",
@@ -1043,6 +1051,33 @@ export const useStore = create<StudioState>((set, get) => ({
       set({ error: String(e) });
     }
   },
+  async loadGraphProgram() {
+    const s = get();
+    const p = graphProgramFor(s);
+    if (!hwArmPlans(s) || !("traj" in p)) return;
+    const seq = ++armPlanSeq; // a plan asked for before this one is not shown over it
+    const drive = planDrive(p.traj);
+    // a gripper it does not drive stays where it is (the session gives it no
+    // goal): its value in the program is the arm's, or the start check would
+    // refuse a gripper the program never moves, and Go to leaves it; the
+    // preview's frames are made again for it, so the ghost's jaw is the arm's
+    const g = s.q[GRIPPER];
+    let traj = p.traj;
+    if (drive[GRIPPER] === false && p.traj.q.some((q) => q[GRIPPER] !== g)) {
+      traj = withJoint(p.traj, GRIPPER, g);
+      try {
+        traj = { ...traj, frames: await invoke<TrajectoryDto["frames"]>("trajectory_frames", { qs: traj.q }) };
+      } catch {
+        // kept: only the jaw's frames differ, and the samples loaded are right
+      }
+      // a plan or program asked for meanwhile, or the arm gone: not this one
+      if (seq !== armPlanSeq || !hwArmPlans(get())) return;
+    }
+    stopClock();
+    set({ traj, simTraj: null, playhead: 0, playing: false });
+    get().play();
+    await get().hwRunLoad(traj, drive);
+  },
   async planMoveToPose(name) {
     const { q, robot } = get();
     if (!robot || get().mode === "simulate") return; // motion-only; sim owns the pose
@@ -1121,8 +1156,7 @@ export const useStore = create<StudioState>((set, get) => ({
     const traj = activeClip(get());
     if (!traj) return;
     // pick the nearest baked frame row (render-only; no engine round-trip)
-    let k = Math.round(t / traj.dt);
-    k = Math.max(0, Math.min(k, traj.frames.length - 1));
+    const k = frameAt(t, traj, traj.frames.length);
     // bump _reqId so any in-flight get_frames/solve_ik reply can't clobber this pose
     set({ q: traj.q[k], frames: traj.frames[k], _reqId: get()._reqId + 1 });
     // throttle analysis: only re-run when the baked frame actually changes (or the
@@ -1744,6 +1778,9 @@ export const useStore = create<StudioState>((set, get) => ({
       })),
     });
     const graphJson = serializeGraph(get().graphNodes, get().graphEdges, get().graphName, robot.name);
+    // the graph as it ran: an edit while it runs leaves its program stale
+    const key = graphKey(get().graphNodes, get().graphEdges, robot.name);
+    const views = get().graphNodes.filter((n) => n.data.kind === "view").length;
     try {
       const res = await invoke<GraphRunResult>("graph_run", { graphJson });
       if (get()._graphRunId !== id) return; // a newer run superseded us
@@ -1763,6 +1800,7 @@ export const useStore = create<StudioState>((set, get) => ({
         })),
       });
       const traj = res.trajectory ?? null;
+      set({ graphProgram: traj ? { traj, key, views } : null });
       if (traj && !hwOwnsPose(get())) {
         // the View sink drives the persistent GL preview via the playback clock
         // (unless an arm connected meanwhile: it owns the pose)
@@ -1776,6 +1814,7 @@ export const useStore = create<StudioState>((set, get) => ({
       }
     } catch (e) {
       if (get()._graphRunId !== id) return;
+      set({ graphProgram: null });
       handleGraphError(e, get, set);
     }
   },
@@ -2100,11 +2139,14 @@ async function adoptRobot(
     liveTarget: [],
     liveJoint: 0,
     liveDriving: false,
-    // a new robot invalidates the (ndof-bound) graph
+    // a new robot invalidates the (ndof-bound) graph, and any run of it still
+    // out (its result is for the robot before)
+    _graphRunId: get()._graphRunId + 1,
     graphNodes: [],
     graphEdges: [],
     graphScopes: [],
     graphLive: false,
+    graphProgram: null,
     graphBanner: null,
     graphName: "",
     ...extra,
@@ -2754,6 +2796,11 @@ function stopClock() {
 // and loaded (an older one landing after it would take the screen, and the
 // arm, from the plan last asked for).
 let armPlanSeq = 0;
+
+/** `traj` with joint `j` at `v` in every sample (its frames as they were). */
+function withJoint(traj: TrajectoryDto, j: number, v: number): TrajectoryDto {
+  return { ...traj, q: traj.q.map((q) => q.map((x, i) => (i === j ? v : x))) };
+}
 
 async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>) => void, goal: number[]) {
   const s = get();

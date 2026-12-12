@@ -163,6 +163,16 @@ function ConfigSliders({ id, q }: { id: string; q: number[] }) {
   if (!robot) return null;
   return (
     <div className="gconf">
+      <button
+        className="btn small nodrag gconf-use"
+        title="set from the robot's pose on screen: the arm's last reading, coming from Jog or Motion with it (until a graph run plays)"
+        // the store's pose: Graph mode has no arm session (leaving Jog or
+        // Motion ends it, the arm left as it is), and the pose stays its last
+        // reading until a run here plays a clip (then it is the clip's)
+        onClick={() => update(id, { q: useStore.getState().q.slice() })}
+      >
+        Use current pose
+      </button>
       {robot.jointNames.map((nm, i) => {
         const kind = robot.jointKinds[i];
         const lim = robot.limits[i];
@@ -309,6 +319,20 @@ function IkNode(p: NodeProps) {
 function MoveJNode(p: NodeProps) {
   const d = dataOf(p);
   return <NodeShell kind="moveJ" status={d.status} error={d.error} />;
+}
+
+function EndConfigNode(p: NodeProps) {
+  const d = dataOf(p);
+  return <NodeShell kind="endConfig" status={d.status} error={d.error} />;
+}
+
+function SequenceNode(p: NodeProps) {
+  const d = dataOf(p);
+  return (
+    <NodeShell kind="sequence" status={d.status} error={d.error}>
+      <div className="gnode-note">then starts where first ends: from its End Config</div>
+    </NodeShell>
+  );
 }
 
 function MoveLNode(p: NodeProps) {
@@ -481,6 +505,8 @@ export const nodeTypes: NodeTypes = {
   control: ControlNode,
   gravityDrop: GravityDropNode,
   collisionCheck: CollisionCheckNode,
+  endConfig: EndConfigNode,
+  sequence: SequenceNode,
   view: ViewNode,
   scope: ScopeNode,
 };

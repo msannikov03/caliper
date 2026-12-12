@@ -203,7 +203,7 @@ pub fn validate(doc: &GraphDoc, model: &Model) -> Diagnostics {
                     err("obstacle box has a non-finite value".into());
                 }
             }
-            NodeKind::View {} => {}
+            NodeKind::EndConfig {} | NodeKind::Sequence {} | NodeKind::View {} => {}
             NodeKind::Scope { signal } => match parse_signal(signal) {
                 None => err(format!("unknown scope signal `{signal}`")),
                 Some(Signal::Q(i)) | Some(Signal::Qd(i)) if i >= n => {

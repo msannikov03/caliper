@@ -37,6 +37,7 @@ import {
 } from "../hw/hwSlice";
 import type { HwRunReport } from "../hw/hw";
 import { GRIPPER } from "../hw/tipDrag";
+import { graphProgramFor } from "../graph/program";
 import { EpisodeChart } from "../data/EpisodeChart";
 import { seriesColor } from "../data/episodes";
 import { holdToRun } from "../hw/holdToRun";
@@ -897,11 +898,11 @@ function RunDetail({
                 <button
                   className="run-joint"
                   aria-pressed={i === joint}
-                  title={i === GRIPPER ? "not driven by a plan: held where it was" : "show it in the chart"}
+                  title={r.drive[i] === false ? "not driven by this plan: held where it was" : "show it in the chart"}
                   onClick={() => onJoint(i)}
                 >
                   {robot.jointNames[i] ?? `joint ${i + 1}`}
-                  {i === GRIPPER && " · held"}
+                  {r.drive[i] === false && " · held"}
                 </button>
               </td>
               <td className="mono">{deg(j.max)}°</td>
@@ -944,6 +945,30 @@ function RunChart({ report: r, joint }: { report: HwRunReport; joint: number }) 
   );
 }
 
+/** The session's words for a plan whose start the arm is not at, and the
+ *  hint they end with (for a plan made from where the arm is). */
+const NOT_AT_START = "the arm is not at the plan's start";
+const PLAN_FROM_HERE = ": plan from where it is";
+const PAST_AT_START = /^joint (\d+) reads (\S+), past its soft limit at (\S+): jog it inward \(or Go to a pose\), then plan again$/;
+
+/** The session's words for a plan made from where the arm is, said for a
+ *  graph program (which starts where the graph says): its start is the
+ *  graph's, so the way out is the program's start, not a new plan. The words
+ *  are the session's (jog.rs `Run::off`, `Jog::load`; hw_link tests pin them). */
+export function programWords(text: string): string {
+  if (text.startsWith(NOT_AT_START) && text.endsWith(PLAN_FROM_HERE)) {
+    const way = text.includes(`(joint ${GRIPPER + 1} `)
+      ? ": move the gripper to the program's start in Jog, then Load it again"
+      : ": go to its start first";
+    return text.slice(0, -PLAN_FROM_HERE.length) + way;
+  }
+  const m = PAST_AT_START.exec(text);
+  if (m) {
+    return `the program starts joint ${m[1]} at ${m[2]}, past its soft limit at ${m[3]}: set its start inside it in Graph, then run the graph again`;
+  }
+  return text;
+}
+
 /** Run the plan on screen on the arm, hold-to-run: how far along it is and
  *  how long is left at the jog speed, or why it does not run. Nothing without
  *  a plan made for this arm. */
@@ -954,8 +979,21 @@ function RunBar() {
   const hwJogSpeed = useStore((s) => s.hwJogSpeed);
   const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed });
   if (v.state === "none") return null;
+  // a graph program starts where the graph says, not where the arm is: the
+  // session's words for a plan made from the arm, said for it
+  const program = hwRunPlan?.traj.kind === "graph";
+  const words = (t: string) => (program ? programWords(t) : t);
   // a hold the session would refuse from where the arm is: said before a press
-  const blocked = hwMoveBlocked(hw) ?? (v.state === "ready" ? v.off : null);
+  const off = v.state === "ready" ? v.off : null;
+  const blocked = hwMoveBlocked(hw) ?? (off === null ? null : words(off));
+  // off its start, the arm goes there, held (Go to leaves the gripper: one
+  // off at the gripper is moved in Jog)
+  const start = program && off !== null ? hwRunPlan!.traj.q[0] : null;
+  const toStart =
+    start !== null &&
+    hwMoveBlocked(hw) === null &&
+    !!off?.startsWith(NOT_AT_START) &&
+    !off.includes(`(joint ${GRIPPER + 1} `);
   // run no faster than its own timing: a slow plan peaks below the speed
   const peak = Math.min(hwJogSpeed, ((hw?.jog?.run?.peak ?? Infinity) * 180) / Math.PI);
   let note: string;
@@ -966,7 +1004,7 @@ function RunBar() {
       note = "checking its path for collisions…";
       break;
     case "refused":
-      note = v.why;
+      note = words(v.why);
       bad = true;
       break;
     case "dropped":
@@ -979,7 +1017,7 @@ function RunBar() {
       if (v.state === "done") note = "done · plan again for another run";
       else if (v.state === "running") note = `${at}% · ${v.secs.toFixed(1)} s left`;
       else if (v.refusal) {
-        note = v.refusal;
+        note = words(v.refusal);
         bad = true;
       }
       // Run is off: why, not "hold Run"
@@ -1005,6 +1043,16 @@ function RunBar() {
           <Icon name="play" size={13} />
           Run
         </HoldButton>
+        {toStart && start && (
+          <HoldButton
+            className="btn small"
+            label="go to the program's start"
+            press={(h) => useStore.getState().hwMovePress(h, start)}
+          >
+            <Icon name="motion" size={13} />
+            Go to its start
+          </HoldButton>
+        )}
       </div>
       {/* the run's speed, here too: going to Jog for it would drop the plan */}
       {/* no tooltip: it covered the estimate the slider changes (the note says what the speed is) */}
@@ -1024,8 +1072,22 @@ function RunBar() {
   );
 }
 
+/** The graph's program for the arm, or why not; null when no graph ran. */
+function useGraphProgram() {
+  const graphProgram = useStore((s) => s.graphProgram);
+  const graphNodes = useStore((s) => s.graphNodes);
+  const graphEdges = useStore((s) => s.graphEdges);
+  const robot = useStore((s) => s.robot);
+  return useMemo(
+    () => (graphProgram ? graphProgramFor({ graphProgram, graphNodes, graphEdges, robot }) : null),
+    [graphProgram, graphNodes, graphEdges, robot],
+  );
+}
+
 function MotionDeck() {
   const robot = useStore((s) => s.robot);
+  // (a hook: before any return)
+  const program = useGraphProgram();
   const poses = useStore((s) => s.poses);
   const deletePose = useStore((s) => s.deletePose);
   const planMoveToPose = useStore((s) => s.planMoveToPose);
@@ -1056,7 +1118,7 @@ function MotionDeck() {
     hint = goToNote(target, robot.jointNames);
   } else if (arm && moves) {
     hint =
-      "hold Go to move the arm straight there, unchecked · Plan makes a move checked for collisions, to Run · the gripper stays";
+      "hold Go to move the arm straight there, unchecked · Plan makes a move checked for collisions, to Run · Go and Plan leave the gripper as it is";
   } else if (arm) {
     hint = blocked;
   }
@@ -1102,6 +1164,27 @@ function MotionDeck() {
           <RunDetail report={run} joint={joint} onJoint={setPicked} />
         ) : (
         <div className="pose-grid">
+          {arm && program && (
+            <div className="pose-card program-card">
+              <span
+                className="pose-name"
+                title={"why" in program ? program.why : "the clip the graph's View showed, to run on the arm"}
+              >
+                graph program
+                <span className="program-state">
+                  {"why" in program ? program.short : `${program.traj.duration.toFixed(1)} s`}
+                </span>
+              </span>
+              <button
+                className="btn small"
+                disabled={!plans || "why" in program}
+                onClick={() => void useStore.getState().loadGraphProgram()}
+                title={"why" in program ? program.why : "show it as the plan and load it to Run (from its own start)"}
+              >
+                Load
+              </button>
+            </div>
+          )}
           {poses.length === 0 && (
             <p className="pose-empty">No saved poses yet. Jog the arm somewhere, then Save pose.</p>
           )}

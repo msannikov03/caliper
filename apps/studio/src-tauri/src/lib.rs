@@ -714,6 +714,38 @@ fn get_frames(q: Vec<f64>, state: tauri::State<'_, AppState>) -> Result<Vec<[f64
     Ok(frames_at(model, &q))
 }
 
+/// [`get_frames`] for each row of a trajectory: its preview's frames, made
+/// again where a row was changed (a program's gripper set to the arm's).
+#[tauri::command]
+fn trajectory_frames(
+    qs: Vec<Vec<f64>>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<Vec<[f64; 16]>>, String> {
+    let guard = state.model.lock().map_err(|_| "state lock poisoned")?;
+    let model = guard.as_ref().ok_or("no robot loaded")?;
+    rows_frames(model, qs)
+}
+
+fn rows_frames(model: &Model, qs: Vec<Vec<f64>>) -> Result<Vec<Vec<[f64; 16]>>, String> {
+    qs.into_iter()
+        .enumerate()
+        .map(|(k, mut q)| {
+            if q.len() != model.ndof {
+                return Err(format!(
+                    "row {k}: expected {} joint values, got {}",
+                    model.ndof,
+                    q.len()
+                ));
+            }
+            if let Some(v) = q.iter().find(|v| !v.is_finite()) {
+                return Err(format!("row {k}: a joint value is {v}"));
+            }
+            model.clamp(&mut q);
+            Ok(frames_at(model, &q))
+        })
+        .collect()
+}
+
 /// Solve IK for the (gizmo-supplied) target pose and return the configuration.
 ///
 /// `target` is a column-major 4×4 (THREE.Matrix4). `frame` selects the goal
@@ -2762,8 +2794,16 @@ fn clip_to_trajectory(model: &Model, clip: &caliper::graph::ClipData) -> Traject
         tip_path.push(tp);
     }
     let duration = clip.times.last().copied().unwrap_or(0.0);
-    let dt = if clip.times.len() > 1 {
-        clip.times[1] - clip.times[0]
+    // the clip's longest step: a baked clip ends on a shorter one, and a
+    // Sequence keeps each first clip's inside it (a run on the arm takes its
+    // samples a dt apart, so a step taken longer is only slower)
+    let dt = clip
+        .times
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(0.0, f64::max);
+    let dt = if dt > 0.0 {
+        dt
     } else {
         caliper::graph::CLIP_DT
     };
@@ -4057,6 +4097,7 @@ pub fn run() {
             robot_info,
             read_mesh,
             get_frames,
+            trajectory_frames,
             solve_ik,
             analyze,
             solve_ik_governed,
@@ -5248,6 +5289,125 @@ mod tests {
         assert_eq!(traj.kind, "graph");
         // graph clips carry no motion-limit context → no report to show
         assert!(traj.report.is_none());
+    }
+
+    /// A program of two moves, as the UI saves it (the tags endConfig and
+    /// sequence): one trajectory, from the first move's start to the second's
+    /// goal, the second started from where the first ended.
+    // A node's error goes out as the Studio reads it (`nodeId`), so it is
+    // shown on its node, not only in the banner.
+    #[test]
+    fn a_graph_node_error_names_its_node_as_the_studio_reads_it() {
+        let e = caliper::graph::GraphError::Node {
+            node_id: "seq".into(),
+            message: "m".into(),
+        };
+        assert_eq!(
+            graph_error_str(&e),
+            r#"{"kind":"node","nodeId":"seq","message":"m"}"#
+        );
+    }
+
+    // A trajectory's frames made again row by row are each row's own (as a
+    // preview bakes them); a row of the wrong length or not a number is said.
+    #[test]
+    fn a_trajectorys_frames_are_made_row_by_row() {
+        let robot = robot_of("toy.urdf");
+        let m = &robot.model;
+        let rows = vec![vec![0.0, 0.0], vec![0.4, -0.3], vec![-0.2, 0.5]];
+        let f = rows_frames(m, rows.clone()).unwrap();
+        assert_eq!(f.len(), 3);
+        for (k, q) in rows.iter().enumerate() {
+            assert_eq!(f[k], frames_at(m, q));
+        }
+        assert_ne!(f[0], f[1]);
+        assert_eq!(
+            rows_frames(m, vec![vec![0.0, 0.0], vec![0.1]]).unwrap_err(),
+            "row 1: expected 2 joint values, got 1"
+        );
+        assert_eq!(
+            rows_frames(m, vec![vec![f64::NAN, 0.0]]).unwrap_err(),
+            "row 0: a joint value is NaN"
+        );
+    }
+
+    #[test]
+    fn graph_run_bakes_a_sequence_of_moves_to_one_trajectory() {
+        let robot = robot_of("toy.urdf");
+        let json = r#"{
+            "nodes":[
+                {"id":"a","kind":{"type":"startConfig","q":[0.0,0.0]}},
+                {"id":"b","kind":{"type":"startConfig","q":[0.4,-0.3]}},
+                {"id":"c","kind":{"type":"startConfig","q":[-0.2,0.5]}},
+                {"id":"m1","kind":{"type":"moveJ"}},
+                {"id":"e","kind":{"type":"endConfig"}},
+                {"id":"m2","kind":{"type":"moveJ"}},
+                {"id":"seq","kind":{"type":"sequence"}},
+                {"id":"v","kind":{"type":"view"}}
+            ],
+            "edges":[
+                {"from":"a","fromPort":"config","to":"m1","toPort":"start"},
+                {"from":"b","fromPort":"config","to":"m1","toPort":"goal"},
+                {"from":"m1","fromPort":"clip","to":"e","toPort":"clip"},
+                {"from":"e","fromPort":"config","to":"m2","toPort":"start"},
+                {"from":"c","fromPort":"config","to":"m2","toPort":"goal"},
+                {"from":"m1","fromPort":"clip","to":"seq","toPort":"first"},
+                {"from":"m2","fromPort":"clip","to":"seq","toPort":"then"},
+                {"from":"seq","fromPort":"clip","to":"v","toPort":"clip"}
+            ]
+        }"#;
+        let doc: caliper::graph::GraphDoc = serde_json::from_str(json).unwrap();
+        assert!(caliper::graph::validate(&doc, &robot.model).is_ok());
+        let res = caliper::graph::run(&doc, &robot).unwrap();
+        let traj = clip_to_trajectory(&robot.model, res.terminal_clip.as_ref().unwrap());
+        assert_eq!(traj.q[0], vec![0.0, 0.0]);
+        let end = traj.q.last().unwrap();
+        assert!(
+            (end[0] + 0.2).abs() < 1e-9 && (end[1] - 0.5).abs() < 1e-9,
+            "{end:?}"
+        );
+        // through b on the way, once (the junction kept once)
+        let at_b: Vec<usize> = (0..traj.q.len())
+            .filter(|&k| (traj.q[k][0] - 0.4).abs() < 1e-9 && (traj.q[k][1] + 0.3).abs() < 1e-9)
+            .collect();
+        assert_eq!(at_b.len(), 1, "{at_b:?}");
+        let k = at_b[0];
+        assert!(k > 0 && k < traj.q.len() - 1);
+        assert!(traj.times.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(traj.frames.len(), traj.q.len());
+        // its dt is its longest step: the grid's, though the first move's
+        // shorter last step is inside it (a run takes the samples a dt apart)
+        let steps: Vec<f64> = traj.times.windows(2).map(|w| w[1] - w[0]).collect();
+        // the short one is the first move's last, into b: inside the clip
+        assert!(steps[k - 1] < caliper::graph::CLIP_DT - 1e-9, "{steps:?}");
+        assert!(
+            (traj.dt - caliper::graph::CLIP_DT).abs() < 1e-12,
+            "{}",
+            traj.dt
+        );
+        // a program opening on a tiny move (two samples, 0.004 s apart): the
+        // dt is still the grid's, never its first step (a run 2.5× too fast)
+        let tiny = caliper::graph::ClipData {
+            times: vec![0.0, 0.004, 0.014, 0.024],
+            qs: vec![
+                vec![0.0, 0.0],
+                vec![0.0, 1e-7],
+                vec![0.1, 0.0],
+                vec![0.2, 0.0],
+            ],
+            qds: vec![vec![0.0; 2]; 4],
+        };
+        assert!((clip_to_trajectory(&robot.model, &tiny).dt - 0.01).abs() < 1e-12);
+        // the tags round-trip as saved
+        let back = serde_json::to_value(&doc).unwrap();
+        assert_eq!(
+            back["nodes"][4]["kind"],
+            serde_json::json!({"type":"endConfig"})
+        );
+        assert_eq!(
+            back["nodes"][6]["kind"],
+            serde_json::json!({"type":"sequence"})
+        );
     }
 
     /// Every planned trajectory ships the compact path report: cycle time =

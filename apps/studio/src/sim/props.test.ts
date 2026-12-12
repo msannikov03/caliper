@@ -4,8 +4,30 @@
 // availability gate the whole contact UI hangs off.
 
 import { describe, it, expect } from "vitest";
-import { frameIndexAt, defaultProp, withProp, hasContactEngine, MAX_PROPS } from "./props";
+import { frameAt, frameIndexAt, defaultProp, withProp, hasContactEngine, MAX_PROPS } from "./props";
 import type { SimProp, PropKind } from "./props";
+
+describe("frameAt (the baked row shown at a playhead)", () => {
+  it("goes by the clip's times: a short step inside or at the end, the last row reached", () => {
+    // two moves joined: 0.004 s steps at each one's end
+    const clip = { times: [0, 0.01, 0.014, 0.024, 0.028], dt: 0.01 };
+    const at = (t: number) => frameAt(t, clip, 5);
+    expect([0, 0.011, 0.013, 0.0275].map(at)).toEqual([0, 1, 2, 4]);
+    // at the end (the playhead stops at the duration): the last row
+    expect([0.028, 9, -1].map(at)).toEqual([4, 4, 0]);
+    // no times to go by, or not one per row: t / dt, clamped
+    expect(frameAt(0.016, { dt: 0.01 }, 3)).toBe(2);
+    expect(frameAt(0.016, { times: [0, 0.01], dt: 0.01 }, 3)).toBe(2);
+  });
+
+  // (an exact half-step falls either way by rounding noise in `times`)
+  it("on an even clip, the row t / dt picks", () => {
+    const times = Array.from({ length: 50 }, (_, k) => k * 0.02);
+    for (const t of [0, 0.011, 0.031, 0.029, 0.5, 0.969, 0.971, 0.98, 2]) {
+      expect(frameAt(t, { times, dt: 0.02 }, 50), `t=${t}`).toBe(frameIndexAt(t, 0.02, 50));
+    }
+  });
+});
 
 describe("frameIndexAt", () => {
   it("maps t=0 to the first baked frame", () => {

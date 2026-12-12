@@ -108,6 +108,32 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   connected in Jog and Motion (the cards with it, Stop included); another
   mode or another robot disconnects, leaving the arm as it is. **Tested
   against the virtual arm only.**
+- Studio / caliper-graph: programs of moves. Two graph nodes: **End Config**
+  (the pose a clip ends at) and **Sequence** (one clip, then the next from
+  where it ends, as one clip; nested for more steps). A move started from an
+  End Config of the one before, or from the same configuration it went to,
+  joins exactly; one that starts elsewhere is refused at the Sequence with the
+  joint and how far off ("the second clip starts 5.73° off where the first
+  ends (joint 1)"), as are clips at different time steps. Start Config and
+  Named Config have **Use current pose**, which sets them from the robot's
+  pose on screen: coming from Jog or Motion with the arm, where it was last
+  read, until a graph run plays (Graph mode itself has no arm session).
+  A joined clip may have at most ten minutes of samples (a Sequence fed one
+  clip twice doubles it).
+- Studio / caliper-graph: a **Move L** whose straight line goes out of reach
+  part-way is refused at its node ("the straight line stops 40% of the way to
+  its goal …"), as a plan cut short is in Motion; before, a graph played the
+  part it had as if it were the whole move.
+- Studio: a graph program runs on the arm. The clip a graph's View showed is
+  kept with the graph it came from; in Motion, with the arm connected, it is a
+  card among the poses: **Load** shows it as the plan and loads it to Run (hold
+  to run, as any plan), while the graph is still the one it ran from and has
+  exactly one View (otherwise the card says why: "needs one View", "changed:
+  run it again"). A program drives the gripper only if it moves it. Off its
+  start, the Run bar says so and holds **Go to its start**. A run's report
+  says which joints were held from the run itself (a program can drive the
+  gripper). **Tested against the virtual arm only**: a gripper that closes on
+  something stops the run, as any joint that cannot follow.
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the
@@ -250,6 +276,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sets it.
 
 ### Fixed
+- Studio Graph: a node's run error is shown on its node again (marked, its
+  message in the tooltip, "node seq: …" in the banner). The error went out
+  with a `node_id` field the Studio did not read, so only the banner showed it.
 - Collision: a link on a root joint is adjacent to the base, like any parent
   and child link, so the pair is no longer checked. The SO-101's shoulder sits
   on the base motor: with the pair checked, every pose collided, Simulate's

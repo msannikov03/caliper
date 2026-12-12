@@ -101,6 +101,8 @@ export function kindParams(kind: KindName, p: Record<string, unknown>): Record<s
       };
     case "collisionCheck":
       return { ground: p.groundOn ? num(p.ground) : null, boxes: asBoxes(p.boxes) };
+    case "endConfig":
+    case "sequence":
     case "view":
       return {};
     case "scope":
@@ -139,6 +141,8 @@ function paramsFromKind(kind: KindName, k: Record<string, unknown>): Record<stri
     }
     case "collisionCheck":
       return { groundOn: k.ground != null, ground: num(k.ground), boxes: asBoxes(k.boxes) };
+    case "endConfig":
+    case "sequence":
     case "view":
       return {};
     case "scope":

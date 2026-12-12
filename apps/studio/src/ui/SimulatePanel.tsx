@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { REC_FPS_CHOICES, useStore } from "../store";
-import { frameIndexAt, hasContactEngine, MAX_PROPS } from "../sim/props";
+import { frameAt, hasContactEngine, MAX_PROPS } from "../sim/props";
 import { gripperSeated, policyBadge, policyFormError } from "../sim/live";
 import { recFpsChoices, successBadge } from "../sim/task";
 import { baseName } from "../commands";
@@ -559,7 +559,7 @@ function BakeCard() {
   // the per-frame array with the same rounding the robot pose playback uses
   const contactClip = simTraj?.kind === "contact" && simTraj.contacts?.length ? simTraj : null;
   const ncon = contactClip
-    ? contactClip.contacts![frameIndexAt(playhead, contactClip.dt, contactClip.contacts!.length)]
+    ? contactClip.contacts![frameAt(playhead, contactClip, contactClip.contacts!.length)]
     : null;
   const energyOk = simTraj ? simTraj.energyDrift < 1e-3 : false;
   return (

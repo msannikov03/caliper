@@ -276,6 +276,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sets it.
 
 ### Fixed
+- Studio Run bar: a Run press refused because Stop was latched no longer
+  keeps saying "Stop is latched" after the Stop is cleared; it says what
+  blocks the run now (found driving the app, 12 Dec).
 - Studio Graph: a node's run error is shown on its node again (marked, its
   message in the tooltip, "node seq: …" in the banner). The error went out
   with a `node_id` field the Studio did not read, so only the banner showed it.

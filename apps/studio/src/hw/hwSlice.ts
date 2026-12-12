@@ -290,12 +290,15 @@ export function hwCanJog(hw: HwInfo | null): boolean {
   );
 }
 
+/** The session's refusal of a press while Stop is latched. */
+const STOP_LATCHED = "Stop is latched: clear it first";
+
 /** Why the arm cannot be moved now (null: it can), first reason first, as
  *  the session would refuse a press. */
 export function hwMoveBlocked(hw: HwInfo | null): string | null {
   if (hwCanJog(hw)) return null;
   if (!hw || !hw.seen) return "the arm is not read yet";
-  if (hw.estopped) return "Stop is latched: clear it first";
+  if (hw.estopped) return STOP_LATCHED;
   if (hw.check) return "end the calibration check first";
   if (hw.link !== "arm") return "calibrate the arm first";
   if (hw.jog?.latched) return `${hw.jog.latched}: Clear it in Jog first`;
@@ -405,7 +408,10 @@ export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hw
     state,
     pct,
     secs: rate > 0 ? left / rate : 0,
-    refusal: state === "ready" ? p.refusal : null,
+    // a press refused for a Stop since cleared is not said over what blocks
+    // it now (driven 12 Dec: it stayed through Clear stop and the torque
+    // cycle, until the next press)
+    refusal: state === "ready" && !(p.refusal === STOP_LATCHED && !s.hw?.estopped) ? p.refusal : null,
     off: state === "ready" ? (run.off ?? null) : null,
   };
 }

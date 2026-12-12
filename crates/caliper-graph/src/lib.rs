@@ -23,8 +23,8 @@ pub mod ir;
 pub mod validate;
 
 pub use exec::{
-    CLIP_DT, CONTROL_DT, GraphError, GraphResult, SEQ_TOL, ScopeSeries, bake_trajectory,
-    join_clips, pose_value, run,
+    CLIP_DT, CONTROL_DT, GraphError, GraphResult, MAX_JOIN_ROWS, SEQ_TOL, ScopeSeries,
+    bake_trajectory, join_clips, pose_value, run,
 };
 pub use ir::{
     ClipData, Edge, GraphDoc, GraphMeta, InPort, Node, NodeKind, OutPort, PortRef, PortType,
@@ -306,6 +306,101 @@ mod tests {
 
     // Refused, saying what is wrong: a gap (the joint farthest off, in
     // degrees), different time steps, different joints, nothing to join.
+    // A straight line cut short (out of reach part-way) is refused at its
+    // node: a program would otherwise run the part it has as if it were the
+    // move asked for.
+    #[test]
+    fn a_move_l_cut_short_is_refused_at_its_node() {
+        let r = robot("showcase6.urdf");
+        let m = &r.model;
+        let start = vec![0.0, -0.3, 0.5, 0.0, 0.4, 0.0];
+        let mut far = se3_to_pose(&fk_tip(m, &start));
+        // 3 m on in x: out of reach part-way
+        far[12] += 3.0;
+        let doc = GraphDoc {
+            nodes: vec![
+                node("start", NodeKind::StartConfig { q: start.clone() }),
+                node("goal", NodeKind::GoalPose { m: far }),
+                node("mv", NodeKind::MoveL { frame: None }),
+                node("view", NodeKind::View {}),
+            ],
+            edges: vec![
+                edge("start", "config", "mv", "start"),
+                edge("goal", "pose", "mv", "goal"),
+                edge("mv", "clip", "view", "clip"),
+            ],
+            ..Default::default()
+        };
+        // what move_l gives it: a prefix, flagged
+        let lim = limits(&r);
+        let opts = CartesianMoveOpts::defaults(lim);
+        let direct = move_l(m, m.tip_frame(), &start, &pose_to_se3(&far), &opts).unwrap();
+        assert!(
+            !direct.completed && direct.reached < 1.0,
+            "{}",
+            direct.reached
+        );
+        match run(&doc, &r) {
+            Err(GraphError::Node { node_id, message }) => {
+                assert_eq!(node_id, "mv");
+                assert!(
+                    message.starts_with("the straight line stops ")
+                        && message.ends_with("% of the way to its goal (out of reach past there): move the goal, or use a Move J"),
+                    "{message}"
+                );
+            }
+            other => panic!("{:?}", other.map(|r| r.terminal_clip.map(|c| c.len()))),
+        }
+    }
+
+    // A clip joined from a two-sample one keeps a short step inside it: the
+    // step it is judged by is its longest, so joining it on is not refused,
+    // and a clip really on a shorter grid still is.
+    #[test]
+    fn a_joined_clip_is_judged_by_its_longest_step() {
+        let tiny = clip(&[0.0, 0.004], &[[0.0, 0.0], [0.001, 0.0]]);
+        let a = clip(&[0.0, 0.01, 0.02], &[[0.001, 0.0], [0.1, 0.0], [0.2, 0.1]]);
+        let ab = join_clips(&tiny, &a).unwrap();
+        assert_eq!(ab.times.len(), 4);
+        let b = clip(&[0.0, 0.01, 0.02], &[[0.2, 0.1], [0.3, 0.1], [0.4, 0.2]]);
+        let abc = join_clips(&ab, &b).unwrap();
+        assert_eq!(abc.times.len(), 6);
+        let fine = clip(
+            &[0.0, 0.004, 0.008],
+            &[[0.4, 0.2], [0.41, 0.2], [0.42, 0.2]],
+        );
+        assert_eq!(
+            join_clips(&abc, &fine).unwrap_err(),
+            "the clips' time steps differ (0.01 s and 0.004 s)"
+        );
+    }
+
+    // A Sequence fed one clip twice doubles it: joined clips stop at ten
+    // minutes on the grid, before they outgrow memory.
+    #[test]
+    fn a_joined_clip_has_a_most_samples() {
+        let n = MAX_JOIN_ROWS / 2 + 1;
+        let long = ClipData {
+            times: (0..n).map(|k| k as f64 * 0.01).collect(),
+            qs: vec![vec![0.0, 0.0]; n],
+            qds: vec![vec![0.0, 0.0]; n],
+        };
+        assert_eq!(
+            join_clips(&long, &long).unwrap_err(),
+            format!(
+                "the joined clip would have {} samples, past the {MAX_JOIN_ROWS} \
+                 (ten minutes) a clip may",
+                2 * n - 1
+            )
+        );
+        let fits = ClipData {
+            times: long.times[..n - 1].to_vec(),
+            qs: long.qs[..n - 1].to_vec(),
+            qds: long.qds[..n - 1].to_vec(),
+        };
+        assert_eq!(join_clips(&fits, &long).unwrap().len(), MAX_JOIN_ROWS);
+    }
+
     #[test]
     fn a_sequence_says_why_two_clips_do_not_join() {
         let a = clip(&[0.0, 0.01, 0.02], &[[0.0, 0.0], [0.1, 0.0], [0.2, 0.1]]);

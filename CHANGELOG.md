@@ -118,6 +118,12 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   Named Config have **Use current pose**, which sets them from the robot's
   pose on screen: coming from Jog or Motion with the arm, where it was last
   read, until a graph run plays (Graph mode itself has no arm session).
+  A joined clip may have at most ten minutes of samples (a Sequence fed one
+  clip twice doubles it).
+- Studio / caliper-graph: a **Move L** whose straight line goes out of reach
+  part-way is refused at its node ("the straight line stops 40% of the way to
+  its goal …"), as a plan cut short is in Motion; before, a graph played the
+  part it had as if it were the whole move.
 - Studio: a graph program runs on the arm. The clip a graph's View showed is
   kept with the graph it came from; in Motion, with the arm connected, it is a
   card among the poses: **Load** shows it as the plan and loads it to Run (hold
@@ -270,6 +276,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sets it.
 
 ### Fixed
+- Studio Graph: a node's run error is shown on its node again (marked, its
+  message in the tooltip, "node seq: …" in the banner). The error went out
+  with a `node_id` field the Studio did not read, so only the banner showed it.
 - Collision: a link on a root joint is adjacent to the base, like any parent
   and child link, so the pair is no longer checked. The SO-101's shoulder sits
   on the base motor: with the pair checked, every pose collided, Simulate's

@@ -38,9 +38,20 @@ const CONTROL_SETTLE_TICKS: usize = 2000;
 /// Cap on clip rows (decimation target) for Control / GravityDrop rollouts.
 const MAX_CLIP_ROWS: usize = 2000;
 
+/// The most samples a joined clip may have: ten minutes on the 10 ms grid. A
+/// Sequence fed one clip twice doubles it, so a short chain of them would
+/// otherwise grow past any memory.
+pub const MAX_JOIN_ROWS: usize = 60_000;
+
 /// A serde-friendly execution error carrying the failing node id + message.
 #[derive(thiserror::Error, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+// the fields too (`nodeId`), as the Studio reads them: `rename_all` alone
+// renames only the variants
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum GraphError {
     /// The graph did not pass [`validate`]; run never started.
     #[error("graph validation failed (see diagnostics)")]
@@ -203,13 +214,34 @@ pub fn join_clips(first: &ClipData, then: &ClipData) -> Result<ClipData, String>
             joint + 1
         ));
     }
-    // a clip's step: its first (a baked clip's last step can be shorter); a
-    // clip of two samples is one short step, any step is slower than its own
-    let step = |c: &ClipData| (c.times.len() > 2).then(|| c.times[1] - c.times[0]);
+    // a clip's step: its longest (a baked clip's last step can be shorter,
+    // and so can a joined one's anywhere); a clip of two samples is one short
+    // step, any step is slower than its own
+    let step = |c: &ClipData| {
+        (c.times.len() > 2).then(|| {
+            c.times
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .fold(0.0f64, f64::max)
+        })
+    };
     if let (Some(a), Some(b)) = (step(first), step(then))
         && (a - b).abs() > 1e-9
     {
-        return Err(format!("the clips' time steps differ ({a} s and {b} s)"));
+        // said to the microsecond: a step summed from shifted times is not exact
+        let us = |x: f64| (x * 1e6).round() / 1e6;
+        return Err(format!(
+            "the clips' time steps differ ({} s and {} s)",
+            us(a),
+            us(b)
+        ));
+    }
+    let rows = first.len() + then.len() - 1;
+    if rows > MAX_JOIN_ROWS {
+        return Err(format!(
+            "the joined clip would have {rows} samples, past the {MAX_JOIN_ROWS} \
+             (ten minutes) a clip may"
+        ));
     }
     let shift = first.times.last().copied().unwrap_or(0.0) - then.times[0];
     let mut out = first.clone();
@@ -298,6 +330,15 @@ fn eval_node(
             let opts = CartesianMoveOpts::defaults(limits);
             let goal_se3 = try_pose_to_se3(&goal)?;
             let traj = move_l(m, f, &start, &goal_se3, &opts).map_err(|e| e.to_string())?;
+            // cut short (out of reach part-way): not the move asked for, and a
+            // program would run what it has as if it were
+            if !traj.completed {
+                return Err(format!(
+                    "the straight line stops {:.0}% of the way to its goal (out of \
+                     reach past there): move the goal, or use a Move J",
+                    traj.reached.clamp(0.0, 1.0) * 100.0
+                ));
+            }
             Ok(Outcome::Outputs(vec![PortValue::Clip(bake_trajectory(
                 &traj, CLIP_DT,
             ))]))

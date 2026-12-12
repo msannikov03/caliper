@@ -1923,9 +1923,11 @@ mod tests {
             let run = s.jog.as_ref().and_then(|j| j.run.as_ref());
             run.is_some_and(|r| r.t >= r.duration)
         };
-        for _ in 0..50 {
+        // pressed every 40 ms: a loaded CI runner stalling 200 ms between two
+        // presses 100 ms apart outlived the 0.3 s heartbeat ("that hold is over")
+        for _ in 0..125 {
             ask(&state, Some(sid), HwRequest::Run { hold: 1, id: 7 }).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(40));
             if out.states.lock().unwrap().last().is_some_and(at_end) {
                 break;
             }
@@ -2377,14 +2379,16 @@ mod tests {
         });
         let d0 = arm.joint_deg(0);
         let pressed = Instant::now();
-        for _ in 0..5 {
+        // pressed every 40 ms (as the run test: a stalled runner outlived the
+        // heartbeat between presses 100 ms apart)
+        for _ in 0..12 {
             ask(HwRequest::Jog {
                 hold: 1,
                 joint: 0,
                 dir: 1,
             })
             .unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(40));
         }
         out.until("jogging the pan", |st| {
             st.jog.as_ref().is_some_and(|j| j.joint == Some(0))

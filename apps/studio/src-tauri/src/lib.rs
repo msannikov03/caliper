@@ -1099,6 +1099,10 @@ struct PlanForArmReq {
     /// The joints a run drives; the others stay where they start.
     drive: Vec<bool>,
     dt: Option<f64>,
+    /// The arm session the plan is for: its soft limits bound the joints the
+    /// plan drives, as its load will hold them.
+    #[serde(default)]
+    session_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1251,8 +1255,9 @@ fn plan_move_j(
     )
 }
 
-/// Joint `j`'s limits 3° in (the arm session's soft limits are at least as
-/// far in, from the calibration's range too), if it has limits that wide.
+/// Joint `j`'s limits 3° in, if it has limits that wide: where a plan keeps
+/// it when no arm session says (the session's soft limits are at least as
+/// far in, from the calibration's range too).
 fn keep_inside(model: &Model, j: usize) -> Option<(f64, f64)> {
     let (lo, hi) = model.limits[j]?;
     let m = crate::hw_link::JOG_MARGIN_DEG.to_radians();
@@ -1272,19 +1277,42 @@ const ARM_PLAN_SEEDS: [u64; 2] = [0xCA11, 0x5EED];
 #[tauri::command]
 async fn plan_for_arm(req: PlanForArmReq, app: tauri::AppHandle) -> Result<TrajectoryDto, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
         let model = {
-            let st = app.state::<AppState>();
             let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
             guard.clone().ok_or("no robot loaded")?
         };
-        logged("plan_for_arm", plan_for_arm_on(&model, &req))
+        // where the session's load holds the driven joints (none to ask: the
+        // model's limits 3° in, and the load says the rest)
+        let soft = req
+            .session_id
+            .and_then(|sid| crate::hw::soft_limits_of(&st, sid));
+        logged(
+            "plan_for_arm",
+            plan_for_arm_on(&model, &req, soft.as_deref()),
+        )
     })
     .await
     .map_err(|e| format!("the plan did not finish: {e}"))?
 }
 
-fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, String> {
+/// [`plan_for_arm`]'s work, its driven joints kept within `soft` (the arm
+/// session's soft limits, one per joint), else within [`keep_inside`].
+fn plan_for_arm_on(
+    model: &Model,
+    req: &PlanForArmReq,
+    soft: Option<&[(f64, f64)]>,
+) -> Result<TrajectoryDto, String> {
     let n = model.ndof;
+    let soft = soft.filter(|s| s.len() == n);
+    // where a driven joint is kept (never past the model's limits)
+    let kept = |j: usize| match soft {
+        Some(s) => {
+            let (lo, hi) = s[j];
+            Some(model.limits[j].map_or((lo, hi), |(a, b)| (lo.max(a), hi.min(b))))
+        }
+        None => keep_inside(model, j),
+    };
     if req.q_start.len() != n || req.q_goal.len() != n || req.drive.len() != n {
         return Err(format!("expected {n} joint values"));
     }
@@ -1333,8 +1361,7 @@ fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, 
         for j in 0..n {
             planner = if !req.drive[j] {
                 planner.holding_joint(j, req.q_start[j])
-            } else if let Some((lo, hi)) = keep_inside(model, j) {
-                // inside the session's soft limits, which are as far in
+            } else if let Some((lo, hi)) = kept(j) {
                 planner.bounding_joint(j, lo, hi)
             } else {
                 Ok(planner)
@@ -1343,8 +1370,8 @@ fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, 
         }
         let path = match planner.plan(&req.q_start, &req.q_goal) {
             Ok(p) => p,
-            // an end within 3° of a limit: no seed helps (the load refuses
-            // a start or goal there too)
+            // an end past where its joint is kept: no seed helps (the load
+            // refuses a start or goal there too)
             Err(caliper::planning::PlanError::OutOfBounds {
                 which: which @ ("start" | "goal"),
                 joint,
@@ -1352,14 +1379,20 @@ fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, 
                 ..
             }) => {
                 let deg = value.to_degrees();
+                let (lo, hi) = kept(joint).unwrap_or((f64::NAN, f64::NAN));
+                let range = format!(
+                    "where a plan keeps it ({:.1}° to {:.1}°)",
+                    lo.to_degrees(),
+                    hi.to_degrees()
+                );
                 return Err(if which == "start" {
                     format!(
-                        "{why}; no way around it either: joint {} reads {deg:.1}°, within 3° of its limit: jog it inward, then plan again",
+                        "{why}; no way around it either: joint {} reads {deg:.1}°, past {range}: jog it inward, then plan again",
                         joint + 1
                     )
                 } else {
                     format!(
-                        "{why}; no way around it either: the goal puts joint {} at {deg:.1}°, within 3° of its limit: pick another goal",
+                        "{why}; no way around it either: the goal puts joint {} at {deg:.1}°, past {range}: pick another goal",
                         joint + 1
                     )
                 });
@@ -5731,13 +5764,14 @@ mod tests {
             q_goal: b.to_vec(),
             drive: vec![true, true, true, true, true, false],
             dt: None,
+            session_id: None,
         }
     }
 
     #[test]
     fn a_plan_for_the_arm_goes_around_where_the_straight_move_breaks_the_rules() {
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
-        let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b)) {
+        let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b), None) {
             Ok(_) => panic!("planned {a:?} to {b:?}"),
             Err(e) => e,
         };
@@ -5763,7 +5797,7 @@ mod tests {
         let straight = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();
         let e = path_collision(&m, &straight.q).unwrap_err();
         assert!(e.contains("below the surface the arm stands on"), "{e}");
-        let d = plan_for_arm_on(&m, &arm_req(&a, &b)).unwrap();
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b), None).unwrap();
         // from where the arm is, to the goal, as its load will check it, the
         // gripper held, the driven joints 3° inside their limits
         assert_eq!(d.q.first(), Some(&a));
@@ -5785,7 +5819,9 @@ mod tests {
         let e = err(&m, &edge, &b);
         assert!(
             e.contains("below the surface")
-                && e.contains("joint 1 reads 108.9°, within 3° of its limit"),
+                && e.contains(
+                    "joint 1 reads 108.9°, past where a plan keeps it (-107.0° to 107.0°)"
+                ),
             "{e}"
         );
         let mut far = b.clone();
@@ -5795,19 +5831,46 @@ mod tests {
         // what dt says it is sampled at, whatever was asked
         let mut req = arm_req(&a, &b);
         req.dt = Some(1e-12);
-        assert_eq!(plan_for_arm_on(&m, &req).unwrap().dt, 0.02);
+        assert_eq!(plan_for_arm_on(&m, &req, None).unwrap().dt, 0.02);
+        // the arm session's soft limits (its calibration's range, narrower
+        // than the model's): the way around keeps the driven joints in them
+        let mut soft: Vec<(f64, f64)> = (0..6).map(|j| keep_inside(&m, j).unwrap()).collect();
+        soft[0] = (0.15, 1.86);
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b), Some(&soft)).unwrap();
+        assert_eq!(path_collision(&m, &d.q), Ok(()));
+        for (j, &(lo, hi)) in soft.iter().enumerate().take(5) {
+            assert!(d.q.iter().all(|q| (lo..=hi).contains(&q[j])), "joint {j}");
+        }
+        // and a start past them is said with them
+        soft[0] = (-1.0, 1.5);
+        let e = match plan_for_arm_on(&m, &arm_req(&a, &b), Some(&soft)) {
+            Ok(_) => panic!("planned from past the soft limits"),
+            Err(e) => e,
+        };
+        assert!(
+            e.contains("joint 1 reads 106.2°, past where a plan keeps it (-57.3° to 85.9°)"),
+            "{e}"
+        );
+        // limits past the model's (a session opened under another model):
+        // held to the model's
+        soft[0] = (-3.0, 3.0);
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b), Some(&soft)).unwrap();
+        assert_eq!(path_collision(&m, &d.q), Ok(()));
+        // limits for another arm (a joint count not the model's): not used
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b), Some(&soft[..3])).unwrap();
+        assert_eq!(path_collision(&m, &d.q), Ok(()));
     }
 
     #[test]
     fn a_plan_for_the_arm_is_the_straight_move_where_that_keeps_the_rules() {
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
-        let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b)) {
+        let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b), None) {
             Ok(_) => panic!("planned {a:?} to {b:?}"),
             Err(e) => e,
         };
         let home = vec![0.0; 6];
         let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
-        let d = plan_for_arm_on(&m, &arm_req(&home, &near)).unwrap();
+        let d = plan_for_arm_on(&m, &arm_req(&home, &near), None).unwrap();
         let limits = default_limits(&m).unwrap();
         let tr = move_j(&m, &home, &near, &limits).unwrap();
         let straight = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();

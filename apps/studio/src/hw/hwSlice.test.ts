@@ -786,7 +786,9 @@ describe("a plan run on the arm", () => {
     const frames = [[1, 0, 0, 0]]; // the reading's
     expect(useStore.getState().frames).toEqual(frames);
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
-    const req = (invoked("plan_for_arm")[0][1] as { req: { qStart: number[]; qGoal: number[]; drive: boolean[] } }).req;
+    const req = (invoked("plan_for_arm")[0][1] as { req: { qStart: number[]; qGoal: number[]; drive: boolean[]; sessionId: number } }).req;
+    // planned within the session's soft limits: it is named
+    expect(req.sessionId).toBe(7);
     expect(req.qStart).toEqual(READ);
     expect(req.qGoal).toEqual([1, 1, 1, 1, 1, 0.6]);
     expect(req.drive).toEqual([true, true, true, true, true, false]);

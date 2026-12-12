@@ -2831,7 +2831,7 @@ async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>)
   };
   try {
     // the straight move, or a way around under the rules its load checks
-    const traj = await invoke<TrajectoryDto>("plan_for_arm", { req: { qStart, qGoal, drive } });
+    const traj = await invoke<TrajectoryDto>("plan_for_arm", { req: { qStart, qGoal, drive, sessionId: sid } });
     if (!mine() || !hwArmPlans(get())) return drop();
     stopClock();
     set({ traj, simTraj: null, playhead: 0, playing: false });

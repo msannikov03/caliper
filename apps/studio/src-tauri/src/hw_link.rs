@@ -1224,6 +1224,12 @@ impl LinkState {
                 let _ = out.0.send(q.filter(|q| !q.is_empty()));
                 Ok(Vec::new())
             }
+            HwRequest::SoftLimits { out } => {
+                let soft = self.gate.as_ref().map(|g| g.soft.clone());
+                // the asker may have given up: nothing to send to then
+                let _ = out.0.send(soft.filter(|s| !s.is_empty()));
+                Ok(Vec::new())
+            }
             HwRequest::RunReport { id, out } => {
                 let log = self.gate.as_ref().and_then(|g| g.jog.run_log(id)).cloned();
                 // the asker may have given up: nothing to send to then

@@ -183,7 +183,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   load's own collision check (the 10 mm margin, the surface the arm stands on).
   Otherwise the planner (RRT-Connect, 1° edges, 2 seeds of 5,000 iterations)
   searches under the same rules, with the gripper held and the driven joints
-  kept 3° inside their limits. The result is retimed and checked again as the
+  kept within the arm session's soft limits (the calibration's range and the
+  model's limits, 3° in), as the load holds them. The result is retimed and checked again as the
   load will check it. A goal that breaks the rules itself is refused at once
   ("pick another goal"), as is a start the load would refuse. In a probe of
   random SO-101 pose pairs whose straight move went through the table, a way

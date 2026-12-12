@@ -847,28 +847,22 @@ function RunReport({ report: r, onJoint }: { report: HwRunReport; onJoint: (i: n
   const robot = useStore((s) => s.robot)!;
   const w = worstJoint(r);
   const j = r.joints[w];
+  // one short line each, the name first: a long one beside the numbers was
+  // cut to "…" at the card's width (driven 11 Dec)
   return (
     <>
       {j && (
         <p className="run-worst">
-          <span className="run-worst-name">
-            worst ·{" "}
-            <button className="run-joint" title="every joint, and this one over time" onClick={() => onJoint(w)}>
-              {robot.jointNames[w] ?? `joint ${w + 1}`}
-            </button>
-          </span>
-          <span className="mono">
-            max {deg(j.max)}° · rms {deg(j.rms)}°
-          </span>
+          <button className="run-joint" title="every joint, and this one over time" onClick={() => onJoint(w)}>
+            {robot.jointNames[w] ?? `joint ${w + 1}`}
+          </button>{" "}
+          lagged most: <span className="mono">{deg(j.max)}°</span>
         </p>
       )}
-      {r.truncated ? (
-        <p className="run-sum bad">the log is full: its first {r.rows} reads</p>
-      ) : (
-        <p className="run-sum mono">
-          held {r.held.toFixed(1)} s · {r.rows} reads
-        </p>
-      )}
+      <p className={`run-sum${r.truncated ? " bad" : ""}`}>
+        {j && <>rms {deg(j.rms)}° · </>}
+        held {r.held.toFixed(1)} s · {r.truncated ? `the log is full: its first ${r.rows} reads` : `${r.rows} reads`}
+      </p>
     </>
   );
 }
@@ -1153,7 +1147,13 @@ function MotionDeck() {
           {arm && <RunBar />}
           <ReportCard
             view={view}
-            onView={setView}
+            onView={(v) => {
+              setView(v);
+              // the plan's numbers close Details: a report landing then (its
+              // tab comes back) never puts it over the poses, and a held Go
+              // button with them (Codex 11 Dec)
+              if (v === "plan") setChart(false);
+            }}
             onJoint={(i) => {
               setPicked(i);
               setChart(true);

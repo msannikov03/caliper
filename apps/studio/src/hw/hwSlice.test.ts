@@ -1010,11 +1010,30 @@ describe("a plan run on the arm", () => {
       expect(hwRunExportBlocked({ ...s, hwRunReport: null })).toBe("no run yet");
       const r = REP(3) as never;
       expect(hwRunExportBlocked({ ...s, hw: null, hwRunReport: r })).toMatch(/not connected/);
-      const plan = { id: 3, traj: T, status: "ready" as const, why: null, seen: true, refusal: null };
       const hw = { ...s.hw!, jog: { ...JOG, run: run(3) } } as HwInfo;
-      expect(hwRunExportBlocked({ hw, hwRunPlan: plan, hwRunReport: r })).toBeNull();
-      expect(hwRunExportBlocked({ hw, hwRunPlan: { ...plan, id: 4 }, hwRunReport: r })).toMatch(/no longer on the arm/);
-      expect(hwRunExportBlocked({ hw: { ...hw, jog: { ...JOG, run: run(4) } } as HwInfo, hwRunPlan: plan, hwRunReport: r })).toMatch(/no longer on the arm/);
+      expect(hwRunExportBlocked({ hw, hwRunReport: r })).toBeNull();
+      // judged by the plan the session holds, not the one asked for last
+      expect(hwRunExportBlocked({ hw: { ...hw, jog: { ...JOG, run: run(4) } } as HwInfo, hwRunReport: r })).toMatch(/no longer on the arm/);
+      expect(hwRunExportBlocked({ hw: { ...hw, jog: { ...JOG, run: null } } as HwInfo, hwRunReport: r })).toMatch(/no longer on the arm/);
+    });
+
+    // the next plan refused at its load (a collision): the session never
+    // took it, and still holds this one and its rows (Codex 11 Dec)
+    it("a next plan the session refused leaves the run's rows to save", async () => {
+      answers({ hw_run_report: (a) => REP((a as { id: number }).id) });
+      const id = await planned();
+      onArm(run(id));
+      await useStore.getState().hwRunReportFetch(id);
+      expect(useStore.getState().hwRunReport).toEqual(REP(id));
+      answers({
+        hw_run_load: () => {
+          throw "the plan takes the arm into itself (2 and 4, 0.30 s into the plan)";
+        },
+      });
+      await planned();
+      expect(useStore.getState().hwRunPlan?.status).toBe("refused");
+      onArm(run(id));
+      expect(hwRunExportBlocked(useStore.getState())).toBeNull();
     });
   });
 

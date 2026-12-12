@@ -829,8 +829,9 @@ describe("the last run's report (what the arm did while Run was held)", () => {
   it("a report landing is shown in two lines: the joint that fell farthest behind, then how long Run was held", () => {
     render();
     expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
-    expect(worst()).toBe(`worst · ${SO101_JOINTS[2]}max 2.86° · rms 1.43°`);
-    expect(host.querySelector(".run-sum")?.textContent).toBe("held 1.2 s · 120 reads");
+    expect(worst()).toBe(`${SO101_JOINTS[2]} lagged most: 2.86°`);
+    expect(host.querySelector(".run-worst .run-joint")?.textContent).toBe(SO101_JOINTS[2]);
+    expect(host.querySelector(".run-sum")?.textContent).toBe("rms 1.43° · held 1.2 s · 120 reads");
     expect(host.querySelector(".run-sum.bad")).toBeNull();
     // every joint is in Details, not here
     expect(host.querySelector(".run-errors")).toBeNull();
@@ -853,8 +854,8 @@ describe("the last run's report (what the arm did while Run was held)", () => {
   it("a log that filled up says the report covers its first reads, in the held line's place", () => {
     S.hwRunReport = R({ truncated: true, rows: 60000 });
     render();
-    expect(host.querySelector(".run-sum.bad")?.textContent).toBe("the log is full: its first 60000 reads");
-    expect(host.textContent).not.toContain("held 1.2 s");
+    // the time held kept (Codex 11 Dec: it went with the full log)
+    expect(host.querySelector(".run-sum.bad")?.textContent).toBe("rms 1.43° · held 1.2 s · the log is full: its first 60000 reads");
     expect(worst()).not.toBeNull();
   });
 
@@ -893,11 +894,28 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(chart().labels[0]).toBe(`${SO101_JOINTS[1]} sent °`);
     act(() => tab("Last plan").click());
     expect(chart()).toBeNull();
-    // another plan's run: its worst joint, not the one picked before
+    // back on the run, Details stays closed: opened again by hand
     act(() => tab("Last run").click());
+    expect(chart()).toBeNull();
+    // another plan's run: its worst joint, not the one picked before
     S.hwRunReport = R({ id: 5 });
     render();
+    act(() => button("Details").click());
     expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[2]);
+  });
+
+  // Details open, then the plan's view: the next report brought its tab back
+  // and Details with it, over the poses (a held Go there let go; Codex 11 Dec)
+  it("a report landing on the plan's view never reopens Details over the poses", () => {
+    render();
+    act(() => button("Details").click());
+    expect(chart()).not.toBeNull();
+    act(() => tab("Last plan").click());
+    S.hwRunReport = R({ rows: 140 });
+    render();
+    expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    expect(chart()).toBeNull();
+    expect(host.querySelector(".pose-grid")).not.toBeNull();
   });
 
   it("a report landing never opens Details over the poses by itself", () => {

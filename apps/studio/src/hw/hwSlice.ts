@@ -355,13 +355,14 @@ export type HwRunView =
 
 /** Why the shown run report cannot be saved now, or null. Its rows are the
  *  session's, and go with its plan: another plan loaded (or the plan dropped,
- *  or the arm gone) leaves the report on screen, but nothing to save. */
-export function hwRunExportBlocked(s: Pick<StudioState, "hw" | "hwRunPlan" | "hwRunReport">): string | null {
+ *  or the arm gone) leaves the report on screen, but nothing to save. Judged
+ *  by the plan the session holds: a next one it refused (a collision) leaves
+ *  this one, and its rows, on the arm (Codex 11 Dec). */
+export function hwRunExportBlocked(s: Pick<StudioState, "hw" | "hwRunReport">): string | null {
   const r = s.hwRunReport;
   if (!r) return "no run yet";
   if (!s.hw) return "the arm is not connected: its rows went with the session";
-  if (s.hwRunPlan?.id !== r.id || s.hw.jog?.run?.id !== r.id)
-    return "its plan is no longer on the arm: export a run before planning the next";
+  if (s.hw.jog?.run?.id !== r.id) return "its plan is no longer on the arm: export a run before planning the next";
   return null;
 }
 

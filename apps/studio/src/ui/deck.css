@@ -561,25 +561,21 @@
 .run-sum.bad {
   color: var(--danger);
 }
-/* the worst joint, on one line whatever its name */
+/* the joint farthest behind, its name first and whole */
 .run-worst {
   margin: 6px 0 0;
-  display: flex;
-  gap: 8px;
   font-size: 12px;
   color: var(--muted);
-  white-space: nowrap;
-}
-.run-worst-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .run-worst .run-joint {
   color: var(--accent);
 }
+.run-worst .run-joint:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
 .run-worst .mono {
-  margin-left: auto;
   color: var(--text);
 }
 /* the pose column's place: every joint beside one charted */

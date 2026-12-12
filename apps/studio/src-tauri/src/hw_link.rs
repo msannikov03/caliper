@@ -1144,13 +1144,19 @@ impl LinkState {
                 if !matches!(self.link(), Link::Arm(_)) {
                     return Err("calibrate the arm first".into());
                 }
-                // the check lets the arm go limp: no press outlives it
-                self.stop_jog();
+                // the check lets the arm go limp: no press outlives it, even
+                // a start that fails part-way; a latch's hold still tried goes
+                // on until the check has started
+                if let Some(g) = &mut self.gate {
+                    g.jog.stop();
+                    g.armed = false;
+                }
                 let Link::Arm(b) = self.link() else {
                     unreachable!("matched above");
                 };
                 let cal = *b.calibration();
                 let inner = CalibrationCheck::start(b.bus_mut(), &cal).map_err(err)?;
+                self.stop_jog();
                 let rows = inner.rows();
                 self.check = Some(Check {
                     inner,
@@ -1255,10 +1261,17 @@ impl LinkState {
                     }
                     // a motor let go meanwhile: not taken back by a Clear, and
                     // the latch stays while its hold is still being tried
+                    // (or the latch was kept from before this gate: then no
+                    // motor need have let go)
                     LatchHold::Retry { resume: false, .. } => {
-                        return Err("a motor let go while the hold still fails: \
-                                    turn the torque off (support the arm), or on again"
-                            .into());
+                        let what = if self.all_hold {
+                            "its hold still fails"
+                        } else {
+                            "a motor let go while the hold still fails"
+                        };
+                        return Err(format!(
+                            "{what}: turn the torque off (support the arm), or on again"
+                        ));
                     }
                     LatchHold::No => {}
                 }
@@ -3448,6 +3461,14 @@ mod tests {
         let j = l.jog().unwrap();
         assert!(j.latched.unwrap().ends_with(": trying again"));
         assert!(!j.held);
+        // Clear waits for the hold, and no motor is said to have let go
+        let e = l.serve(HwRequest::JogClear, true).unwrap_err();
+        assert!(e.starts_with("its hold still fails: "), "{e}");
+        // a check that cannot start leaves the hold still tried
+        arm.set_mute(0, true);
+        l.serve(HwRequest::CheckStart, true).unwrap_err();
+        arm.set_mute(0, false);
+        assert!(l.check.is_none());
         tick(&mut l, 40);
         let s = arm.snapshot(0);
         assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");

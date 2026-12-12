@@ -1306,20 +1306,19 @@ fn run_load_on(
         guard.clone().ok_or("no robot loaded")?
     };
     // only the session connected now: a late call from one ended meanwhile
-    // (refused by `ask` below) does not reset the newest asked on this one
-    let current = st
-        .hw
-        .lock()
-        .map_err(|_| "state lock poisoned")?
-        .as_ref()
-        .map(|s| s.id);
-    if current == Some(session_id) {
-        let mut asked = st.hw_run_asked.lock().map_err(|_| "state lock poisoned")?;
-        *asked = if asked.0 == session_id {
-            (session_id, asked.1.max(id))
-        } else {
-            (session_id, id)
-        };
+    // (refused by `ask` below) does not reset the newest asked on this one.
+    // Written with the slot held, so no reconnect falls between the two (the
+    // only place that takes both, in this order)
+    {
+        let slot = st.hw.lock().map_err(|_| "state lock poisoned")?;
+        if slot.as_ref().map(|s| s.id) == Some(session_id) {
+            let mut asked = st.hw_run_asked.lock().map_err(|_| "state lock poisoned")?;
+            *asked = if asked.0 == session_id {
+                (session_id, asked.1.max(id))
+            } else {
+                (session_id, id)
+            };
+        }
     }
     crate::path_collision(&model, &samples)?;
     // a newer plan was asked for while this one was checked (the session's

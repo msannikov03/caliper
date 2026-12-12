@@ -216,6 +216,98 @@ describe("a connected arm", () => {
     expect(S.hwTorque).toHaveBeenCalledWith(true, true);
   });
 
+  // a click counts only for what the button said when it was pressed: the
+  // arm letting go while "Let go? Click again" is held down does not turn
+  // into a torque on at the release, nor a lost hold into the torque cycle
+  it("a torque click whose button changed meaning while pressed does nothing", () => {
+    const fireOn = (el: HTMLElement, ev: Event) => act(() => void el.dispatchEvent(ev));
+    const down = (el: HTMLElement) => fireOn(el, new MouseEvent("pointerdown", { bubbles: true }));
+    // a pointer's click has a count; a key's (or assistive tech's) has none
+    const up = (el: HTMLElement) => fireOn(el, new MouseEvent("click", { bubbles: true, detail: 1 }));
+    const limp = () => connected({ holding: false, enabled: false, motors: motors(false) });
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Torque off").click());
+    down(button("Let go? Click again"));
+    S.hw = limp();
+    render(<HwCard />);
+    up(button("Torque on"));
+    expect(S.hwTorque).not.toHaveBeenCalled();
+    // pressed again, now as it reads: it goes
+    down(button("Torque on"));
+    up(button("Torque on"));
+    expect(S.hwTorque).toHaveBeenCalledWith(true);
+    S.hwTorque = vi.fn(async () => {});
+    // a kept hold lost mid-press: not the torque cycle instead
+    S.hw = connected({ enabled: false, keepsHold: true });
+    render(<HwCard />);
+    down(button("Torque on"));
+    S.hw = limp();
+    render(<HwCard />);
+    up(button("Torque on"));
+    expect(S.hwTorque).not.toHaveBeenCalled();
+    // the virtual arm's Torque off, the arm let go mid-press: no torque on
+    S.hw = connected({ port: VIRTUAL_PORT });
+    render(<HwCard />);
+    down(button("Torque off"));
+    S.hw = connected({ port: VIRTUAL_PORT, holding: false, enabled: false, motors: motors(false) });
+    render(<HwCard />);
+    up(button("Torque on"));
+    expect(S.hwTorque).not.toHaveBeenCalled();
+    // the focus gone mid-press: the pointer's press still counts as begun
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Torque off").click());
+    act(() => button("Let go? Click again").focus());
+    down(button("Let go? Click again"));
+    expect(document.activeElement).toBe(button("Let go? Click again"));
+    act(() => button("Let go? Click again").blur());
+    expect(document.activeElement).not.toBe(button("Let go? Click again"));
+    S.hw = limp();
+    render(<HwCard />);
+    up(button("Torque on"));
+    expect(S.hwTorque).not.toHaveBeenCalled();
+  });
+
+  it("a key's press and a pointer's do not answer for each other, and a held key clicks once", () => {
+    const fireOn = (el: HTMLElement, ev: Event) => act(() => void el.dispatchEvent(ev));
+    S.hw = connected();
+    render(<HwCard />);
+    // the mouse down on "Torque off", Enter asks, the mouse let go: the
+    // pointer's press began before the question, so it is not the answer
+    fireOn(button("Torque off"), new MouseEvent("pointerdown", { bubbles: true }));
+    fireOn(button("Torque off"), new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
+    act(() => button("Torque off").click());
+    expect(button("Let go? Click again")).toBeTruthy();
+    fireOn(button("Let go? Click again"), new MouseEvent("click", { bubbles: true, detail: 1 }));
+    expect(S.hwTorque).not.toHaveBeenCalled();
+    // Enter held: its repeats click nothing
+    const repeat = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", repeat: true });
+    fireOn(button("Let go? Click again"), repeat);
+    expect(repeat.defaultPrevented).toBe(true);
+    // Enter still held, though an event says no repeat: nothing
+    const again = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter" });
+    fireOn(button("Let go? Click again"), new KeyboardEvent("keyup", { bubbles: true, key: "Enter" }));
+    fireOn(button("Let go? Click again"), new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
+    fireOn(button("Let go? Click again"), again);
+    expect(again.defaultPrevented).toBe(true);
+    // a Space gone down elsewhere is not let go as a click here
+    const spaceUp = new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key: " " });
+    fireOn(button("Let go? Click again"), spaceUp);
+    expect(spaceUp.defaultPrevented).toBe(true);
+    // (jsdom clicks on no key: the focus leaving ends the key's press)
+    act(() => button("Let go? Click again").focus());
+    act(() => button("Let go? Click again").blur());
+    // an abandoned pointer press does not hold back a click by assistive tech
+    S.hw = connected({ enabled: false, keepsHold: true });
+    render(<HwCard />);
+    fireOn(button("Torque on"), new MouseEvent("pointerdown", { bubbles: true }));
+    S.hw = connected({ holding: false, enabled: false, motors: motors(false) });
+    render(<HwCard />);
+    act(() => button("Torque on").click());
+    expect(S.hwTorque).toHaveBeenCalledWith(true);
+  });
+
   it("lets the virtual arm go at once", () => {
     S.hw = connected({ port: VIRTUAL_PORT });
     render(<HwCard />);

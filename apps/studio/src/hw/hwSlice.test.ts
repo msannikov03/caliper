@@ -70,6 +70,7 @@ const state = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
   holding: false,
   enabled: false,
   estopped: false,
+  keepsHold: false,
   readHz: 99,
   readErrors: 0,
   ...p,

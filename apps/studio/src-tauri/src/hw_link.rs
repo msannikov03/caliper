@@ -389,10 +389,24 @@ struct Check {
     error: Option<String>,
 }
 
+/// The hold a session's backend kept on the arm when the session ended
+/// cleanly, for the next connect to the same arm to take over (decision 18b).
+#[derive(Clone)]
+pub(crate) struct LeftHeld {
+    port: String,
+    cal: So101Calibration,
+    raw: [i64; 6],
+}
+
+/// The app's memory of a [`LeftHeld`], taken by the next connect.
+pub(crate) type HoldMemo = std::sync::Arc<std::sync::Mutex<Option<LeftHeld>>>;
+
 pub(crate) struct LinkState {
     /// `None` only for the length of a move between links.
     link: Option<Link>,
     latched: bool,
+    /// Where this session leaves its hold, and the port it is on.
+    hold_memo: Option<(HoldMemo, String)>,
     /// What a failed Stop, Torque Off or Torque On still owes the arm, and the
     /// seconds to its next try; ended by the next of them that goes through.
     redo: Option<(Redo, f64)>,
@@ -450,6 +464,7 @@ impl LinkState {
         LinkState {
             link: Some(link),
             latched: false,
+            hold_memo: None,
             redo: None,
             check: None,
             calib_rows: None,
@@ -532,6 +547,45 @@ impl LinkState {
     }
 
     /// The virtual arm's: keep `cache` true to its motors.
+    /// Take over the hold the session before kept on this arm (same port, same
+    /// calibration, every motor still on and where it was left): Torque On then
+    /// keeps the torque on, with no limp window. The memory is used up either
+    /// way; this session leaves its own at a clean end ([`Self::leave_hold`]).
+    pub(crate) fn taking_over_hold(mut self, memo: HoldMemo, port: &str) -> Self {
+        let left = memo.lock().ok().and_then(|mut m| m.take());
+        if let (Some(l), Some(Link::Arm(b))) = (left, self.link.as_mut()) {
+            if l.port == port && l.cal == *b.calibration() {
+                b.take_over_hold(l.raw);
+            }
+        }
+        self.hold_memo = Some((memo, port.to_string()));
+        self
+    }
+
+    /// At a clean session end: the hold this session's backend keeps since its
+    /// own reset, if any, for the next connect to take over.
+    pub(crate) fn leave_hold(&mut self) {
+        let Some((memo, port)) = &self.hold_memo else {
+            return;
+        };
+        let left = match self.link.as_mut() {
+            Some(Link::Arm(b)) => b.held_raw().map(|raw| LeftHeld {
+                port: port.clone(),
+                cal: *b.calibration(),
+                raw,
+            }),
+            _ => None,
+        };
+        if let Ok(mut m) = memo.lock() {
+            *m = left;
+        }
+    }
+
+    /// Torque On now would keep the torque on (no limp window).
+    pub(crate) fn keeps_hold(&self) -> bool {
+        matches!(&self.link, Some(Link::Arm(b)) if b.keeps_hold())
+    }
+
     pub(crate) fn keeping(mut self, cache: VirtualCache) -> Self {
         self.virtual_cache = Some(cache);
         self
@@ -1637,6 +1691,48 @@ mod tests {
 
     /// A calibrated virtual arm under the session's torque on, read once (its
     /// jog made).
+    // A hold left on the arm is taken over on its own port with its own
+    // calibration only; the next connect uses the memory up either way.
+    #[test]
+    fn a_hold_left_is_taken_over_on_its_port_and_calibration_only() {
+        let (arm, cal, l) = arm_link(None);
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        // limp: nothing to leave
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(l.keeps_hold());
+        l.leave_hold();
+        let left = memo.lock().unwrap().clone().unwrap();
+        drop(l);
+        let next = |port: &str, left: LeftHeld| {
+            *memo.lock().unwrap() = Some(left);
+            let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+            let l = LinkState::new(Link::Arm(b), Some(arm.clone()), None, None)
+                .taking_over_hold(memo.clone(), port);
+            assert!(memo.lock().unwrap().is_none(), "used up");
+            l.keeps_hold()
+        };
+        assert!(!next("COM4", left.clone()), "another port");
+        let other = VirtualArm::so101();
+        other.set_stops(0, -60.0, 60.0);
+        let other = calibrate_virtual(&other).unwrap();
+        assert!(other != cal);
+        assert!(
+            !next(
+                "COM3",
+                LeftHeld {
+                    cal: other,
+                    ..left.clone()
+                }
+            ),
+            "another calibration"
+        );
+        assert!(next("COM3", left));
+    }
+
     fn jog_link() -> (VirtualArm, LinkState) {
         let (arm, _, mut l) = arm_link(None);
         l.set_model_limits(so101_limits());

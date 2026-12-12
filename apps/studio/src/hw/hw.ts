@@ -100,6 +100,9 @@ export interface HwStateEvent {
   /** torque on went through and Stop has not latched since */
   enabled: boolean;
   estopped: boolean;
+  /** Torque on now keeps the torque on: this app has held the arm since its
+   * own torque-on, this session or the one before (no limp window) */
+  keepsHold: boolean;
   /** reads per second over the last second */
   readHz: number;
   /** state reads that failed this session */
@@ -220,6 +223,7 @@ export interface HwInfo {
   holding: boolean;
   enabled: boolean;
   estopped: boolean;
+  keepsHold: boolean;
   motors: HwMotor[];
   readHz: number;
   readErrors: number;
@@ -241,6 +245,7 @@ export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
     holding: false,
     enabled: false,
     estopped: false,
+    keepsHold: false,
     motors: [],
     readHz: 0,
     readErrors: 0,
@@ -294,6 +299,7 @@ export function hwStatePatch(
       holding: ev.holding,
       enabled: ev.enabled,
       estopped: ev.estopped,
+      keepsHold: ev.keepsHold,
       motors: ev.motors,
       readHz: ev.readHz,
       readErrors: ev.readErrors,
@@ -394,18 +400,31 @@ export function hwControls(hw: HwInfo): HwControls {
         : hw.check
           ? "end the check first"
           : null;
+  // held by this app since its own torque-on (decisions 14, 18b)
+  const resume =
+    hw.holding && !hw.enabled && hw.keepsHold && hw.link === "arm" && !hw.check && !hw.estopped && !partly;
   const detail = hw.estopped
     ? "Stop latched: Torque on is refused until it is cleared."
     : hw.link === "uncalibrated" || hw.link === "calibrating"
       ? "No pose without a calibration: the model on screen is not the arm."
       : partly
       ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
+      : resume
+      ? "Held since this app turned the torque on: Torque on takes it from here, and the torque stays on."
       : hw.holding && !hw.enabled && hw.link === "arm" && !hw.check
       ? "Holding, but the torque was not turned on since a Stop or the connect: nothing moves it until Torque off, then on (support the arm first)."
       : null;
-  // holding (or partly) → offer to let go; limp → offer to hold
-  const letGo = hw.holding;
-  const torque = letGo
+  // holding (or partly) → offer to let go; limp → offer to hold. Held by this
+  // app since its own torque-on → offer to take it over (nothing goes limp)
+  const letGo = hw.holding && !resume;
+  const torque = resume
+    ? {
+        label: "Torque on",
+        on: true,
+        disabled: unread || busyLink !== null,
+        title: busyLink ?? "keep holding the arm: the torque stays on",
+      }
+    : letGo
     ? {
         label: "Torque off",
         on: false,

@@ -43,6 +43,7 @@
     "frames": null,
     "holding": false,
     "jog": null,
+    "keepsHold": true,
     "link": "calibrating",
     "motors": [
       {
@@ -224,6 +225,7 @@
       "speedDeg": 45.0,
       "target": null
     },
+    "keepsHold": true,
     "link": "arm",
     "motors": [
       {
@@ -411,6 +413,7 @@
         ]
       }
     },
+    "keepsHold": true,
     "link": "arm",
     "motors": [
       {
@@ -663,6 +666,7 @@
       "speedDeg": 30.0,
       "target": null
     },
+    "keepsHold": true,
     "link": "arm",
     "motors": [
       {
@@ -787,6 +791,7 @@
       "speedDeg": 30.0,
       "target": null
     },
+    "keepsHold": true,
     "link": "arm",
     "motors": [
       {
@@ -885,6 +890,7 @@
     "frames": null,
     "holding": false,
     "jog": null,
+    "keepsHold": true,
     "link": "uncalibrated",
     "motors": [
       {

@@ -38,6 +38,7 @@ const connected = (p: Partial<HwInfo> = {}): HwInfo => ({
   holding: true,
   enabled: true,
   estopped: false,
+  keepsHold: false,
   motors: motors(true),
   readHz: 99,
   readErrors: 0,

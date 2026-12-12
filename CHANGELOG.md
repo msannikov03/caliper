@@ -143,6 +143,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Hardware doctor: H014 (warning) when the SO-101 gripper's force caps are
   not the ones LeRobot's configure writes (torque limit 500, protection
   current 250, overload torque 25): uncapped, it squeezes at full torque.
+- Studio arm: an arm this app has held since its own Torque on is offered
+  Torque on, which takes it over with the torque kept on (after Stop and
+  Clear, or on reconnecting, e.g. back from Graph). A reconnect takes the hold
+  over only on the same port and calibration, with every motor still on and
+  within 20 steps of where the last session left it, and none alarmed. That
+  Torque on only keeps the hold: if it is gone, it changes nothing and says
+  so (the full cycle is then Torque off, then on). A session that ends latched,
+  with a hold owed, or whose final hold failed leaves nothing to take over.
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the

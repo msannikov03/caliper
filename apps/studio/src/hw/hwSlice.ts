@@ -70,7 +70,8 @@ export interface HwSlice {
   /** End the session; the arm is left as it is (holding if the torque is on). */
   disconnectHw: () => Promise<void>;
   /** On: hold where it is. Off: limp. */
-  hwTorque: (on: boolean) => Promise<void>;
+  /** `keep`: take over the hold this app keeps, never the torque cycle */
+  hwTorque: (on: boolean, keep?: boolean) => Promise<void>;
   /** Hold and latch. Never waits behind another request. */
   hwStop: () => Promise<void>;
   hwClearStop: () => Promise<void>;
@@ -306,8 +307,12 @@ export function hwMoveBlocked(hw: HwInfo | null): string | null {
   if (hw.link !== "arm") return "calibrate the arm first";
   if (hw.jog?.latched) return `${hw.jog.latched}: Clear it in Jog first`;
   if (!hw.holding) return "turn the torque on to move the arm";
-  // it holds, but the torque was not turned on since a Stop (or this connect)
-  if (!hw.enabled) return "the torque was not turned on since a Stop or the connect: support the arm, Torque off, then on";
+  // it holds, but the torque was not turned on since a Stop (or this connect):
+  // held as this app left it, Torque on takes it over (the Arm card offers it)
+  if (!hw.enabled)
+    return hw.keepsHold
+      ? "the torque was not turned on since a Stop or the connect: Torque on in the Arm card takes the hold over"
+      : "the torque was not turned on since a Stop or the connect: support the arm, Torque off, then on";
   return hw.notice ?? "the arm cannot be moved yet: see the Arm card";
 }
 
@@ -826,8 +831,8 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         teardown({ hwError: error }, set);
     },
 
-    async hwTorque(on) {
-      await request(get, set, "hw_torque", { on });
+    async hwTorque(on, keep) {
+      await request(get, set, "hw_torque", keep ? { on, keep } : { on });
     },
 
     async hwStop() {

@@ -19,6 +19,10 @@ const MAX_GOAL_SPEED: i64 = 32_767;
 /// outside them moves it to the nearer limit: a few steps, not across the arm.
 const RANGE_SLACK: i64 = 45;
 
+/// Steps a held joint may be found from where another backend left it (a
+/// loaded joint's sag, the servo's deadband) for its hold to be taken over.
+const TAKE_OVER_SLACK: i64 = 20;
+
 /// An SO-101 (six STS3215 servos) as a [`RobotBackend`]. Positions are the SO-101
 /// model's joint angles in radians, in joint order ([`SO101_MOTORS`]), through a
 /// checked [`So101Calibration`] (its angle rule is provisional until checked on a
@@ -175,6 +179,111 @@ impl FeetechBackend {
                 .all(|r| !r.alarms.overload() && !r.alarms.overheating());
         let t = self.read_torque()?;
         Ok(quiet && t.len() == 6 && t.iter().all(|&on| on))
+    }
+
+    /// [`enable`](RobotBackend::enable)'s work. `kept_only`: by the fast path
+    /// alone (the torque kept on), with no motor alarmed at all; otherwise
+    /// nothing is written and `Ok(false)` says so. `Ok(true)`: enabled.
+    fn enable_inner(&mut self, kept_only: bool) -> Result<bool, Error> {
+        // disabled until every step below has gone through
+        self.enabled = false;
+        if self.estopped {
+            return Err(Error::EStopActive);
+        }
+        check_position_mode(&mut self.bus)?;
+        let raw = self.read_raw()?;
+        if let Some(out) = self.out_of_range(&raw) {
+            return Err(Error::Backend(format!(
+                "{out}: move it back by hand, or calibrate again"
+            )));
+        }
+        // held all along since this backend's own RESET (Clear after a latch,
+        // Torque On after a Stop): no turn count to clear, so the torque stays
+        // on and the arm never goes limp (a loaded joint would sag, and an
+        // error part-way would drop it). Not after an alarm: the torque cycle
+        // below is what clears an overload.
+        let kept =
+            self.held_since_reset && self.holding_quietly()? && (!kept_only || self.alarm_free());
+        if kept {
+            self.set_acceleration()?;
+            self.write_speed_cap(self.speed_cap)?;
+            self.hold()?;
+            self.enabled = true;
+            return Ok(true);
+        }
+        if kept_only {
+            return Ok(false);
+        }
+        self.held_since_reset = false;
+        // RESET drops the torque anyway (the firmware clears torque_enable), so
+        // off first, on purpose; then goal = present, checked, before the torque
+        // comes back, so nothing moves (the goal itself turns the torque on)
+        self.bus.set_torque(false)?;
+        self.bus.reset_turn_count()?;
+        self.set_acceleration()?;
+        self.write_speed_cap(self.speed_cap)?;
+        let raw = self.read_raw()?;
+        let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
+        self.set_goals_checked(&goals)?;
+        self.bus.set_torque(true)?;
+        self.enabled = true;
+        self.held_since_reset = true;
+        Ok(true)
+    }
+
+    /// Enable by the fast path only (the torque kept on: the hold this backend
+    /// keeps since its reset, every motor on, none alarmed). Refused with
+    /// nothing written (`Ok(false)`) otherwise: a press promised to keep the
+    /// arm held never lets it go limp.
+    pub fn enable_kept(&mut self) -> Result<bool, Error> {
+        self.enable_inner(true)
+    }
+
+    /// The last reading shows no motor alarmed at all (voltage, encoder,
+    /// overheating, overload).
+    fn alarm_free(&self) -> bool {
+        self.readings.len() == 6 && self.readings.iter().all(|r| !r.alarms.any())
+    }
+
+    /// The hold this backend keeps since its own reset (see `enable`), as the
+    /// raw positions now: what a later backend on this arm takes over with
+    /// [`take_over_hold`](Self::take_over_hold). `None` when it keeps none (a
+    /// motor let go, the bus was used, an alarm, a read failed).
+    pub fn held_raw(&mut self) -> Option<[i64; 6]> {
+        if !self.held_since_reset {
+            return None;
+        }
+        let raw = self.read_raw().ok()?;
+        (self.holding_quietly().unwrap_or(false) && self.alarm_free()).then_some(raw)
+    }
+
+    /// Take over the hold a backend before this one kept on the arm (`left`,
+    /// its [`held_raw`](Self::held_raw)): when every motor still reads torque
+    /// on, within a few steps of where it was left, the arm counts as held
+    /// since a reset and an enable keeps the torque on. Anything else (a power
+    /// cut, a motor let go or moved, a read that fails) leaves the full torque
+    /// cycle. Whether it was taken over.
+    pub fn take_over_hold(&mut self, left: [i64; 6]) -> bool {
+        let mut still = || -> Result<bool, Error> {
+            let on = self.read_torque()?;
+            let raw = self.read_raw()?;
+            Ok(on.len() == 6
+                && self.alarm_free()
+                && on.iter().all(|&on| on)
+                && raw
+                    .iter()
+                    .zip(left)
+                    .all(|(r, l)| (r - l).abs() <= TAKE_OVER_SLACK))
+        };
+        let held = still().unwrap_or(false);
+        self.held_since_reset = held;
+        held
+    }
+
+    /// An enable now would keep the torque on (no limp window): this backend
+    /// has held the arm since its reset, and the last reading shows no alarm.
+    pub fn keeps_hold(&self) -> bool {
+        self.held_since_reset && self.alarm_free()
     }
 
     /// A motor's torque was read off: it may have been turned while limp, so
@@ -511,45 +620,7 @@ impl RobotBackend for FeetechBackend {
     }
 
     fn enable(&mut self) -> Result<(), Error> {
-        // disabled until every step below has gone through
-        self.enabled = false;
-        if self.estopped {
-            return Err(Error::EStopActive);
-        }
-        check_position_mode(&mut self.bus)?;
-        let raw = self.read_raw()?;
-        if let Some(out) = self.out_of_range(&raw) {
-            return Err(Error::Backend(format!(
-                "{out}: move it back by hand, or calibrate again"
-            )));
-        }
-        // held all along since this backend's own RESET (Clear after a latch,
-        // Torque On after a Stop): no turn count to clear, so the torque stays
-        // on and the arm never goes limp (a loaded joint would sag, and an
-        // error part-way would drop it). Not after an alarm: the torque cycle
-        // below is what clears an overload.
-        if self.held_since_reset && self.holding_quietly()? {
-            self.set_acceleration()?;
-            self.write_speed_cap(self.speed_cap)?;
-            self.hold()?;
-            self.enabled = true;
-            return Ok(());
-        }
-        self.held_since_reset = false;
-        // RESET drops the torque anyway (the firmware clears torque_enable), so
-        // off first, on purpose; then goal = present, checked, before the torque
-        // comes back, so nothing moves (the goal itself turns the torque on)
-        self.bus.set_torque(false)?;
-        self.bus.reset_turn_count()?;
-        self.set_acceleration()?;
-        self.write_speed_cap(self.speed_cap)?;
-        let raw = self.read_raw()?;
-        let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
-        self.set_goals_checked(&goals)?;
-        self.bus.set_torque(true)?;
-        self.enabled = true;
-        self.held_since_reset = true;
-        Ok(())
+        self.enable_inner(false).map(drop)
     }
 
     fn disable(&mut self) -> Result<(), Error> {
@@ -1024,6 +1095,96 @@ mod tests {
         assert_eq!(g.inner().speed_cap(), Some(30f64.to_radians()));
         g.set_speed_cap(None).unwrap();
         assert_eq!((g.monitor().ceiling(), g.inner().speed_cap()), (None, None));
+    }
+
+    // A backend takes over the hold the one before it kept on the arm (a
+    // session ending and the next starting): its enable keeps the torque on.
+    // Not after a power cut, nor once a motor let go and was moved.
+    // Someone else, between two sessions, lets the arm go, homes the shoulder
+    // lift across its encoder's zero, restores the calibration and the pose
+    // (a turn retained, the reading as left), and turns the torque on again:
+    // in this firmware model the torque drives the joint a turn away, into its
+    // stop, so the hold is not taken over. Unverified on a real STS3215: it
+    // rests on the torque driving to the goal register.
+    #[test]
+    fn a_retained_turn_under_someone_elses_torque_is_not_taken_over() {
+        let (arm, mut a) = arm();
+        a.enable().unwrap();
+        let left = a.held_raw().unwrap();
+        let cal = *a.calibration();
+        drop(a);
+        let at = arm.snapshot(1);
+        let mut p = FeetechBus::virtual_so101(&arm);
+        p.set_torque(false).unwrap();
+        let off = p.read_register(2, "homing_offset").unwrap();
+        p.write_register(2, "homing_offset", 0).unwrap();
+        arm.hand_to(1, 0.0, 60.0);
+        arm.step(1.0);
+        p.write_register(2, "homing_offset", off).unwrap();
+        arm.hand_to(1, at.joint_deg, 60.0);
+        arm.step(1.0);
+        arm.let_go(1);
+        let s = arm.snapshot(1);
+        assert_eq!(
+            (s.present, s.turns),
+            (at.present, -1),
+            "reads as left, a turn kept"
+        );
+        p.set_torque(true).unwrap();
+        arm.step(1.0);
+        let mut b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        assert!(!b.take_over_hold(left));
+        assert!(!b.enable_kept().unwrap());
+    }
+
+    #[test]
+    fn a_hold_kept_by_the_backend_before_is_taken_over() {
+        let offs = |arm: &VirtualArm| -> Vec<u64> {
+            (0..6).map(|i| arm.snapshot(i).torque_offs).collect()
+        };
+        let (arm, mut a) = arm();
+        // not held since a reset: nothing to leave
+        assert_eq!(a.held_raw(), None);
+        a.enable().unwrap();
+        let left = a.held_raw().unwrap();
+        let cal = *a.calibration();
+        drop(a);
+        let mut b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        assert!(!b.keeps_hold());
+        assert!(b.take_over_hold(left));
+        assert!(b.keeps_hold());
+        let o = offs(&arm);
+        b.enable().unwrap();
+        assert_eq!(offs(&arm), o, "kept on");
+        // a power cut: the torque reads off, so the full cycle
+        let left = b.held_raw().unwrap();
+        drop(b);
+        arm.power_cycle();
+        let mut c = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        assert!(!c.take_over_hold(left));
+        let o = offs(&arm);
+        c.enable().unwrap();
+        assert!(offs(&arm).iter().zip(&o).all(|(a, b)| a > b), "the cycle");
+        // let go, moved by hand, held again by someone else: the full cycle
+        let left = c.held_raw().unwrap();
+        c.release_torque().unwrap();
+        drop(c);
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        let mut at = [0.0; 6];
+        at[1] = 10.0;
+        pose(&arm, at);
+        probe.set_torque(true).unwrap();
+        let mut d = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        assert!(!d.take_over_hold(left));
+        assert!(!d.keeps_hold());
+        // an alarm: an enable would cycle the torque (that is what clears it),
+        // so the hold is neither kept nor left
+        let (arm, mut e) = super::tests::arm();
+        e.enable().unwrap();
+        assert!(e.keeps_hold());
+        arm.set_temperature(2, 80.0);
+        assert_eq!(e.held_raw(), None);
+        assert!(!e.keeps_hold());
     }
 
     // An enable keeps the torque on only for an arm this backend has held

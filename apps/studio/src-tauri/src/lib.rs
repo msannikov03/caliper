@@ -86,6 +86,9 @@ struct AppState {
     /// Held while a disconnect lets go of the port (joins the session's thread):
     /// a connect waits for it before it opens one.
     hw_ending: Mutex<()>,
+    /// The hold the last session left on its arm, for the next connect to take
+    /// over (decision 18b).
+    hw_left_held: crate::hw_link::HoldMemo,
     /// The newest plan id asked to load on the arm, and its session (plan ids
     /// grow within one; a reloaded UI counts from 1 again, on a new one): a
     /// plan whose collision check ends after a newer one's was asked for, even

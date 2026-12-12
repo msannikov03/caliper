@@ -389,12 +389,33 @@ struct Check {
     error: Option<String>,
 }
 
+/// Torque on, promised to keep the hold, finding it gone: nothing was done.
+const HOLD_LOST: &str = "the hold was not kept (a motor let go or reports an alarm): nothing was \
+     changed; support the arm, then Torque off, then on";
+
+/// The hold a session's backend kept on the arm when the session ended
+/// cleanly, for the next connect to the same arm to take over (decision 18b).
+#[derive(Clone)]
+pub(crate) struct LeftHeld {
+    port: String,
+    cal: So101Calibration,
+    raw: [i64; 6],
+}
+
+/// The app's memory of a [`LeftHeld`], taken by the next connect.
+pub(crate) type HoldMemo = std::sync::Arc<std::sync::Mutex<Option<LeftHeld>>>;
+
 pub(crate) struct LinkState {
     /// `None` only for the length of a move between links.
     link: Option<Link>,
     latched: bool,
     /// The app's memory of a Stop not cleared (see [`Self::remembering_stop`]).
     stop_memo: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Where this session leaves its hold, and the port it is on.
+    hold_memo: Option<(HoldMemo, String)>,
+    /// The hold at the session's end failed (a goal may be left ahead of a
+    /// joint): no hold is left for the next session.
+    end_hold_failed: bool,
     /// What a failed Stop, Torque Off or Torque On still owes the arm, and the
     /// seconds to its next try; ended by the next of them that goes through.
     redo: Option<(Redo, f64)>,
@@ -453,6 +474,8 @@ impl LinkState {
             link: Some(link),
             latched: false,
             stop_memo: None,
+            hold_memo: None,
+            end_hold_failed: false,
             redo: None,
             check: None,
             calib_rows: None,
@@ -553,6 +576,55 @@ impl LinkState {
         if let Some(m) = &self.stop_memo {
             m.store(stopped, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Take over the hold the session before kept on this arm (same port, same
+    /// calibration, every motor still on and where it was left): Torque On then
+    /// keeps the torque on, with no limp window. The memory is used up either
+    /// way; this session leaves its own at a clean end ([`Self::leave_hold`]).
+    pub(crate) fn taking_over_hold(mut self, memo: HoldMemo, port: &str) -> Self {
+        let left = memo.lock().ok().and_then(|mut m| m.take());
+        if let (Some(l), Some(Link::Arm(b))) = (left, self.link.as_mut()) {
+            if l.port == port && l.cal == *b.calibration() {
+                b.take_over_hold(l.raw);
+            }
+        }
+        self.hold_memo = Some((memo, port.to_string()));
+        self
+    }
+
+    /// At a clean session end: the hold this session's backend keeps since its
+    /// own reset, if any, for the next connect to take over. None after a
+    /// Stop or a latched jog or run: the next session's Torque On then runs
+    /// the full cycle, as a clear here would have had to come first.
+    pub(crate) fn leave_hold(&mut self) {
+        let Some((memo, port)) = &self.hold_memo else {
+            return;
+        };
+        // latched, a hold owed, or the end's hold failed: none left
+        let latched = self.latched
+            || self.redo.is_some()
+            || self.end_hold_failed
+            || self
+                .gate
+                .as_ref()
+                .is_some_and(|g| g.jog.latched().is_some());
+        let left = match self.link.as_mut() {
+            Some(Link::Arm(b)) if !latched => b.held_raw().map(|raw| LeftHeld {
+                port: port.clone(),
+                cal: *b.calibration(),
+                raw,
+            }),
+            _ => None,
+        };
+        if let Ok(mut m) = memo.lock() {
+            *m = left;
+        }
+    }
+
+    /// Torque On now would keep the torque on (no limp window).
+    pub(crate) fn keeps_hold(&self) -> bool {
+        matches!(&self.link, Some(Link::Arm(b)) if b.keeps_hold())
     }
 
     /// The virtual arm's: keep `cache` true to its motors.
@@ -893,6 +965,26 @@ impl LinkState {
                 self.remember_stop(false);
                 Ok(Vec::new())
             }
+            HwRequest::TorqueKeep => match self.link() {
+                _ if latched => refuse_latched(),
+                Link::Arm(_) if checking => {
+                    Err("end the calibration check first: it needs the arm limp".into())
+                }
+                Link::Arm(b) => {
+                    let t0 = std::time::Instant::now();
+                    match b.enable_kept() {
+                        // nothing written, the jog's state (a hold it still
+                        // owes) untouched: the arm is as it was
+                        Ok(false) => Err(HOLD_LOST.to_string()),
+                        r => {
+                            // as Torque on: the gate re-anchors where it is held
+                            self.stop_jog();
+                            self.owe(r.map(drop), Redo::Hold, t0)
+                        }
+                    }
+                }
+                _ => Err("calibrate the arm first".into()),
+            },
             HwRequest::TorqueOn => match self.link() {
                 _ if latched => refuse_latched(),
                 Link::Arm(_) if checking => {
@@ -1535,7 +1627,7 @@ impl LinkState {
         // top speed again: a cap left in them would slow whatever drives them
         // next (LeRobot never writes it)
         if let Some(Link::Arm(b)) = self.link.as_mut() {
-            uncap(b);
+            self.end_hold_failed = !uncap(b);
         }
         // also when it happened earlier (a cancel, a Stop): the notice said it
         // then, the end says it again
@@ -1550,10 +1642,13 @@ impl LinkState {
 /// The servos' top speed back, once each holding one's goal is where it is: a
 /// goal left ahead of a joint (a jog's, or one it lags) would be run to at full
 /// speed. A hold that fails leaves the cap in.
-fn uncap(b: &mut FeetechBackend) {
-    if b.disable().is_ok() {
+/// Whether the hold went through.
+fn uncap(b: &mut FeetechBackend) -> bool {
+    let held = b.disable().is_ok();
+    if held {
         let _ = b.release_speed_cap();
     }
+    held
 }
 
 fn load(path: &Path) -> Result<So101Calibration, String> {
@@ -1661,6 +1756,156 @@ mod tests {
                     .limits
             })
             .clone()
+    }
+
+    // A hold left on the arm is taken over on its own port with its own
+    // calibration only; the next connect uses the memory up either way.
+    #[test]
+    fn a_hold_left_is_taken_over_on_its_port_and_calibration_only() {
+        let (arm, cal, l) = arm_link(None);
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        // limp: nothing to leave
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(l.keeps_hold());
+        // stopped: the next session clears it first, so leaves nothing
+        ok(&mut l, HwRequest::Stop);
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
+        ok(&mut l, HwRequest::ClearStop);
+        l.leave_hold();
+        let left = memo.lock().unwrap().clone().unwrap();
+        drop(l);
+        let next = |port: &str, left: LeftHeld| {
+            *memo.lock().unwrap() = Some(left);
+            let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+            let l = LinkState::new(Link::Arm(b), Some(arm.clone()), None, None)
+                .taking_over_hold(memo.clone(), port);
+            assert!(memo.lock().unwrap().is_none(), "used up");
+            l.keeps_hold()
+        };
+        assert!(!next("COM4", left.clone()), "another port");
+        let other = VirtualArm::so101();
+        other.set_stops(0, -60.0, 60.0);
+        let other = calibrate_virtual(&other).unwrap();
+        assert!(other != cal);
+        assert!(
+            !next(
+                "COM3",
+                LeftHeld {
+                    cal: other,
+                    ..left.clone()
+                }
+            ),
+            "another calibration"
+        );
+        assert!(next("COM3", left));
+    }
+
+    // An alarm of any kind (here the supply's) at the session's end leaves no
+    // hold; one at the reconnect refuses the take-over, also once it clears.
+    #[test]
+    fn an_alarm_leaves_no_hold_and_refuses_the_take_over() {
+        let (arm, cal, l) = arm_link(None);
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        l.leave_hold();
+        let left = memo.lock().unwrap().clone().unwrap();
+        arm.set_voltage(2, 4.0);
+        tick(&mut l, 1);
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none(), "an alarm at the end");
+        drop(l);
+        *memo.lock().unwrap() = Some(left);
+        let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut l = LinkState::new(Link::Arm(b), Some(arm.clone()), None, None)
+            .taking_over_hold(memo.clone(), "COM3");
+        arm.set_voltage(2, 7.4);
+        tick(&mut l, 1);
+        assert!(!l.keeps_hold(), "an alarm at the reconnect");
+    }
+
+    // Torque on promised to keep the hold: refused with nothing done when it
+    // is not kept (limp, or an alarm), taken over when it is.
+    #[test]
+    fn torque_keep_takes_the_hold_over_or_does_nothing() {
+        let (arm, _, mut l) = arm_link(None);
+        let offs = || torque_offs(&arm);
+        // limp: refused, and still limp
+        let e = refused(&mut l, HwRequest::TorqueKeep);
+        assert!(e.contains("the hold was not kept"), "{e}");
+        assert!(!arm.snapshot(0).torque_on);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        ok(&mut l, HwRequest::Stop);
+        ok(&mut l, HwRequest::ClearStop);
+        tick(&mut l, 1);
+        let o = offs();
+        ok(&mut l, HwRequest::TorqueKeep);
+        assert!(l.is_enabled());
+        assert_eq!(offs(), o, "kept on");
+        // an alarm of any kind (here the supply's): refused, nothing written
+        // (no torque cycle)
+        ok(&mut l, HwRequest::Stop);
+        ok(&mut l, HwRequest::ClearStop);
+        arm.set_voltage(2, 4.0);
+        tick(&mut l, 1);
+        assert!(!l.keeps_hold());
+        let o = offs();
+        let e = refused(&mut l, HwRequest::TorqueKeep);
+        assert!(e.contains("the hold was not kept"), "{e}");
+        assert_eq!(offs(), o, "no cycle");
+    }
+
+    // The hold at the session's end failed (a servo silent then): no hold is
+    // left, even once the bus answers again.
+    #[test]
+    fn a_failed_end_hold_leaves_no_hold() {
+        let (arm, _, l) = arm_link(None);
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        arm.set_mute(2, true);
+        l.close();
+        arm.set_mute(2, false);
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
+    }
+
+    // A hold owed (a Torque on that failed part-way, retried) leaves no hold,
+    // even once the bus answers again.
+    #[test]
+    fn a_hold_owed_leaves_no_hold() {
+        let (arm, _, l) = arm_link(None);
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        arm.set_mute(2, true);
+        assert!(l.serve(HwRequest::TorqueOn, true).is_err());
+        arm.set_mute(2, false);
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
+    }
+
+    // A jog latched (a joint that could not follow) leaves no hold: the next
+    // session goes through the full cycle, as a clear here would have.
+    #[test]
+    fn a_latched_jog_leaves_no_hold() {
+        let (arm, l) = jog_link();
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
+        assert!(l.jog().unwrap().latched.is_some());
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
     }
 
     /// A calibrated virtual arm under the session's torque on, read once (its

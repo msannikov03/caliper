@@ -534,6 +534,11 @@ impl LinkState {
     /// and the gate re-anchors before its next goal, wherever the arm is then.
     fn stop_jog(&mut self) {
         if let Some(g) = &mut self.gate {
+            // a hold tried again is over: the latch says its own words again
+            if let LatchHold::Retry { why, .. } = &g.hold {
+                let why = why.clone();
+                g.jog.fault(why);
+            }
             g.jog.stop();
             g.armed = false;
             g.hold = LatchHold::No;
@@ -582,9 +587,11 @@ impl LinkState {
     }
 
     /// A jog or run latch outlives its gate: kept in `memo` until Clear, it
-    /// latches the next gate made (a reconnect's, or a calibration's) again.
-    /// That latch holds nothing: this gate never turned the torque on, so
-    /// Clear only unlatches, and the torque on after it is the full cycle.
+    /// latches the next gate made (a reconnect's, or a calibration's) again,
+    /// and holds the arm where it is as any latch does (goal = present for the
+    /// motors still on; none turned on). Clear then only unlatches: this gate
+    /// never put the arm under torque on, so the torque on after it is the
+    /// full cycle.
     pub(crate) fn remembering_latch(mut self, memo: LatchMemo) -> Self {
         self.latch_memo = Some(memo);
         self
@@ -860,13 +867,16 @@ impl LinkState {
                 Ok(mut g) => {
                     g.jog.release(self.hold_over);
                     // a latch not cleared, from before this gate: latched
-                    // again, holding nothing
+                    // again, and the arm held where it is as a latch holds it
+                    // (a servo left pushing at an old goal stops; a limp one
+                    // stays limp). Clear only unlatches: this gate never put
+                    // the arm under torque on
                     let kept = self
                         .latch_memo
                         .as_ref()
                         .and_then(|m| m.lock().ok()?.clone());
                     if let Some(why) = kept {
-                        g.jog.fault(why);
+                        g.hold = hold_for_latch(b, &mut g.jog, why, false);
                     }
                     self.gate = Some(g);
                 }
@@ -3381,6 +3391,111 @@ mod tests {
         *memo.lock().unwrap() = Some(why.clone());
         assert_eq!(l.close(), None);
         assert_eq!(memo.lock().unwrap().as_deref(), Some(why.as_str()));
+    }
+
+    // A latch kept for the next session holds the arm there first, as a latch
+    // does: a servo left pushing at its last goal (its own hold failed as the
+    // session before ended) stops, and nothing is turned on. A failed hold is
+    // tried again, and Clear then only unlatches.
+    #[test]
+    fn a_kept_latch_holds_the_arm_at_the_next_gate() {
+        let memo: LatchMemo = Default::default();
+        let (arm, cal, l) = arm_link(None);
+        let mut l = l.remembering_latch(memo.clone());
+        l.set_model_limits(so101_limits());
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 2.0);
+        let mut k = 0;
+        while arm.snapshot(0).goal - arm.snapshot(0).present < 50 {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick(&mut l, 1);
+            k += 1;
+            assert!(k < 100, "{:?}", arm.snapshot(0));
+        }
+        // deaf from here: its goals and the latch's hold miss it
+        k = 0;
+        while l.jog().unwrap().latched.is_none() {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick_deaf(&mut l, &arm, 0);
+            k += 1;
+            assert!(k < 100);
+        }
+        let why = l.jog().unwrap().latched.unwrap();
+        let own = why
+            .split_once("; holding it failed")
+            .expect(&why)
+            .0
+            .to_string();
+        // the session ends with it still deaf: left pushing
+        arm.set_mute(0, true);
+        l.close();
+        drop(l);
+        arm.set_mute(0, false);
+        assert_eq!(memo.lock().unwrap().as_deref(), Some(own.as_str()));
+        let s = arm.snapshot(0);
+        assert!(s.goal - s.present > 40, "left pushing: {s:?}");
+        // the next session: its first gate's hold misses it too, then holds
+        let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut l = LinkState::new(Link::Arm(b), Some(arm.clone()), None, None)
+            .remembering_latch(memo.clone());
+        l.set_model_limits(so101_limits());
+        tick_deaf(&mut l, &arm, 0);
+        let j = l.jog().unwrap();
+        assert!(j.latched.unwrap().ends_with(": trying again"));
+        assert!(!j.held);
+        tick(&mut l, 40);
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");
+        let j = l.jog().unwrap();
+        assert_eq!(j.latched.as_deref(), Some(own.as_str()));
+        assert!(j.held);
+        assert!(!l.is_enabled());
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(!l.is_enabled(), "Clear turned nothing on");
+        assert_eq!(l.jog().unwrap().latched, None);
+    }
+
+    // A torque change while a latch's hold is tried again ends the retry, and
+    // its "trying again" with it: the latch says (and keeps) its own words.
+    #[test]
+    fn a_retry_ended_by_a_torque_change_leaves_the_latch_its_own_words() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 2.0);
+        let mut k = 0;
+        while arm.snapshot(0).goal - arm.snapshot(0).present < 50 {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick(&mut l, 1);
+            k += 1;
+            assert!(k < 100, "{:?}", arm.snapshot(0));
+        }
+        k = 0;
+        while l.jog().unwrap().latched.is_none() {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick_deaf(&mut l, &arm, 0);
+            k += 1;
+            assert!(k < 100);
+        }
+        let why = l.jog().unwrap().latched.unwrap();
+        let own = why
+            .split_once("; holding it failed")
+            .expect(&why)
+            .0
+            .to_string();
+        ok(&mut l, HwRequest::TorqueOff);
+        assert_eq!(l.jog().unwrap().latched.as_deref(), Some(own.as_str()));
+        let memo: LatchMemo = Default::default();
+        l.latch_memo = Some(memo.clone());
+        l.close();
+        assert_eq!(memo.lock().unwrap().as_deref(), Some(own.as_str()));
     }
 
     // Clear after a latch: the torque goes on again only if the latch still

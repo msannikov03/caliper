@@ -913,17 +913,63 @@ describe("a plan run on the arm", () => {
     const c = useStore.getState().planMoveJ([0.2, 0.2, 0.2, 0.2, 0.2, 0.2]);
     await vi.waitFor(() => expect(replies).toHaveLength(2));
     expect(view().state).toBe("checking");
-    // calibrating: the session has no jog
+    // calibrating: the session has no jog; the replies land before the
+    // state's frame is drawn
     emit("hw://state", state({ jog: null, holding: true, enabled: true, q: READ }));
-    flush();
     expect(useStore.getState().hwArmPlanning).toBeNull();
-    // the calibration done
-    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
     replies.forEach((r) => r(traj()));
     await Promise.all([b, c]);
     expect(loads()).toHaveLength(1);
+    flush();
+    // the calibration done
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
     expect(useStore.getState().hwRunPlan).toBe(before);
     expect(view().state).toBe("ready");
+  });
+
+  // Codex 12 Dec: a program whose frames are made first left the last plan
+  // runnable meanwhile
+  it("a graph's program keeps the last plan off Run while its frames are made", async () => {
+    const { graphKey } = await import("../graph/program");
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    expect(view().state).toBe("ready");
+    let framed!: (f: unknown) => void;
+    answers({ trajectory_frames: () => new Promise((r) => (framed = r)) });
+    const s0 = useStore.getState();
+    // the program's gripper, which it does not move, is not where the arm's is
+    const G = { ...traj(), kind: "graph" } as TrajectoryDto;
+    const P = { ...G, q: G.q.map((q) => q.map((v, i) => (i === 5 ? v + 0.3 : v))) } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: P, key: graphKey(s0.graphNodes, s0.graphEdges, s0.robot?.name), views: 1 } });
+    const g = useStore.getState().loadGraphProgram();
+    await vi.waitFor(() => expect(invoked("trajectory_frames")).toHaveLength(1));
+    expect(view().state).toBe("checking");
+    expect(await useStore.getState().hwRunPress(1)).toBe(false);
+    framed(G.frames);
+    await g;
+    expect(useStore.getState().hwArmPlanning).toBeNull();
+    expect(loads()).toHaveLength(2);
+  });
+
+  it("a graph's program whose frames were made across a calibration is not loaded", async () => {
+    const { graphKey } = await import("../graph/program");
+    let framed!: (f: unknown) => void;
+    answers({ trajectory_frames: () => new Promise((r) => (framed = r)) });
+    const s0 = useStore.getState();
+    const G = { ...traj(), kind: "graph" } as TrajectoryDto;
+    // its gripper set to the arm's reading, under the calibration then
+    const P = { ...G, q: G.q.map((q) => q.map((v, i) => (i === 5 ? v + 0.3 : v))) } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: P, key: graphKey(s0.graphNodes, s0.graphEdges, s0.robot?.name), views: 1 } });
+    const g = useStore.getState().loadGraphProgram();
+    await vi.waitFor(() => expect(invoked("trajectory_frames")).toHaveLength(1));
+    emit("hw://state", state({ jog: null, holding: true, enabled: true, q: READ }));
+    flush();
+    onArm(null);
+    framed(G.frames);
+    await g;
+    expect(loads()).toHaveLength(0);
+    expect(useStore.getState().hwArmPlanning).toBeNull();
   });
 
   it("a graph's program loaded while a plan is made: the plan is not shown over it", async () => {

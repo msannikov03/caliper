@@ -529,6 +529,10 @@ function stopStream(): void {
 function onState(ev: HwStateEvent, get: Get, set: Set): void {
   const s = get();
   if (classifyHwEvent(s.hw, ev.sessionId, s.hwConnecting ? 1 : 0) === "drop") return;
+  // the arm can no longer jog (a calibration began): a plan asked for is
+  // dropped, made for the limits it had; at once, not at the next frame (a
+  // reply landing between the two would load)
+  if (!ev.jog && s.hwArmPlanning) set({ hwArmPlanning: null });
   latest = ev;
   scheduleFlush(get, set);
 }
@@ -607,9 +611,6 @@ function flush(get: Get, set: Set): void {
         ...hwStatePatch(cur!, ev!),
         ...(adopt ? { hwCalibration: file } : {}),
         ...(carried ? { hwRunPlan: { ...rp, seen: true } } : {}),
-        // the arm can no longer jog (a calibration began): a plan asked for
-        // is dropped, made for the limits it had
-        ...(get().hwArmPlanning && !ev!.jog ? { hwArmPlanning: null } : {}),
         _reqId: get()._reqId + 1,
       });
       if (ended) void get().hwRunReportFetch(rp.id);

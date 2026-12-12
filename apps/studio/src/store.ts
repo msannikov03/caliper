@@ -1057,7 +1057,11 @@ export const useStore = create<StudioState>((set, get) => ({
     if (!hwArmPlans(s) || !("traj" in p)) return;
     const sid = s.hw!.sessionId;
     const seq = ++armPlanSeq; // a plan asked for before this one is not shown over it
-    set({ hwArmPlanning: null });
+    // Run is off until this one is loaded (its frames may be made first)
+    set({ hwArmPlanning: { seq, sessionId: sid } });
+    const done = () => {
+      if (get().hwArmPlanning?.seq === seq) set({ hwArmPlanning: null });
+    };
     const drive = planDrive(p.traj);
     // a gripper it does not drive stays where it is (the session gives it no
     // goal): its value in the program is the arm's, or the start check would
@@ -1072,12 +1076,12 @@ export const useStore = create<StudioState>((set, get) => ({
       } catch {
         // kept: only the jaw's frames differ, and the samples loaded are right
       }
-      // a plan or program asked for meanwhile, or the arm gone (or another
-      // session's): not this one
-      if (seq !== armPlanSeq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
+      // a plan or program asked for meanwhile, a calibration begun, or the
+      // arm gone (or another session's): not this one
+      if (get().hwArmPlanning?.seq !== seq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return done();
     }
     stopClock();
-    set({ traj, simTraj: null, playhead: 0, playing: false });
+    set({ traj, simTraj: null, playhead: 0, playing: false, hwArmPlanning: null });
     get().play();
     await get().hwRunLoad(traj, drive);
   },

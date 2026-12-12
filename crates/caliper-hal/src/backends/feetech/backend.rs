@@ -60,6 +60,9 @@ pub struct FeetechBackend {
     tick: u64,
     /// The fastest a joint may turn, rad/s, as the servos' goal speed.
     speed_cap: Option<f64>,
+    /// This backend's last enable cleared the turn counts, and nothing it did
+    /// since let a motor go: an enable then keeps the torque on (fast path).
+    held_since_reset: bool,
 }
 
 impl std::fmt::Debug for FeetechBackend {
@@ -134,6 +137,7 @@ impl FeetechBackend {
             t: 0.0,
             tick: 0,
             speed_cap: None,
+            held_since_reset: false,
         };
         match b.read_raw() {
             Ok(_) => Ok(b),
@@ -160,11 +164,23 @@ impl FeetechBackend {
         Ok(t.into_iter().map(|t| t != 0).collect())
     }
 
+    /// Every motor's torque reads on, and the last reading shows none
+    /// overloaded or overheating. A failed read is a no.
+    fn holding_quietly(&mut self) -> bool {
+        let quiet = self.readings.len() == 6
+            && self
+                .readings
+                .iter()
+                .all(|r| !r.alarms.overload() && !r.alarms.overheating());
+        quiet && matches!(self.read_torque(), Ok(t) if t.len() == 6 && t.iter().all(|&on| on))
+    }
+
     /// The bus, for what the backend does not cover (diagnostics). Writes through
     /// it bypass the backend's state, so the backend counts itself disabled:
     /// commands are refused until [`enable`](RobotBackend::enable).
     pub fn bus_mut(&mut self) -> &mut FeetechBus {
         self.enabled = false;
+        self.held_since_reset = false;
         &mut self.bus
     }
 
@@ -173,6 +189,7 @@ impl FeetechBackend {
     /// back to their top speed ([`release_speed_cap`](Self::release_speed_cap)).
     pub fn release_torque(&mut self) -> Result<(), Error> {
         self.enabled = false;
+        self.held_since_reset = false;
         self.bus.set_torque(false)?;
         self.release_speed_cap()
     }
@@ -496,6 +513,19 @@ impl RobotBackend for FeetechBackend {
                 "{out}: move it back by hand, or calibrate again"
             )));
         }
+        // held all along since this backend's own RESET (Clear after a latch,
+        // Torque On after a Stop): no turn count to clear, so the torque stays
+        // on and the arm never goes limp (a loaded joint would sag, and an
+        // error part-way would drop it). Not after an alarm: the torque cycle
+        // below is what clears an overload.
+        if self.held_since_reset && self.holding_quietly() {
+            self.set_acceleration()?;
+            self.write_speed_cap(self.speed_cap)?;
+            self.hold()?;
+            self.enabled = true;
+            return Ok(());
+        }
+        self.held_since_reset = false;
         // RESET drops the torque anyway (the firmware clears torque_enable), so
         // off first, on purpose; then goal = present, checked, before the torque
         // comes back, so nothing moves (the goal itself turns the torque on)
@@ -508,6 +538,7 @@ impl RobotBackend for FeetechBackend {
         self.set_goals_checked(&goals)?;
         self.bus.set_torque(true)?;
         self.enabled = true;
+        self.held_since_reset = true;
         Ok(())
     }
 
@@ -977,6 +1008,46 @@ mod tests {
         assert_eq!(g.inner().speed_cap(), Some(30f64.to_radians()));
         g.set_speed_cap(None).unwrap();
         assert_eq!((g.monitor().ceiling(), g.inner().speed_cap()), (None, None));
+    }
+
+    // An enable keeps the torque on only for an arm this backend has held
+    // since its own RESET: a torque someone else turned on (another tool, a
+    // session before this one) still gets the torque cycle and its turn
+    // counts cleared, and so does one that let go.
+    #[test]
+    fn an_enable_keeps_the_torque_on_only_for_an_arm_it_held_since_its_reset() {
+        let offs = |arm: &VirtualArm| -> Vec<u64> {
+            (0..6).map(|i| arm.snapshot(i).torque_offs).collect()
+        };
+        let more = |a: &[u64], b: &[u64]| a.iter().zip(b).all(|(a, b)| a > b);
+        let (arm, mut b) = arm();
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        // on from before this backend: the cycle
+        probe.set_torque(true).unwrap();
+        let o = offs(&arm);
+        b.enable().unwrap();
+        assert!(more(&offs(&arm), &o));
+        // held since (a latch, a Stop): kept on
+        b.disable().unwrap();
+        let o = offs(&arm);
+        b.enable().unwrap();
+        assert_eq!(offs(&arm), o);
+        b.estop().unwrap();
+        b.clear_estop().unwrap();
+        b.enable().unwrap();
+        assert_eq!(offs(&arm), o);
+        assert!(b.is_enabled());
+        // let go, then on again by someone else: the cycle
+        b.release_torque().unwrap();
+        probe.set_torque(true).unwrap();
+        let o = offs(&arm);
+        b.enable().unwrap();
+        assert!(more(&offs(&arm), &o));
+        // written to through the bus (diagnostics): the cycle
+        b.bus_mut();
+        let o = offs(&arm);
+        b.enable().unwrap();
+        assert!(more(&offs(&arm), &o));
     }
 
     // Letting go of the arm leaves its servos at their top speed for whatever

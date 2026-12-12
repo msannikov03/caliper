@@ -181,8 +181,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio arm: a plan for the arm keeps its links 10 mm apart along its path
   (a run starts up to 2° off and lags up to 10°), and keeps every moving link
   above the surface the arm stands on (z = 0, no margin; only the base stands
-  on it). A pair already that close where the plan starts (the SO-101's wrist
-  and moving jaw always are) is held to contact only, until the path parts it.
+  on it). A pair already that close where the plan starts is held to contact
+  only, until the path parts it. So is a pair that cannot touch anywhere in
+  the range of the one or two joints between them (sampled every degree or
+  finer, so that no point moves 2 mm between samples, each shape grown 1 mm;
+  worked out once per run of the app): the SO-101's wrist and
+  moving jaw, within 10 mm for about half the wrist roll's range but never within
+  2 mm (on a 1° grid). Without this, a plan from a wrist rolled below -5.6° to one above it
+  (Plan home from -17°, say) was refused.
   A plan starting with a link below the surface is refused ("jog it up"), as
   is a robot whose collision shapes did not all load. Each pose where a joint
   turns back is checked too, besides one every degree. On the SO-101, the

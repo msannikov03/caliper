@@ -2367,6 +2367,8 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
     // already close where the plan starts (the arm is there): held to contact
     // only, until they part (checked in path order)
     let mut close: HashSet<_> = query(&wide, first)?.self_pairs.into_iter().collect();
+    // pairs that cannot touch at all: held to contact only, wherever it starts
+    let mut apart = std::collections::HashMap::new();
     let mut check = |q: &[f64], at: &str| -> Result<(), String> {
         let rep = query(&cm, q)?;
         if let Some(&(a, b)) = rep.self_pairs.first() {
@@ -2384,7 +2386,13 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
         }
         let near = query(&wide, q)?;
         close.retain(|p| near.self_pairs.contains(p));
-        match near.self_pairs.iter().find(|p| !close.contains(*p)) {
+        let mut held = |p: &(usize, usize)| {
+            close.contains(p)
+                || *apart
+                    .entry(*p)
+                    .or_insert_with(|| cannot_touch_kept(&model, p.0, p.1))
+        };
+        match near.self_pairs.iter().find(|p| !held(p)) {
             Some(&(a, b)) => Err(format!(
                 "the plan takes {} within {:.0} mm of {} ({at})",
                 name(a),
@@ -2414,6 +2422,214 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
         check(&q, &at)?;
     }
     Ok(())
+}
+
+/// Whether links `a` and `b` cannot touch anywhere in the range of the joints
+/// that move one against the other: at most two revolute joints with limits,
+/// each sampled every degree or finer (see [`joint_step`]), each shape grown
+/// 1 mm. The margin is there for
+/// a run that lags or starts off: it cannot bring such a pair into contact.
+/// The SO-101's wrist and moving jaw are one (across the wrist roll and the
+/// gripper), within 10 mm for half the roll's range.
+fn cannot_touch(model: &Model, a: usize, b: usize) -> bool {
+    let Some(between) = joints_between(model, a, b) else {
+        return false;
+    };
+    const GROWN: f64 = 0.001;
+    let step = joint_step(model, a, b, &between, 2.0 * GROWN);
+    if !(step.is_finite() && step > 0.0) {
+        return false;
+    }
+    let mut ranges = vec![];
+    let mut poses = 1.0;
+    for &j in &between {
+        match model.limits[j] {
+            Some((lo, hi))
+                if model.kind[j] == JointKind::Revolute
+                    && lo.is_finite()
+                    && hi.is_finite()
+                    && lo <= hi =>
+            {
+                let n = ((hi - lo) / step).ceil().max(1.0);
+                poses *= n + 1.0;
+                ranges.push((lo, hi, n as usize))
+            }
+            _ => return false,
+        }
+    }
+    // too many to look at: not worked out, so not held to contact only
+    if poses > CANNOT_TOUCH_POSES_MAX {
+        return false;
+    }
+    let mut two = model.clone();
+    two.collision.retain(|g| g.frame == a || g.frame == b);
+    let cm = CollisionModel::new(Arc::new(two), WorldScene::new(), GROWN);
+    let at = |(lo, hi, n): (f64, f64, usize), i: usize| lo + (hi - lo) * i as f64 / n as f64;
+    let mut q = vec![0.0; model.ndof];
+    let (r0, r1) = (ranges[0], ranges.get(1).copied());
+    // coarse to fine, each pose once: a contact, where there is one, shows
+    // early
+    for stride in [16, 8, 4, 2, 1] {
+        for i in (0..=r0.2).step_by(stride) {
+            for k in (0..=r1.map_or(0, |r| r.2)).step_by(stride) {
+                if stride < 16 && i % (2 * stride) == 0 && k % (2 * stride) == 0 {
+                    continue;
+                }
+                q[between[0]] = at(r0, i);
+                if let Some(r) = r1 {
+                    q[between[1]] = at(r, k);
+                }
+                if cm.query(&q).map_or(true, |r| !r.self_pairs.is_empty()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The most poses [`cannot_touch`] looks at for a pair.
+const CANNOT_TOUCH_POSES_MAX: f64 = 400_000.0;
+
+/// A step for every joint in `between` (at most 1°) such that, from a pose
+/// off the grid to the nearest on it (half a step on each joint), no point of
+/// links `a` and `b` moves `gap` or more: a point r from a joint's axis
+/// moves r·θ for θ of it. r is bounded from the zero pose: a shape's farthest
+/// point from its own origin, plus that origin's distance from the joint
+/// (through the joint after it on the same chain, which turns it about its
+/// own axis).
+fn joint_step(model: &Model, a: usize, b: usize, between: &[usize], gap: f64) -> f64 {
+    use caliper::model::CollisionShape as S;
+    let q0 = vec![0.0; model.ndof];
+    let mut js = vec![Se3::identity(); model.ndof];
+    fk_joints(model, &q0, &mut js);
+    let origin = |j: usize| js[j].0.translation.vector;
+    let moves = |j: usize, f: usize| {
+        let mut k = model.frames[f].anchor;
+        while let Some(x) = k {
+            if x == j {
+                return true;
+            }
+            k = model.parent[x];
+        }
+        false
+    };
+    // farthest a point of the shapes `j` turns is from `from`
+    let reach = |j: usize, from: nalgebra::Vector3<f64>| {
+        model
+            .collision
+            .iter()
+            .filter(|g| (g.frame == a || g.frame == b) && moves(j, g.frame))
+            .map(|g| {
+                let c = (fk_frame(model, &q0, g.frame).0 * g.origin.0)
+                    .translation
+                    .vector;
+                let r = match &g.shape {
+                    S::Box { half } => half.norm(),
+                    S::Sphere { radius } => *radius,
+                    S::Cylinder { radius, length } => radius.hypot(length / 2.0),
+                    S::Capsule { radius, length } => radius + length / 2.0,
+                    S::ConvexHull { points } => {
+                        points.iter().map(|p| p.coords.norm()).fold(0.0, f64::max)
+                    }
+                };
+                (c - from).norm() + r
+            })
+            .fold(0.0, f64::max)
+    };
+    let mut sum = 0.0;
+    for &j in between {
+        // a joint after `j` on its chain turns the shapes too: through it
+        let after = between.iter().copied().find(|&k| {
+            k != j && model.parent[k].is_some() && {
+                let mut x = model.parent[k];
+                let mut found = false;
+                while let Some(p) = x {
+                    if p == j {
+                        found = true;
+                        break;
+                    }
+                    x = model.parent[p];
+                }
+                found
+            }
+        });
+        sum += match after {
+            Some(k) => (origin(k) - origin(j)).norm() + reach(k, origin(k)),
+            None => reach(j, origin(j)),
+        };
+    }
+    // Σ r·(step/2) < gap, with a tenth to spare
+    if sum > 0.0 {
+        (0.9 * 2.0 * gap / sum).min(1f64.to_radians())
+    } else {
+        1f64.to_radians()
+    }
+}
+
+/// [`cannot_touch`], worked out once per process for what it depends on
+/// (the two links' shapes and where they sit, the joints between them): it
+/// takes a while (under a second in a release build).
+fn cannot_touch_kept(model: &Model, a: usize, b: usize) -> bool {
+    use std::hash::{Hash, Hasher};
+    static KEPT: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, bool>>> =
+        std::sync::OnceLock::new();
+    let Some(between) = joints_between(model, a, b) else {
+        return false;
+    };
+    let shapes: Vec<_> = model
+        .collision
+        .iter()
+        .filter(|g| g.frame == a || g.frame == b)
+        .map(|g| (g.frame == a, g))
+        .collect();
+    let joints: Vec<_> = between
+        .iter()
+        .map(|&j| {
+            (
+                model.kind[j],
+                model.parent[j],
+                &model.parent_to_joint[j],
+                model.axis[j],
+                model.limits[j],
+            )
+        })
+        .collect();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!(
+        "{between:?}{:?}{:?}{shapes:?}{joints:?}",
+        model.frames[a], model.frames[b]
+    )
+    .hash(&mut h);
+    let key = h.finish();
+    // held while it is worked out: another asking for it waits, not twice
+    let mut kept = KEPT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *kept.entry(key).or_insert_with(|| cannot_touch(model, a, b))
+}
+
+/// The joints that move link `b` against link `a` (on one chain or the
+/// other, not both), if one or two.
+fn joints_between(model: &Model, a: usize, b: usize) -> Option<Vec<usize>> {
+    let chain = |f: usize| {
+        let mut out = vec![];
+        let mut j = model.frames[f].anchor;
+        while let Some(k) = j {
+            out.push(k);
+            j = model.parent[k];
+        }
+        out
+    };
+    let (ca, cb) = (chain(a), chain(b));
+    let between: Vec<usize> = ca
+        .iter()
+        .filter(|j| !cb.contains(j))
+        .chain(cb.iter().filter(|j| !ca.contains(j)))
+        .copied()
+        .collect();
+    (1..=2).contains(&between.len()).then_some(between)
 }
 
 /// The poses where a joint turns back: the farthest it goes, at both ends of
@@ -5310,6 +5526,45 @@ mod tests {
     // The margin is the gap between two links (each shape grows by half of
     // it): a pose 10 to 20 mm clear passes. A joint turning back within a
     // degree is checked where it turns, so a short poke into contact is seen.
+    #[test]
+    fn a_pair_that_cannot_touch_is_held_to_contact_only() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let f = |n: &str| m.frame_index[n];
+        let (wrist, jaw) = (f("wrist_link"), f("moving_jaw_so101_v1_link"));
+        // the step keeps a point's move under the 2 mm the growth leaves:
+        // the jaw is some 0.1 m from the roll's axis and the gripper's
+        let between = joints_between(&m, wrist, jaw).unwrap();
+        let step = joint_step(&m, wrist, jaw, &between, 0.002);
+        eprintln!("step {:.3} deg", step.to_degrees());
+        assert!(step > 0.5f64.to_radians() && step < 0.95f64.to_radians());
+        let t = std::time::Instant::now();
+        assert!(cannot_touch_kept(&m, wrist, jaw));
+        eprintln!("cannot_touch_kept took {:.2}s", t.elapsed().as_secs_f64());
+        // the wrist rolled below the band where the two are within 10 mm
+        // (from -5.6°): home, and a roll across the whole band, now load
+        let home = vec![0.0; 6];
+        let mut rolled = home.clone();
+        rolled[4] = -0.3;
+        assert_eq!(path_collision(&m, &[rolled.clone(), home.clone()]), Ok(()));
+        let mut far = home.clone();
+        far[4] = 2.8;
+        rolled[4] = -2.7;
+        assert_eq!(path_collision(&m, &[rolled, far]), Ok(()));
+        // the folded pose touches itself: a pair that can touch is not one
+        let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
+        let cm = CollisionModel::new(Arc::new(m.clone()), WorldScene::new(), 0.0);
+        let pairs = cm.query(&folded).unwrap().self_pairs;
+        assert!(!pairs.is_empty());
+        for (a, b) in pairs {
+            eprintln!("folded: {} {}", m.frame_name(a), m.frame_name(b));
+            assert!(!cannot_touch_kept(&m, a, b));
+        }
+        // more than two joints between them: not sampled (the shoulder
+        // and the wrist: the lift, elbow and wrist flex)
+        assert_eq!(joints_between(&m, f("shoulder_link"), wrist), None);
+        assert_eq!(joints_between(&m, wrist, jaw).map(|j| j.len()), Some(2));
+    }
+
     #[test]
     fn a_plan_keeps_its_links_the_margin_apart_and_is_checked_where_it_turns() {
         let arm = raised("collide_arm.urdf");

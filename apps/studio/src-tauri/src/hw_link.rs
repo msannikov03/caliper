@@ -1776,6 +1776,31 @@ mod tests {
         assert!(next("COM3", left));
     }
 
+    // An alarm of any kind (here the supply's) at the session's end leaves no
+    // hold; one at the reconnect refuses the take-over, also once it clears.
+    #[test]
+    fn an_alarm_leaves_no_hold_and_refuses_the_take_over() {
+        let (arm, cal, l) = arm_link(None);
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        l.leave_hold();
+        let left = memo.lock().unwrap().clone().unwrap();
+        arm.set_voltage(2, 4.0);
+        tick(&mut l, 1);
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none(), "an alarm at the end");
+        drop(l);
+        *memo.lock().unwrap() = Some(left);
+        let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut l = LinkState::new(Link::Arm(b), Some(arm.clone()), None, None)
+            .taking_over_hold(memo.clone(), "COM3");
+        arm.set_voltage(2, 7.4);
+        tick(&mut l, 1);
+        assert!(!l.keeps_hold(), "an alarm at the reconnect");
+    }
+
     // Torque on promised to keep the hold: refused with nothing done when it
     // is not kept (limp, or an alarm), taken over when it is.
     #[test]

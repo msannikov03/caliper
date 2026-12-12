@@ -1100,6 +1100,43 @@ mod tests {
     // A backend takes over the hold the one before it kept on the arm (a
     // session ending and the next starting): its enable keeps the torque on.
     // Not after a power cut, nor once a motor let go and was moved.
+    // Someone else, between two sessions, lets the arm go, homes the shoulder
+    // lift across its encoder's zero, restores the calibration and the pose
+    // (a turn retained, the reading as left), and turns the torque on again:
+    // in this firmware model the torque drives the joint a turn away, into its
+    // stop, so the hold is not taken over. Unverified on a real STS3215: it
+    // rests on the torque driving to the goal register.
+    #[test]
+    fn a_retained_turn_under_someone_elses_torque_is_not_taken_over() {
+        let (arm, mut a) = arm();
+        a.enable().unwrap();
+        let left = a.held_raw().unwrap();
+        let cal = *a.calibration();
+        drop(a);
+        let at = arm.snapshot(1);
+        let mut p = FeetechBus::virtual_so101(&arm);
+        p.set_torque(false).unwrap();
+        let off = p.read_register(2, "homing_offset").unwrap();
+        p.write_register(2, "homing_offset", 0).unwrap();
+        arm.hand_to(1, 0.0, 60.0);
+        arm.step(1.0);
+        p.write_register(2, "homing_offset", off).unwrap();
+        arm.hand_to(1, at.joint_deg, 60.0);
+        arm.step(1.0);
+        arm.let_go(1);
+        let s = arm.snapshot(1);
+        assert_eq!(
+            (s.present, s.turns),
+            (at.present, -1),
+            "reads as left, a turn kept"
+        );
+        p.set_torque(true).unwrap();
+        arm.step(1.0);
+        let mut b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        assert!(!b.take_over_hold(left));
+        assert!(!b.enable_kept().unwrap());
+    }
+
     #[test]
     fn a_hold_kept_by_the_backend_before_is_taken_over() {
         let offs = |arm: &VirtualArm| -> Vec<u64> {

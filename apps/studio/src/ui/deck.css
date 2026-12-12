@@ -376,6 +376,8 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
+  /* the row fits the deck at its cap, so the side column can shrink */
+  grid-template-rows: minmax(0, 1fr);
   gap: 16px;
 }
 .pose-grid {
@@ -419,11 +421,33 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  align-self: start;
+  overflow: hidden;
 }
-/* full width under the run bar (alone it keeps to its content) */
+.motion-side .run-bar {
+  flex: none;
+}
+/* full width under the run bar (alone it keeps to its content), one height
+   whatever it shows, shrinking (its body scrolls) when the deck is at its
+   cap: nothing below it moves, nothing in it is cut off */
 .motion-side .plan-report {
   align-self: stretch;
+  flex: 0 1 176px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.motion-side .report-body {
+  min-height: 0;
+  overflow-y: auto;
+}
+.report-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.report-head .sp {
+  flex: 1;
 }
 .run-bar {
   padding: 10px 14px;
@@ -569,6 +593,22 @@
 .run-chart {
   min-width: 0;
   min-height: 0;
+  align-self: start;
+}
+.run-chart-key {
+  margin: 0 0 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.run-chart-key i {
+  display: inline-block;
+  width: 10px;
+  height: 2px;
+  margin: 0 4px 3px 8px;
+  vertical-align: middle;
+}
+.run-chart-key i:first-child {
+  margin-left: 0;
 }
 
 /* the real arm's jog speed */

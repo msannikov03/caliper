@@ -38,6 +38,7 @@ import {
 import type { HwRunReport } from "../hw/hw";
 import { GRIPPER } from "../hw/tipDrag";
 import { EpisodeChart } from "../data/EpisodeChart";
+import { seriesColor } from "../data/episodes";
 import { holdToRun } from "../hw/holdToRun";
 import { Icon } from "./icons";
 import {
@@ -772,27 +773,49 @@ function ReportCard({
   const robot = useStore((s) => s.robot);
   const run = useStore((s) => s.hwRunReport);
   const empty = useStore((s) => !s.traj?.report);
+  const blocked = useStore(hwRunExportBlocked);
+  const busy = useStore((s) => s.hwBusy);
+  const save = useStore((s) => s.hwRunExport);
   if (!robot) return null;
   const showRun = view === "run" && run !== null;
+  // one height whatever it shows (the deck sits on the window's foot: a card
+  // growing as a report lands moved Run up under a still pointer), its
+  // buttons on top (below, a short window cut them off)
   return (
     <div className={`plan-report${!showRun && empty ? " empty" : ""}`}>
-      {run ? (
-        <div className="report-tabs" role="tablist" aria-label="report">
-          <button role="tab" aria-selected={!showRun} onClick={() => onView("plan")}>
-            Last plan
-          </button>
-          <button role="tab" aria-selected={showRun} onClick={() => onView("run")}>
-            Last run
-          </button>
-        </div>
-      ) : (
-        <span className="deck-label">Last plan</span>
-      )}
-      {showRun ? (
-        <RunReport report={run} joint={joint} onJoint={onJoint} chart={chart} onChart={onChart} />
-      ) : (
-        <PlanReport />
-      )}
+      <div className="report-head">
+        {run ? (
+          <div className="report-tabs" role="tablist" aria-label="report">
+            <button role="tab" aria-selected={!showRun} onClick={() => onView("plan")}>
+              Last plan
+            </button>
+            <button role="tab" aria-selected={showRun} onClick={() => onView("run")}>
+              Last run
+            </button>
+          </div>
+        ) : (
+          <span className="deck-label">Last plan</span>
+        )}
+        {showRun && (
+          <>
+            <span className="sp" />
+            <button className="btn small" aria-pressed={chart} onClick={onChart}>
+              {chart ? "Poses" : "Chart"}
+            </button>
+            <button
+              className="btn small"
+              disabled={blocked !== null || busy}
+              title={blocked ?? "save every read: a .csv table, or .json"}
+              onClick={() => void save()}
+            >
+              Export…
+            </button>
+          </>
+        )}
+      </div>
+      <div className="report-body">
+        {showRun ? <RunReport report={run} joint={joint} onJoint={onJoint} /> : <PlanReport />}
+      </div>
     </div>
   );
 }
@@ -804,19 +827,12 @@ function RunReport({
   report: r,
   joint,
   onJoint,
-  chart,
-  onChart,
 }: {
   report: HwRunReport;
   joint: number;
   onJoint: (i: number) => void;
-  chart: boolean;
-  onChart: () => void;
 }) {
   const robot = useStore((s) => s.robot)!;
-  const blocked = useStore(hwRunExportBlocked);
-  const busy = useStore((s) => s.hwBusy);
-  const save = useStore((s) => s.hwRunExport);
   return (
     <>
       <p className="run-sum mono">
@@ -853,19 +869,6 @@ function RunReport({
           ))}
         </tbody>
       </table>
-      <div className="btn-row">
-        <button className="btn small" aria-pressed={chart} onClick={onChart}>
-          {chart ? "Poses" : "Chart"}
-        </button>
-        <button
-          className="btn small"
-          disabled={blocked !== null || busy}
-          title={blocked ?? "save every read: a .csv table, or .json"}
-          onClick={() => void save()}
-        >
-          Export…
-        </button>
-      </div>
     </>
   );
 }
@@ -882,6 +885,12 @@ function RunChart({ report: r, joint }: { report: HwRunReport; joint: number }) 
   const name = robot.jointNames[joint] ?? `joint ${joint + 1}`;
   return (
     <div className="run-chart" aria-label={`${name}: sent against read`}>
+      <p className="run-chart-key">
+        <i style={{ background: seriesColor(0) }} />
+        sent
+        <i style={{ background: seriesColor(1) }} />
+        read · {name}, ° over the time held, s · dashed: its largest gap
+      </p>
       <EpisodeChart
         times={held}
         series={series}

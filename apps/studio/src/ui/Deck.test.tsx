@@ -885,6 +885,25 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(button("Export…").disabled).toBe(true);
   });
 
+  // a short window cut the buttons off below the table (driven 11 Dec)
+  it("Chart and Export… sit in the card's head, above what scrolls; the plan's view has neither", () => {
+    render();
+    const head = host.querySelector(".report-head")!;
+    expect([...head.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Last plan", "Last run", "Chart", "Export…"]);
+    expect(host.querySelector(".report-body .run-errors")).not.toBeNull();
+    expect(host.querySelector(".report-body button.btn")).toBeNull();
+    act(() => tab("Last plan").click());
+    expect([...host.querySelector(".report-head")!.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Last plan", "Last run"]);
+  });
+
+  it("the chart says which line is which", () => {
+    render();
+    act(() => button("Chart").click());
+    expect(host.querySelector(".run-chart-key")?.textContent).toBe(
+      `sentread · ${SO101_JOINTS[2]}, ° over the time held, s · dashed: its largest gap`,
+    );
+  });
+
   it("the worst joint is the one with the largest max", () => {
     expect(worstJoint(R() as never)).toBe(2);
     expect(worstJoint(R({ joints: [{ max: 0.3, rms: 0, atHeld: 0, atT: 0 }, { max: 0.1, rms: 0, atHeld: 0, atT: 0 }] }) as never)).toBe(0);

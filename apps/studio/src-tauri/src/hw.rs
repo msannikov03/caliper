@@ -275,6 +275,18 @@ impl PartialEq for PoseOut {
     }
 }
 
+/// Where the session sends its soft limits: `None` while it cannot jog (no
+/// gate).
+#[derive(Clone, Debug)]
+pub(crate) struct LimitsOut(pub(crate) mpsc::Sender<Option<Vec<(f64, f64)>>>);
+
+impl PartialEq for LimitsOut {
+    // as [`PoseOut`]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What a command asks of the session thread.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HwRequest {
@@ -349,6 +361,11 @@ pub(crate) enum HwRequest {
     /// The pose the arm was last read at, sent to `out`.
     Measured {
         out: PoseOut,
+    },
+    /// Each joint's soft limits, rad, sent to `out`: where a plan's load holds
+    /// the joints it drives.
+    SoftLimits {
+        out: LimitsOut,
     },
     /// A copy of what the run of plan `id` did while held, sent to `out`.
     RunReport {
@@ -1439,6 +1456,20 @@ fn measured_of(st: &AppState, session_id: u64) -> Option<Vec<f64>> {
     rx.try_recv().ok().flatten()
 }
 
+/// The soft limits of session `session_id` (where its plans' driven joints
+/// are held), or `None` with no such session or none it can jog with.
+pub(crate) fn soft_limits_of(st: &AppState, session_id: u64) -> Option<Vec<(f64, f64)>> {
+    let (tx, rx) = mpsc::channel();
+    ask(
+        st,
+        Some(session_id),
+        HwRequest::SoftLimits { out: LimitsOut(tx) },
+    )
+    .ok()?;
+    // sent before the reply: here by now, or never
+    rx.try_recv().ok().flatten()
+}
+
 /// Each joint `drive` leaves alone, in every sample, at its reading in `q`:
 /// the arm keeps it there whatever the plan says. Refused first, as the
 /// session would (so nothing it refuses is hidden): a pose that is not one,
@@ -2101,6 +2132,33 @@ mod tests {
     // in the plan, it loads and runs. Refused before the check, as the
     // session would: a plan moving it, or one 0.5 rad off (a run's start
     // allows 2°).
+    #[test]
+    fn a_session_says_its_soft_limits_once_it_can_jog() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |s| s.enabled && s.jog.is_some());
+        let soft = soft_limits_of(&state, sid).expect("soft limits");
+        let m = so101();
+        assert_eq!(soft.len(), m.ndof);
+        // inside the model's limits, at least 3° in
+        let margin = crate::hw_link::JOG_MARGIN_DEG.to_radians() - 1e-9;
+        for (j, &(lo, hi)) in soft.iter().enumerate() {
+            let (mlo, mhi) = m.limits[j].unwrap();
+            assert!(
+                lo < hi && lo >= mlo + margin && hi <= mhi - margin,
+                "joint {j}: {lo} {hi}"
+            );
+        }
+        // no such session: nothing to say
+        assert_eq!(soft_limits_of(&state, sid + 1), None);
+    }
+
     #[test]
     fn a_joint_a_plan_does_not_drive_is_checked_where_the_arm_is() {
         let state = AppState::default();

@@ -1093,6 +1093,20 @@ struct PlanMoveJReq {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PlanForArmReq {
+    q_start: Vec<f64>,
+    q_goal: Vec<f64>,
+    /// The joints a run drives; the others stay where they start.
+    drive: Vec<bool>,
+    dt: Option<f64>,
+    /// The arm session the plan is for: its soft limits bound the joints the
+    /// plan drives, as its load will hold them.
+    #[serde(default)]
+    session_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PlanMoveLReq {
     q_start: Vec<f64>,
     target: [f64; 16],
@@ -1110,6 +1124,16 @@ struct PlanMoveToPoseReq {
 
 /// Bake every frame's world matrix along the trajectory so the UI plays back
 /// render-only (no per-frame engine round-trips). Uses the SAME FK as get_frames.
+/// A sample period that can be sampled with: dt<=0/NaN would make the count
+/// overflow or allocate unbounded.
+fn sample_dt(dt: f64) -> f64 {
+    if dt.is_finite() && dt > 1e-4 {
+        dt.min(10.0)
+    } else {
+        0.02
+    }
+}
+
 fn sample_to_dto(
     model: &Model,
     traj: &caliper::motion::Trajectory,
@@ -1117,12 +1141,7 @@ fn sample_to_dto(
     tip: usize,
     kind: &str,
 ) -> Result<TrajectoryDto, String> {
-    // clamp the sample period: dt<=0/NaN would make n overflow / allocate unbounded.
-    let dt = if dt.is_finite() && dt > 1e-4 {
-        dt.min(10.0)
-    } else {
-        0.02
-    };
+    let dt = sample_dt(dt);
     let dur = traj.duration();
     let n = ((dur / dt).ceil() as usize).max(1) + 1;
     let mut times = vec![];
@@ -1234,6 +1253,163 @@ fn plan_move_j(
         model.tip_frame(),
         "moveJ",
     )
+}
+
+/// Joint `j`'s limits 3° in, if it has limits that wide: where a plan keeps
+/// it when no arm session says (the session's soft limits are at least as
+/// far in, from the calibration's range too).
+fn keep_inside(model: &Model, j: usize) -> Option<(f64, f64)> {
+    let (lo, hi) = model.limits[j]?;
+    let m = crate::hw_link::JOG_MARGIN_DEG.to_radians();
+    (hi - lo > 2.0 * m).then_some((lo + m, hi - m))
+}
+
+/// Seeds tried in turn for a way around (each plan is the same every time).
+const ARM_PLAN_SEEDS: [u64; 2] = [0xCA11, 0x5EED];
+
+/// A plan for the connected arm (Motion's Plan and Plan home): the straight
+/// joint move when it keeps the arm's rules (see [`path_collision`]), else a
+/// way around under the same rules (each joint not driven held where it
+/// starts), retimed and checked again as its load will check it. Where no way
+/// around can help (the start, the goal itself, the robot's shapes), refused
+/// as the load would refuse it. Off the main thread: a way around takes a
+/// while.
+#[tauri::command]
+async fn plan_for_arm(req: PlanForArmReq, app: tauri::AppHandle) -> Result<TrajectoryDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let model = {
+            let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
+            guard.clone().ok_or("no robot loaded")?
+        };
+        // where the session's load holds the driven joints (none to ask: the
+        // model's limits 3° in, and the load says the rest)
+        let soft = req
+            .session_id
+            .and_then(|sid| crate::hw::soft_limits_of(&st, sid));
+        logged(
+            "plan_for_arm",
+            plan_for_arm_on(&model, &req, soft.as_deref()),
+        )
+    })
+    .await
+    .map_err(|e| format!("the plan did not finish: {e}"))?
+}
+
+/// [`plan_for_arm`]'s work, its driven joints kept within `soft` (the arm
+/// session's soft limits, one per joint), else within [`keep_inside`].
+fn plan_for_arm_on(
+    model: &Model,
+    req: &PlanForArmReq,
+    soft: Option<&[(f64, f64)]>,
+) -> Result<TrajectoryDto, String> {
+    let n = model.ndof;
+    let soft = soft.filter(|s| s.len() == n);
+    // where a driven joint is kept (never past the model's limits)
+    let kept = |j: usize| match soft {
+        Some(s) => {
+            let (lo, hi) = s[j];
+            Some(model.limits[j].map_or((lo, hi), |(a, b)| (lo.max(a), hi.min(b))))
+        }
+        None => keep_inside(model, j),
+    };
+    if req.q_start.len() != n || req.q_goal.len() != n || req.drive.len() != n {
+        return Err(format!("expected {n} joint values"));
+    }
+    if !req.q_start.iter().chain(&req.q_goal).all(|x| x.is_finite()) {
+        return Err("q_start/q_goal contains a non-finite value".into());
+    }
+    if let Some(j) = (0..n).find(|&j| !req.drive[j] && req.q_goal[j] != req.q_start[j]) {
+        return Err(format!(
+            "the plan moves joint {}, which it is not to drive",
+            j + 1
+        ));
+    }
+    // a start or goal past where a driven joint is kept: the load refuses
+    // it (the start is the arm's reading), so it is said here, range and all
+    for j in (0..n).filter(|&j| req.drive[j]) {
+        let Some((lo, hi)) = kept(j) else { continue };
+        let range = format!(
+            "where a plan keeps it ({:.1}° to {:.1}°)",
+            lo.to_degrees(),
+            hi.to_degrees()
+        );
+        let (from, to) = (req.q_start[j], req.q_goal[j]);
+        if !(lo..=hi).contains(&from) {
+            return Err(format!(
+                "joint {} reads {:.1}°, past {range}: jog it inward, then plan again",
+                j + 1,
+                from.to_degrees()
+            ));
+        }
+        if !(lo..=hi).contains(&to) {
+            return Err(format!(
+                "the goal puts joint {} at {:.1}°, past {range}: pick another goal",
+                j + 1,
+                to.to_degrees()
+            ));
+        }
+    }
+    let dt = sample_dt(req.dt.unwrap_or(0.02));
+    let limits = default_limits(model)?;
+    let tip = model.tip_frame();
+    // each segment a straight line in joint space, stopping at its ends: a
+    // plan between poses within the kept ranges stays within them
+    let traj = move_j(model, &req.q_start, &req.q_goal, &limits).map_err(|e| e.to_string())?;
+    let straight = sample_to_dto(model, &traj, dt, tip, "moveJ")?;
+    let why = match path_collision(model, &straight.q) {
+        Ok(()) => return Ok(straight),
+        Err(e) => e,
+    };
+    // a way around helps only a path refused on its way
+    if !why.starts_with("the plan takes") {
+        return Err(why);
+    }
+    let rules = Arc::new(ArmRules::new(model)?);
+    let close = rules.start(&req.q_start)?;
+    // the goal itself refused: no way around helps
+    if let Err(e) = rules.check(&req.q_goal, &mut close.clone(), "at its end") {
+        return Err(format!("{e}: pick another goal"));
+    }
+    let mut last = String::new();
+    for seed in ARM_PLAN_SEEDS {
+        let cfg = PlannerConfig {
+            seed,
+            // as fine as the check: no joint moves more than 1° between two
+            edge_resolution: 1f64.to_radians(),
+            // a way around found takes up to ~2,600 (some 4 s in a release
+            // build); one that is not there stops by about 7 s a seed
+            max_iters: 5_000,
+            ..PlannerConfig::default()
+        };
+        let (r, c) = (rules.clone(), close.clone());
+        let mut planner = Planner::new(Arc::new(model.clone()), WorldScene::new(), cfg)
+            .with_rule(move |q| r.check(q, &mut c.clone(), "").is_ok());
+        for j in 0..n {
+            planner = if !req.drive[j] {
+                planner.holding_joint(j, req.q_start[j])
+            } else if let Some((lo, hi)) = kept(j) {
+                planner.bounding_joint(j, lo, hi)
+            } else {
+                Ok(planner)
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        let path = match planner.plan(&req.q_start, &req.q_goal) {
+            Ok(p) => p,
+            Err(e) => {
+                last = e.to_string();
+                continue;
+            }
+        };
+        let traj = retime_waypoints(&path, &limits, dt).map_err(|e| e.to_string())?;
+        let around = sample_to_dto(model, &traj, dt, tip, "moveJ")?;
+        match path_collision(model, &around.q) {
+            Ok(()) => return Ok(around),
+            Err(e) => last = e,
+        }
+    }
+    Err(format!("{why}; no way around it was found ({last})"))
 }
 
 #[tauri::command]
@@ -2348,84 +2524,141 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             "the plan is too long to check for collisions ({checks:.0} poses, {PATH_CHECKS_MAX:.0} at most)"
         ));
     }
-    let model = Arc::new(model.clone());
-    let cm = CollisionModel::new(model.clone(), WorldScene::new().with_ground(0.0), 0.0);
-    if cm.num_colliders() == 0 {
-        return Err("the robot has no collision shapes, so a plan's path cannot be checked".into());
-    }
-    if let Some(&f) = model.dropped_collider_frames.first() {
-        return Err(format!(
-            "some of the robot's collision shapes did not load ({}'s), so a plan's path cannot be checked",
-            model.frame_name(f)
-        ));
-    }
-    let wide = CollisionModel::new(model.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
-    let name = |f: usize| model.frame_name(f).to_string();
-    let query = |c: &CollisionModel, q: &[f64]| c.query(q).map_err(|e| e.to_string());
-    // a link that moves; the base is fixed to the world and stands on the surface
-    let moving = |f: &&usize| model.frames[**f].anchor.is_some();
+    let rules = ArmRules::new(model)?;
     // already close where the plan starts (the arm is there): held to contact
     // only, until they part (checked in path order)
-    let mut close: HashSet<_> = query(&wide, first)?.self_pairs.into_iter().collect();
-    // pairs that cannot touch at all: held to contact only, wherever it starts
-    let mut apart = std::collections::HashMap::new();
-    let mut check = |q: &[f64], at: &str| -> Result<(), String> {
-        let rep = query(&cm, q)?;
+    let mut close = rules.start(first)?;
+    for (q, at) in path_poses(samples, &turns, step) {
+        rules.check(&q, &mut close, &at)?;
+    }
+    Ok(())
+}
+
+/// The rules a plan for the arm keeps, pose by pose (see [`path_collision`]):
+/// no contact with itself, every link that moves above the surface it stands
+/// on (z = 0; the base stands on it), and links [`SELF_MARGIN_M`] apart.
+pub(crate) struct ArmRules {
+    model: Arc<Model>,
+    /// Contact, the arm with itself and with the surface.
+    cm: CollisionModel,
+    /// Each shape grown by half the margin: a pair it finds is within it.
+    wide: CollisionModel,
+    /// The pairs looked up with [`cannot_touch_kept`], as found.
+    apart: Mutex<std::collections::HashMap<(usize, usize), bool>>,
+}
+
+impl ArmRules {
+    /// Refused for a robot whose collision shapes did not all load (or that
+    /// has none): nothing could be checked.
+    pub(crate) fn new(model: &Model) -> Result<Self, String> {
+        let model = Arc::new(model.clone());
+        let cm = CollisionModel::new(model.clone(), WorldScene::new().with_ground(0.0), 0.0);
+        if cm.num_colliders() == 0 {
+            return Err(
+                "the robot has no collision shapes, so a plan's path cannot be checked".into(),
+            );
+        }
+        if let Some(&f) = model.dropped_collider_frames.first() {
+            return Err(format!(
+                "some of the robot's collision shapes did not load ({}'s), so a plan's path cannot be checked",
+                model.frame_name(f)
+            ));
+        }
+        let wide = CollisionModel::new(model.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
+        Ok(ArmRules {
+            model,
+            cm,
+            wide,
+            apart: Mutex::default(),
+        })
+    }
+
+    fn name(&self, f: usize) -> String {
+        self.model.frame_name(f).to_string()
+    }
+
+    /// Links `a` and `b` cannot touch at all (see [`cannot_touch`]).
+    fn apart(&self, (a, b): (usize, usize)) -> bool {
+        let lock = || self.apart.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&v) = lock().get(&(a, b)) {
+            return v;
+        }
+        // worked out with the map free (see [`cannot_touch_kept`])
+        let v = cannot_touch_kept(&self.model, a, b);
+        lock().insert((a, b), v);
+        v
+    }
+
+    /// A link that moves: the base is fixed to the world and stands on the
+    /// surface.
+    fn moving(&self, f: usize) -> bool {
+        self.model.frames[f].anchor.is_some()
+    }
+
+    /// Where a plan starts is where the arm is: that pose touching itself, or
+    /// with a link below the surface, is the arm's reading (to jog clear
+    /// first), not something the plan does. The pairs already within the
+    /// margin there, to be held to contact only while they stay so.
+    pub(crate) fn start(&self, q: &[f64]) -> Result<HashSet<(usize, usize)>, String> {
+        let start = self.cm.query(q).map_err(|e| e.to_string())?;
+        if let Some(&(a, b)) = start.self_pairs.first() {
+            return Err(format!(
+                "the arm reads as touching itself where the plan starts ({} and {}): jog it clear, then plan again",
+                self.name(a),
+                self.name(b)
+            ));
+        }
+        if let Some(&f) = start.world_hits.iter().find(|&&f| self.moving(f)) {
+            return Err(format!(
+                "the arm reads as below the surface it stands on where the plan starts ({}): jog it up, then plan again",
+                self.name(f)
+            ));
+        }
+        let near = self.wide.query(q).map_err(|e| e.to_string())?;
+        Ok(near.self_pairs.into_iter().collect())
+    }
+
+    /// Pose `q` (said as `at`) against the rules, the pairs in `close` held
+    /// to contact only; those no longer within the margin leave `close`.
+    pub(crate) fn check(
+        &self,
+        q: &[f64],
+        close: &mut HashSet<(usize, usize)>,
+        at: &str,
+    ) -> Result<(), String> {
+        let rep = self.cm.query(q).map_err(|e| e.to_string())?;
         if let Some(&(a, b)) = rep.self_pairs.first() {
             return Err(format!(
                 "the plan takes the arm into itself ({} and {}, {at})",
-                name(a),
-                name(b)
+                self.name(a),
+                self.name(b)
             ));
         }
-        if let Some(&f) = rep.world_hits.iter().find(moving) {
+        if let Some(&f) = rep.world_hits.iter().find(|&&f| self.moving(f)) {
             return Err(format!(
                 "the plan takes {} below the surface the arm stands on ({at})",
-                name(f)
+                self.name(f)
             ));
         }
-        let near = query(&wide, q)?;
+        let near = self.wide.query(q).map_err(|e| e.to_string())?;
         close.retain(|p| near.self_pairs.contains(p));
-        // one that cannot touch, as worked out over the joints' limits:
-        // only where those joints are within them (a joint a plan does not
-        // drive is where the arm reads it, which may be past them)
-        let mut held = |p: &(usize, usize)| {
-            close.contains(p)
-                || (*apart
-                    .entry(*p)
-                    .or_insert_with(|| cannot_touch_kept(&model, p.0, p.1))
-                    && within_limits_between(&model, p.0, p.1, q))
+        // pairs that cannot touch, as worked out over the joints' limits:
+        // held to contact only, wherever it starts, but only where those
+        // joints are within them (a joint a plan does not drive is where the
+        // arm reads it, which may be past them)
+        let held = |p: &(usize, usize)| {
+            close.contains(p) || (self.apart(*p) && within_limits_between(&self.model, p.0, p.1, q))
         };
         match near.self_pairs.iter().find(|p| !held(p)) {
             Some(&(a, b)) => Err(format!(
                 "the plan takes {} within {:.0} mm of {} ({at})",
-                name(a),
+                self.name(a),
                 SELF_MARGIN_M * 1000.0,
-                name(b)
+                self.name(b)
             )),
             None => Ok(()),
         }
-    };
-    // where it starts is where the arm is: that pose touching is the arm's
-    // reading (a parked arm can read so), not something the plan does
-    let start = query(&cm, first)?;
-    if let Some(&(a, b)) = start.self_pairs.first() {
-        return Err(format!(
-            "the arm reads as touching itself where the plan starts ({} and {}): jog it clear, then plan again",
-            name(a),
-            name(b)
-        ));
     }
-    if let Some(&f) = start.world_hits.iter().find(moving) {
-        return Err(format!(
-            "the arm reads as below the surface it stands on where the plan starts ({}): jog it up, then plan again",
-            name(f)
-        ));
-    }
-    for (q, at) in path_poses(samples, &turns, step) {
-        check(&q, &at)?;
-    }
-    Ok(())
 }
 
 /// Whether links `a` and `b` cannot touch anywhere in the range of the joints
@@ -4444,6 +4677,7 @@ pub fn run() {
             analyze,
             solve_ik_governed,
             plan_move_j,
+            plan_for_arm,
             plan_move_l,
             save_pose,
             list_poses,
@@ -5549,6 +5783,165 @@ mod tests {
     // The margin is the gap between two links (each shape grows by half of
     // it): a pose 10 to 20 mm clear passes. A joint turning back within a
     // degree is checked where it turns, so a short poke into contact is seen.
+    fn arm_req(a: &[f64], b: &[f64]) -> PlanForArmReq {
+        PlanForArmReq {
+            q_start: a.to_vec(),
+            q_goal: b.to_vec(),
+            drive: vec![true, true, true, true, true, false],
+            dt: None,
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn a_plan_for_the_arm_goes_around_where_the_straight_move_breaks_the_rules() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b), None) {
+            Ok(_) => panic!("planned {a:?} to {b:?}"),
+            Err(e) => e,
+        };
+        // the straight move takes the gripper through the table
+        let a = vec![
+            1.8533023812276515,
+            0.3453064803192514,
+            0.10163979788310962,
+            0.7752456477908527,
+            0.8589468064351911,
+            0.0,
+        ];
+        let b = vec![
+            0.3484057057573682,
+            0.5969308123917814,
+            0.17681134848832358,
+            -0.2666805532366707,
+            0.19437896012438483,
+            0.0,
+        ];
+        let limits = default_limits(&m).unwrap();
+        let tr = move_j(&m, &a, &b, &limits).unwrap();
+        let straight = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();
+        let e = path_collision(&m, &straight.q).unwrap_err();
+        assert!(e.contains("below the surface the arm stands on"), "{e}");
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b), None).unwrap();
+        // from where the arm is, to the goal, as its load will check it, the
+        // gripper held, the driven joints 3° inside their limits
+        assert_eq!(d.q.first(), Some(&a));
+        let end = d.q.last().unwrap();
+        assert!(
+            end.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9),
+            "{end:?}"
+        );
+        assert_eq!(path_collision(&m, &d.q), Ok(()));
+        assert!(d.q.iter().all(|q| q[5] == a[5]));
+        for j in 0..5 {
+            let (lo, hi) = keep_inside(&m, j).unwrap();
+            assert!(d.q.iter().all(|q| (lo..=hi).contains(&q[j])), "joint {j}");
+        }
+        // a start within 3° of a joint's limit: refused as the load refuses
+        // it, before any search
+        let mut edge = a.clone();
+        edge[0] = 1.90;
+        let e = err(&m, &edge, &b);
+        assert!(
+            e.starts_with(
+                "joint 1 reads 108.9°, past where a plan keeps it (-107.0° to 107.0°): jog it inward"
+            ),
+            "{e}"
+        );
+        let mut far = b.clone();
+        far[0] = -1.90;
+        let e = err(&m, &a, &far);
+        assert!(e.contains("the goal puts joint 1 at -108.9°"), "{e}");
+        // what dt says it is sampled at, whatever was asked
+        let mut req = arm_req(&a, &b);
+        req.dt = Some(1e-12);
+        assert_eq!(plan_for_arm_on(&m, &req, None).unwrap().dt, 0.02);
+        // the arm session's soft limits (its calibration's range, narrower
+        // than the model's): the way around keeps the driven joints in them
+        let mut soft: Vec<(f64, f64)> = (0..6).map(|j| keep_inside(&m, j).unwrap()).collect();
+        soft[0] = (0.15, 1.86);
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b), Some(&soft)).unwrap();
+        assert_eq!(path_collision(&m, &d.q), Ok(()));
+        for (j, &(lo, hi)) in soft.iter().enumerate().take(5) {
+            assert!(d.q.iter().all(|q| (lo..=hi).contains(&q[j])), "joint {j}");
+        }
+        // and a start past them is said with them
+        soft[0] = (-1.0, 1.5);
+        let e = match plan_for_arm_on(&m, &arm_req(&a, &b), Some(&soft)) {
+            Ok(_) => panic!("planned from past the soft limits"),
+            Err(e) => e,
+        };
+        assert!(
+            e.contains("joint 1 reads 106.2°, past where a plan keeps it (-57.3° to 85.9°)"),
+            "{e}"
+        );
+        // limits past the model's (a session opened under another model):
+        // held to the model's
+        soft[0] = (-3.0, 3.0);
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b), Some(&soft)).unwrap();
+        assert_eq!(path_collision(&m, &d.q), Ok(()));
+        // limits for another arm (a joint count not the model's): not used
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b), Some(&soft[..3])).unwrap();
+        assert_eq!(path_collision(&m, &d.q), Ok(()));
+    }
+
+    #[test]
+    fn a_plan_for_the_arm_is_the_straight_move_where_that_keeps_the_rules() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        // a goal past where a driven joint is kept, the straight move to it
+        // clear of everything: refused, not handed to a load that refuses it
+        let mut wide = vec![0.0; 6];
+        wide[0] = 108f64.to_radians();
+        match plan_for_arm_on(&m, &arm_req(&[0.0; 6], &wide), None) {
+            Ok(_) => panic!("planned past the kept range"),
+            Err(e) => assert_eq!(
+                e,
+                "the goal puts joint 1 at 108.0°, past where a plan keeps it (-107.0° to 107.0°): pick another goal"
+            ),
+        }
+        let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b), None) {
+            Ok(_) => panic!("planned {a:?} to {b:?}"),
+            Err(e) => e,
+        };
+        let home = vec![0.0; 6];
+        let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
+        let d = plan_for_arm_on(&m, &arm_req(&home, &near), None).unwrap();
+        let limits = default_limits(&m).unwrap();
+        let tr = move_j(&m, &home, &near, &limits).unwrap();
+        let straight = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();
+        assert_eq!(d.q, straight.q);
+        // the goal itself refused: no way around is looked for
+        let low = vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let e = err(&m, &home, &low);
+        assert!(
+            e.contains("below the surface")
+                && e.contains("at its end")
+                && e.contains("pick another goal"),
+            "{e}"
+        );
+        let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
+        let e = err(&m, &home, &folded);
+        assert!(e.contains("pick another goal"), "{e}");
+        // where it starts is the arm's reading: jog it clear first
+        let e = err(&m, &low, &home);
+        assert!(
+            e.contains("where the plan starts") && e.contains("jog it up"),
+            "{e}"
+        );
+        // a joint it is not to drive, moved; the wrong length; no number
+        let mut grip = near.clone();
+        grip[5] = 0.3;
+        let e = err(&m, &home, &grip);
+        assert!(e.contains("joint 6, which it is not to drive"), "{e}");
+        assert!(err(&m, &home, &near[..5]).contains("expected 6"));
+        let mut nan = near.clone();
+        nan[1] = f64::NAN;
+        assert!(err(&m, &home, &nan).contains("non-finite"));
+        // the SO-101 without its meshes: nothing to plan around with
+        let e = err(&so101(), &home, &near);
+        assert!(e.contains("no collision shapes"), "{e}");
+    }
+
     #[test]
     fn a_pair_that_cannot_touch_is_held_to_contact_only() {
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();

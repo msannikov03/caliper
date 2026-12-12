@@ -1146,7 +1146,7 @@ describe("a plan run on the arm", () => {
       expect(Object.keys(invoked("hw_run_export")[0][1] as object).sort()).toEqual(Object.keys(wire.runExportReq).sort());
       expect(Object.keys(reports()[0] as object).sort()).toEqual(["id", "sessionId"]);
       // said beside Export: the file's name, for this report
-      expect(useStore.getState().hwRunSaved).toEqual({ id, name: "a.csv" });
+      expect(useStore.getState().hwRunSaved).toEqual({ id, rows: REP(id).rows, name: "a.csv" });
       vi.mocked(save).mockResolvedValueOnce(null);
       await useStore.getState().hwRunExport();
       expect(invoked("hw_run_export")).toHaveLength(1);

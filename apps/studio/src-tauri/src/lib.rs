@@ -86,6 +86,11 @@ struct AppState {
     /// Held while a disconnect lets go of the port (joins the session's thread):
     /// a connect waits for it before it opens one.
     hw_ending: Mutex<()>,
+    /// The newest plan id asked to load on the arm, and its session (plan ids
+    /// grow within one; a reloaded UI counts from 1 again, on a new one): a
+    /// plan whose collision check ends after a newer one's was asked for, even
+    /// one that check refused, is not loaded over the plan on the arm.
+    hw_run_asked: Mutex<(u64, u64)>,
     /// A Stop not yet cleared, whatever session latched it: the next connect
     /// starts stopped (decision 19.3). The virtual arm's apart: clearing a Stop
     /// there does not clear one latched on a real arm.

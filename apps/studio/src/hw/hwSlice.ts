@@ -120,7 +120,7 @@ export interface HwSlice {
   hwRunReport: HwRunReport | null;
   /** the last run report saved, and the file's name: said beside Export
    *  (the session writes it; nothing else showed it went through) */
-  hwRunSaved: { id: number; name: string } | null;
+  hwRunSaved: { id: number; rows: number; name: string } | null;
   /** Load `traj` (a Motion plan made from the arm's reading) to run on the
    *  arm: its path checked for the arm hitting itself, its arm joints against
    *  the soft limits; the gripper is not driven. Not through the busy flag
@@ -1023,7 +1023,8 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       if (typeof path !== "string" || !still(get, sid)) return; // cancelled, busy, or gone
       const done = await request(get, set, "hw_run_export", { id: r.id, path });
       // undefined: refused (said in the Arm card) or the session gone
-      if (done !== undefined) set({ hwRunSaved: { id: r.id, name: path.split(/[\\/]/).pop() ?? path } });
+      // its rows as saved: a run held on afterwards (more rows) is not saved
+      if (done !== undefined) set({ hwRunSaved: { id: r.id, rows: r.rows, name: path.split(/[\\/]/).pop() ?? path } });
     },
 
     hwJogRelease(hold) {

@@ -58,6 +58,7 @@ const event = (p: Partial<HwStateEvent> = {}): HwStateEvent => ({
   holding: true,
   enabled: true,
   estopped: false,
+  keepsHold: false,
   readHz: 98,
   readErrors: 0,
   ...p,
@@ -158,6 +159,25 @@ describe("controls", () => {
     // it holds, but nothing moves it until the torque is turned on again: said
     expect(cleared.detail).toMatch(/not turned on since a Stop.*Torque off, then on/);
     expect(cleared.doctor.disabled).toBe(true);
+  });
+
+  // held by this app since its own torque-on (after a Stop and Clear, or a
+  // reconnect that took the hold over): Torque on takes it over, nothing limp
+  it("offers Torque on for an arm this app holds since its own torque-on", () => {
+    const all = motors(Array(6).fill(true));
+    const kept = hwControls(info({ holding: true, enabled: false, keepsHold: true, motors: all, link: "arm" }));
+    expect(kept.torque).toMatchObject({ label: "Torque on", on: true, disabled: false });
+    expect(kept.torque.title).toContain("the torque stays on");
+    expect(kept.detail).toMatch(/Torque on takes it over without letting go/);
+    // stopped: Clear first, and the torque button lets go as before
+    const stopped = hwControls(info({ holding: true, enabled: false, keepsHold: true, estopped: true, motors: all, link: "arm" }));
+    expect(stopped.torque.label).toBe("Torque off");
+    // enabled already, or partly holding: not offered
+    const on = hwControls(info({ holding: true, enabled: true, keepsHold: true, motors: all, link: "arm" }));
+    expect(on.torque.label).toBe("Torque off");
+    const part = motors([true, true, false, true, true, true]);
+    const partly = hwControls(info({ holding: true, enabled: false, keepsHold: true, motors: part, link: "arm" }));
+    expect(partly.torque.label).toBe("Torque off");
   });
 
   it("refuses Torque on while stopped and limp", () => {

@@ -209,7 +209,7 @@ function Connected() {
     }
     window.clearTimeout(timer.current);
     setConfirming(false);
-    void torque(c.torque.on);
+    void (c.torque.keep ? torque(true, true) : torque(c.torque.on));
   };
   return (
     <div className="card hw-card" data-tour="hw-card">

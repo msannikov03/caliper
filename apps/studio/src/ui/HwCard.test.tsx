@@ -38,6 +38,7 @@ const connected = (p: Partial<HwInfo> = {}): HwInfo => ({
   holding: true,
   enabled: true,
   estopped: false,
+  keepsHold: false,
   motors: motors(true),
   readHz: 99,
   readErrors: 0,
@@ -206,6 +207,13 @@ describe("a connected arm", () => {
     S.loading = true;
     render(<HwCard />);
     expect(button("Connect").disabled).toBe(true);
+  });
+
+  it("a hold kept from before is taken over by asking to keep it, never the torque cycle", () => {
+    S.hw = connected({ enabled: false, keepsHold: true });
+    render(<HwCard />);
+    act(() => button("Torque on").click());
+    expect(S.hwTorque).toHaveBeenCalledWith(true, true);
   });
 
   it("lets the virtual arm go at once", () => {

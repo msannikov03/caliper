@@ -173,6 +173,9 @@ pub struct HwStateEvent {
     /// motion commands, when there are any, are accepted.
     enabled: bool,
     estopped: bool,
+    /// Torque On now keeps the torque on: this app has held the arm since its
+    /// own torque-on, this session or the one before (no limp window).
+    keeps_hold: bool,
     /// Reads per second achieved over the last second.
     read_hz: f64,
     /// State reads that failed this session, retries and all: how good the link is.
@@ -265,6 +268,9 @@ impl PartialEq for LogOut {
 pub(crate) enum HwRequest {
     /// Hold where the arm is.
     TorqueOn,
+    /// Take over the hold this app keeps (the torque kept on): refused, with
+    /// nothing written, when it is no longer there (never the torque cycle).
+    TorqueKeep,
     /// Let go: the arm goes limp.
     TorqueOff,
     /// Hold and latch until cleared.
@@ -645,6 +651,7 @@ fn run<E: HwEmitter>(
                         holding: holding(&torque),
                         enabled: link.is_enabled(),
                         estopped: link.is_estopped(),
+                        keeps_hold: link.keeps_hold(),
                         read_hz: hz,
                         read_errors,
                         calib: link.calib(),
@@ -683,6 +690,11 @@ fn run<E: HwEmitter>(
         Some(left) => format!("error: {left}"),
         None => reason,
     };
+    // a clean end leaves its hold for the next connect to take over (an error
+    // end leaves none: the arm's state is not known)
+    if !reason.starts_with("error") {
+        link.leave_hold();
+    }
     // a session that failed says why, as the doctor sees it
     let findings = if reason.starts_with("error") {
         link.doctor()
@@ -953,8 +965,11 @@ pub(crate) fn connect_on<E: HwEmitter>(
         return Err(called_off());
     }
     let link = match open(&req, cal, state)? {
-        // a Stop never cleared outlives the session it latched on
-        Ok(l) => l.remembering_stop(stop_memo_for(state, &req.port)),
+        // a Stop never cleared outlives the session it latched on, and the hold
+        // the session before kept on this arm is taken over
+        Ok(l) => l
+            .remembering_stop(stop_memo_for(state, &req.port))
+            .taking_over_hold(state.hw_left_held.clone(), &req.port),
         Err(refused) => return Ok(refused),
     };
     let watch = (state.model_gen.clone(), robot_gen);
@@ -1085,11 +1100,16 @@ pub async fn hw_disconnect(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Torque on: the arm holds where it is. Off: it goes limp.
 #[tauri::command]
-pub async fn hw_torque(session_id: u64, on: bool, app: tauri::AppHandle) -> Result<(), String> {
-    let req = if on {
-        HwRequest::TorqueOn
-    } else {
-        HwRequest::TorqueOff
+pub async fn hw_torque(
+    session_id: u64,
+    on: bool,
+    keep: Option<bool>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let req = match (on, keep.unwrap_or(false)) {
+        (true, true) => HwRequest::TorqueKeep,
+        (true, false) => HwRequest::TorqueOn,
+        (false, _) => HwRequest::TorqueOff,
     };
     blocking(app, move |st| {
         crate::logged("hw_torque", ask(st, Some(session_id), req).map(drop))
@@ -2207,6 +2227,7 @@ mod tests {
             holding: true,
             enabled: true,
             estopped: false,
+            keeps_hold: true,
             read_hz: 99.5,
             read_errors: 1,
             link: "arm",
@@ -2971,6 +2992,46 @@ mod tests {
             &stop_memo_for(&state, "/dev/ttyACM0"),
             &stop_memo_for(&state, "COM3")
         ));
+    }
+
+    // The hold a session's clean end leaves is taken over by the next connect:
+    // Torque On keeps the torque on (no limp window). Not after a power cut.
+    #[test]
+    fn a_reconnect_takes_over_the_hold_the_session_before_left() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("a first state", |_| true);
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("held", |s| s.enabled && s.keeps_hold);
+        disconnect(&state).unwrap();
+        let arm = state.hw_virtual.lock().unwrap().as_ref().unwrap().0.clone();
+        let offs = || {
+            (0..6)
+                .map(|i| arm.snapshot(i).torque_offs)
+                .collect::<Vec<_>>()
+        };
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("taken over", |s| s.holding && !s.enabled && s.keeps_hold);
+        let o = offs();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        assert_eq!(offs(), o, "kept on");
+        disconnect(&state).unwrap();
+        arm.power_cycle();
+        let out = Collect::default();
+        connect_on(&state, virt(), out.clone()).unwrap();
+        out.until("limp, nothing taken over", |s| {
+            s.motors.len() == 6 && !s.holding && !s.keeps_hold
+        });
+        disconnect(&state).unwrap();
     }
 
     // A connect waits out a disconnect before it takes the old session from the

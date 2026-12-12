@@ -40,6 +40,7 @@ const STATE = {
   holding: 1,
   enabled: 1,
   estopped: 1,
+  keepsHold: 1,
   readHz: 1,
   readErrors: 1,
   calib: 1,

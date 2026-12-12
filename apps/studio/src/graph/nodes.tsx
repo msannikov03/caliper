@@ -165,10 +165,10 @@ function ConfigSliders({ id, q }: { id: string; q: number[] }) {
     <div className="gconf">
       <button
         className="btn small nodrag gconf-use"
-        title="set from the robot's pose on screen (coming from Jog or Motion with the arm: where it was last read)"
+        title="set from the robot's pose on screen: the arm's last reading, coming from Jog or Motion with it (until a graph run plays)"
         // the store's pose: Graph mode has no arm session (leaving Jog or
         // Motion ends it, the arm left as it is), and the pose stays its last
-        // reading, so a program set from it starts where the arm stands
+        // reading until a run here plays a clip (then it is the clip's)
         onClick={() => update(id, { q: useStore.getState().q.slice() })}
       >
         Use current pose

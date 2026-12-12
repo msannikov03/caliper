@@ -117,7 +117,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   ends (joint 1)"), as are clips at different time steps. Start Config and
   Named Config have **Use current pose**, which sets them from the robot's
   pose on screen: coming from Jog or Motion with the arm, where it was last
-  read (Graph mode itself has no arm session).
+  read, until a graph run plays (Graph mode itself has no arm session).
 - Studio: a graph program runs on the arm. The clip a graph's View showed is
   kept with the graph it came from; in Motion, with the arm connected, it is a
   card among the poses: **Load** shows it as the plan and loads it to Run (hold

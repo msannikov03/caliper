@@ -5509,6 +5509,75 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn probe_wrist_jaw_grid() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let arc = Arc::new(m.clone());
+        let cm = CollisionModel::new(arc.clone(), WorldScene::new(), 0.0);
+        let wide = CollisionModel::new(arc.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
+        let mut pairs: std::collections::BTreeMap<(String, String), (usize, usize)> = Default::default();
+        let (nr, ng) = (57, 20);
+        for flex in [-1.6, 0.0, 1.6] {
+            for i in 0..=nr {
+                let roll = -2.74385 + (2.84121 + 2.74385) * i as f64 / nr as f64;
+                let mut line = String::new();
+                for g in 0..=ng {
+                    let grip = -0.174533 + (1.74533 + 0.174533) * g as f64 / ng as f64;
+                    let q = vec![0.0, 0.0, 0.0, flex, roll, grip];
+                    let c = cm.query(&q).unwrap().self_pairs;
+                    let w = wide.query(&q).unwrap().self_pairs;
+                    for p in &w {
+                        let e = pairs.entry((m.frame_name(p.0).into(), m.frame_name(p.1).into())).or_default();
+                        e.1 += 1;
+                        if c.contains(p) { e.0 += 1; }
+                    }
+                    line.push(if !c.is_empty() { 'X' } else if !w.is_empty() { 'o' } else { '.' });
+                }
+                if flex == 0.0 && i % 4 == 0 { eprintln!("roll {roll:+.2} {line}"); }
+            }
+        }
+        eprintln!("cells per flex {}", (nr + 1) * (ng + 1));
+        for (k, v) in pairs { eprintln!("PAIR {k:?} contact {} within {}", v.0, v.1); }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_wrist_band() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let home = vec![0.0; 6];
+        for r in [-0.3, -0.1, -0.05, -0.02] {
+            let mut q = home.clone();
+            q[4] = r;
+            eprintln!("HOME from roll {r}: {:?}", path_collision(&m, &[q.clone(), home.clone()]));
+        }
+        let arc = Arc::new(m.clone());
+        let wide = CollisionModel::new(arc.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
+        let near = |r: f64, g: f64| !wide.query(&[0.0, 0.0, 0.0, 0.0, r, g]).unwrap().self_pairs.is_empty();
+        for g in [-0.174533, 0.0, 0.8, 1.74533] {
+            let (mut lo, mut hi) = (-0.39, 0.0);
+            if near(lo, g) || !near(hi, g) { eprintln!("EDGE g={g}: not bracketed ({} {})", near(lo, g), near(hi, g)); continue; }
+            for _ in 0..40 { let mid = (lo + hi) / 2.0; if near(mid, g) { hi = mid } else { lo = mid } }
+            eprintln!("EDGE g={g}: margin band starts at roll {:.4} rad ({:.2} deg)", hi, hi.to_degrees());
+        }
+        // fine grid: roll and gripper at <= 1 deg, contact with 1 mm per hull
+        let tight = CollisionModel::new(arc.clone(), WorldScene::new(), 0.001);
+        let cm = CollisionModel::new(arc, WorldScene::new(), 0.0);
+        let (lr, ur, lg, ug) = (-2.74385f64, 2.84121f64, -0.174533f64, 1.74533f64);
+        let nr = ((ur - lr).to_degrees()).ceil() as usize;
+        let ng = ((ug - lg).to_degrees()).ceil() as usize;
+        let (mut t, mut c, mut n) = (0, 0, 0);
+        for i in 0..=nr {
+            for k in 0..=ng {
+                let q = [0.0, 0.0, 0.0, 0.0, lr + (ur - lr) * i as f64 / nr as f64, lg + (ug - lg) * k as f64 / ng as f64];
+                n += 1;
+                if !tight.query(&q).unwrap().self_pairs.is_empty() { t += 1; }
+                if !cm.query(&q).unwrap().self_pairs.is_empty() { c += 1; }
+            }
+        }
+        eprintln!("FINE {n} poses ({nr}x{ng} steps): within 2 mm {t}, contact {c}");
+    }
+
+    #[test]
+    #[ignore]
     fn probe_plan_for_arm() {
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
         let lim: Vec<(f64, f64)> = m.limits.iter().map(|l| l.unwrap()).collect();

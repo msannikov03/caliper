@@ -382,6 +382,10 @@ fn not_connected() -> String {
 
 pub(crate) struct HwSession {
     pub(crate) id: u64,
+    /// The app's memory of a Stop on this session's kind of arm (see
+    /// [`stop_memo_for`]): set by the Stop command itself, before the request
+    /// is queued, so a Stop the session's last drain misses is still kept.
+    stop_memo: Option<Arc<AtomicBool>>,
     mailbox: Mailbox,
     stop: Arc<AtomicBool>,
     superseded: Arc<AtomicBool>,
@@ -428,6 +432,7 @@ impl HwSession {
             .map_err(|e| format!("failed to start the hardware thread: {e}"))?;
         Ok(HwSession {
             id,
+            stop_memo: None,
             mailbox,
             stop,
             superseded,
@@ -948,11 +953,13 @@ pub(crate) fn connect_on<E: HwEmitter>(
         return Err(called_off());
     }
     let link = match open(&req, cal, state)? {
-        Ok(l) => l,
+        // a Stop never cleared outlives the session it latched on
+        Ok(l) => l.remembering_stop(stop_memo_for(state, &req.port)),
         Err(refused) => return Ok(refused),
     };
     let watch = (state.model_gen.clone(), robot_gen);
-    let session = HwSession::start_watched(link, model, Some(watch), emitter)?;
+    let mut session = HwSession::start_watched(link, model, Some(watch), emitter)?;
+    session.stop_memo = Some(stop_memo_for(state, &req.port));
     let id = session.id;
     // installed holding both slots, in the order live_start takes them, so a live
     // simulation cannot have started unseen while this one connected
@@ -1095,10 +1102,29 @@ pub async fn hw_torque(session_id: u64, on: bool, app: tauri::AppHandle) -> Resu
 /// safe; dropping a Stop is not).
 #[tauri::command]
 pub async fn hw_stop(app: tauri::AppHandle) -> Result<(), String> {
-    blocking(app, |st| {
-        crate::logged("hw_stop", ask(st, None, HwRequest::Stop).map(drop))
-    })
-    .await
+    blocking(app, |st| crate::logged("hw_stop", stop_on(st))).await
+}
+
+/// The app's memory of a Stop for an arm on `port`: the virtual arm's, or
+/// every real port's (one cleared on the virtual arm leaves a real arm's).
+fn stop_memo_for(st: &AppState, port: &str) -> Arc<AtomicBool> {
+    if port == VIRTUAL {
+        st.hw_stopped_virtual.clone()
+    } else {
+        st.hw_stopped_real.clone()
+    }
+}
+
+/// [`hw_stop`]'s work: the Stop kept for the next connect first (a session
+/// ending as it is pressed may never serve it), then sent.
+fn stop_on(st: &AppState) -> Result<(), String> {
+    {
+        let slot = st.hw.lock().map_err(|_| "state lock poisoned")?;
+        if let Some(memo) = slot.as_ref().and_then(|s| s.stop_memo.as_ref()) {
+            memo.store(true, Ordering::Release);
+        }
+    }
+    ask(st, None, HwRequest::Stop).map(drop)
 }
 
 #[tauri::command]
@@ -1306,20 +1332,19 @@ fn run_load_on(
         guard.clone().ok_or("no robot loaded")?
     };
     // only the session connected now: a late call from one ended meanwhile
-    // (refused by `ask` below) does not reset the newest asked on this one
-    let current = st
-        .hw
-        .lock()
-        .map_err(|_| "state lock poisoned")?
-        .as_ref()
-        .map(|s| s.id);
-    if current == Some(session_id) {
-        let mut asked = st.hw_run_asked.lock().map_err(|_| "state lock poisoned")?;
-        *asked = if asked.0 == session_id {
-            (session_id, asked.1.max(id))
-        } else {
-            (session_id, id)
-        };
+    // (refused by `ask` below) does not reset the newest asked on this one.
+    // Written with the slot held, so no reconnect falls between the two (the
+    // only place that takes both, in this order)
+    {
+        let slot = st.hw.lock().map_err(|_| "state lock poisoned")?;
+        if slot.as_ref().map(|s| s.id) == Some(session_id) {
+            let mut asked = st.hw_run_asked.lock().map_err(|_| "state lock poisoned")?;
+            *asked = if asked.0 == session_id {
+                (session_id, asked.1.max(id))
+            } else {
+                (session_id, id)
+            };
+        }
     }
     crate::path_collision(&model, &samples)?;
     // a newer plan was asked for while this one was checked (the session's
@@ -2875,6 +2900,76 @@ mod tests {
             "the arm is left holding"
         );
         disconnect(&state).unwrap();
+    }
+
+    // A Stop outlives its session: Stop, Disconnect, Connect starts stopped
+    // (Torque on refused) until Clear stop; cleared, the next connect is free.
+    #[test]
+    fn a_stop_is_kept_across_a_reconnect_until_cleared() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        ask(&state, Some(sid), HwRequest::Stop).unwrap();
+        disconnect(&state).unwrap();
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("stopped from the start", |s| s.estopped);
+        let e = ask(&state, Some(sid), HwRequest::TorqueOn).unwrap_err();
+        assert!(e.contains("Stop is latched"), "{e}");
+        ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        disconnect(&state).unwrap();
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("free", |s| !s.estopped);
+        ask(&state, Some(sid), HwRequest::TorqueOff).unwrap();
+        disconnect(&state).unwrap();
+    }
+
+    // A Stop pressed as its session ends (its last drain past) is still kept:
+    // the command keeps it before it is sent. The virtual arm's Stop is its own.
+    #[test]
+    fn a_stop_pressed_as_its_session_ends_is_still_kept() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        connect_on(&state, virt(), Collect::default()).unwrap();
+        // the session past serving: the request is not carried out
+        state
+            .hw
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .dead
+            .store(true, Ordering::Release);
+        assert_eq!(stop_on(&state).unwrap_err(), not_connected());
+        disconnect(&state).unwrap();
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("stopped from the start", |s| s.estopped);
+        ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
+        disconnect(&state).unwrap();
+        assert!(!Arc::ptr_eq(
+            &stop_memo_for(&state, VIRTUAL),
+            &stop_memo_for(&state, "/dev/ttyACM0")
+        ));
+        assert!(Arc::ptr_eq(
+            &stop_memo_for(&state, "/dev/ttyACM0"),
+            &stop_memo_for(&state, "COM3")
+        ));
     }
 
     // A connect waits out a disconnect before it takes the old session from the

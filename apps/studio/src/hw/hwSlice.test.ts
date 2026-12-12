@@ -860,6 +860,91 @@ describe("a plan run on the arm", () => {
     expect(useStore.getState().hwRunPlan).toBe(before);
   });
 
+  // Codex 12 Dec: the last one's load landing while another is asked for
+  // put it back on Run; the one asked for failing then left it runnable
+  it("a plan asked for while the last one still loads keeps it off Run, and refused with it", async () => {
+    for (const landsFirst of [true, false]) {
+      let loaded!: () => void;
+      let fail!: (e: unknown) => void;
+      answers({ hw_run_load: () => new Promise<void>((r) => (loaded = r)) });
+      const n = loads().length;
+      const a = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+      await vi.waitFor(() => expect(loads()).toHaveLength(n + 1));
+      const id = loads()[n].id;
+      answers({ plan_for_arm: () => new Promise((_, no) => (fail = no)) });
+      const b = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+      await vi.waitFor(() => expect(useStore.getState().hwArmPlanning).not.toBeNull());
+      if (landsFirst) {
+        loaded();
+        await a;
+        onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+        expect(view().state).toBe("checking");
+        expect(await useStore.getState().hwRunPress(1)).toBe(false);
+      }
+      fail("no way around it was found");
+      await b;
+      if (!landsFirst) {
+        loaded();
+        await a;
+        onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+      }
+      expect(view()).toEqual({ state: "refused", why: "no way around it was found" });
+      expect(await useStore.getState().hwRunPress(2)).toBe(false);
+      expect(invoked("hw_run")).toHaveLength(0);
+    }
+    // the next one landing: the refusal said for the last goes with it
+    expect(useStore.getState().error).toBe("no way around it was found");
+    answers();
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    expect(useStore.getState().error).toBeNull();
+  });
+
+  // Codex 12 Dec: two asked for, then a calibration began: the last one stayed
+  // "checking" for good; and one made for the limits before a calibration
+  // must not land after it
+  it("plans asked for when a calibration begins are dropped, and the last one is as it was", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const before = useStore.getState().hwRunPlan;
+    const replies: ((t: TrajectoryDto) => void)[] = [];
+    answers({ plan_for_arm: () => new Promise<TrajectoryDto>((r) => replies.push(r)) });
+    const b = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    const c = useStore.getState().planMoveJ([0.2, 0.2, 0.2, 0.2, 0.2, 0.2]);
+    await vi.waitFor(() => expect(replies).toHaveLength(2));
+    expect(view().state).toBe("checking");
+    // calibrating: the session has no jog
+    emit("hw://state", state({ jog: null, holding: true, enabled: true, q: READ }));
+    flush();
+    expect(useStore.getState().hwArmPlanning).toBeNull();
+    // the calibration done
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    replies.forEach((r) => r(traj()));
+    await Promise.all([b, c]);
+    expect(loads()).toHaveLength(1);
+    expect(useStore.getState().hwRunPlan).toBe(before);
+    expect(view().state).toBe("ready");
+  });
+
+  it("a graph's program loaded while a plan is made: the plan is not shown over it", async () => {
+    const { graphKey } = await import("../graph/program");
+    let reply!: (t: TrajectoryDto) => void;
+    answers({ plan_for_arm: () => new Promise<TrajectoryDto>((r) => (reply = r)) });
+    const p = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    await vi.waitFor(() => expect(useStore.getState().hwArmPlanning).not.toBeNull());
+    const s0 = useStore.getState();
+    const G = { ...traj(), kind: "graph" } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: G, key: graphKey(s0.graphNodes, s0.graphEdges, s0.robot?.name), views: 1 } });
+    await useStore.getState().loadGraphProgram();
+    expect(useStore.getState().hwArmPlanning).toBeNull();
+    reply(traj());
+    await p;
+    expect(useStore.getState().traj).toBe(G);
+    expect(loads()).toHaveLength(1);
+    onArm({ id: loads()[0].id, t: 0, duration: 0.04, running: false, peak: 1 });
+    expect(view().state).toBe("ready");
+  });
+
   it("a press refused is said in the Run bar until one goes through", async () => {
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
     const id = loads()[0].id;

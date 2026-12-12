@@ -1325,9 +1325,36 @@ fn plan_for_arm_on(
             j + 1
         ));
     }
+    // a start or goal past where a driven joint is kept: the load refuses
+    // it (the start is the arm's reading), so it is said here, range and all
+    for j in (0..n).filter(|&j| req.drive[j]) {
+        let Some((lo, hi)) = kept(j) else { continue };
+        let range = format!(
+            "where a plan keeps it ({:.1}° to {:.1}°)",
+            lo.to_degrees(),
+            hi.to_degrees()
+        );
+        let (from, to) = (req.q_start[j], req.q_goal[j]);
+        if !(lo..=hi).contains(&from) {
+            return Err(format!(
+                "joint {} reads {:.1}°, past {range}: jog it inward, then plan again",
+                j + 1,
+                from.to_degrees()
+            ));
+        }
+        if !(lo..=hi).contains(&to) {
+            return Err(format!(
+                "the goal puts joint {} at {:.1}°, past {range}: pick another goal",
+                j + 1,
+                to.to_degrees()
+            ));
+        }
+    }
     let dt = sample_dt(req.dt.unwrap_or(0.02));
     let limits = default_limits(model)?;
     let tip = model.tip_frame();
+    // each segment a straight line in joint space, stopping at its ends: a
+    // plan between poses within the kept ranges stays within them
     let traj = move_j(model, &req.q_start, &req.q_goal, &limits).map_err(|e| e.to_string())?;
     let straight = sample_to_dto(model, &traj, dt, tip, "moveJ")?;
     let why = match path_collision(model, &straight.q) {
@@ -1370,33 +1397,6 @@ fn plan_for_arm_on(
         }
         let path = match planner.plan(&req.q_start, &req.q_goal) {
             Ok(p) => p,
-            // an end past where its joint is kept: no seed helps (the load
-            // refuses a start or goal there too)
-            Err(caliper::planning::PlanError::OutOfBounds {
-                which: which @ ("start" | "goal"),
-                joint,
-                value,
-                ..
-            }) => {
-                let deg = value.to_degrees();
-                let (lo, hi) = kept(joint).unwrap_or((f64::NAN, f64::NAN));
-                let range = format!(
-                    "where a plan keeps it ({:.1}° to {:.1}°)",
-                    lo.to_degrees(),
-                    hi.to_degrees()
-                );
-                return Err(if which == "start" {
-                    format!(
-                        "{why}; no way around it either: joint {} reads {deg:.1}°, past {range}: jog it inward, then plan again",
-                        joint + 1
-                    )
-                } else {
-                    format!(
-                        "{why}; no way around it either: the goal puts joint {} at {deg:.1}°, past {range}: pick another goal",
-                        joint + 1
-                    )
-                });
-            }
             Err(e) => {
                 last = e.to_string();
                 continue;
@@ -5837,16 +5837,15 @@ mod tests {
             let (lo, hi) = keep_inside(&m, j).unwrap();
             assert!(d.q.iter().all(|q| (lo..=hi).contains(&q[j])), "joint {j}");
         }
-        // a start within 3° of a joint's limit: the way around keeps out of
-        // there, so it has none (the load refuses that start anyway)
+        // a start within 3° of a joint's limit: refused as the load refuses
+        // it, before any search
         let mut edge = a.clone();
         edge[0] = 1.90;
         let e = err(&m, &edge, &b);
         assert!(
-            e.contains("below the surface")
-                && e.contains(
-                    "joint 1 reads 108.9°, past where a plan keeps it (-107.0° to 107.0°)"
-                ),
+            e.starts_with(
+                "joint 1 reads 108.9°, past where a plan keeps it (-107.0° to 107.0°): jog it inward"
+            ),
             "{e}"
         );
         let mut far = b.clone();
@@ -5889,6 +5888,17 @@ mod tests {
     #[test]
     fn a_plan_for_the_arm_is_the_straight_move_where_that_keeps_the_rules() {
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        // a goal past where a driven joint is kept, the straight move to it
+        // clear of everything: refused, not handed to a load that refuses it
+        let mut wide = vec![0.0; 6];
+        wide[0] = 108f64.to_radians();
+        match plan_for_arm_on(&m, &arm_req(&[0.0; 6], &wide), None) {
+            Ok(_) => panic!("planned past the kept range"),
+            Err(e) => assert_eq!(
+                e,
+                "the goal puts joint 1 at 108.0°, past where a plan keeps it (-107.0° to 107.0°): pick another goal"
+            ),
+        }
         let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b), None) {
             Ok(_) => panic!("planned {a:?} to {b:?}"),
             Err(e) => e,

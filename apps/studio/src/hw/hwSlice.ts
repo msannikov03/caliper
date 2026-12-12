@@ -116,6 +116,10 @@ export interface HwSlice {
   hwJogRelease: (hold: number) => void;
   /** The plan last loaded to run on the arm, and how its load went. */
   hwRunPlan: HwRunPlan | null;
+  /** A plan for the arm asked for (Motion's Plan, Plan home) and not back
+   *  yet: Run is off until it lands or is refused. Cleared when the arm can
+   *  no longer jog (a calibration, a lost session): it is then dropped. */
+  hwArmPlanning: { seq: number; sessionId: number } | null;
   /** what the arm did over the last run's holds, fetched as each ends; kept
    *  when another plan loads (its export goes with its plan) */
   hwRunReport: HwRunReport | null;
@@ -398,9 +402,14 @@ export function hwRunExportBlocked(s: Pick<StudioState, "hw" | "hwRunReport">): 
  *  loaded for this arm), its load (checking, refused), dropped by the arm (a
  *  new link or new limits since), or how far along it is (0–1) and how long
  *  is left at the jog speed, s. */
-export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hwJogSpeed">): HwRunView {
+export function hwRunView(
+  s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hwJogSpeed"> & Partial<Pick<StudioState, "hwArmPlanning">>,
+): HwRunView {
   const p = s.hwRunPlan;
   if (!p || p.traj !== s.traj) return { state: "none" };
+  // another plan asked for: this one is not the one wanted now
+  const asked = s.hwArmPlanning;
+  if (asked && asked.sessionId === s.hw?.sessionId) return { state: "checking" };
   if (p.status === "checking") return { state: "checking" };
   if (p.status === "refused") return { state: "refused", why: p.why ?? "refused" };
   const run = s.hw?.jog?.run;
@@ -598,6 +607,9 @@ function flush(get: Get, set: Set): void {
         ...hwStatePatch(cur!, ev!),
         ...(adopt ? { hwCalibration: file } : {}),
         ...(carried ? { hwRunPlan: { ...rp, seen: true } } : {}),
+        // the arm can no longer jog (a calibration began): a plan asked for
+        // is dropped, made for the limits it had
+        ...(get().hwArmPlanning && !ev!.jog ? { hwArmPlanning: null } : {}),
         _reqId: get()._reqId + 1,
       });
       if (ended) void get().hwRunReportFetch(rp.id);
@@ -941,6 +953,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     },
 
     hwRunPlan: null,
+    hwArmPlanning: null,
     hwRunReport: null,
     hwRunSaved: null,
 
@@ -962,7 +975,8 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         hwRunPlan: { id, traj, status: "checking", why: null, seen: false, refusal: null, drive },
         ...(old && get().hwError === old ? { hwError: null } : {}),
       });
-      const mine = () => still(get, sid) && get().hwRunPlan?.id === id;
+      // still the one checked: not since refused (a plan asked for after it)
+      const mine = () => still(get, sid) && get().hwRunPlan?.id === id && get().hwRunPlan?.status === "checking";
       try {
         await invoke("hw_run_load", { sessionId: sid, id, samples: traj.q, dt: traj.dt, drive });
         if (mine()) set({ hwRunPlan: { ...get().hwRunPlan!, status: "ready" } });

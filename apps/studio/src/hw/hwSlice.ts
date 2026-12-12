@@ -14,7 +14,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { IkSolution, Mat4, StudioState, TrajectoryDto } from "../store";
-import { frameIndexAt } from "../sim/props";
+import { frameAt } from "../sim/props";
 import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
 import { cartSpeed, cartTicker, type Axis, type Dir, type Ticker } from "./cartJog";
 import { baseName } from "../commands";
@@ -347,7 +347,8 @@ export function hwGhostFrames(
   // run to its end, the arm is where the plan ends: nothing left to show
   if (hwRunView(s).state === "done") return null;
   const tr = s.traj;
-  return tr.frames[frameIndexAt(s.playhead, tr.dt, tr.frames.length)] ?? null;
+  // the row the preview's clock is at, as the robot's playback reads it
+  return tr.frames[frameAt(s.playhead, tr, tr.frames.length)] ?? null;
 }
 
 /** What the Run bar shows for the plan on screen. */

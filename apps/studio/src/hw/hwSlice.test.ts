@@ -862,6 +862,17 @@ describe("a plan run on the arm", () => {
     expect(hwGhostFrames({ ...at, mode: "jog" })).toBeNull();
   });
 
+  // a graph's program: steps not all dt (a Sequence keeps a move's short last
+  // step inside); the ghost goes by its times, to its last pose at the end
+  it("the see-through arm of a program goes by its times, to its last pose", () => {
+    const G = { ...T, kind: "graph", dt: 0.02, times: [0, 0.02, 0.024], duration: 0.024 } as TrajectoryDto;
+    const at = (playhead: number) =>
+      hwGhostFrames({ mode: "motion", hw: useStore.getState().hw, hwConnecting: false, traj: G, playhead, hwRunPlan: null, hwJogSpeed: 30 });
+    expect(at(0.023)).toBe(G.frames[2]);
+    expect(at(0.024)).toBe(G.frames[2]);
+    expect(at(0.019)).toBe(G.frames[1]);
+  });
+
   it("to a saved pose: a joint move from the reading, the gripper held", async () => {
     useStore.setState({ poses: [{ name: "pick", q: [0.5, 0.5, 0.5, 0.5, 0.5, 0.9] }] });
     await useStore.getState().planMoveToPose("pick");

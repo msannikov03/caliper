@@ -439,11 +439,12 @@ export function goToNote(t: HwTarget, names: string[]): string {
   return t.arrived ? "there · let go" : "going…";
 }
 
-/** Why the jog latched (a joint stopped following), while the latch is what
- *  holds the arm: torque on, no Stop, no check (the arm limp, or stopped,
- *  says so elsewhere; the latch shows again once it holds). */
+/** Why the jog latched (a joint stopped following, an alarm), with no Stop
+ *  and no check over it (they say so elsewhere). Shown limp too, with its
+ *  Clear: a press is told to clear it first either way, and Clear then only
+ *  unlatches. */
 export function hwJogLatch(hw: HwInfo | null): string | null {
-  if (!hw?.holding || hw.estopped || hw.check) return null;
+  if (!hw || hw.estopped || hw.check) return null;
   return hw.jog?.latched ?? null;
 }
 

@@ -99,6 +99,11 @@ struct AppState {
     /// there does not clear one latched on a real arm.
     hw_stopped_virtual: std::sync::Arc<std::sync::atomic::AtomicBool>,
     hw_stopped_real: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A jog or run latch not yet cleared (its reason), whatever session
+    /// latched it: the next connect's jog starts latched. Kept apart for the
+    /// virtual arm, as a Stop is.
+    hw_latch_virtual: crate::hw_link::LatchMemo,
+    hw_latch_real: crate::hw_link::LatchMemo,
 }
 
 // ===== wire types (serde-facing; all kinematics live in the engine) =====

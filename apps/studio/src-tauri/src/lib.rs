@@ -2465,6 +2465,8 @@ pub(crate) struct ArmRules {
     cm: CollisionModel,
     /// Each shape grown by half the margin: a pair it finds is within it.
     wide: CollisionModel,
+    /// The pairs looked up with [`cannot_touch_kept`], as found.
+    apart: Mutex<std::collections::HashMap<(usize, usize), bool>>,
 }
 
 impl ArmRules {
@@ -2485,11 +2487,23 @@ impl ArmRules {
             ));
         }
         let wide = CollisionModel::new(model.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
-        Ok(ArmRules { model, cm, wide })
+        Ok(ArmRules {
+            model,
+            cm,
+            wide,
+            apart: Mutex::default(),
+        })
     }
 
     fn name(&self, f: usize) -> String {
         self.model.frame_name(f).to_string()
+    }
+
+    /// Links `a` and `b` cannot touch at all (see [`cannot_touch`]).
+    fn apart(&self, (a, b): (usize, usize)) -> bool {
+        let mut m = self.apart.lock().unwrap_or_else(|e| e.into_inner());
+        *m.entry((a, b))
+            .or_insert_with(|| cannot_touch_kept(&self.model, a, b))
     }
 
     /// A link that moves: the base is fixed to the world and stands on the
@@ -2545,7 +2559,13 @@ impl ArmRules {
         }
         let near = self.wide.query(q).map_err(|e| e.to_string())?;
         close.retain(|p| near.self_pairs.contains(p));
-        match near.self_pairs.iter().find(|p| !close.contains(*p)) {
+        // pairs that cannot touch at all: held to contact only, wherever it
+        // starts
+        match near
+            .self_pairs
+            .iter()
+            .find(|p| !close.contains(*p) && !self.apart(**p))
+        {
             Some(&(a, b)) => Err(format!(
                 "the plan takes {} within {:.0} mm of {} ({at})",
                 self.name(a),
@@ -2555,6 +2575,122 @@ impl ArmRules {
             None => Ok(()),
         }
     }
+}
+
+/// Whether links `a` and `b` cannot touch anywhere in the range of the joints
+/// that move one against the other: at most two revolute joints with limits,
+/// each sampled every degree, each shape grown 1 mm. The margin is there for
+/// a run that lags or starts off: it cannot bring such a pair into contact.
+/// The SO-101's wrist and moving jaw are one (across the wrist roll and the
+/// gripper), within 10 mm for half the roll's range.
+fn cannot_touch(model: &Model, a: usize, b: usize) -> bool {
+    let Some(between) = joints_between(model, a, b) else {
+        return false;
+    };
+    let mut ranges = vec![];
+    for &j in &between {
+        match model.limits[j] {
+            Some((lo, hi))
+                if model.kind[j] == JointKind::Revolute
+                    && lo.is_finite()
+                    && hi.is_finite()
+                    && lo <= hi =>
+            {
+                ranges.push((lo, hi, ((hi - lo).to_degrees().ceil() as usize).max(1)))
+            }
+            _ => return false,
+        }
+    }
+    let mut two = model.clone();
+    two.collision.retain(|g| g.frame == a || g.frame == b);
+    let cm = CollisionModel::new(Arc::new(two), WorldScene::new(), 0.001);
+    let at = |(lo, hi, n): (f64, f64, usize), i: usize| lo + (hi - lo) * i as f64 / n as f64;
+    let mut q = vec![0.0; model.ndof];
+    let (r0, r1) = (ranges[0], ranges.get(1).copied());
+    // coarse to fine, each pose once: a contact, where there is one, shows
+    // early
+    for stride in [16, 8, 4, 2, 1] {
+        for i in (0..=r0.2).step_by(stride) {
+            for k in (0..=r1.map_or(0, |r| r.2)).step_by(stride) {
+                if stride < 16 && i % (2 * stride) == 0 && k % (2 * stride) == 0 {
+                    continue;
+                }
+                q[between[0]] = at(r0, i);
+                if let Some(r) = r1 {
+                    q[between[1]] = at(r, k);
+                }
+                if cm.query(&q).map_or(true, |r| !r.self_pairs.is_empty()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// [`cannot_touch`], worked out once per process for what it depends on
+/// (the two links' shapes and where they sit, the joints between them): it
+/// takes a while (under a second in a release build).
+fn cannot_touch_kept(model: &Model, a: usize, b: usize) -> bool {
+    use std::hash::{Hash, Hasher};
+    static KEPT: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, bool>>> =
+        std::sync::OnceLock::new();
+    let Some(between) = joints_between(model, a, b) else {
+        return false;
+    };
+    let shapes: Vec<_> = model
+        .collision
+        .iter()
+        .filter(|g| g.frame == a || g.frame == b)
+        .map(|g| (g.frame == a, g))
+        .collect();
+    let joints: Vec<_> = between
+        .iter()
+        .map(|&j| {
+            (
+                model.kind[j],
+                model.parent[j],
+                &model.parent_to_joint[j],
+                model.axis[j],
+                model.limits[j],
+            )
+        })
+        .collect();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!(
+        "{between:?}{:?}{:?}{shapes:?}{joints:?}",
+        model.frames[a], model.frames[b]
+    )
+    .hash(&mut h);
+    let key = h.finish();
+    // held while it is worked out: another asking for it waits, not twice
+    let mut kept = KEPT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *kept.entry(key).or_insert_with(|| cannot_touch(model, a, b))
+}
+
+/// The joints that move link `b` against link `a` (on one chain or the
+/// other, not both), if one or two.
+fn joints_between(model: &Model, a: usize, b: usize) -> Option<Vec<usize>> {
+    let chain = |f: usize| {
+        let mut out = vec![];
+        let mut j = model.frames[f].anchor;
+        while let Some(k) = j {
+            out.push(k);
+            j = model.parent[k];
+        }
+        out
+    };
+    let (ca, cb) = (chain(a), chain(b));
+    let between: Vec<usize> = ca
+        .iter()
+        .filter(|j| !cb.contains(j))
+        .chain(cb.iter().filter(|j| !ca.contains(j)))
+        .copied()
+        .collect();
+    (1..=2).contains(&between.len()).then_some(between)
 }
 
 /// The poses where a joint turns back: the farthest it goes, at both ends of
@@ -5514,7 +5650,8 @@ mod tests {
         let arc = Arc::new(m.clone());
         let cm = CollisionModel::new(arc.clone(), WorldScene::new(), 0.0);
         let wide = CollisionModel::new(arc.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
-        let mut pairs: std::collections::BTreeMap<(String, String), (usize, usize)> = Default::default();
+        let mut pairs: std::collections::BTreeMap<(String, String), (usize, usize)> =
+            Default::default();
         let (nr, ng) = (57, 20);
         for flex in [-1.6, 0.0, 1.6] {
             for i in 0..=nr {
@@ -5526,17 +5663,31 @@ mod tests {
                     let c = cm.query(&q).unwrap().self_pairs;
                     let w = wide.query(&q).unwrap().self_pairs;
                     for p in &w {
-                        let e = pairs.entry((m.frame_name(p.0).into(), m.frame_name(p.1).into())).or_default();
+                        let e = pairs
+                            .entry((m.frame_name(p.0).into(), m.frame_name(p.1).into()))
+                            .or_default();
                         e.1 += 1;
-                        if c.contains(p) { e.0 += 1; }
+                        if c.contains(p) {
+                            e.0 += 1;
+                        }
                     }
-                    line.push(if !c.is_empty() { 'X' } else if !w.is_empty() { 'o' } else { '.' });
+                    line.push(if !c.is_empty() {
+                        'X'
+                    } else if !w.is_empty() {
+                        'o'
+                    } else {
+                        '.'
+                    });
                 }
-                if flex == 0.0 && i % 4 == 0 { eprintln!("roll {roll:+.2} {line}"); }
+                if flex == 0.0 && i % 4 == 0 {
+                    eprintln!("roll {roll:+.2} {line}");
+                }
             }
         }
         eprintln!("cells per flex {}", (nr + 1) * (ng + 1));
-        for (k, v) in pairs { eprintln!("PAIR {k:?} contact {} within {}", v.0, v.1); }
+        for (k, v) in pairs {
+            eprintln!("PAIR {k:?} contact {} within {}", v.0, v.1);
+        }
     }
 
     #[test]
@@ -5547,16 +5698,43 @@ mod tests {
         for r in [-0.3, -0.1, -0.05, -0.02] {
             let mut q = home.clone();
             q[4] = r;
-            eprintln!("HOME from roll {r}: {:?}", path_collision(&m, &[q.clone(), home.clone()]));
+            eprintln!(
+                "HOME from roll {r}: {:?}",
+                path_collision(&m, &[q.clone(), home.clone()])
+            );
         }
         let arc = Arc::new(m.clone());
         let wide = CollisionModel::new(arc.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
-        let near = |r: f64, g: f64| !wide.query(&[0.0, 0.0, 0.0, 0.0, r, g]).unwrap().self_pairs.is_empty();
+        let near = |r: f64, g: f64| {
+            !wide
+                .query(&[0.0, 0.0, 0.0, 0.0, r, g])
+                .unwrap()
+                .self_pairs
+                .is_empty()
+        };
         for g in [-0.174533, 0.0, 0.8, 1.74533] {
             let (mut lo, mut hi) = (-0.39, 0.0);
-            if near(lo, g) || !near(hi, g) { eprintln!("EDGE g={g}: not bracketed ({} {})", near(lo, g), near(hi, g)); continue; }
-            for _ in 0..40 { let mid = (lo + hi) / 2.0; if near(mid, g) { hi = mid } else { lo = mid } }
-            eprintln!("EDGE g={g}: margin band starts at roll {:.4} rad ({:.2} deg)", hi, hi.to_degrees());
+            if near(lo, g) || !near(hi, g) {
+                eprintln!(
+                    "EDGE g={g}: not bracketed ({} {})",
+                    near(lo, g),
+                    near(hi, g)
+                );
+                continue;
+            }
+            for _ in 0..40 {
+                let mid = (lo + hi) / 2.0;
+                if near(mid, g) {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            eprintln!(
+                "EDGE g={g}: margin band starts at roll {:.4} rad ({:.2} deg)",
+                hi,
+                hi.to_degrees()
+            );
         }
         // fine grid: roll and gripper at <= 1 deg, contact with 1 mm per hull
         let tight = CollisionModel::new(arc.clone(), WorldScene::new(), 0.001);
@@ -5567,10 +5745,21 @@ mod tests {
         let (mut t, mut c, mut n) = (0, 0, 0);
         for i in 0..=nr {
             for k in 0..=ng {
-                let q = [0.0, 0.0, 0.0, 0.0, lr + (ur - lr) * i as f64 / nr as f64, lg + (ug - lg) * k as f64 / ng as f64];
+                let q = [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    lr + (ur - lr) * i as f64 / nr as f64,
+                    lg + (ug - lg) * k as f64 / ng as f64,
+                ];
                 n += 1;
-                if !tight.query(&q).unwrap().self_pairs.is_empty() { t += 1; }
-                if !cm.query(&q).unwrap().self_pairs.is_empty() { c += 1; }
+                if !tight.query(&q).unwrap().self_pairs.is_empty() {
+                    t += 1;
+                }
+                if !cm.query(&q).unwrap().self_pairs.is_empty() {
+                    c += 1;
+                }
             }
         }
         eprintln!("FINE {n} poses ({nr}x{ng} steps): within 2 mm {t}, contact {c}");
@@ -5647,6 +5836,39 @@ mod tests {
             }
         }
         eprintln!("SUMMARY pairs={pairs} around={around} refused={refused} worst={worst:.2}s");
+    }
+
+    #[test]
+    fn a_pair_that_cannot_touch_is_held_to_contact_only() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let f = |n: &str| m.frame_index[n];
+        let (wrist, jaw) = (f("wrist_link"), f("moving_jaw_so101_v1_link"));
+        let t = std::time::Instant::now();
+        assert!(cannot_touch_kept(&m, wrist, jaw));
+        eprintln!("cannot_touch_kept took {:.2}s", t.elapsed().as_secs_f64());
+        // the wrist rolled below the band where the two are within 10 mm
+        // (from -5.6°): home, and a roll across the whole band, now load
+        let home = vec![0.0; 6];
+        let mut rolled = home.clone();
+        rolled[4] = -0.3;
+        assert_eq!(path_collision(&m, &[rolled.clone(), home.clone()]), Ok(()));
+        let mut far = home.clone();
+        far[4] = 2.8;
+        rolled[4] = -2.7;
+        assert_eq!(path_collision(&m, &[rolled, far]), Ok(()));
+        // the folded pose touches itself: a pair that can touch is not one
+        let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
+        let cm = CollisionModel::new(Arc::new(m.clone()), WorldScene::new(), 0.0);
+        let pairs = cm.query(&folded).unwrap().self_pairs;
+        assert!(!pairs.is_empty());
+        for (a, b) in pairs {
+            eprintln!("folded: {} {}", m.frame_name(a), m.frame_name(b));
+            assert!(!cannot_touch_kept(&m, a, b));
+        }
+        // more than two joints between them: not sampled (the shoulder
+        // and the wrist: the lift, elbow and wrist flex)
+        assert_eq!(joints_between(&m, f("shoulder_link"), wrist), None);
+        assert_eq!(joints_between(&m, wrist, jaw).map(|j| j.len()), Some(2));
     }
 
     #[test]

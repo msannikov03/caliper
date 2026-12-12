@@ -579,6 +579,47 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_is_kept_and_a_held_joint_stays_where_it_is() {
+        // a wall across joint 0 at 0.2, open only below -0.3 on joint 1
+        let wall = |q: &[f64]| (q[0] - 0.2).abs() >= 0.05 || q[1] < -0.3;
+        let p = arm_planner(WorldScene::new())
+            .with_rule(wall)
+            .holding_joint(2, 0.1);
+        let (start, goal) = (vec![0.0, 0.0, 0.1], vec![0.4, 0.0, 0.1]);
+        assert!(!p.verify_path(&[start.clone(), goal.clone()]));
+        let path = p.plan(&start, &goal).unwrap();
+        assert_eq!((&path[0], path.last().unwrap()), (&start, &goal));
+        assert!(p.verify_path(&path));
+        assert!(path.iter().all(|q| q[2] == 0.1), "{path:?}");
+        for w in path.windows(2) {
+            for k in 0..=100 {
+                let q = lerp(&w[0], &w[1], k as f64 / 100.0);
+                assert!(wall(&q), "{q:?}");
+            }
+        }
+        // an end the rule refuses; a held joint elsewhere at an end
+        let mut bad = goal.clone();
+        bad[0] = 0.2;
+        assert!(matches!(
+            p.plan(&start, &bad),
+            Err(PlanError::GoalInCollision(_))
+        ));
+        assert!(matches!(
+            p.plan(&bad, &goal),
+            Err(PlanError::StartInCollision(_))
+        ));
+        let mut off = goal.clone();
+        off[2] = 0.2;
+        assert!(matches!(
+            p.plan(&start, &off),
+            Err(PlanError::OutOfBounds { .. })
+        ));
+        // a joint the robot has not: nothing held
+        let q = arm_planner(WorldScene::new()).holding_joint(9, 0.0);
+        assert!(q.plan(&start, &[0.4, -0.4, 0.4]).is_ok());
+    }
+
+    #[test]
     fn connects_start_to_goal_collision_free() {
         let p = arm_planner(WorldScene::new());
         let start = vec![0.0, 0.0, 0.0];

@@ -5452,6 +5452,61 @@ mod tests {
     // The margin is the gap between two links (each shape grows by half of
     // it): a pose 10 to 20 mm clear passes. A joint turning back within a
     // degree is checked where it turns, so a short poke into contact is seen.
+    fn arm_req(a: &[f64], b: &[f64]) -> PlanForArmReq {
+        PlanForArmReq {
+            q_start: a.to_vec(),
+            q_goal: b.to_vec(),
+            drive: vec![true, true, true, true, true, false],
+            dt: None,
+        }
+    }
+
+    #[test]
+    fn a_plan_for_the_arm_is_the_straight_move_where_that_keeps_the_rules() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b)) {
+            Ok(_) => panic!("planned {a:?} to {b:?}"),
+            Err(e) => e,
+        };
+        let home = vec![0.0; 6];
+        let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
+        let d = plan_for_arm_on(&m, &arm_req(&home, &near)).unwrap();
+        let limits = default_limits(&m).unwrap();
+        let tr = move_j(&m, &home, &near, &limits).unwrap();
+        let straight = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();
+        assert_eq!(d.q, straight.q);
+        // the goal itself refused: no way around is looked for
+        let low = vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let e = err(&m, &home, &low);
+        assert!(
+            e.contains("below the surface")
+                && e.contains("at its end")
+                && e.contains("pick another goal"),
+            "{e}"
+        );
+        let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
+        let e = err(&m, &home, &folded);
+        assert!(e.contains("pick another goal"), "{e}");
+        // where it starts is the arm's reading: jog it clear first
+        let e = err(&m, &low, &home);
+        assert!(
+            e.contains("where the plan starts") && e.contains("jog it up"),
+            "{e}"
+        );
+        // a joint it is not to drive, moved; the wrong length; no number
+        let mut grip = near.clone();
+        grip[5] = 0.3;
+        let e = err(&m, &home, &grip);
+        assert!(e.contains("joint 6, which it is not to drive"), "{e}");
+        assert!(err(&m, &home, &near[..5]).contains("expected 6"));
+        let mut nan = near.clone();
+        nan[1] = f64::NAN;
+        assert!(err(&m, &home, &nan).contains("non-finite"));
+        // the SO-101 without its meshes: nothing to plan around with
+        let e = err(&so101(), &home, &near);
+        assert!(e.contains("no collision shapes"), "{e}");
+    }
+
     #[test]
     #[ignore]
     fn probe_plan_for_arm() {

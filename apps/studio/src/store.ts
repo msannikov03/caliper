@@ -2790,7 +2790,8 @@ function stopClock() {
   }
 }
 /** A plan for the connected arm, from its reading to `goal`: a joint move with
- *  the gripper held where it is (a run drives the arm joints only). It never
+ *  the gripper held where it is (a run drives the arm joints only), or a way
+ *  around where that move breaks the rules a load checks. It never
  *  moves the 3D arm, which stays the real one: it plays as a preview, then is
  *  loaded to run (hwRunLoad). Dropped if it lands on another arm or after the
  *  arm stopped taking plans. */
@@ -2811,13 +2812,16 @@ async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>)
   const seq = ++armPlanSeq;
   const qStart = s.q.slice();
   const qGoal = goal.map((v, i) => (i === GRIPPER ? qStart[i] : v));
+  // the arm joints; the gripper stays, as with Go to
+  const drive = qStart.map((_, i) => i !== GRIPPER);
   try {
-    const traj = await invoke<TrajectoryDto>("plan_move_j", { req: { qStart, qGoal } });
+    // the straight move, or a way around under the rules its load checks
+    const traj = await invoke<TrajectoryDto>("plan_for_arm", { req: { qStart, qGoal, drive } });
     if (seq !== armPlanSeq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
     stopClock();
     set({ traj, simTraj: null, playhead: 0, playing: false });
     get().play();
-    await get().hwRunLoad(traj);
+    await get().hwRunLoad(traj, drive);
   } catch (e) {
     if (seq === armPlanSeq && get().hw?.sessionId === sid) set({ error: String(e) });
   }

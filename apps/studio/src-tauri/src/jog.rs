@@ -106,6 +106,42 @@ struct Run {
 const CHORD_TOL: f64 = 0.1 * std::f64::consts::PI / 180.0;
 
 impl Run {
+    /// Off the plan where it stands, the first joint past [`RUN_TOL`]: from
+    /// the start, every joint by `measured`; going on, a driven joint by
+    /// `start` (the gate's goal, left on the path by the run: a reading
+    /// lagging, or sagging, behind it is no reason to refuse), the others by
+    /// `measured`.
+    fn off(&self, start: &[f64], measured: &[f64]) -> Option<String> {
+        let at = self.at(self.t);
+        let resume = self.t > 0.0;
+        for j in 0..at.len() {
+            let from = if resume && self.drive[j] {
+                start[j]
+            } else {
+                measured[j]
+            };
+            let off = (at[j] - from).abs();
+            // a NaN reading is refused, not passed
+            if off.is_nan() || off > RUN_TOL {
+                return Some(if resume {
+                    format!(
+                        "the arm left the plan's path (joint {} is {:.1}° off it): plan again",
+                        j + 1,
+                        off.to_degrees()
+                    )
+                } else {
+                    format!(
+                        "the arm is not at the plan's start (joint {} is {:.1}° off it): \
+                         plan from where it is",
+                        j + 1,
+                        off.to_degrees()
+                    )
+                });
+            }
+        }
+        None
+    }
+
     fn duration(&self) -> f64 {
         (self.samples.len() - 1) as f64 * self.dt
     }
@@ -165,6 +201,9 @@ pub struct RunState {
     pub duration: f64,
     /// Its button is held.
     pub running: bool,
+    /// Its fastest driven joint, rad/s of its own timing: at a jog speed
+    /// below it, the run takes its time × peak ÷ speed.
+    pub peak: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -350,6 +389,18 @@ impl Jog {
             for (j, (&x, &(lo, hi))) in q.iter().zip(limits).enumerate() {
                 if drive[j] && !(lo..=hi).contains(&x) {
                     let edge = if x < lo { lo } else { hi };
+                    // where it starts is where the arm is (a plan is made from
+                    // its reading): a joint resting in its soft margin, on a
+                    // stop say, is not something the plan does
+                    if k == 0 {
+                        return Err(format!(
+                            "joint {} reads {:.1}°, past its soft limit at {:.1}°: \
+                             jog it inward (or Go to a pose), then plan again",
+                            j + 1,
+                            x.to_degrees(),
+                            edge.to_degrees()
+                        ));
+                    }
                     return Err(format!(
                         "the plan takes joint {} to {:.1}°, past its limit at {:.1}° \
                          ({:.2} s into the plan)",
@@ -436,35 +487,28 @@ impl Jog {
         if run.t >= run.duration() {
             return Err("the plan has run to its end: plan again".into());
         }
-        let at = run.at(run.t);
-        let resume = run.t > 0.0;
-        for j in 0..n {
-            let from = if resume && run.drive[j] {
-                start[j]
-            } else {
-                measured[j]
-            };
-            let off = (at[j] - from).abs();
-            // a NaN reading is refused, not passed
-            if off.is_nan() || off > RUN_TOL {
-                return Err(if run.t > 0.0 {
-                    format!(
-                        "the arm left the plan's path (joint {} is {:.1}° off it): plan again",
-                        j + 1,
-                        off.to_degrees()
-                    )
-                } else {
-                    format!(
-                        "the arm is not at the plan's start (joint {} is {:.1}° off it): \
-                         plan from where it is",
-                        j + 1,
-                        off.to_degrees()
-                    )
-                });
-            }
+        if let Some(why) = run.off(start, measured) {
+            return Err(why);
         }
         self.hold(hold, Motion::Run(id));
         Ok(true)
+    }
+
+    /// Why a new hold of the plan loaded would be refused from here, in the
+    /// words [`press_run`](Jog::press_run) refuses it with (the same check):
+    /// `None` when it would start or go on, and with no plan, one held, or one
+    /// run to its end. The UI says it before a press.
+    pub fn run_off(&self, start: &[f64], measured: &[f64]) -> Option<String> {
+        let run = self.run.as_ref()?;
+        let n = self.hard.len();
+        let held = self
+            .press
+            .as_ref()
+            .is_some_and(|p| p.motion == Motion::Run(run.id));
+        if held || run.t >= run.duration() || start.len() != n || measured.len() != n {
+            return None;
+        }
+        run.off(start, measured)
     }
 
     /// The plan loaded, if one is.
@@ -478,6 +522,7 @@ impl Jog {
                 .press
                 .as_ref()
                 .is_some_and(|p| p.motion == Motion::Run(r.id)),
+            peak: r.peak,
         })
     }
 
@@ -1321,6 +1366,7 @@ mod tests {
         assert!((79..=81).contains(&sent.len()), "{} ticks", sent.len());
         let r = j.run().unwrap();
         assert!((r.t - r.duration).abs() < 1e-12 && (r.duration - 0.08).abs() < 1e-12);
+        assert!((r.peak - 5.0).abs() < 1e-9, "peak {}", r.peak);
         assert_eq!(j.tick(0.01, &p[4], &p[4]), JogStep::Idle);
     }
 
@@ -1517,6 +1563,62 @@ mod tests {
         assert!(j.run().unwrap().t > t && on_path(&g));
     }
 
+    // What the UI says before a press is what a press would be told, from
+    // the same check: a driven joint going on from its goal (a reading
+    // sagging 6° behind it, under the lag latch, is no reason), the first
+    // joint off named, nothing while held, done, or with no plan.
+    #[test]
+    fn the_run_said_before_a_press_is_what_a_press_is_told() {
+        let mut j = loaded();
+        let p = plan();
+        let mut off = p[0].clone();
+        off[0] += 3f64.to_radians();
+        off[1] += 8f64.to_radians();
+        let said = j.run_off(&p[0], &off).unwrap();
+        assert_eq!(
+            said,
+            "the arm is not at the plan's start (joint 1 is 3.0° off it): plan from where it is"
+        );
+        assert_eq!(j.press_run(1, 9, &p[0], &off), Err(said));
+        assert_eq!(j.run_off(&p[0], &p[0]), None);
+        j.press_run(2, 9, &p[0], &p[0]).unwrap();
+        let mut last = p[0].clone();
+        for _ in 0..30 {
+            j.press_run(2, 9, &last, &last).unwrap();
+            // held: nothing to say
+            assert_eq!(j.run_off(&last, &off), None);
+            last = goal(j.tick(0.01, &last, &last));
+        }
+        j.release(2);
+        // the reading sags 6° behind the goal the run left on the path
+        let mut sag = last.clone();
+        sag[1] -= 6f64.to_radians();
+        assert_eq!(j.run_off(&last, &sag), None);
+        assert_eq!(j.press_run(3, 9, &last, &sag), Ok(true));
+        j.release(3);
+        // the goal moved off it (Go home): said, as a press is told
+        let mut home = last.clone();
+        home[0] -= 35f64.to_radians();
+        let said = j.run_off(&home, &home).unwrap();
+        assert!(
+            said.starts_with("the arm left the plan's path (joint 1 is 35.0° off it)"),
+            "{said}"
+        );
+        assert_eq!(j.press_run(4, 9, &home, &home), Err(said));
+        // lengths that do not fit: nothing said (a press says why)
+        assert_eq!(j.run_off(&home[..3], &home), None);
+        // run to its end: the Run bar says done, not this
+        let mut q = last.clone();
+        while j.run().unwrap().t < j.run().unwrap().duration {
+            j.press_run(5, 9, &q, &q).unwrap();
+            q = goal(j.tick(0.01, &q, &q));
+        }
+        j.release(5);
+        assert_eq!(j.run_off(&home, &home), None);
+        // no plan
+        assert_eq!(jog().run_off(&p[0], &p[0]), None);
+    }
+
     // A run starts only within 2° of the plan's start, every joint by its
     // reading (the plan was made from it): goals the servos rest short of do
     // not refuse it. A renewed hold is not checked again.
@@ -1605,6 +1707,22 @@ mod tests {
         assert!(load(&mut j, plan()[..1].to_vec(), DT, ARM.to_vec()).contains("two poses"));
         assert!(load(&mut j, plan(), DT, vec![true; 5]).contains("for 6 joints"));
         assert!(load(&mut j, plan(), DT, vec![false; 6]).contains("no joint"));
+        // past the limit later in the plan: the plan takes it there; at its
+        // start: the arm is there already (resting in its soft margin)
+        let mut out = plan();
+        out[3][1] = -1.9;
+        let e = load(&mut j, out, DT, ARM.to_vec());
+        assert!(
+            e.contains("takes joint 2") && e.contains("0.06 s into"),
+            "{e}"
+        );
+        let mut rest = plan();
+        rest[0][1] = -1.85;
+        let e = load(&mut j, rest, DT, ARM.to_vec());
+        assert!(
+            e.contains("joint 2 reads -106.0°") && e.contains("jog it inward"),
+            "{e}"
+        );
         let mut short = plan();
         short[2].pop();
         assert!(load(&mut j, short, DT, ARM.to_vec()).contains("pose 2"));

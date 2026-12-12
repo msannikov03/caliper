@@ -23,7 +23,17 @@ import { useStore } from "../store";
 import { clampJoint } from "../sim/input";
 import { gripperControl } from "../sim/live";
 import { kbd } from "../keys";
-import { JOG_SPEED, goToNote, hwCanJog, hwJogLatch, hwMoveBlocked, hwOwnsPose, hwTarget } from "../hw/hwSlice";
+import {
+  JOG_SPEED,
+  goToNote,
+  hwArmPlans,
+  hwCanJog,
+  hwJogLatch,
+  hwMoveBlocked,
+  hwOwnsPose,
+  hwRunView,
+  hwTarget,
+} from "../hw/hwSlice";
 import { holdToRun } from "../hw/holdToRun";
 import { Icon } from "./icons";
 import {
@@ -185,6 +195,40 @@ function HoldButton({
   useEffect(() => {
     if (disabled) hold.stop();
   }, [disabled, hold]);
+  // A key hold's release, and its repeats, wherever the focus is by then:
+  // Stop clicked mid-hold takes the focus, and a button with the focus is
+  // pressed by a Space let go on it (or by an Enter repeating on it), which
+  // cleared the Stop just latched (WebKitGTK, driven 11 Dec). Taken at the
+  // window before any button sees it; the release ends the hold.
+  // A release that never comes here (the window lost the focus meanwhile)
+  // must not leave it armed: the next Space let go would be swallowed, a
+  // keyboard Stop among them. So it also ends on the window's blur, on a
+  // fresh press of its key (proof the release was missed; that press is let
+  // through), and when the button goes.
+  const keyCatch = useRef<(() => void) | null>(null);
+  const catchKey = (key: string) => {
+    if (keyCatch.current) return;
+    const done = () => {
+      window.removeEventListener("keyup", on, true);
+      window.removeEventListener("keydown", on, true);
+      window.removeEventListener("blur", done);
+      keyCatch.current = null;
+    };
+    const on = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key !== key) return;
+      if (ev.type === "keydown" && !ev.repeat) return done();
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.type !== "keyup") return;
+      done();
+      hold.stop();
+    };
+    keyCatch.current = done;
+    window.addEventListener("keyup", on, true);
+    window.addEventListener("keydown", on, true);
+    window.addEventListener("blur", done);
+  };
+  useEffect(() => () => keyCatch.current?.(), []);
   useEffect(() => {
     const stop = () => hold.stop();
     const hidden = () => {
@@ -211,6 +255,8 @@ function HoldButton({
       disabled={disabled}
       title={title ?? `${label} (hold)`}
       onPointerDown={(e: PointerEvent) => {
+        // WebKitGTK delivers pointerdown to a disabled button: nothing here
+        if (disabled) return;
         // another button (a context menu can swallow the main one's release)
         if (e.button !== 0) {
           hold.stop();
@@ -232,7 +278,9 @@ function HoldButton({
         if (!isKey(e)) return;
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) hold.start();
+        if (e.repeat || disabled) return;
+        catchKey(e.key);
+        hold.start();
       }}
       onKeyUp={(e: KeyboardEvent) => {
         if (!isKey(e)) return;
@@ -250,22 +298,35 @@ function HoldButton({
  *  session when it is let go, wherever the pointer is then; the speed shown is
  *  otherwise always the session's (a drag the slider was disabled in is
  *  dropped, never left on screen unsent). */
-function JogSpeed() {
+function JogSpeed({ title = "how fast a held − / + turns its joint" }: { title?: string }) {
   const speed = useStore((s) => s.hwJogSpeed);
   const busy = useStore((s) => s.hwBusy);
   const [draft, setDraft] = useState<number | null>(null);
   const draftRef = useRef<number | null>(null);
   draftRef.current = draft;
   const committing = useRef(false);
+  const again = useRef(false);
   const commit = useCallback(async () => {
     const v = draftRef.current;
-    if (v === null || committing.current) return;
+    if (v === null) return;
+    if (committing.current) {
+      // let go (or a key) while one goes out: sent after it, as it is then
+      again.current = true;
+      return;
+    }
     committing.current = true;
+    again.current = false;
     try {
       await useStore.getState().hwSetJogSpeed(v);
     } finally {
       committing.current = false;
       setDraft((cur) => (cur === v ? null : cur));
+    }
+    // only a commit asked for meanwhile: a drag still on is sent when let go
+    // (one mid-drag would set a speed passed over on the way)
+    if (again.current) {
+      again.current = false;
+      if (draftRef.current !== null && draftRef.current !== v) void commit();
     }
   }, []);
   const dragging = draft !== null;
@@ -285,7 +346,7 @@ function JogSpeed() {
   }, [busy]);
   const shown = draft ?? speed;
   return (
-    <label className="deck-speed" title="how fast a held − / + turns its joint">
+    <label className="deck-speed" title={title}>
       <span className="deck-label">Speed</span>
       <input
         type="range"
@@ -293,7 +354,9 @@ function JogSpeed() {
         max={JOG_SPEED.max}
         step={JOG_SPEED.step}
         value={shown}
-        disabled={busy}
+        // not by its own request: a disabled slider loses the focus, and
+        // the arrow keys with it (one step per click, driven 11 Dec)
+        disabled={busy && !committing.current}
         aria-label="jog speed, degrees per second"
         onChange={(e) => setDraft(Number(e.target.value))}
         onKeyUp={() => void commit()}
@@ -692,6 +755,86 @@ function PlanReport() {
   );
 }
 
+/** Run the plan on screen on the arm, hold-to-run: how far along it is and
+ *  how long is left at the jog speed, or why it does not run. Nothing without
+ *  a plan made for this arm. */
+function RunBar() {
+  const hw = useStore((s) => s.hw);
+  const hwRunPlan = useStore((s) => s.hwRunPlan);
+  const traj = useStore((s) => s.traj);
+  const hwJogSpeed = useStore((s) => s.hwJogSpeed);
+  const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed });
+  if (v.state === "none") return null;
+  // a hold the session would refuse from where the arm is: said before a press
+  const blocked = hwMoveBlocked(hw) ?? (v.state === "ready" ? v.off : null);
+  // run no faster than its own timing: a slow plan peaks below the speed
+  const peak = Math.min(hwJogSpeed, ((hw?.jog?.run?.peak ?? Infinity) * 180) / Math.PI);
+  let note: string;
+  let bad = false;
+  let pct = 0;
+  switch (v.state) {
+    case "checking":
+      note = "checking its path for collisions…";
+      break;
+    case "refused":
+      note = v.why;
+      bad = true;
+      break;
+    case "dropped":
+      note = "this plan is no longer on the arm (its calibration changed): plan again";
+      bad = true;
+      break;
+    default: {
+      pct = v.pct;
+      const at = Math.round(pct * 100);
+      if (v.state === "done") note = "done · plan again for another run";
+      else if (v.state === "running") note = `${at}% · ${v.secs.toFixed(1)} s left`;
+      else if (v.refusal) {
+        note = v.refusal;
+        bad = true;
+      }
+      // Run is off: why, not "hold Run"
+      else if (blocked !== null) note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
+      else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
+      // the fastest joint peaks at the speed: a smooth move averages less
+      else note = `about ${v.secs.toFixed(1)} s, its fastest joint peaking at ${Number(peak.toFixed(1))}°/s · hold Run, let go to stop`;
+    }
+  }
+  const can = (v.state === "ready" || v.state === "running") && blocked === null;
+  return (
+    <div className="run-bar">
+      <div className="run-head">
+        <span className="deck-label">Run on the arm</span>
+        <HoldButton
+          className="btn primary small"
+          label="run the plan"
+          disabled={!can}
+          // no tooltip while it can run: it covered the note under it
+          title={blocked ?? ""}
+          press={(h) => useStore.getState().hwRunPress(h)}
+        >
+          <Icon name="play" size={13} />
+          Run
+        </HoldButton>
+      </div>
+      {/* the run's speed, here too: going to Jog for it would drop the plan */}
+      {/* no tooltip: it covered the estimate the slider changes (the note says what the speed is) */}
+      <JogSpeed title="" />
+      <div
+        className="run-track"
+        role="progressbar"
+        aria-label="run progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(pct * 100)}
+      >
+        <span style={{ width: `${pct * 100}%` }} />
+      </div>
+      <p className={bad ? "run-note bad" : "run-note"}>{note}</p>
+    </div>
+  );
+}
+
 function MotionDeck() {
   const robot = useStore((s) => s.robot);
   const poses = useStore((s) => s.poses);
@@ -703,6 +846,7 @@ function MotionDeck() {
   const blocked = useStore((s) => hwMoveBlocked(s.hw));
   const moves = blocked === null;
   const target = useStore((s) => hwTarget(s.hw));
+  const plans = useStore(hwArmPlans);
   if (!robot) return null;
   const go = (q: number[]) => (h: number) => useStore.getState().hwMovePress(h, q);
   const home = new Array(robot.ndof).fill(0);
@@ -710,7 +854,8 @@ function MotionDeck() {
   if (arm && target) {
     hint = goToNote(target, robot.jointNames);
   } else if (arm && moves) {
-    hint = "hold Go to move the arm there · let go to stop · a straight line, not checked for collisions · the gripper stays";
+    hint =
+      "hold Go to move the arm straight there, unchecked · Plan makes a move checked for collisions, to Run · the gripper stays";
   } else if (arm) {
     hint = blocked;
   }
@@ -724,10 +869,21 @@ function MotionDeck() {
         <span className="deck-hint">{hint}</span>
         <span className="sp" />
         {arm ? (
-          <HoldButton className="btn" label="go home" disabled={!moves} press={go(home)}>
-            <Icon name="home" size={15} />
-            Go home
-          </HoldButton>
+          <>
+            <HoldButton className="btn" label="go home" disabled={!moves} press={go(home)}>
+              <Icon name="home" size={15} />
+              Go home
+            </HoldButton>
+            <button
+              className="btn"
+              disabled={!plans}
+              title="plan a move home from where the arm is, checked for collisions, to Run"
+              onClick={() => void planMoveJ(home)}
+            >
+              <Icon name="motion" size={15} />
+              Plan home
+            </button>
+          </>
         ) : (
           <button
             className="btn"
@@ -751,10 +907,20 @@ function MotionDeck() {
                 {p.name}
               </span>
               {arm ? (
-                <HoldButton className="btn small" label={`go to ${p.name}`} disabled={!moves} press={go(p.q)}>
-                  <Icon name="motion" size={14} />
-                  Go to
-                </HoldButton>
+                <>
+                  <HoldButton className="btn small" label={`go to ${p.name}`} disabled={!moves} press={go(p.q)}>
+                    <Icon name="motion" size={14} />
+                    Go to
+                  </HoldButton>
+                  <button
+                    className="btn small"
+                    disabled={!plans}
+                    onClick={() => void planMoveToPose(p.name)}
+                    title={`plan a move to ${p.name} from where the arm is, checked for collisions, to Run`}
+                  >
+                    Plan
+                  </button>
+                </>
               ) : (
                 <button className="btn small" onClick={() => void planMoveToPose(p.name)} title={`plan a move to ${p.name}`}>
                   <Icon name="motion" size={14} />
@@ -772,7 +938,10 @@ function MotionDeck() {
             </div>
           ))}
         </div>
-        <PlanReport />
+        <div className="motion-side">
+          {arm && <RunBar />}
+          <PlanReport />
+        </div>
       </div>
     </section>
   );

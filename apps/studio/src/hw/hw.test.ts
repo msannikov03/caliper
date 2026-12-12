@@ -138,6 +138,7 @@ describe("controls", () => {
     expect(c.torque).toMatchObject({ label: "Torque off", on: false });
     expect(c.torque.title).toContain("support it");
     expect(c.doctor.disabled).toBe(true);
+    expect(c.detail).toBeNull();
   });
 
   // the case the backend's `enabled` gets wrong: Stop, then Clear — the motors
@@ -151,9 +152,11 @@ describe("controls", () => {
     expect(stopped.torque.label).toBe("Torque off");
     expect(stopped.detail).toContain("cleared");
 
-    const cleared = hwControls(info({ holding: true, enabled: false, estopped: false, motors: all }));
+    const cleared = hwControls(info({ holding: true, enabled: false, estopped: false, motors: all, link: "arm" }));
     expect(cleared.label).toBe("Holding");
     expect(cleared.torque.label).toBe("Torque off");
+    // it holds, but nothing moves it until the torque is turned on again: said
+    expect(cleared.detail).toMatch(/not turned on since a Stop.*Torque off, then on/);
     expect(cleared.doctor.disabled).toBe(true);
   });
 

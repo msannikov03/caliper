@@ -2,10 +2,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { useStore } from "../store";
 import type { FrameInfo, VisualInfo } from "../store";
+import { hwGhostFrames } from "../hw/hwSlice";
 import { DISPLAY_UP } from "../coords";
 import { Ellipsoid } from "./Ellipsoid";
 import { TipPath } from "./TipPath";
-import { Visuals } from "./Visuals";
+import { Visuals, useMeshCacheOf } from "./Visuals";
 import { scaffoldFlags } from "./scaffold";
 import { usePalette } from "../theme";
 
@@ -134,8 +135,16 @@ function Rods() {
 /** Subscribes to the live frame matrices HERE (not in RobotView) so per-q FK
  *  updates re-render only this layer, mirroring how Rods/FrameNode subscribe. */
 function VisualsLayer({ visuals, robotKey }: { visuals: VisualInfo[]; robotKey: string }) {
+  useMeshCacheOf(robotKey);
   const frames = useStore((s) => s.frames);
   return <Visuals visuals={visuals} frames={frames} robotKey={robotKey} />;
+}
+
+/** The plan for a connected arm, see-through at the playhead (hwGhostFrames). */
+function GhostLayer({ visuals, robotKey }: { visuals: VisualInfo[]; robotKey: string }) {
+  const frames = useStore(hwGhostFrames);
+  if (!frames) return null;
+  return <Visuals visuals={visuals} frames={frames} robotKey={robotKey} ghost />;
 }
 
 /** Machined base plate at the root, for robots WITHOUT their own geometry
@@ -175,6 +184,8 @@ export function RobotView() {
           moving link has no geometry of its own: on a real-size arm such as
           the SO-101 the knuckles covered the actual motors. */}
       {hasVisuals ? <VisualsLayer visuals={visuals} robotKey={robot.name} /> : <Rods />}
+      {/* a robot drawn as rods has no body to ghost: its tip path shows the plan */}
+      {hasVisuals && <GhostLayer visuals={visuals} robotKey={robot.name} />}
       <TipPath />
       <Ellipsoid />
       {robot.frames.map((_, i) => (

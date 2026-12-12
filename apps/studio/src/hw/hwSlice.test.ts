@@ -22,7 +22,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
-import { _flushHw, _resetHw, goToNote, hwCanJog, hwOwnsPose } from "./hwSlice";
+import { _flushHw, _resetHw, goToNote, hwCanJog, hwGhostFrames, hwOwnsPose, hwRunView } from "./hwSlice";
+import type { TrajectoryDto } from "../store";
 import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwInfo, type HwStateEvent } from "./hw";
 import wire from "./wire.fixture.json";
 
@@ -617,6 +618,305 @@ describe("Motion keeps the arm", () => {
     replyWith(ok7);
     await useStore.getState().connectHw();
     expect(useStore.getState().hw).not.toBeNull();
+  });
+});
+
+describe("a plan run on the arm", () => {
+  // reached the way a user does: connect, the arm read, Motion, then plan
+  const READ = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+  const JOG = { speedDeg: 30, latched: null, joint: null, target: null, run: null };
+  const traj = (ok = true): TrajectoryDto =>
+    ({
+      kind: "move_j",
+      duration: 0.04,
+      ndof: 6,
+      dt: 0.02,
+      times: [0, 0.02, 0.04],
+      q: [READ, READ.map((v, i) => (i < 5 ? v + 0.1 : v)), READ.map((v, i) => (i < 5 ? v + 0.2 : v))],
+      qd: [Q0, Q0, Q0],
+      tipPath: [[0, 0, 0], [0, 0, 0.1], [0, 0, 0.2]],
+      frames: [[[9, 0, 0, 0]], [[8, 0, 0, 0]], [[7, 0, 0, 0]]],
+      ok,
+      reached: ok ? 1 : 0.5,
+      maxJerkRatio: 0.5,
+      report: null,
+    }) as unknown as TrajectoryDto;
+  let T: TrajectoryDto;
+  const answers = (more: Record<string, (args: unknown) => unknown> = {}) =>
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (more[cmd]) return more[cmd](args);
+      if (cmd === "plan_move_j") return T;
+      if (cmd === "hw_run") return true;
+      return undefined;
+    });
+  const loads = () => invoked("hw_run_load").map(([, a]) => a as { id: number; samples: number[][]; dt: number; drive: boolean[] });
+  const view = () => hwRunView(useStore.getState());
+  const onArm = (run: Record<string, unknown> | null) => {
+    emit("hw://state", state({ jog: { ...JOG, run } as HwStateEvent["jog"], holding: true, enabled: true, q: READ }));
+    flush();
+  };
+  beforeEach(async () => {
+    T = traj();
+    replyWith(ok7);
+    await useStore.getState().connectHw();
+    onArm(null);
+    useStore.getState().setMode("motion");
+    answers();
+  });
+
+  it("starts at the reading with the gripper held, never moves the 3D arm, previews, loads, and runs", async () => {
+    const frames = [[1, 0, 0, 0]]; // the reading's
+    expect(useStore.getState().frames).toEqual(frames);
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const req = (invoked("plan_move_j")[0][1] as { req: { qStart: number[]; qGoal: number[] } }).req;
+    expect(req.qStart).toEqual(READ);
+    expect(req.qGoal).toEqual([1, 1, 1, 1, 1, 0.6]);
+    let s = useStore.getState();
+    expect(s.traj).toBe(T);
+    expect(s.q).toEqual(READ);
+    expect(s.frames).toEqual(frames);
+    expect(s.playing).toBe(true); // the preview plays
+    const [load] = loads();
+    expect(load).toEqual({ sessionId: 7, id: load.id, samples: T.q, dt: 0.02, drive: [true, true, true, true, true, false] });
+    expect(s.hwRunPlan).toEqual({ id: load.id, traj: T, status: "ready", why: null, seen: false, refusal: null });
+    // loaded, but no state has carried it yet: still on its way, not "dropped"
+    expect(view().state).toBe("checking");
+    onArm({ id: load.id, t: 0, duration: 0.04, running: false, peak: 1 });
+    expect(view().state).toBe("ready");
+    expect(useStore.getState().hwRunPlan!.seen).toBe(true);
+    expect(await useStore.getState().hwRunPress(5)).toBe(true);
+    expect(invoked("hw_run")[0][1]).toEqual({ sessionId: 7, hold: 5, id: load.id });
+    // the preview goes where the plan goes; the 3D arm stays the reading
+    useStore.getState().seek(0.04);
+    s = useStore.getState();
+    expect(hwGhostFrames(s)).toBe(T.frames[2]);
+    expect(s.q).toEqual(READ);
+    expect(s.frames).toEqual(frames);
+    // run to its end: the arm is where the plan ends, the preview goes
+    onArm({ id: load.id, t: 0.04, duration: 0.04, running: false, peak: 1 });
+    expect(view().state).toBe("done");
+    expect(hwGhostFrames(useStore.getState())).toBeNull();
+    // a state without it (a new calibration: a new gate): the arm let it go
+    onArm(null);
+    expect(view().state).toBe("dropped");
+  });
+
+  it("a press refused is said in the Run bar until one goes through", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const why = "the arm is not at the plan's start (joint 2 is 5.0° off): plan from where it is";
+    answers({
+      hw_run: () => {
+        throw why;
+      },
+    });
+    expect(await useStore.getState().hwRunPress(1)).toBe(false);
+    expect(view()).toMatchObject({ state: "ready", refusal: why });
+    expect(useStore.getState().hwError).toBe(why);
+    answers();
+    expect(await useStore.getState().hwRunPress(2)).toBe(true);
+    expect(view()).toMatchObject({ state: "ready", refusal: null });
+    // the Arm card said it too: gone with it (it stayed 9 min, driven 11 Dec)
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("an error that is not the run's own stays when a press goes through; a new plan takes the old refusal away", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const why = "the arm left the plan's path (joint 1 is 35.1° off it): plan again";
+    answers({
+      hw_run: () => {
+        throw why;
+      },
+    });
+    await useStore.getState().hwRunPress(1);
+    expect(useStore.getState().hwError).toBe(why);
+    // another error since: the card's, not the run's
+    useStore.setState({ hwError: "motor 3 timed out" });
+    answers();
+    await useStore.getState().hwRunPress(2);
+    expect(useStore.getState().hwError).toBe("motor 3 timed out");
+    // refused again, then planned again: the refusal goes with its plan
+    answers({
+      hw_run: () => {
+        throw why;
+      },
+    });
+    await useStore.getState().hwRunPress(3);
+    expect(useStore.getState().hwError).toBe(why);
+    answers();
+    await useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("ready, a hold the session would refuse from where the arm is is said before a press, in its words", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    const why = "the arm left the plan's path (joint 1 is 35.0° off it): plan again";
+    onArm({ id, t: 0.02, duration: 0.04, running: false, peak: 1, off: why });
+    expect(view()).toMatchObject({ state: "ready", off: why });
+    // nothing said (or held, or not sent): nothing
+    onArm({ id, t: 0.02, duration: 0.04, running: false, peak: 1, off: null });
+    expect(view()).toMatchObject({ state: "ready", off: null });
+    onArm({ id, t: 0.02, duration: 0.04, running: false, peak: 1 });
+    expect(view()).toMatchObject({ state: "ready", off: null });
+    onArm({ id, t: 0.02, duration: 0.04, running: true, peak: 1, off: why });
+    expect(view()).toMatchObject({ state: "running" });
+  });
+
+  // a refusal landing after its plan was replaced: nothing would clear it
+  it("a press refused for a plan since replaced is not said in the Arm card", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    let refuse: (e: string) => void = () => {};
+    answers({ hw_run: () => new Promise((_, no) => (refuse = no)) });
+    const pressed = useStore.getState().hwRunPress(1);
+    answers();
+    await useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    refuse("the arm is not at the plan's start (joint 2 is 3.0° off it): plan from where it is");
+    expect(await pressed).toBe(false);
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("the load and a press go as the backend reads them (pinned in the wire fixture)", async () => {
+    T = { ...traj(), q: wire.runLoadReq.samples, dt: wire.runLoadReq.dt };
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const [load] = loads();
+    expect(load).toEqual({ ...wire.runLoadReq, id: load.id });
+    onArm({ id: load.id, t: 0, duration: 0.02, running: false, peak: 1 });
+    await useStore.getState().hwRunPress(wire.runReq.hold);
+    expect(invoked("hw_run")[0][1]).toEqual({ ...wire.runReq, id: load.id });
+  });
+
+  it("the see-through arm is the arm's plan in Motion only: no arm, the solid robot plays it", () => {
+    const at = {
+      mode: "motion" as const,
+      hw: useStore.getState().hw,
+      hwConnecting: false,
+      traj: T,
+      playhead: 0.02,
+      hwRunPlan: null,
+      hwJogSpeed: 30,
+    };
+    expect(hwGhostFrames(at)).toBe(T.frames[1]);
+    expect(hwGhostFrames({ ...at, hw: null })).toBeNull();
+    expect(hwGhostFrames({ ...at, mode: "jog" })).toBeNull();
+  });
+
+  it("to a saved pose: a joint move from the reading, the gripper held", async () => {
+    useStore.setState({ poses: [{ name: "pick", q: [0.5, 0.5, 0.5, 0.5, 0.5, 0.9] }] });
+    await useStore.getState().planMoveToPose("pick");
+    expect(invoked("plan_move_to_pose")).toHaveLength(0);
+    const req = (invoked("plan_move_j")[0][1] as { req: { qStart: number[]; qGoal: number[] } }).req;
+    expect(req.qGoal).toEqual([0.5, 0.5, 0.5, 0.5, 0.5, 0.6]);
+    expect(loads()).toHaveLength(1);
+  });
+
+  it("nothing is planned in Jog, or before the arm is read as one", async () => {
+    useStore.getState().setMode("jog");
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    useStore.getState().setMode("motion");
+    useStore.setState((st) => ({ hw: { ...st.hw!, jog: null } }));
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    expect(invoked("plan_move_j")).toHaveLength(0);
+    expect(hwGhostFrames(useStore.getState())).toBeNull();
+  });
+
+  it("a plan that lands after the arm stopped taking plans is dropped", async () => {
+    let reply!: (t: TrajectoryDto) => void;
+    answers({ plan_move_j: () => new Promise((r) => (reply = r)) });
+    const p = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    await vi.waitFor(() => expect(invoked("plan_move_j")).toHaveLength(1));
+    useStore.getState().setMode("jog");
+    reply(T);
+    await p;
+    expect(useStore.getState().traj).toBeNull();
+    expect(loads()).toHaveLength(0);
+  });
+
+  it("a refused load keeps its reason; a plan stopped short is not loaded", async () => {
+    const why = "the plan takes the arm into itself (a and b, between its poses 0 and 1)";
+    answers({
+      hw_run_load: () => {
+        throw why;
+      },
+    });
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    expect(view()).toEqual({ state: "refused", why });
+    T = traj(false);
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    expect(loads()).toHaveLength(1);
+    expect(view()).toMatchObject({ state: "refused", why: expect.stringMatching(/stopped short/) });
+  });
+
+  it("a load that lands late is not taken for a newer one; Stop and other requests go meanwhile", async () => {
+    let first!: () => void;
+    answers({ hw_run_load: () => new Promise<void>((r) => (first = r)) });
+    const p1 = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    await vi.waitFor(() => expect(loads()).toHaveLength(1));
+    expect(view().state).toBe("checking");
+    expect(useStore.getState().hwBusy).toBe(false);
+    await useStore.getState().hwStop();
+    expect(invoked("hw_stop")).toHaveLength(1);
+    const T1 = T;
+    T = traj();
+    answers();
+    await useStore.getState().planMoveJ([0, 0, 0, 0, 0, 0]);
+    first();
+    await p1;
+    const plan = useStore.getState().hwRunPlan!;
+    expect(plan.traj).toBe(T);
+    expect(plan.traj).not.toBe(T1);
+    expect(plan.id).toBe(loads()[1].id);
+  });
+
+  it("Run presses nothing for a plan still checked, or one no longer on screen", async () => {
+    answers({ hw_run_load: () => new Promise<void>(() => {}) });
+    void useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    await vi.waitFor(() => expect(loads()).toHaveLength(1));
+    expect(await useStore.getState().hwRunPress(1)).toBe(false);
+    answers();
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    onArm({ id: loads()[1].id, t: 0, duration: 0.04, running: false, peak: 1 });
+    useStore.getState().clearTraj();
+    expect(view().state).toBe("none");
+    expect(await useStore.getState().hwRunPress(2)).toBe(false);
+    expect(invoked("hw_run")).toHaveLength(0);
+  });
+
+  // two Plans asked for: replies can land out of order (one goal takes the
+  // planner longer); the screen and the arm get the one asked for last
+  it("only the newest Plan's reply is shown and loaded; an older one landing after it, or failing, is dropped", async () => {
+    const replies: ((t: unknown) => void)[] = [];
+    const fails: ((e: unknown) => void)[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_move_j") return new Promise((ok, no) => (replies.push(ok), fails.push(no)));
+      return undefined;
+    });
+    const A = { ...traj(), duration: 0.04 } as TrajectoryDto;
+    const B = { ...traj(), duration: 0.06 } as TrajectoryDto;
+    const first = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const second = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    replies[1](B);
+    await second;
+    expect(useStore.getState().traj).toBe(B);
+    replies[0](A);
+    await first;
+    expect(useStore.getState().traj).toBe(B);
+    expect(loads()).toHaveLength(1);
+    expect(useStore.getState().hwRunPlan!.traj).toBe(B);
+    // an older one failing after a newer one asked for: no error said
+    const third = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const fourth = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    fails[2]("no path");
+    await third;
+    expect(useStore.getState().error).toBeNull();
+    replies[3](A);
+    await fourth;
+    expect(useStore.getState().traj).toBe(A);
   });
 });
 

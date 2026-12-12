@@ -2308,7 +2308,20 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             None => Ok(()),
         }
     };
-    check(first, "at its start")?;
+    // where it starts is where the arm is: that pose touching is the arm's
+    // reading (a parked arm can read so), not something the plan does
+    if let Some(&(a, b)) = cm
+        .query(first)
+        .map_err(|e| e.to_string())?
+        .self_pairs
+        .first()
+    {
+        return Err(format!(
+            "the arm reads as touching itself where the plan starts ({} and {}): jog it clear, then plan again",
+            name(a),
+            name(b)
+        ));
+    }
     // travel since the pose last checked: each joint moves at most that much
     // between two checks
     let mut since = 0.0;
@@ -5135,9 +5148,15 @@ mod tests {
         let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
         assert_eq!(path_collision(&m, &[home.clone(), near]), Ok(()));
         let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
-        assert!(path_collision(&m, &[home.clone(), folded])
+        assert!(path_collision(&m, &[home.clone(), folded.clone()])
             .unwrap_err()
             .contains("into itself"));
+        // a plan from a folded pose: the arm is there already, not taken there
+        let e = path_collision(&m, &[folded.clone(), home.clone()]).unwrap_err();
+        assert!(
+            e.contains("where the plan starts") && e.contains("jog it clear"),
+            "{e}"
+        );
         assert!(path_collision(&m, &[home.clone(), vec![0.0; 5]])
             .unwrap_err()
             .contains("pose 1"));

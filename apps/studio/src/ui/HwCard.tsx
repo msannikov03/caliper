@@ -157,6 +157,13 @@ function Connected() {
   const doctor = useStore((s) => s.hwDoctor);
   const disconnect = useStore((s) => s.disconnectHw);
   const c = hwControls(hw);
+  // Clear stop by the keyboard only from a key pressed on it: a Space or
+  // Enter held since another button (a hold, with Stop clicked meanwhile)
+  // repeats onto it and is let go on it, which pressed it. Those key events
+  // do nothing here; a click (mouse, assistive tech) is a click. No repeat
+  // presses it either: an Enter held on Stop would Stop, then Clear.
+  const keyed = useRef(false);
+  const isKey = (k: string) => k === " " || k === "Enter";
   // a real arm drops when let go: Torque off asks twice
   const real = hw.port !== VIRTUAL_PORT;
   const [confirming, setConfirming] = useState(false);
@@ -223,6 +230,16 @@ function Connected() {
           // Stop is never held back by another request
           disabled={c.stop.clear && busy}
           title={c.stop.clear ? "clear the latch (the arm keeps holding)" : "hold the arm where it is, and latch"}
+          onKeyDown={(e) => {
+            if (!isKey(e.key)) return;
+            if (e.repeat) e.preventDefault();
+            else keyed.current = true;
+          }}
+          onKeyUp={(e) => {
+            if (isKey(e.key) && !keyed.current) e.preventDefault();
+            keyed.current = false;
+          }}
+          onBlur={() => (keyed.current = false)}
           onClick={() => void (c.stop.clear ? clearStop() : stop())}
         >
           <Icon name="stop" size={14} />

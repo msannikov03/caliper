@@ -170,6 +170,30 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   gripper stays as it is. A joint the pose takes past its soft limits stops at
   them, and the deck names it. The move is not checked for collisions. **Tested
   against the virtual arm only.**
+- Studio: running a plan on the real arm. In Motion, with the arm read, each
+  pose has a Plan button and the deck a Plan home: a jerk-limited joint move
+  from where the arm is, the gripper held where it is. The plan plays as a
+  see-through arm (the solid one stays the arm's reading) and is checked for
+  the arm hitting itself on the way: at its start, its end, and every degree
+  of travel between; a plan that starts where the arm already reads as
+  touching itself (a parked arm can) says so, to jog it clear first. Run, held,
+  moves the arm along the plan's path at the jog speed (its fastest joint at
+  that speed, never faster than the plan's own timing); let go, it stops, and
+  held again it goes on from there. A run starts only within 2° of the plan's
+  start and goes on only from its own path; a joint past the soft limits, a
+  plan that stopped short, or one that moves the gripper is refused. The Run
+  bar shows how far along it is and the time left, and says before a press,
+  in the session's own words, when the arm is no longer where a hold could
+  start or go on (moved off by a Go, a jog, a hand). **Tested against the
+  virtual arm only.**
+- Studio: a key held on a hold button (Space or Enter on Jog's −/+, Go to,
+  Run) has its repeats and release caught wherever the focus went. Holding
+  with a key and clicking Stop meanwhile left the focus on the Arm card's
+  button, which by then read Clear stop, and letting the key go pressed it:
+  the Stop undid itself (unreleased: the real-arm jog buttons came after
+  0.4.1). Stop and Clear stop also ignore key repeats, and the deck and the
+  Arm card say that an arm holding since a Stop needs Torque off, then on,
+  before it moves.
 - Studio: dragging the real arm's tip. In Jog, with the arm under torque on,
   the tip handle shows again, and dragging it moves the arm, hold-to-run: from
   drag start to drag end the arm follows the dragged pose at the jog speed,

@@ -139,7 +139,7 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
 
   it("held, Go to sends the pose with one hold; let go, that hold is released; Go home sends zeros", () => {
     render();
-    expect(hint()).toMatch(/hold Go.*not checked for collisions.*the gripper stays/);
+    expect(hint()).toMatch(/hold Go.*unchecked.*Plan.*checked for collisions.*the gripper stays/);
     fire(btn("go to pick")!, "pointerdown");
     expect(move).toHaveBeenCalledTimes(1);
     const [hold, q] = move.mock.calls[0] as unknown as [number, number[]];
@@ -153,6 +153,20 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
     expect([...host.querySelectorAll("button")].some((b) => /Move to|Plan to home/.test(b.textContent ?? ""))).toBe(false);
   });
 
+  it("with the arm read, Plan plans a checked move to the pose or home; until then it is off", () => {
+    render();
+    const planBtn = () => [...host.querySelectorAll<HTMLButtonElement>(".pose-card button")].find((b) => b.textContent === "Plan")!;
+    const planHome = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Plan home")!;
+    act(() => planBtn().click());
+    expect(plan).toHaveBeenCalledWith("pick");
+    act(() => planHome().click());
+    expect(plan).toHaveBeenLastCalledWith([0, 0, 0, 0, 0, 0]);
+    // connected but not read as an arm yet (no jog): nothing to plan from
+    S.hw = { ...arm, jog: null };
+    render();
+    expect(planBtn().disabled && planHome().disabled).toBe(true);
+  });
+
   it("a pose saved again under its name: Go sends the new joints", () => {
     render();
     S.poses = [{ name: "pick", q: [1, 1, 1, 1, 1, 1] }];
@@ -164,8 +178,9 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
 
   it("an arm that cannot move now: Go is there but off, and the deck says why", () => {
     const cases: [Record<string, unknown>, RegExp][] = [
-      [{ enabled: false }, /turn the torque on/],
-      [{ holding: false }, /turn the torque on/],
+      // holding, but not turned on since a Stop or the connect: off, then on
+      [{ enabled: false }, /not turned on since a Stop.*Torque off, then on/],
+      [{ holding: false, enabled: false }, /^turn the torque on/],
       [{ estopped: true, enabled: false }, /Stop is latched/],
       [{ check: { final: false }, enabled: false }, /calibration check/],
       [{ link: "uncalibrated", jog: null }, /calibrate the arm/],
@@ -428,6 +443,51 @@ describe("jogging a real arm (hold-to-run)", () => {
     expect(setSpeed).toHaveBeenCalledWith(10);
   });
 
+  // its own request makes the app busy: a disabled slider would lose the
+  // focus, and the arrow keys with it
+  it("the slider stays on (and focused) while its own speed goes out; a step made meanwhile is sent after", async () => {
+    let done: () => void = () => {};
+    setSpeed.mockImplementation(() => new Promise<void>((ok) => (done = ok)));
+    render();
+    const slider = drag("45");
+    slider.focus();
+    expect(document.activeElement).toBe(slider);
+    act(() => void slider.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true })));
+    expect(setSpeed).toHaveBeenCalledWith(45);
+    S.hwBusy = true;
+    render();
+    expect(slider.disabled).toBe(false);
+    expect(document.activeElement).toBe(slider);
+    drag("50");
+    act(() => void slider.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true })));
+    expect(setSpeed).toHaveBeenCalledTimes(1);
+    S.hwBusy = false;
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(2);
+    expect(setSpeed).toHaveBeenLastCalledWith(50);
+    setSpeed.mockImplementation(async () => {});
+  });
+
+  // a value passed over on the way was sent (Codex 11 Dec): dragged on
+  // while one went out, the next goes when let go, as it is then
+  it("dragged on while its speed goes out, nothing more is sent until let go", async () => {
+    let done: () => void = () => {};
+    setSpeed.mockImplementation(() => new Promise<void>((ok) => (done = ok)));
+    render();
+    const slider = drag("45");
+    fire(slider, "pointerup");
+    expect(setSpeed).toHaveBeenCalledWith(45);
+    drag("85");
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(1);
+    drag("30");
+    act(() => void window.dispatchEvent(new MouseEvent("pointerup")));
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(2);
+    expect(setSpeed).toHaveBeenLastCalledWith(30);
+    setSpeed.mockImplementation(async () => {});
+  });
+
   it("a drag the slider was disabled in is dropped: the session's speed shows, nothing is sent", () => {
     render();
     drag("80");
@@ -451,5 +511,241 @@ describe("jogging a real arm (hold-to-run)", () => {
       end();
       expect(release, `way ${k}`).toHaveBeenCalledTimes(k + 1);
     }
+  });
+});
+
+describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
+  const press = vi.fn(async () => true);
+  const release = vi.fn();
+  const T = { duration: 0.4, dt: 0.02, ok: true };
+  const run = (p: Record<string, unknown> = {}) => ({ id: 3, t: 0, duration: 2, running: false, peak: 1, ...p });
+  const arm = (r: unknown) => ({
+    sessionId: 1,
+    seen: true,
+    link: "arm",
+    holding: true,
+    enabled: true,
+    estopped: false,
+    check: null,
+    motors: [],
+    notice: null,
+    jog: { speedDeg: 30, latched: null, joint: null, target: null, run: r },
+  });
+  beforeEach(() => {
+    press.mockClear();
+    release.mockClear();
+    Object.assign(S, {
+      mode: "motion",
+      poses: [],
+      traj: T,
+      hwJogSpeed: 30,
+      hw: arm(run()),
+      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null },
+      hwRunPress: press,
+      hwJogRelease: release,
+      planMoveJ: vi.fn(),
+      planMoveToPose: vi.fn(),
+      deletePose: vi.fn(),
+    });
+  });
+  const bar = () => host.querySelector(".run-bar");
+  const note = () => host.querySelector(".run-note")?.textContent ?? "";
+  const runBtn = () => host.querySelector<HTMLButtonElement>('button[aria-label="run the plan"]')!;
+  const progress = () => Number(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow"));
+  const fire = (el: Element, type: string) =>
+    act(() => {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }));
+    });
+
+  it("ready: how long it takes at the jog speed; held, Run presses for the plan; let go, released", () => {
+    render();
+    // 2 s of plan, its fastest joint 1 rad/s, run at 30°/s: 2 / 0.5236 = 3.8 s
+    expect(note()).toBe("about 3.8 s, its fastest joint peaking at 30°/s · hold Run, let go to stop");
+    expect(runBtn().disabled).toBe(false);
+    fire(runBtn(), "pointerdown");
+    expect(press).toHaveBeenCalledTimes(1);
+    const hold = (press.mock.calls[0] as unknown as [number])[0];
+    fire(runBtn(), "pointerup");
+    expect(release).toHaveBeenCalledWith(hold);
+  });
+
+  it("the run's speed is set here (going to Jog for it would drop the plan)", () => {
+    S.hwBusy = false;
+    render();
+    const slider = host.querySelector<HTMLInputElement>('.run-bar input[aria-label="jog speed, degrees per second"]');
+    expect(slider?.value).toBe("30");
+  });
+
+  it("running, stopped part way, done: progress from the arm's own clock", () => {
+    S.hw = arm(run({ t: 1, running: true }));
+    render();
+    expect(note()).toBe("50% · 1.9 s left");
+    expect(progress()).toBe(50);
+    S.hw = arm(run({ t: 1 }));
+    render();
+    expect(note()).toBe("stopped at 50% · hold Run to go on");
+    S.hw = arm(run({ t: 2 }));
+    render();
+    expect(note()).toMatch(/^done/);
+    expect(progress()).toBe(100);
+    expect(runBtn().disabled).toBe(true);
+  });
+
+  it("a plan no faster than its own timing: a slow plan runs in its time", () => {
+    // fastest joint 0.1 rad/s, under the 30°/s jog speed: the plan's 2 s
+    S.hw = arm(run({ peak: 0.1 }));
+    render();
+    // and its fastest joint peaks at its own 0.1 rad/s, not the 30°/s
+    expect(note()).toBe("about 2.0 s, its fastest joint peaking at 5.7°/s · hold Run, let go to stop");
+  });
+
+  it("checking, refused (why), or dropped by the arm: Run is off", () => {
+    S.hwRunPlan = { id: 3, traj: T, status: "checking", why: null, seen: false, refusal: null };
+    render();
+    expect(note()).toMatch(/checking its path/);
+    expect(runBtn().disabled).toBe(true);
+    const why = "the arm reads as touching itself where the plan starts (a and b): jog it clear, then plan again";
+    S.hwRunPlan = { id: 3, traj: T, status: "refused", why, seen: false, refusal: null };
+    render();
+    expect(note()).toBe(why);
+    expect(host.querySelector(".run-note.bad")).not.toBeNull();
+    expect(runBtn().disabled).toBe(true);
+    // ready here, but the arm holds another plan (or none): not this one to run
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hw = arm(run({ id: 4 }));
+    render();
+    expect(note()).toMatch(/no longer on the arm/);
+    expect(runBtn().disabled).toBe(true);
+  });
+
+  it("a press refused says why in the bar, Run still there to try again", () => {
+    const why = "the arm left the plan's path (joint 1 is 3.0° off): plan again";
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: why };
+    render();
+    expect(note()).toBe(why);
+    expect(host.querySelector(".run-note.bad")).not.toBeNull();
+    expect(runBtn().disabled).toBe(false);
+  });
+
+  it("an arm that cannot move now: Run is off and says why, not \"hold Run\"", () => {
+    S.hw = { ...arm(run()), enabled: false };
+    render();
+    expect(runBtn().disabled).toBe(true);
+    // off means off: WebKitGTK delivers pointerdown to a disabled button
+    fire(runBtn(), "pointerdown");
+    act(() => {
+      runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    expect(press).not.toHaveBeenCalled();
+    expect(runBtn().title).toMatch(/Torque off, then on/);
+    expect(note()).toMatch(/^the torque was not turned on/);
+    S.hw = { ...arm(run({ t: 1 })), estopped: true, enabled: false };
+    render();
+    expect(note()).toBe("stopped at 50% · Stop is latched: clear it first");
+  });
+
+  // moved away (Go home) after a part run: said before a press, Run off
+  // (pressed, it was refused with the same words, driven 11 Dec)
+  it("a hold the session would refuse from where the arm is: Run is off, and the note says why", () => {
+    const why = "the arm left the plan's path (joint 1 is 22.9° off it): plan again";
+    S.hw = arm(run({ t: 1, off: why }));
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(note()).toBe(`stopped at 50% · ${why}`);
+    // at the start, said alone
+    const start = "the arm is not at the plan's start (joint 2 is 3.0° off it): plan from where it is";
+    S.hw = arm(run({ t: 0, off: start }));
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(note()).toBe(start);
+    // back on it: on again
+    S.hw = arm(run({ t: 1, off: null }));
+    render();
+    expect(runBtn().disabled).toBe(false);
+    expect(note()).toBe("stopped at 50% · hold Run to go on");
+  });
+
+  it("no tooltip over the note while Run can run, nor from its speed slider", () => {
+    render();
+    expect(runBtn().title).toBe("");
+    expect(host.querySelector(".run-bar .deck-speed")!.getAttribute("title")).toBe("");
+  });
+
+  it("a key held on Run: its release and repeats are caught wherever the focus went (Stop clicked mid-hold)", () => {
+    render();
+    act(() => {
+      runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    expect(press).toHaveBeenCalledTimes(1);
+    const hold = (press.mock.calls[0] as unknown as [number])[0];
+    // the focus is on another button now (the Arm card's Stop, turned Clear stop)
+    const other = document.createElement("button");
+    const clicked = vi.fn();
+    other.addEventListener("keyup", clicked);
+    other.addEventListener("keydown", clicked);
+    document.body.appendChild(other);
+    const repeat = new KeyboardEvent("keydown", { key: " ", repeat: true, bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      other.dispatchEvent(repeat);
+      other.dispatchEvent(up);
+    });
+    expect(repeat.defaultPrevented && up.defaultPrevented).toBe(true);
+    expect(clicked).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledWith(hold);
+    // caught once: the next Space is the other button's
+    const next = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      other.dispatchEvent(next);
+    });
+    expect(next.defaultPrevented).toBe(false);
+    other.remove();
+  });
+
+  // a release that never reaches the window must not leave the catch armed:
+  // the next Space let go (a keyboard Stop) would be swallowed
+  it("a missed release does not leave the catch armed: the window's blur, a fresh press, or the button going ends it", () => {
+    const down = () =>
+      act(() => {
+        runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      });
+    const upOnBody = () => {
+      const e = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+      act(() => {
+        document.body.dispatchEvent(e);
+      });
+      return e.defaultPrevented;
+    };
+    render();
+    // the window loses the focus mid-hold
+    down();
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(upOnBody()).toBe(false);
+    // a fresh press of the key proves the release was missed: let through, and
+    // the catch it arms is its own
+    down();
+    const fresh = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      document.body.dispatchEvent(fresh);
+    });
+    expect(fresh.defaultPrevented).toBe(false);
+    expect(upOnBody()).toBe(false);
+    // the button goes mid-hold
+    down();
+    S.hwRunPlan = null;
+    render();
+    expect(runBtn()).toBeNull();
+    expect(upOnBody()).toBe(false);
+  });
+
+  it("no plan for this arm, or another on screen: no Run bar", () => {
+    S.hwRunPlan = null;
+    render();
+    expect(bar()).toBeNull();
+    S.hwRunPlan = { id: 3, traj: { ...T }, status: "ready", why: null, seen: true, refusal: null };
+    render();
+    expect(bar()).toBeNull();
   });
 });

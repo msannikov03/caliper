@@ -138,6 +138,13 @@ export interface HwRun {
   duration: number;
   /** its button is held */
   running: boolean;
+  /** its fastest driven joint, rad/s of its own timing: at a jog speed below
+   *  it, the run takes its time × peak ÷ speed */
+  peak: number;
+  /** why a new hold would be refused from where the arm is, in the words a
+   *  press is refused with (the session's own check); null when it would run,
+   *  or it is held, or done */
+  off?: string | null;
 }
 
 /** A held "go to" (hold-to-run, a straight line in joint space). */
@@ -346,6 +353,8 @@ export function hwControls(hw: HwInfo): HwControls {
       ? "No pose without a calibration: the model on screen is not the arm."
       : partly
       ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
+      : hw.holding && !hw.enabled && hw.link === "arm" && !hw.check
+      ? "Holding, but the torque was not turned on since a Stop or the connect: nothing moves it until Torque off, then on (support the arm first)."
       : null;
   // holding (or partly) → offer to let go; limp → offer to hold
   const letGo = hw.holding;

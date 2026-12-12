@@ -376,6 +376,8 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
+  /* the row fits the deck at its cap (38vh), so a column can shrink */
+  grid-template-rows: minmax(0, 1fr);
   gap: 16px;
 }
 .pose-grid {
@@ -413,6 +415,69 @@
   align-self: center;
   font-size: 12.5px;
   color: var(--muted);
+}
+.motion-side {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+.motion-side .run-bar {
+  flex: none;
+}
+/* full width under the run bar (alone it keeps to its content); with the
+   deck at its cap (a 1280x800 window: the run bar leaves it ~100 px) it
+   shrinks and scrolls, never runs off the window's foot */
+.motion-side .plan-report {
+  align-self: stretch;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.run-bar {
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.run-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.run-bar .deck-speed {
+  margin-top: 8px;
+}
+.run-bar .deck-speed input {
+  flex: 1;
+  width: auto;
+}
+.run-track {
+  margin-top: 8px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+.run-track span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.run-note {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 16px;
+  /* two lines kept, whatever it says: the deck sits on the window's foot,
+     so a note going from two lines to one as a run starts moved Run out from
+     under a still pointer, and the hold ended (driven 11 Dec) */
+  min-height: 32px;
+  color: var(--muted);
+}
+.run-note.bad {
+  color: var(--danger);
 }
 .plan-report {
   padding: 10px 14px;

@@ -259,6 +259,8 @@ function HoldButton({
       disabled={disabled}
       title={title ?? `${label} (hold)`}
       onPointerDown={(e: PointerEvent) => {
+        // WebKitGTK delivers pointerdown to a disabled button: nothing here
+        if (disabled) return;
         // another button (a context menu can swallow the main one's release)
         if (e.button !== 0) {
           hold.stop();
@@ -280,7 +282,7 @@ function HoldButton({
         if (!isKey(e)) return;
         e.preventDefault();
         e.stopPropagation();
-        if (e.repeat) return;
+        if (e.repeat || disabled) return;
         catchKey(e.key);
         hold.start();
       }}
@@ -317,6 +319,8 @@ function JogSpeed({ title = "how fast a held − / + turns its joint" }: { title
       committing.current = false;
       setDraft((cur) => (cur === v ? null : cur));
     }
+    // moved again (an arrow key) while that went out: this one too
+    if (draftRef.current !== null && draftRef.current !== v) void commit();
   }, []);
   const dragging = draft !== null;
   // let go anywhere, on the slider or off it
@@ -343,7 +347,9 @@ function JogSpeed({ title = "how fast a held − / + turns its joint" }: { title
         max={JOG_SPEED.max}
         step={JOG_SPEED.step}
         value={shown}
-        disabled={busy}
+        // not by its own request: a disabled slider loses the focus, and
+        // the arrow keys with it (one step per click, driven 11 Dec)
+        disabled={busy && !committing.current}
         aria-label="jog speed, degrees per second"
         onChange={(e) => setDraft(Number(e.target.value))}
         onKeyUp={() => void commit()}
@@ -946,7 +952,8 @@ function RunBar() {
         </HoldButton>
       </div>
       {/* the run's speed, here too: going to Jog for it would drop the plan */}
-      <JogSpeed title="how fast the run goes: its fastest joint at this speed, never faster than the plan" />
+      {/* no tooltip: it covered the estimate the slider changes (the note says what the speed is) */}
+      <JogSpeed title="" />
       <div
         className="run-track"
         role="progressbar"

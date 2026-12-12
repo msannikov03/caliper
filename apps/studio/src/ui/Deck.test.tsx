@@ -450,6 +450,28 @@ describe("jogging a real arm (hold-to-run)", () => {
     expect(setSpeed).toHaveBeenCalledWith(10);
   });
 
+  // its own request makes the app busy: a disabled slider would lose the
+  // focus, and the arrow keys with it
+  it("the slider stays on (and focused) while its own speed goes out; a step made meanwhile is sent after", async () => {
+    let done: () => void = () => {};
+    setSpeed.mockImplementation(() => new Promise<void>((ok) => (done = ok)));
+    render();
+    const slider = drag("45");
+    act(() => void slider.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true })));
+    expect(setSpeed).toHaveBeenCalledWith(45);
+    S.hwBusy = true;
+    render();
+    expect(slider.disabled).toBe(false);
+    drag("50");
+    act(() => void slider.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true })));
+    expect(setSpeed).toHaveBeenCalledTimes(1);
+    S.hwBusy = false;
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(2);
+    expect(setSpeed).toHaveBeenLastCalledWith(50);
+    setSpeed.mockImplementation(async () => {});
+  });
+
   it("a drag the slider was disabled in is dropped: the session's speed shows, nothing is sent", () => {
     render();
     drag("80");
@@ -592,6 +614,12 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     S.hw = { ...arm(run()), enabled: false };
     render();
     expect(runBtn().disabled).toBe(true);
+    // off means off: WebKitGTK delivers pointerdown to a disabled button
+    fire(runBtn(), "pointerdown");
+    act(() => {
+      runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    expect(press).not.toHaveBeenCalled();
     expect(runBtn().title).toMatch(/Torque off, then on/);
     expect(note()).toMatch(/^the torque was not turned on/);
     S.hw = { ...arm(run({ t: 1 })), estopped: true, enabled: false };
@@ -599,9 +627,10 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(note()).toBe("stopped at 50% · Stop is latched: clear it first");
   });
 
-  it("no tooltip over the note while Run can run", () => {
+  it("no tooltip over the note while Run can run, nor from its speed slider", () => {
     render();
     expect(runBtn().title).toBe("");
+    expect(host.querySelector(".run-bar .deck-speed")!.getAttribute("title")).toBe("");
   });
 
   it("a key held on Run: its release and repeats are caught wherever the focus went (Stop clicked mid-hold)", () => {

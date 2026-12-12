@@ -87,8 +87,10 @@ struct AppState {
     /// a connect waits for it before it opens one.
     hw_ending: Mutex<()>,
     /// A Stop not yet cleared, whatever session latched it: the next connect
-    /// starts stopped (decision 19.3).
-    hw_stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// starts stopped (decision 19.3). The virtual arm's apart: clearing a Stop
+    /// there does not clear one latched on a real arm.
+    hw_stopped_virtual: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hw_stopped_real: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 // ===== wire types (serde-facing; all kinematics live in the engine) =====

@@ -138,7 +138,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   session has written it (nothing showed it went through, 12 Dec drive).
 
 - Studio arm: a Stop outlives its session. After Stop, Disconnect, Connect,
-  the arm starts stopped (Torque on refused) until Clear stop.
+  the arm starts stopped (Torque on refused) until Clear stop. The virtual
+  arm's Stop is its own: clearing it there leaves a real arm's.
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the

@@ -175,8 +175,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   above the surface the arm stands on (z = 0, no margin; only the base stands
   on it). A pair already that close where the plan starts is held to contact
   only, until the path parts it. So is a pair that cannot touch anywhere in
-  the range of the one or two joints between them (sampled every degree, each
-  shape grown 1 mm; worked out once per run of the app): the SO-101's wrist and
+  the range of the one or two joints between them (sampled every degree or
+  finer, so that no point moves 2 mm between samples, each shape grown 1 mm;
+  worked out once per run of the app): the SO-101's wrist and
   moving jaw, within 10 mm for about half the wrist roll's range but never within
   2 mm (on a 1° grid). Without this, a plan from a wrist rolled below -5.6° to one above it
   (Plan home from -17°, say) was refused.

@@ -627,6 +627,29 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(note()).toBe("stopped at 50% · Stop is latched: clear it first");
   });
 
+  // moved away (Go home) after a part run: said before a press, Run off
+  // (pressed, it was refused with the same words, driven 11 Dec)
+  it("an arm clearly off the plan where it stopped: Run is off, and the note says why", () => {
+    const rows = [
+      [0, 0, 0, 0, 0, 0],
+      [0.4, 0, 0, 0, 0, 0],
+      [0.8, 0, 0, 0, 0, 0],
+    ];
+    const plan = { ...T, q: rows, dt: 0.2 };
+    S.traj = plan;
+    S.hwRunPlan = { id: 3, traj: plan, status: "ready", why: null, seen: true, refusal: null };
+    S.hw = arm(run({ t: 0.2, duration: 0.4 }));
+    S.q = [0, 0, 0, 0, 0, 0];
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(note()).toBe("stopped at 50% · the arm left the plan's path (joint 1 is 22.9° off it): plan again");
+    // back where it stopped: on again
+    S.q = [0.4, 0, 0, 0, 0, 0];
+    render();
+    expect(runBtn().disabled).toBe(false);
+    expect(note()).toBe("stopped at 50% · hold Run to go on");
+  });
+
   it("no tooltip over the note while Run can run, nor from its speed slider", () => {
     render();
     expect(runBtn().title).toBe("");

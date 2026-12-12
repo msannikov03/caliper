@@ -137,6 +137,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio run report: Export says "saved <file>" beside the button once the
   session has written it (nothing showed it went through, 12 Dec drive).
 
+- Hardware doctor: H014 (warning) when the SO-101 gripper's force caps are
+  not the ones LeRobot's configure writes (torque limit 500, protection
+  current 250, overload torque 25): uncapped, it squeezes at full torque.
+
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the
   arm. A real arm connects without a calibration file too (its motors scanned:

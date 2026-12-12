@@ -30,9 +30,11 @@
 //! | H011 | Error | a motor is not in position mode, or reports multi-turn positions |
 //! | H012 | Error/Warn | reads fail: an unreliable link |
 //! | H013 | Info | settings differ from those LeRobot writes (P, I, D, return delay) |
+//! | H014 | Warn | the gripper's force caps are not LeRobot's (torque limit, protection current, overload torque) |
 
 use serde::Serialize;
 
+use super::setup::GRIPPER_SETTINGS;
 use super::{Alarms, FeetechBus, Probe, SO101_IDS, SO101_MOTORS, STS3215_MODEL, So101Calibration};
 use crate::Error;
 
@@ -51,6 +53,7 @@ pub mod hw_codes {
     pub const NOT_POSITION_MODE: &str = "H011";
     pub const UNRELIABLE_LINK: &str = "H012";
     pub const SETTINGS: &str = "H013";
+    pub const GRIPPER_CAPS: &str = "H014";
 }
 use hw_codes as code;
 
@@ -620,6 +623,29 @@ fn check_motor(
         }
     }
 
+    // the gripper's caps (LeRobot's configure writes them): uncapped, a
+    // gripper closing on something squeezes at the servo's full torque
+    if SO101_MOTORS[i] == "gripper"
+        && let Some(got) = regs(bus, id, GRIPPER_SETTINGS.map(|(n, _)| n), &mut f.failed)
+    {
+        let differ: Vec<String> = GRIPPER_SETTINGS
+            .into_iter()
+            .zip(got)
+            .filter(|((_, want), got)| got != want)
+            .map(|((name, want), got)| format!("{name} {got} ({want})"))
+            .collect();
+        if !differ.is_empty() {
+            out.push(finding(
+                code::GRIPPER_CAPS,
+                HwSeverity::Warn,
+                Some(i),
+                format!("its force caps are not LeRobot's: {}", differ.join(", ")),
+                "Run configure (motor setup) to write them: uncapped, the gripper squeezes at \
+                 full torque and can overheat.",
+            ));
+        }
+    }
+
     let cal_regs = ["homing_offset", "min_position_limit", "max_position_limit"];
     if let Some(cal) = cal
         && let Some([homing, lo, hi]) = regs(bus, id, cal_regs, &mut f.failed)
@@ -898,6 +924,28 @@ mod tests {
                 HwSeverity::Warn,
                 Some("shoulder_pan (id 1)")
             )]
+        );
+    }
+
+    // The gripper's force caps, as LeRobot's configure writes them: one
+    // different is a warning on the gripper (none on a configured arm).
+    #[test]
+    fn a_grippers_force_caps_unlike_lerobots_are_a_warning() {
+        let (_arm, mut bus, cal) = arm();
+        assert!(diagnose(&mut bus, Some(&cal)).unwrap().is_clean());
+        bus.set_torque(false).unwrap();
+        bus.write_register(6, "max_torque_limit", 1000).unwrap();
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        assert_eq!(
+            codes(&r),
+            [(code::GRIPPER_CAPS, HwSeverity::Warn, Some("gripper (id 6)"))]
+        );
+        assert!(
+            r.findings[0]
+                .message
+                .contains("max_torque_limit 1000 (500)"),
+            "{}",
+            r.findings[0].message
         );
     }
 

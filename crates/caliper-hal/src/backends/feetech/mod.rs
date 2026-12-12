@@ -11,7 +11,7 @@
 //! - [`setup_motor`] / [`configure`]: motor setup and LeRobot's settings, the only
 //!   parts that write EEPROM.
 //! - [`diagnose`] / [`diagnose_port`]: the hardware doctor, read-only, with stable
-//!   codes H001-H013 for what is wrong and how to fix it.
+//!   codes H001-H014 for what is wrong and how to fix it.
 //! - [`FeetechBus`]: the bus. Scan, read every servo's state in one transaction,
 //!   write goals, torque, turn-count reset.
 //! - [`Calibration`], [`So101Calibration`], [`Calibrator`]: LeRobot-compatible

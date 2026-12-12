@@ -948,7 +948,8 @@ pub(crate) fn connect_on<E: HwEmitter>(
         return Err(called_off());
     }
     let link = match open(&req, cal, state)? {
-        Ok(l) => l,
+        // a Stop never cleared outlives the session it latched on
+        Ok(l) => l.remembering_stop(state.hw_stopped.clone()),
         Err(refused) => return Ok(refused),
     };
     let watch = (state.model_gen.clone(), robot_gen);
@@ -2808,6 +2809,40 @@ mod tests {
 
     // A connect waits out a disconnect before it takes the old session from the
     // slot: a disconnect returns only once that session has let go of the port.
+    // A Stop outlives its session: Stop, Disconnect, Connect starts stopped
+    // (Torque on refused) until Clear stop; cleared, the next connect is free.
+    #[test]
+    fn a_stop_is_kept_across_a_reconnect_until_cleared() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        ask(&state, Some(sid), HwRequest::Stop).unwrap();
+        disconnect(&state).unwrap();
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("stopped from the start", |s| s.estopped);
+        let e = ask(&state, Some(sid), HwRequest::TorqueOn).unwrap_err();
+        assert!(e.contains("Stop is latched"), "{e}");
+        ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        disconnect(&state).unwrap();
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("free", |s| !s.estopped);
+        ask(&state, Some(sid), HwRequest::TorqueOff).unwrap();
+        disconnect(&state).unwrap();
+    }
+
     #[test]
     fn a_connect_takes_the_old_session_only_after_a_disconnect() {
         let state = AppState::default();

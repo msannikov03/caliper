@@ -2903,8 +2903,6 @@ mod tests {
         disconnect(&state).unwrap();
     }
 
-    // A connect waits out a disconnect before it takes the old session from the
-    // slot: a disconnect returns only once that session has let go of the port.
     // A Stop outlives its session: Stop, Disconnect, Connect starts stopped
     // (Torque on refused) until Clear stop; cleared, the next connect is free.
     #[test]
@@ -2975,6 +2973,8 @@ mod tests {
         ));
     }
 
+    // A connect waits out a disconnect before it takes the old session from the
+    // slot: a disconnect returns only once that session has let go of the port.
     #[test]
     fn a_connect_takes_the_old_session_only_after_a_disconnect() {
         let state = AppState::default();

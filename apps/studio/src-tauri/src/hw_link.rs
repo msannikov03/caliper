@@ -534,7 +534,6 @@ impl LinkState {
         })
     }
 
-    /// The virtual arm's: keep `cache` true to its motors.
     /// A Stop outlives its session: `memo` is set by a Stop and cleared by
     /// Clear stop, and a link made while it is set starts stopped (Stop,
     /// Disconnect, Connect, Torque on held the arm with the Stop never
@@ -556,6 +555,7 @@ impl LinkState {
         }
     }
 
+    /// The virtual arm's: keep `cache` true to its motors.
     pub(crate) fn keeping(mut self, cache: VirtualCache) -> Self {
         self.virtual_cache = Some(cache);
         self

@@ -352,6 +352,16 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sets it.
 
 ### Fixed
+
+- Studio arm (from a Gemini review of #69–#74):
+  - A plan's load with a joint it does not drive is refused when the arm has
+    no reading to check that joint at, not left to the session's answer (a
+    gate made in between would not have refused it).
+  - Plan with a joint it does not drive read past its limit (a gripper, say)
+    says so ("joint 6 reads -17.2°, past its limit … jog it in"), not the
+    motion planner's "configuration outside joint position limits at dof 5".
+  - The torque button: a key held down while another key's click asks "Let go?"
+    does not answer it when let go.
 - Studio Run bar: a Run press refused because Stop was latched no longer
   keeps saying "Stop is latched" after the Stop is cleared; it says what
   blocks the run now (found driving the app, 12 Dec).

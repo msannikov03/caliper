@@ -1350,6 +1350,23 @@ fn plan_for_arm_on(
             ));
         }
     }
+    // a joint not driven, read past its limits: a plan holds it there, which
+    // no move (straight or around) starts from
+    for j in (0..n).filter(|&j| !req.drive[j]) {
+        let Some((lo, hi)) = model.limits[j] else {
+            continue;
+        };
+        let v = req.q_start[j];
+        if !(lo..=hi).contains(&v) {
+            return Err(format!(
+                "joint {} reads {:.1}°, past its limit ({:.1}° to {:.1}°), where a plan would hold it: jog it in, then plan again",
+                j + 1,
+                v.to_degrees(),
+                lo.to_degrees(),
+                hi.to_degrees()
+            ));
+        }
+    }
     let dt = sample_dt(req.dt.unwrap_or(0.02));
     let limits = default_limits(model)?;
     let tip = model.tip_frame();
@@ -5856,6 +5873,16 @@ mod tests {
         let mut req = arm_req(&a, &b);
         req.dt = Some(1e-12);
         assert_eq!(plan_for_arm_on(&m, &req, None).unwrap().dt, 0.02);
+        // a gripper (not driven) read past its limit: a plan would hold it
+        // there, so it is said (Gemini 12 Dec; before, the motion planner's
+        // "configuration outside joint position limits at dof 5" was all)
+        let (mut ga, mut gb) = (a.clone(), b.clone());
+        ga[5] = -0.3;
+        gb[5] = -0.3;
+        assert_eq!(
+            err(&m, &ga, &gb),
+            "joint 6 reads -17.2°, past its limit (-10.0° to 100.0°), where a plan would hold it: jog it in, then plan again"
+        );
         // the arm session's soft limits (its calibration's range, narrower
         // than the model's): the way around keeps the driven joints in them
         let mut soft: Vec<(f64, f64)> = (0..6).map(|j| keep_inside(&m, j).unwrap()).collect();

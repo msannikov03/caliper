@@ -146,6 +146,72 @@ pub fn run(doc: &GraphDoc, robot: &Robot) -> Result<GraphResult, GraphError> {
     })
 }
 
+/// How far, rad, the second clip of a [`NodeKind::Sequence`] may start from
+/// where the first ends, on any joint. A move started from an
+/// [`NodeKind::EndConfig`] of the first, or from the same configuration the
+/// first went to, starts there exactly.
+pub const SEQ_TOL: f64 = 1e-6;
+
+/// `first`, then `then` from where it ends, as one clip: `then`'s times go on
+/// from `first`'s last, the sample where they meet kept once (`first`'s).
+/// Refused when either is empty, their joints differ, `then` starts more than
+/// [`SEQ_TOL`] off where `first` ends (the joint farthest off named), or
+/// their time steps differ.
+pub fn join_clips(first: &ClipData, then: &ClipData) -> Result<ClipData, String> {
+    let (Some(end), Some(start)) = (first.qs.last(), then.qs.first()) else {
+        return Err(if first.is_empty() {
+            "the first clip is empty".into()
+        } else {
+            "the second clip is empty".into()
+        });
+    };
+    for c in [first, then] {
+        if c.times.len() != c.qs.len() || c.qds.len() != c.qs.len() {
+            return Err("a clip whose times and poses differ in number".into());
+        }
+    }
+    let n = end.len();
+    if let Some(bad) = first
+        .qs
+        .iter()
+        .chain(&then.qs)
+        .map(Vec::len)
+        .find(|&l| l != n)
+    {
+        return Err(format!("the clips have {n} and {bad} joints"));
+    }
+    let (joint, gap) = end
+        .iter()
+        .zip(start)
+        .map(|(a, b)| (a - b).abs())
+        .enumerate()
+        .fold(
+            (0, 0.0f64),
+            |m, (j, d)| if d > m.1 || d.is_nan() { (j, d) } else { m },
+        );
+    if gap.is_nan() || gap > SEQ_TOL {
+        return Err(format!(
+            "the second clip starts {:.2}° off where the first ends (joint {}): \
+             start it from an End Config of the first",
+            gap.to_degrees(),
+            joint + 1
+        ));
+    }
+    let step = |c: &ClipData| (c.times.len() > 1).then(|| c.times[1] - c.times[0]);
+    if let (Some(a), Some(b)) = (step(first), step(then))
+        && (a - b).abs() > 1e-9
+    {
+        return Err(format!("the clips' time steps differ ({a} s and {b} s)"));
+    }
+    let shift = first.times.last().copied().unwrap_or(0.0) - then.times[0];
+    let mut out = first.clone();
+    out.times
+        .extend(then.times.iter().skip(1).map(|t| t + shift));
+    out.qs.extend(then.qs.iter().skip(1).cloned());
+    out.qds.extend(then.qds.iter().skip(1).cloned());
+    Ok(out)
+}
+
 /// Bake a [`Trajectory`] into a face-neutral [`ClipData`] by sampling on a uniform
 /// `dt` grid (the last sample lands exactly on the duration).
 pub fn bake_trajectory(traj: &Trajectory, dt: f64) -> ClipData {
@@ -300,6 +366,20 @@ fn eval_node(
                 uncovered_frames: cm.uncovered_frames(),
             };
             Ok(Outcome::Outputs(vec![PortValue::Report(report)]))
+        }
+
+        NodeKind::EndConfig {} => {
+            let clip = req_clip(node, "clip", feeder, cache)?;
+            let q = clip.qs.last().ok_or("the clip is empty")?;
+            Ok(Outcome::Outputs(vec![PortValue::Config(q.clone())]))
+        }
+
+        NodeKind::Sequence {} => {
+            let first = req_clip(node, "first", feeder, cache)?;
+            let then = req_clip(node, "then", feeder, cache)?;
+            Ok(Outcome::Outputs(vec![PortValue::Clip(join_clips(
+                &first, &then,
+            )?)]))
         }
 
         NodeKind::View {} => {

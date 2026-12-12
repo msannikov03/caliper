@@ -5228,6 +5228,63 @@ mod tests {
         assert!(traj.report.is_none());
     }
 
+    /// A program of two moves, as the UI saves it (the tags endConfig and
+    /// sequence): one trajectory, from the first move's start to the second's
+    /// goal, the second started from where the first ended.
+    #[test]
+    fn graph_run_bakes_a_sequence_of_moves_to_one_trajectory() {
+        let robot = robot_of("toy.urdf");
+        let json = r#"{
+            "nodes":[
+                {"id":"a","kind":{"type":"startConfig","q":[0.0,0.0]}},
+                {"id":"b","kind":{"type":"startConfig","q":[0.4,-0.3]}},
+                {"id":"c","kind":{"type":"startConfig","q":[-0.2,0.5]}},
+                {"id":"m1","kind":{"type":"moveJ"}},
+                {"id":"e","kind":{"type":"endConfig"}},
+                {"id":"m2","kind":{"type":"moveJ"}},
+                {"id":"seq","kind":{"type":"sequence"}},
+                {"id":"v","kind":{"type":"view"}}
+            ],
+            "edges":[
+                {"from":"a","fromPort":"config","to":"m1","toPort":"start"},
+                {"from":"b","fromPort":"config","to":"m1","toPort":"goal"},
+                {"from":"m1","fromPort":"clip","to":"e","toPort":"clip"},
+                {"from":"e","fromPort":"config","to":"m2","toPort":"start"},
+                {"from":"c","fromPort":"config","to":"m2","toPort":"goal"},
+                {"from":"m1","fromPort":"clip","to":"seq","toPort":"first"},
+                {"from":"m2","fromPort":"clip","to":"seq","toPort":"then"},
+                {"from":"seq","fromPort":"clip","to":"v","toPort":"clip"}
+            ]
+        }"#;
+        let doc: caliper::graph::GraphDoc = serde_json::from_str(json).unwrap();
+        assert!(caliper::graph::validate(&doc, &robot.model).is_ok());
+        let res = caliper::graph::run(&doc, &robot).unwrap();
+        let traj = clip_to_trajectory(&robot.model, res.terminal_clip.as_ref().unwrap());
+        assert_eq!(traj.q[0], vec![0.0, 0.0]);
+        let end = traj.q.last().unwrap();
+        assert!(
+            (end[0] + 0.2).abs() < 1e-9 && (end[1] - 0.5).abs() < 1e-9,
+            "{end:?}"
+        );
+        // through b on the way, every pose once
+        assert!(traj
+            .q
+            .iter()
+            .any(|q| (q[0] - 0.4).abs() < 1e-9 && (q[1] + 0.3).abs() < 1e-9));
+        assert!(traj.times.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(traj.frames.len(), traj.q.len());
+        // the tags round-trip as saved
+        let back = serde_json::to_value(&doc).unwrap();
+        assert_eq!(
+            back["nodes"][4]["kind"],
+            serde_json::json!({"type":"endConfig"})
+        );
+        assert_eq!(
+            back["nodes"][6]["kind"],
+            serde_json::json!({"type":"sequence"})
+        );
+    }
+
     /// Every planned trajectory ships the compact path report: cycle time =
     /// clip duration, finite conditioning, and utilization within the very
     /// limits the plan was built from.

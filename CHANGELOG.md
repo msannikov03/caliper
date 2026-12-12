@@ -108,6 +108,16 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   connected in Jog and Motion (the cards with it, Stop included); another
   mode or another robot disconnects, leaving the arm as it is. **Tested
   against the virtual arm only.**
+- Studio / caliper-graph: programs of moves. Two graph nodes: **End Config**
+  (the pose a clip ends at) and **Sequence** (one clip, then the next from
+  where it ends, as one clip; nested for more steps). A move started from an
+  End Config of the one before, or from the same configuration it went to,
+  joins exactly; one that starts elsewhere is refused at the Sequence with the
+  joint and how far off ("the second clip starts 5.73° off where the first
+  ends (joint 1)"), as are clips at different time steps. Start Config and
+  Named Config have **Use current pose**, which sets them from the robot's
+  pose on screen: coming from Jog or Motion with the arm, where it was last
+  read (Graph mode itself has no arm session).
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the

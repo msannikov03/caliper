@@ -104,6 +104,15 @@ pub enum NodeKind {
         duration: f64,
         dt: f64,
     },
+    /// The pose a clip ends at (its last sample). in: `clip: Clip`. out:
+    /// `config: Config`. Starts the next move exactly where one ended (a
+    /// moveL ends at an IK-derived pose, not a value typed in).
+    EndConfig {},
+    /// One clip, then the next from where it ends, as one clip (a program of
+    /// moves). in: `first: Clip`, `then: Clip`. out: `clip: Clip`. Refused
+    /// unless `then` starts within [`SEQ_TOL`](crate::SEQ_TOL) of where
+    /// `first` ends, at the same time step. See [`join_clips`](crate::join_clips).
+    Sequence {},
     /// Self/world collision query → `caliper_collision::CollisionModel`. in:
     /// `config: Config`. out: `report: Report`.
     CollisionCheck {
@@ -302,6 +311,8 @@ impl NodeKind {
             NodeKind::Control { .. } => "control",
             NodeKind::GravityDrop { .. } => "gravityDrop",
             NodeKind::CollisionCheck { .. } => "collisionCheck",
+            NodeKind::EndConfig {} => "endConfig",
+            NodeKind::Sequence {} => "sequence",
             NodeKind::View {} => "view",
             NodeKind::Scope { .. } => "scope",
         }
@@ -327,6 +338,8 @@ impl NodeKind {
             NodeKind::Control { .. } => vec![i("start", CONFIG, true), i("goal", CONFIG, true)],
             NodeKind::GravityDrop { .. } => vec![i("start", CONFIG, true)],
             NodeKind::CollisionCheck { .. } => vec![i("config", CONFIG, true)],
+            NodeKind::EndConfig {} => vec![i("clip", CLIP, true)],
+            NodeKind::Sequence {} => vec![i("first", CLIP, true), i("then", CLIP, true)],
             NodeKind::View {} => vec![i("clip", CLIP, true)],
             NodeKind::Scope { .. } => vec![i("clip", CLIP, true)],
         }
@@ -340,12 +353,13 @@ impl NodeKind {
                 vec![o("config", PortType::Config)]
             }
             NodeKind::GoalPose { .. } => vec![o("pose", PortType::Pose)],
-            NodeKind::Ik { .. } => vec![o("config", PortType::Config)],
+            NodeKind::Ik { .. } | NodeKind::EndConfig {} => vec![o("config", PortType::Config)],
             NodeKind::MoveJ {}
             | NodeKind::MoveL { .. }
             | NodeKind::PlanRrt { .. }
             | NodeKind::Control { .. }
-            | NodeKind::GravityDrop { .. } => vec![o("clip", PortType::Clip)],
+            | NodeKind::GravityDrop { .. }
+            | NodeKind::Sequence {} => vec![o("clip", PortType::Clip)],
             NodeKind::CollisionCheck { .. } => vec![o("report", PortType::Report)],
             NodeKind::View {} | NodeKind::Scope { .. } => vec![],
         }

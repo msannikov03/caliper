@@ -5,7 +5,7 @@
 /** Wire types (caliper-graph::ir::PortType). UI handle colors keyed off these. */
 export type PortType = "config" | "pose" | "clip" | "report";
 
-/** The 12 node kinds (caliper-graph::ir::NodeKind `"type"` tags). */
+/** The 14 node kinds (caliper-graph::ir::NodeKind `"type"` tags). */
 export type KindName =
   | "startConfig"
   | "goalPose"
@@ -17,6 +17,8 @@ export type KindName =
   | "control"
   | "gravityDrop"
   | "collisionCheck"
+  | "endConfig"
+  | "sequence"
   | "view"
   | "scope";
 
@@ -135,6 +137,25 @@ export const NODE_SPECS: Record<KindName, NodeSpec> = {
     outputs: [{ name: "clip", type: "clip" }],
     blurb: "passive dynamics drop (needs inertia)",
   },
+  endConfig: {
+    kind: "endConfig",
+    label: "End Config",
+    category: "compute",
+    inputs: [{ name: "clip", types: clip, required: true }],
+    outputs: [{ name: "config", type: "config" }],
+    blurb: "the pose a clip ends at",
+  },
+  sequence: {
+    kind: "sequence",
+    label: "Sequence",
+    category: "compute",
+    inputs: [
+      { name: "first", types: clip, required: true },
+      { name: "then", types: clip, required: true },
+    ],
+    outputs: [{ name: "clip", type: "clip" }],
+    blurb: "one clip, then the next from where it ends",
+  },
   collisionCheck: {
     kind: "collisionCheck",
     label: "Collision Check",
@@ -166,11 +187,13 @@ export const KIND_ORDER: KindName[] = [
   "goalPose",
   "namedConfig",
   "ik",
+  "endConfig",
   "moveJ",
   "moveL",
   "planRrt",
   "control",
   "gravityDrop",
+  "sequence",
   "collisionCheck",
   "view",
   "scope",
@@ -235,6 +258,8 @@ export function defaultParams(kind: KindName, ndof: number): Record<string, unkn
       return { gravityOn: true, duration: 2, dt: 0.001 };
     case "collisionCheck":
       return { groundOn: false, ground: 0, boxes: [] };
+    case "endConfig":
+    case "sequence":
     case "view":
       return {};
     case "scope":

@@ -23,7 +23,8 @@ pub mod ir;
 pub mod validate;
 
 pub use exec::{
-    CLIP_DT, CONTROL_DT, GraphError, GraphResult, ScopeSeries, bake_trajectory, pose_value, run,
+    CLIP_DT, CONTROL_DT, GraphError, GraphResult, SEQ_TOL, ScopeSeries, bake_trajectory,
+    join_clips, pose_value, run,
 };
 pub use ir::{
     ClipData, Edge, GraphDoc, GraphMeta, InPort, Node, NodeKind, OutPort, PortRef, PortType,
@@ -253,6 +254,256 @@ mod tests {
         let direct = bake_trajectory(&move_j(m, &start, &goal, &limits(&r)).unwrap(), CLIP_DT);
         assert!(clip.len() > 1);
         assert!(clips_eq(&clip, &direct, 1e-9), "MoveJ parity");
+    }
+
+    fn clip(times: &[f64], qs: &[[f64; 2]]) -> ClipData {
+        ClipData {
+            times: times.to_vec(),
+            qs: qs.iter().map(|r| r.to_vec()).collect(),
+            qds: qs.iter().map(|_| vec![0.0; 2]).collect(),
+        }
+    }
+
+    // One clip then the next: times go on from the first's last, the sample
+    // where they meet kept once (the first's).
+    #[test]
+    fn a_sequence_joins_two_clips_where_they_meet() {
+        let a = clip(&[0.0, 0.01, 0.02], &[[0.0, 0.0], [0.1, 0.0], [0.2, 0.1]]);
+        let b = clip(&[0.0, 0.01, 0.015], &[[0.2, 0.1], [0.3, 0.1], [0.4, 0.2]]);
+        let j = join_clips(&a, &b).unwrap();
+        assert_eq!(j.times, vec![0.0, 0.01, 0.02, 0.03, 0.035]);
+        assert_eq!(
+            j.qs,
+            vec![
+                vec![0.0, 0.0],
+                vec![0.1, 0.0],
+                vec![0.2, 0.1],
+                vec![0.3, 0.1],
+                vec![0.4, 0.2]
+            ]
+        );
+        assert_eq!(j.qds.len(), 5);
+        // one sample: the other clip as it is (the first's start kept)
+        assert_eq!(join_clips(&a, &clip(&[5.0], &[[0.2, 0.1]])).unwrap(), a);
+        let one = join_clips(&clip(&[1.0], &[[0.2, 0.1]]), &b).unwrap();
+        assert_eq!(one.times, vec![1.0, 1.01, 1.015]);
+        assert_eq!(one.qs, b.qs);
+        // within SEQ_TOL: joined, the first's sample kept
+        let near = clip(&[0.0, 0.01], &[[0.2 + 0.5e-6, 0.1], [0.5, 0.5]]);
+        assert_eq!(join_clips(&a, &near).unwrap().qs[2], vec![0.2, 0.1]);
+    }
+
+    // Refused, saying what is wrong: a gap (the joint farthest off, in
+    // degrees), different time steps, different joints, nothing to join.
+    #[test]
+    fn a_sequence_says_why_two_clips_do_not_join() {
+        let a = clip(&[0.0, 0.01, 0.02], &[[0.0, 0.0], [0.1, 0.0], [0.2, 0.1]]);
+        let gap = clip(&[0.0, 0.01], &[[0.2 + 0.003, 0.1 + 0.01], [0.5, 0.5]]);
+        assert_eq!(
+            join_clips(&a, &gap).unwrap_err(),
+            "the second clip starts 0.57° off where the first ends (joint 2): \
+             start it from an End Config of the first"
+        );
+        let slow = clip(&[0.0, 0.02], &[[0.2, 0.1], [0.5, 0.5]]);
+        assert_eq!(
+            join_clips(&a, &slow).unwrap_err(),
+            "the clips' time steps differ (0.01 s and 0.02 s)"
+        );
+        let three = ClipData {
+            times: vec![0.0],
+            qs: vec![vec![0.2, 0.1, 0.0]],
+            qds: vec![vec![0.0; 3]],
+        };
+        assert_eq!(
+            join_clips(&a, &three).unwrap_err(),
+            "the clips have 2 and 3 joints"
+        );
+        let empty = ClipData::default();
+        assert_eq!(
+            join_clips(&empty, &a).unwrap_err(),
+            "the first clip is empty"
+        );
+        assert_eq!(
+            join_clips(&a, &empty).unwrap_err(),
+            "the second clip is empty"
+        );
+        let nan = clip(&[0.0], &[[f64::NAN, 0.1]]);
+        assert!(
+            join_clips(&a, &nan)
+                .unwrap_err()
+                .contains("off where the first ends")
+        );
+        let mut ragged = a.clone();
+        ragged.times.pop();
+        assert!(
+            join_clips(&ragged, &a)
+                .unwrap_err()
+                .contains("differ in number")
+        );
+    }
+
+    // A program of moves: two moveJs through the same configuration B (wired
+    // to both), joined; and one started from an End Config of the first.
+    #[test]
+    fn moves_through_a_shared_pose_or_an_end_config_run_as_one_clip() {
+        let r = robot("showcase6.urdf");
+        let m = &r.model;
+        let a = vec![0.0; 6];
+        let b = vec![0.4, -0.3, 0.5, 0.2, -0.4, 0.1];
+        let c = vec![-0.2, 0.3, 0.1, -0.3, 0.2, 0.4];
+        let one = bake_trajectory(&move_j(m, &a, &b, &limits(&r)).unwrap(), CLIP_DT);
+        let two = bake_trajectory(&move_j(m, &b, &c, &limits(&r)).unwrap(), CLIP_DT);
+        // a move ends on its goal, as SEQ_TOL needs
+        let end = one.qs.last().unwrap();
+        let off = end
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f64::max);
+        assert!(off <= SEQ_TOL, "a moveJ ends {off:e} rad off its goal");
+        let shared = GraphDoc {
+            nodes: vec![
+                node("a", NodeKind::StartConfig { q: a.clone() }),
+                node(
+                    "b",
+                    NodeKind::NamedConfig {
+                        q: b.clone(),
+                        name: "b".into(),
+                    },
+                ),
+                node("c", NodeKind::StartConfig { q: c.clone() }),
+                node("m1", NodeKind::MoveJ {}),
+                node("m2", NodeKind::MoveJ {}),
+                node("seq", NodeKind::Sequence {}),
+                node("v", NodeKind::View {}),
+            ],
+            edges: vec![
+                edge("a", "config", "m1", "start"),
+                edge("b", "config", "m1", "goal"),
+                edge("b", "config", "m2", "start"),
+                edge("c", "config", "m2", "goal"),
+                edge("m1", "clip", "seq", "first"),
+                edge("m2", "clip", "seq", "then"),
+                edge("seq", "clip", "v", "clip"),
+            ],
+            ..Default::default()
+        };
+        let got = run(&shared, &r).unwrap().terminal_clip.unwrap();
+        assert!(clips_eq(&got, &join_clips(&one, &two).unwrap(), 1e-12));
+        assert_eq!(got.len(), one.len() + two.len() - 1);
+        assert_eq!(got.qs.last().unwrap(), two.qs.last().unwrap());
+        // the second from an End Config of the first
+        let mut ended = shared.clone();
+        ended.nodes.push(node("e", NodeKind::EndConfig {}));
+        ended.edges.retain(|e| !(e.from == "b" && e.to == "m2"));
+        ended.edges.push(edge("m1", "clip", "e", "clip"));
+        ended.edges.push(edge("e", "config", "m2", "start"));
+        let via = run(&ended, &r).unwrap();
+        assert!(clips_eq(via.terminal_clip.as_ref().unwrap(), &got, 1e-12));
+        // the End Config is the first move's last pose
+        let PortValue::Config(q) = &via.node_outputs["e"][0] else {
+            panic!("{:?}", via.node_outputs["e"]);
+        };
+        assert_eq!(q, end);
+    }
+
+    // Three moves, a Sequence of a Sequence; and one whose second move starts
+    // elsewhere is refused at that node, its gap named.
+    #[test]
+    fn sequences_nest_and_a_gap_is_refused_at_its_node() {
+        let r = robot("showcase6.urdf");
+        let q = |v: f64| vec![v; 6];
+        let mut nodes = vec![
+            node("p0", NodeKind::StartConfig { q: q(0.0) }),
+            node("p1", NodeKind::StartConfig { q: q(0.1) }),
+            node("p2", NodeKind::StartConfig { q: q(0.2) }),
+            node("p3", NodeKind::StartConfig { q: q(0.3) }),
+            node("m1", NodeKind::MoveJ {}),
+            node("m2", NodeKind::MoveJ {}),
+            node("m3", NodeKind::MoveJ {}),
+            node("s1", NodeKind::Sequence {}),
+            node("s2", NodeKind::Sequence {}),
+            node("v", NodeKind::View {}),
+        ];
+        let mut edges = vec![
+            edge("p0", "config", "m1", "start"),
+            edge("p1", "config", "m1", "goal"),
+            edge("p1", "config", "m2", "start"),
+            edge("p2", "config", "m2", "goal"),
+            edge("p2", "config", "m3", "start"),
+            edge("p3", "config", "m3", "goal"),
+            edge("m1", "clip", "s1", "first"),
+            edge("m2", "clip", "s1", "then"),
+            edge("s1", "clip", "s2", "first"),
+            edge("m3", "clip", "s2", "then"),
+            edge("s2", "clip", "v", "clip"),
+        ];
+        let doc = GraphDoc {
+            nodes: nodes.clone(),
+            edges: edges.clone(),
+            ..Default::default()
+        };
+        let clip = run(&doc, &r).unwrap().terminal_clip.unwrap();
+        assert_eq!(clip.qs[0], q(0.0));
+        assert!(
+            clip.qs
+                .last()
+                .unwrap()
+                .iter()
+                .all(|v| (v - 0.3).abs() < 1e-9)
+        );
+        assert!(clip.times.windows(2).all(|w| w[1] > w[0]));
+        // m3 from p1 instead: 0.1 rad = 5.73° off where s1 ends
+        edges.retain(|e| !(e.from == "p2" && e.to == "m3"));
+        edges.push(edge("p1", "config", "m3", "start"));
+        nodes.push(node("p9", NodeKind::StartConfig { q: q(0.9) }));
+        let doc = GraphDoc {
+            nodes,
+            edges,
+            ..Default::default()
+        };
+        match run(&doc, &r).unwrap_err() {
+            GraphError::Node { node_id, message } => {
+                assert_eq!(node_id, "s2");
+                assert!(
+                    message.starts_with(
+                        "the second clip starts 5.73° off where the first ends (joint 1)"
+                    ),
+                    "{message}"
+                );
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    // (their JSON tags are checked in the studio's graph file tests)
+    #[test]
+    fn the_two_new_kinds_name_their_ports() {
+        for (k, ty, ins, outs) in [
+            (
+                NodeKind::EndConfig {},
+                "endConfig",
+                vec!["clip"],
+                vec!["config"],
+            ),
+            (
+                NodeKind::Sequence {},
+                "sequence",
+                vec!["first", "then"],
+                vec!["clip"],
+            ),
+        ] {
+            assert_eq!(k.type_name(), ty);
+            assert_eq!(k.in_port_names(), ins);
+            assert_eq!(k.out_port_names(), outs);
+            assert!(
+                k.in_ports()
+                    .iter()
+                    .all(|p| p.required && p.types == [PortType::Clip])
+            );
+        }
+        assert_eq!(NodeKind::EndConfig {}.out_ports()[0].ty, PortType::Config);
+        assert_eq!(NodeKind::Sequence {}.out_ports()[0].ty, PortType::Clip);
     }
 
     #[test]

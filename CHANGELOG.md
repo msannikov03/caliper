@@ -137,6 +137,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio run report: Export says "saved <file>" beside the button once the
   session has written it (nothing showed it went through, 12 Dec drive).
 
+- Studio Arm card: a click on the torque button counts only for what the
+  button said when it was pressed. A press begun on "Let go? Click again" (or
+  the virtual arm's Torque off) whose arm let go before the release no longer
+  turns the torque on, and a kept hold lost mid-press no longer runs the
+  torque cycle instead; the button is clicked again for what it says now.
 - Studio arm: a Stop outlives its session. After Stop, Disconnect, Connect,
   the arm starts stopped (Torque on refused) until Clear stop. The virtual
   arm's Stop is its own: clearing it there leaves a real arm's.

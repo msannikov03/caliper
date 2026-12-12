@@ -216,6 +216,42 @@ describe("a connected arm", () => {
     expect(S.hwTorque).toHaveBeenCalledWith(true, true);
   });
 
+  // a click counts only for what the button said when it was pressed: the
+  // arm letting go while "Let go? Click again" is held down does not turn
+  // into a torque on at the release, nor a lost hold into the torque cycle
+  it("a torque click whose button changed meaning while pressed does nothing", () => {
+    const press = (el: HTMLElement) => act(() => el.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Torque off").click());
+    press(button("Let go? Click again"));
+    S.hw = connected({ holding: false, enabled: false, motors: motors(false) });
+    render(<HwCard />);
+    act(() => button("Torque on").click());
+    expect(S.hwTorque).not.toHaveBeenCalled();
+    // pressed again, now as it reads: it goes
+    press(button("Torque on"));
+    act(() => button("Torque on").click());
+    expect(S.hwTorque).toHaveBeenCalledWith(true);
+    S.hwTorque = vi.fn(async () => {});
+    // a kept hold lost mid-press: not the torque cycle instead
+    S.hw = connected({ enabled: false, keepsHold: true });
+    render(<HwCard />);
+    press(button("Torque on"));
+    S.hw = connected({ holding: false, enabled: false, motors: motors(false) });
+    render(<HwCard />);
+    act(() => button("Torque on").click());
+    expect(S.hwTorque).not.toHaveBeenCalled();
+    // the virtual arm's Torque off, the arm let go mid-press: no torque on
+    S.hw = connected({ port: VIRTUAL_PORT });
+    render(<HwCard />);
+    press(button("Torque off"));
+    S.hw = connected({ port: VIRTUAL_PORT, holding: false, enabled: false, motors: motors(false) });
+    render(<HwCard />);
+    act(() => button("Torque on").click());
+    expect(S.hwTorque).not.toHaveBeenCalled();
+  });
+
   it("lets the virtual arm go at once", () => {
     S.hw = connected({ port: VIRTUAL_PORT });
     render(<HwCard />);

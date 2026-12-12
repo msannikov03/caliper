@@ -201,7 +201,16 @@ function Connected() {
       setConfirming(false);
     }
   }, [letGo, c.torque.disabled]);
+  // what a click on the torque button does now. A press that began while it
+  // meant something else (the arm let go, or its hold was lost, while the
+  // button was held down) does nothing: released on "Torque on", a press
+  // begun on "Let go? Click again" would turn the torque on
+  const torqueMeans = c.torque.keep ? "keep" : c.torque.on ? "on" : "off";
+  const pressedAs = useRef<string | null>(null);
   const onTorque = () => {
+    const began = pressedAs.current;
+    pressedAs.current = null;
+    if (began !== null && began !== torqueMeans) return;
     if (letGo && real && !askAgain) {
       setConfirming(true);
       timer.current = window.setTimeout(() => setConfirming(false), LET_GO_CONFIRM_MS);
@@ -249,6 +258,12 @@ function Connected() {
           className={`btn${askAgain ? " danger" : ""}`}
           disabled={c.torque.disabled || busy}
           title={c.torque.title}
+          onPointerDown={() => (pressedAs.current = torqueMeans)}
+          onKeyDown={(e) => {
+            if (isKey(e.key) && !e.repeat) pressedAs.current = torqueMeans;
+          }}
+          onPointerCancel={() => (pressedAs.current = null)}
+          onBlur={() => (pressedAs.current = null)}
           onClick={onTorque}
         >
           {askAgain ? "Let go? Click again" : c.torque.label}

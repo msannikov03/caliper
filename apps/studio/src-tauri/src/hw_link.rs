@@ -405,6 +405,10 @@ pub(crate) struct LeftHeld {
 /// The app's memory of a [`LeftHeld`], taken by the next connect.
 pub(crate) type HoldMemo = std::sync::Arc<std::sync::Mutex<Option<LeftHeld>>>;
 
+/// The app's memory of a jog or run latch not cleared: its reason. It
+/// outlives the gate and the session that latched it, until Clear.
+pub(crate) type LatchMemo = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
 pub(crate) struct LinkState {
     /// `None` only for the length of a move between links.
     link: Option<Link>,
@@ -413,6 +417,8 @@ pub(crate) struct LinkState {
     stop_memo: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Where this session leaves its hold, and the port it is on.
     hold_memo: Option<(HoldMemo, String)>,
+    /// The app's memory of a jog or run latch (see [`Self::remembering_latch`]).
+    latch_memo: Option<LatchMemo>,
     /// The hold at the session's end failed (a goal may be left ahead of a
     /// joint): no hold is left for the next session.
     end_hold_failed: bool,
@@ -475,6 +481,7 @@ impl LinkState {
             latched: false,
             stop_memo: None,
             hold_memo: None,
+            latch_memo: None,
             end_hold_failed: false,
             redo: None,
             check: None,
@@ -506,6 +513,8 @@ impl LinkState {
     /// A new backend, or none: its gate is made at its first read. The holds
     /// over stay over, the one held now with them.
     fn reset_gate(&mut self) {
+        // a latch not cleared latches the next gate too
+        self.keep_latch();
         if let Some(mut g) = self.gate.take() {
             g.jog.stop();
             self.hold_over = self.hold_over.max(g.jog.over());
@@ -570,6 +579,31 @@ impl LinkState {
         }
         self.stop_memo = Some(memo);
         self
+    }
+
+    /// A jog or run latch outlives its gate: kept in `memo` until Clear, it
+    /// latches the next gate made (a reconnect's, or a calibration's) again.
+    /// That latch holds nothing: this gate never turned the torque on, so
+    /// Clear only unlatches, and the torque on after it is the full cycle.
+    pub(crate) fn remembering_latch(mut self, memo: LatchMemo) -> Self {
+        self.latch_memo = Some(memo);
+        self
+    }
+
+    /// The gate's latch into the memory: its own reason, not a retry's
+    /// "trying again" (no hold is tried after the gate). Without a gate the
+    /// memory stays as it is.
+    fn keep_latch(&self) {
+        let (Some(memo), Some(g)) = (&self.latch_memo, &self.gate) else {
+            return;
+        };
+        let why = match &g.hold {
+            LatchHold::Retry { why, .. } => Some(why.clone()),
+            _ => g.jog.latched().map(str::to_string),
+        };
+        if let Ok(mut m) = memo.lock() {
+            *m = why;
+        }
     }
 
     fn remember_stop(&self, stopped: bool) {
@@ -825,6 +859,15 @@ impl LinkState {
             match made {
                 Ok(mut g) => {
                     g.jog.release(self.hold_over);
+                    // a latch not cleared, from before this gate: latched
+                    // again, holding nothing
+                    let kept = self
+                        .latch_memo
+                        .as_ref()
+                        .and_then(|m| m.lock().ok()?.clone());
+                    if let Some(why) = kept {
+                        g.jog.fault(why);
+                    }
                     self.gate = Some(g);
                 }
                 Err(e) => self.gate_error = Some(format!("jogging is off: {e}")),
@@ -1212,6 +1255,7 @@ impl LinkState {
                 g.jog.clear();
                 g.armed = false;
                 g.hold = LatchHold::No;
+                self.keep_latch();
                 Ok(Vec::new())
             }
         }
@@ -1619,6 +1663,8 @@ impl LinkState {
     /// The session is ending: a calibration under way is undone. Says so if the
     /// arm is left uncalibrated.
     pub(crate) fn close(&mut self) -> Option<String> {
+        // a latch not cleared is kept for the next connect, whatever the end
+        self.keep_latch();
         if matches!(self.link, Some(Link::Calibrating { .. })) {
             self.abort_calibration();
         }
@@ -2141,6 +2187,11 @@ mod tests {
         assert!(own.starts_with("joint 1 is "), "{why}");
         assert!(why.ends_with(": trying again"), "{why}");
         assert!(!l.jog().unwrap().held, "not held while tried again");
+        // kept for the next gate in its own words: no hold is tried there
+        let memo: LatchMemo = Default::default();
+        l.latch_memo = Some(memo.clone());
+        l.keep_latch();
+        assert_eq!(memo.lock().unwrap().as_deref(), Some(own));
         let s = arm.snapshot(0);
         assert!(s.goal - s.present > 40, "left pushing: {s:?}");
         // still deaf at the next try: still trying, still said; a motor
@@ -3282,6 +3333,54 @@ mod tests {
             assert_eq!(press(&mut l, hold, 0, 1).unwrap_err(), HOLD_OVER, "{hold}");
         }
         press(&mut l, 4, 0, 1).unwrap();
+    }
+
+    // A jog latch outlives its gate and its session until Clear: the next gate
+    // (a calibration's, a reconnect's) is latched again, holding nothing, so
+    // Clear only unlatches and turns nothing on or off.
+    #[test]
+    fn a_jog_latch_is_kept_for_the_next_gate_until_cleared() {
+        let memo: LatchMemo = Default::default();
+        let (arm, cal, l) = arm_link(None);
+        let mut l = l.remembering_latch(memo.clone());
+        l.set_model_limits(so101_limits());
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
+        let why = l.jog().unwrap().latched.unwrap();
+        // a new gate in the session, as a calibration makes: latched again
+        l.reset_gate();
+        tick(&mut l, 1);
+        assert_eq!(l.jog().unwrap().latched.as_deref(), Some(why.as_str()));
+        assert_eq!(l.close(), None);
+        assert_eq!(memo.lock().unwrap().as_deref(), Some(why.as_str()));
+        drop(l);
+        // the next session: latched from its first gate, presses refused
+        let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut l = LinkState::new(Link::Arm(b), Some(arm.clone()), None, None)
+            .remembering_latch(memo.clone());
+        l.set_model_limits(so101_limits());
+        tick(&mut l, 1);
+        assert_eq!(l.jog().unwrap().latched.as_deref(), Some(why.as_str()));
+        let e = press(&mut l, 2, 0, -1).unwrap_err();
+        assert!(e.ends_with("clear it first"), "{e}");
+        let offs = || {
+            (0..6)
+                .map(|i| arm.snapshot(i).torque_offs)
+                .collect::<Vec<_>>()
+        };
+        let before = (offs(), limp(&arm));
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert_eq!(l.jog().unwrap().latched, None);
+        assert!(!l.is_enabled());
+        assert_eq!((offs(), limp(&arm)), before, "nothing turned on or off");
+        assert_eq!(*memo.lock().unwrap(), None, "cleared for good");
+        // without a gate the memory stays as it is
+        l.reset_gate();
+        *memo.lock().unwrap() = Some(why.clone());
+        assert_eq!(l.close(), None);
+        assert_eq!(memo.lock().unwrap().as_deref(), Some(why.as_str()));
     }
 
     // Clear after a latch: the torque goes on again only if the latch still

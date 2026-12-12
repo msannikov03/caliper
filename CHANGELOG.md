@@ -140,6 +140,12 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio arm: a Stop outlives its session. After Stop, Disconnect, Connect,
   the arm starts stopped (Torque on refused) until Clear stop. The virtual
   arm's Stop is its own: clearing it there leaves a real arm's.
+- Studio arm: a jog or run latch (a joint that could not follow, an alarm)
+  outlives its session too. After Disconnect, Connect, the jog starts
+  latched, with the same reason, until Clear. That Clear only unlatches,
+  since the new session never turned the torque on. The latch also comes back
+  after a calibration made in the same session (before, either one dropped
+  it). The virtual arm's latch is its own, as its Stop is.
 - Hardware doctor: H014 (warning) when the SO-101 gripper's force caps are
   not the ones LeRobot's configure writes (torque limit 500, protection
   current 250, overload torque 25): uncapped, it squeezes at full torque.

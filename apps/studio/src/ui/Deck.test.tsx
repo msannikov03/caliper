@@ -795,29 +795,30 @@ describe("the last run's report (what the arm did while Run was held)", () => {
   const rows = () => [...host.querySelectorAll(".run-errors tbody tr")].map((r) => r.textContent);
   const button = (name: string) =>
     [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === name)!;
-  const joints = () => [...host.querySelectorAll<HTMLButtonElement>(".run-joint")];
   const chart = () => {
     const el = host.querySelector(".chart-stub");
     return el ? JSON.parse(el.getAttribute("data-props")!) : null;
   };
 
-  it("a report landing is shown: per joint the largest error, its RMS and when, in degrees; the gripper said held", () => {
+  const worst = () => host.querySelector(".run-worst")?.textContent ?? null;
+  const tableJoints = () => [...host.querySelectorAll<HTMLButtonElement>(".run-errors .run-joint")];
+
+  // a 1280x800 window leaves the card about two lines (driven 11 Dec)
+  it("a report landing is shown in two lines: the joint that fell farthest behind, then how long Run was held", () => {
     render();
     expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    expect(worst()).toBe(`worst · ${SO101_JOINTS[2]}max 2.86° · rms 1.43°`);
     expect(host.querySelector(".run-sum")?.textContent).toBe("held 1.2 s · 120 reads");
-    expect(rows()).toHaveLength(6);
-    expect(rows()[2]).toBe(`${SO101_JOINTS[2]}2.86°1.43°0.30 s`);
-    expect(rows()[5]).toBe(`${SO101_JOINTS[5]} · held0.06°0.03°0.60 s`);
-    // the joint that lagged most is the one picked
-    expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[2]);
-    expect(host.querySelector(".run-note.bad")).toBeNull();
+    expect(host.querySelector(".run-sum.bad")).toBeNull();
+    // every joint is in Details, not here
+    expect(host.querySelector(".run-errors")).toBeNull();
   });
 
   it("the plan's numbers are a switch away; the next report brings the run back; without a run, no switch", () => {
     render();
     act(() => tab("Last plan").click());
     expect(host.textContent).toContain("cycle time");
-    expect(host.querySelector(".run-errors")).toBeNull();
+    expect(worst()).toBeNull();
     S.hwRunReport = R({ rows: 140 });
     render();
     expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
@@ -827,17 +828,24 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(host.textContent).toContain("Last plan");
   });
 
-  it("a log that filled up says the report covers its first reads", () => {
+  it("a log that filled up says the report covers its first reads, in the held line's place", () => {
     S.hwRunReport = R({ truncated: true, rows: 60000 });
     render();
-    expect(host.querySelector(".run-note.bad")?.textContent).toBe("the log is full: this covers its first 60000 reads");
+    expect(host.querySelector(".run-sum.bad")?.textContent).toBe("the log is full: its first 60000 reads");
+    expect(host.textContent).not.toContain("held 1.2 s");
+    expect(worst()).not.toBeNull();
   });
 
-  it("Chart puts one joint, sent against read in degrees over the time held, where the poses were; the largest gap marked", () => {
+  it("Details puts every joint (largest gap, RMS, when, in degrees; the gripper said held) and one charted where the poses were", () => {
     render();
     expect(chart()).toBeNull();
-    act(() => button("Chart").click());
+    act(() => button("Details").click());
     expect(host.querySelector(".pose-grid")).toBeNull();
+    expect(rows()).toHaveLength(6);
+    expect(rows()[2]).toBe(`${SO101_JOINTS[2]}2.86°1.43°0.30 s`);
+    expect(rows()[5]).toBe(`${SO101_JOINTS[5]} · held0.06°0.03°0.60 s`);
+    // the joint that lagged most is the one charted
+    expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[2]);
     const c = chart();
     expect(c.times).toEqual([0, 0.5, 1.2]);
     expect(c.series[0].map(Math.round)).toEqual([0, 90, 180]);
@@ -845,17 +853,21 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(c.labels).toEqual([`${SO101_JOINTS[2]} sent °`, `${SO101_JOINTS[2]} read °`]);
     expect(c.cursorT).toBeCloseTo(0.3);
     // a joint picked in the table is charted
-    act(() => joints()[0].click());
+    act(() => tableJoints()[0].click());
     expect(chart().labels[0]).toBe(`${SO101_JOINTS[0]} sent °`);
     expect(chart().cursorT).toBeCloseTo(0.1);
+    expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[0]);
     act(() => button("Poses").click());
     expect(chart()).toBeNull();
+    expect(host.querySelector(".run-errors")).toBeNull();
     expect(host.querySelector(".pose-grid")).not.toBeNull();
   });
 
-  it("picking a joint opens its chart; the plan's view closes it; a new run starts on its own worst joint", () => {
+  it("the worst joint in the card opens Details on it; the plan's view closes it; a new run starts on its own worst joint", () => {
     render();
-    act(() => joints()[1].click());
+    act(() => host.querySelector<HTMLButtonElement>(".run-worst .run-joint")!.click());
+    expect(chart().labels[0]).toBe(`${SO101_JOINTS[2]} sent °`);
+    act(() => tableJoints()[1].click());
     expect(chart().labels[0]).toBe(`${SO101_JOINTS[1]} sent °`);
     act(() => tab("Last plan").click());
     expect(chart()).toBeNull();
@@ -866,6 +878,16 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[2]);
   });
 
+  it("a report landing never opens Details over the poses by itself", () => {
+    S.hwRunReport = null;
+    render();
+    S.hwRunReport = R();
+    render();
+    expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    expect(chart()).toBeNull();
+    expect(host.querySelector(".pose-grid")).not.toBeNull();
+  });
+
   it("Export saves while its plan is on the arm; another plan loaded, the report stays and says why not", () => {
     render();
     expect(button("Export…").disabled).toBe(false);
@@ -874,7 +896,7 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     S.hwRunPlan = { id: 4, traj: T, status: "ready", why: null, seen: true, refusal: null };
     S.hw = arm(4);
     render();
-    expect(rows()).toHaveLength(6);
+    expect(worst()).not.toBeNull();
     expect(button("Export…").disabled).toBe(true);
     expect(button("Export…").title).toMatch(/no longer on the arm/);
     // busy: off too
@@ -886,19 +908,33 @@ describe("the last run's report (what the arm did while Run was held)", () => {
   });
 
   // a short window cut the buttons off below the table (driven 11 Dec)
-  it("Chart and Export… sit in the card's head, above what scrolls; the plan's view has neither", () => {
+  it("Details and Export… sit in the card's head, above what scrolls; the plan's view has neither", () => {
     render();
     const head = host.querySelector(".report-head")!;
-    expect([...head.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Last plan", "Last run", "Chart", "Export…"]);
-    expect(host.querySelector(".report-body .run-errors")).not.toBeNull();
+    expect([...head.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Last plan", "Last run", "Details", "Export…"]);
+    expect(host.querySelector(".report-body .run-worst")).not.toBeNull();
     expect(host.querySelector(".report-body button.btn")).toBeNull();
     act(() => tab("Last plan").click());
     expect([...host.querySelector(".report-head")!.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Last plan", "Last run"]);
   });
 
+  // it kept its place, and hid the held line of the next (driven 11 Dec)
+  it("a new report, or the other tab, is read from the card's top", () => {
+    render();
+    const body = host.querySelector<HTMLDivElement>(".report-body")!;
+    body.scrollTop = 40;
+    expect(body.scrollTop).toBe(40);
+    S.hwRunReport = R({ rows: 160 });
+    render();
+    expect(body.scrollTop).toBe(0);
+    body.scrollTop = 40;
+    act(() => tab("Last plan").click());
+    expect(body.scrollTop).toBe(0);
+  });
+
   it("the chart says which line is which", () => {
     render();
-    act(() => button("Chart").click());
+    act(() => button("Details").click());
     expect(host.querySelector(".run-chart-key")?.textContent).toBe(
       `sentread · ${SO101_JOINTS[2]}, ° over the time held, s · dashed: its largest gap`,
     );

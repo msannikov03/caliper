@@ -758,14 +758,12 @@ export function worstJoint(r: HwRunReport): number {
 function ReportCard({
   view,
   onView,
-  joint,
   onJoint,
   chart,
   onChart,
 }: {
   view: "plan" | "run";
   onView: (v: "plan" | "run") => void;
-  joint: number;
   onJoint: (i: number) => void;
   chart: boolean;
   onChart: () => void;
@@ -776,8 +774,13 @@ function ReportCard({
   const blocked = useStore(hwRunExportBlocked);
   const busy = useStore((s) => s.hwBusy);
   const save = useStore((s) => s.hwRunExport);
-  if (!robot) return null;
+  const body = useRef<HTMLDivElement>(null);
   const showRun = view === "run" && run !== null;
+  // a new report (or the other tab) is read from its top
+  useEffect(() => {
+    if (body.current) body.current.scrollTop = 0;
+  }, [run, showRun]);
+  if (!robot) return null;
   // one height whatever it shows (the deck sits on the window's foot: a card
   // growing as a report lands moved Run up under a still pointer), its
   // buttons on top (below, a short window cut them off)
@@ -799,8 +802,13 @@ function ReportCard({
         {showRun && (
           <>
             <span className="sp" />
-            <button className="btn small" aria-pressed={chart} onClick={onChart}>
-              {chart ? "Poses" : "Chart"}
+            <button
+              className="btn small"
+              aria-pressed={chart}
+              title={chart ? "back to the saved poses" : "every joint, and one over time: sent against read"}
+              onClick={onChart}
+            >
+              {chart ? "Poses" : "Details"}
             </button>
             <button
               className="btn small"
@@ -813,17 +821,50 @@ function ReportCard({
           </>
         )}
       </div>
-      <div className="report-body">
-        {showRun ? <RunReport report={run} joint={joint} onJoint={onJoint} /> : <PlanReport />}
+      <div className="report-body" ref={body}>
+        {showRun ? <RunReport report={run} onJoint={onJoint} /> : <PlanReport />}
       </div>
     </div>
   );
 }
 
-/** How far each joint was from where it was sent, over the run's holds (the
- *  goal against the reading, the arm's lag): the largest, the RMS, and when
- *  the largest was. A joint picked here is the chart's. */
-function RunReport({
+/** The run in two lines (a short window leaves the card about that): the
+ *  joint that fell farthest behind where it was sent (the goal against the
+ *  reading, the arm's lag), then how long Run was held. Every joint is in
+ *  Details. */
+function RunReport({ report: r, onJoint }: { report: HwRunReport; onJoint: (i: number) => void }) {
+  const robot = useStore((s) => s.robot)!;
+  const w = worstJoint(r);
+  const j = r.joints[w];
+  return (
+    <>
+      {j && (
+        <p className="run-worst">
+          <span className="run-worst-name">
+            worst ·{" "}
+            <button className="run-joint" title="every joint, and this one over time" onClick={() => onJoint(w)}>
+              {robot.jointNames[w] ?? `joint ${w + 1}`}
+            </button>
+          </span>
+          <span className="mono">
+            max {deg(j.max)}° · rms {deg(j.rms)}°
+          </span>
+        </p>
+      )}
+      {r.truncated ? (
+        <p className="run-sum bad">the log is full: its first {r.rows} reads</p>
+      ) : (
+        <p className="run-sum mono">
+          held {r.held.toFixed(1)} s · {r.rows} reads
+        </p>
+      )}
+    </>
+  );
+}
+
+/** Every joint's gap from where it was sent, over the run's holds: the
+ *  largest, the RMS, and when the largest was; the one picked charted. */
+function RunDetail({
   report: r,
   joint,
   onJoint,
@@ -834,15 +875,11 @@ function RunReport({
 }) {
   const robot = useStore((s) => s.robot)!;
   return (
-    <>
-      <p className="run-sum mono">
-        held {r.held.toFixed(1)} s · {r.rows} reads
-      </p>
-      {r.truncated && <p className="run-note bad">the log is full: this covers its first {r.rows} reads</p>}
+    <div className="run-detail">
       <table className="run-errors">
         <thead>
           <tr>
-            <th>error</th>
+            <th>gap</th>
             <th>max</th>
             <th>rms</th>
             <th title="when the largest was, s held">at</th>
@@ -869,7 +906,8 @@ function RunReport({
           ))}
         </tbody>
       </table>
-    </>
+      <RunChart report={r} joint={joint} />
+    </div>
   );
 }
 
@@ -1055,7 +1093,7 @@ function MotionDeck() {
       </header>
       <div className="motion-body">
         {charted ? (
-          <RunChart report={run} joint={joint} />
+          <RunDetail report={run} joint={joint} onJoint={setPicked} />
         ) : (
         <div className="pose-grid">
           {poses.length === 0 && (
@@ -1104,7 +1142,6 @@ function MotionDeck() {
           <ReportCard
             view={view}
             onView={setView}
-            joint={joint}
             onJoint={(i) => {
               setPicked(i);
               setChart(true);

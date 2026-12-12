@@ -187,10 +187,12 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio: what the arm did while Run was held. The session logs, every tick of
   a run, where each joint was sent and where it read (up to 60,000 reads, then
   it says the log is full). As a hold ends, the Motion deck's card turns from
-  Last plan to Last run: per joint the largest error, its RMS and when it was
-  (the gripper, held, too); Chart puts one joint's sent and read angles over
-  the time held where the poses were, the largest gap marked; Export saves
-  every read as a .csv table or .json, while its plan is still on the arm.
+  Last plan to Last run: the joint that fell farthest behind where it was
+  sent (its largest gap and RMS), and how long Run was held; Details puts
+  every joint (the gripper, held, too) where the poses were, with when each
+  gap was largest, beside one joint's sent and read angles over the time
+  held, the largest gap marked; Export saves every read as a .csv table or
+  .json, while its plan is still on the arm.
 - Studio: a key held on a hold button (Space or Enter on Jog's −/+, Go to,
   Run) has its repeats and release caught wherever the focus went. Holding
   with a key and clicking Stop meanwhile left the focus on the Arm card's

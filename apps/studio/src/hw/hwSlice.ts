@@ -14,7 +14,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { IkSolution, Mat4, StudioState, TrajectoryDto } from "../store";
-import { frameIndexAt } from "../sim/props";
+import { frameAt } from "../sim/props";
 import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
 import { cartSpeed, cartTicker, type Axis, type Dir, type Ticker } from "./cartJog";
 import { baseName } from "../commands";
@@ -122,7 +122,9 @@ export interface HwSlice {
    *  arm: its path checked for the arm hitting itself, its arm joints against
    *  the soft limits; the gripper is not driven. Not through the busy flag
    *  (the check can take a while): Stop and the rest go on meanwhile. */
-  hwRunLoad: (traj: TrajectoryDto) => Promise<void>;
+  /** Load `traj` on the arm, to run with Run held; `drive` = the joints it
+   *  drives (the arm's when left out: the gripper stays, as with Go to). */
+  hwRunLoad: (traj: TrajectoryDto, drive?: boolean[]) => Promise<void>;
   /** One press of Run (holdToRun's heartbeat) for the plan on screen, once it
    *  is loaded. As hwJogPress otherwise; let go with hwJogRelease. */
   hwRunPress: (hold: number) => Promise<boolean>;
@@ -314,6 +316,18 @@ export interface HwRunPlan {
   /** why the last press of Run was refused (off the plan's start or path,
    *  latched…), until one goes through */
   refusal: string | null;
+  /** the joints the run drives; the others are held where they are */
+  drive: boolean[];
+}
+
+/** The joints a plan drives: the arm's always; the gripper only if the plan
+ *  moves it (the session refuses a plan that moves a joint it does not drive,
+ *  and one that drives a gripper it never moves would hold it to its start). */
+export function planDrive(traj: Pick<TrajectoryDto, "q">): boolean[] {
+  const q0 = traj.q[0] ?? [];
+  return q0.map(
+    (v, i) => i !== GRIPPER || traj.q.some((q) => Math.abs((q[i] ?? v) - v) > 1e-9),
+  );
 }
 
 /** A plan can be made for the arm now: Motion, the arm calibrated and read
@@ -333,7 +347,8 @@ export function hwGhostFrames(
   // run to its end, the arm is where the plan ends: nothing left to show
   if (hwRunView(s).state === "done") return null;
   const tr = s.traj;
-  return tr.frames[frameIndexAt(s.playhead, tr.dt, tr.frames.length)] ?? null;
+  // the row the preview's clock is at, as the robot's playback reads it
+  return tr.frames[frameAt(s.playhead, tr, tr.frames.length)] ?? null;
 }
 
 /** What the Run bar shows for the plan on screen. */
@@ -911,24 +926,24 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     hwRunPlan: null,
     hwRunReport: null,
 
-    async hwRunLoad(traj) {
+    async hwRunLoad(traj, mask) {
       const sid = get().hw?.sessionId;
       if (sid === undefined || traj.q.length === 0) return;
       const id = ++runSeq;
+      // a Motion plan runs the arm joints; the gripper stays, as with Go to
+      const drive = mask ?? traj.q[0].map((_, i) => i !== GRIPPER);
       if (!traj.ok) {
         // the planner stopped short: what it has is not the move asked for
         const why = "the planner stopped short of the goal: this plan is not run";
-        set({ hwRunPlan: { id, traj, status: "refused", why, seen: false, refusal: null } });
+        set({ hwRunPlan: { id, traj, status: "refused", why, seen: false, refusal: null, drive } });
         return;
       }
       // the last plan's refusal, if the Arm card still says it, goes with it
       const old = get().hwRunPlan?.refusal;
       set({
-        hwRunPlan: { id, traj, status: "checking", why: null, seen: false, refusal: null },
+        hwRunPlan: { id, traj, status: "checking", why: null, seen: false, refusal: null, drive },
         ...(old && get().hwError === old ? { hwError: null } : {}),
       });
-      // a Motion plan runs the arm joints; the gripper stays, as with Go to
-      const drive = traj.q[0].map((_, i) => i !== GRIPPER);
       const mine = () => still(get, sid) && get().hwRunPlan?.id === id;
       try {
         await invoke("hw_run_load", { sessionId: sid, id, samples: traj.q, dt: traj.dt, drive });

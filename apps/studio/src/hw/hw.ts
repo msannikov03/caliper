@@ -184,6 +184,8 @@ export interface HwRunReport {
   held: number;
   /** rows past the log's cap were not kept: it covers the first ones */
   truncated: boolean;
+  /** the joints the run drove; the others were held where they were */
+  drive: boolean[];
   /** per joint, over every row */
   joints: HwJointError[];
   series: HwRunSeries;

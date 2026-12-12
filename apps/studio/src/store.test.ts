@@ -1115,6 +1115,61 @@ describe("runGraph success", () => {
   });
 });
 
+describe("a graph run's program (what Motion runs on the arm)", () => {
+  const VIEW = { id: "v", type: "view", position: { x: 0, y: 0 }, data: { kind: "view", params: {}, status: "idle" } };
+  it("is kept with the graph as it ran; a run with none, or failing, leaves none", async () => {
+    const { graphKey } = await import("./graph/program");
+    useStore.setState({ robot: MOCK_ROBOT, q: [0, 0], graphNodes: [VIEW] as never, graphEdges: [], traj: null });
+    const traj = mockTraj();
+    mockInvoke.mockResolvedValueOnce({ trajectory: traj, scopes: [], diagnostics: EMPTY_DIAG } satisfies GraphRunResult);
+    await useStore.getState().runGraph();
+    expect(useStore.getState().graphProgram).toEqual({
+      traj,
+      key: graphKey([VIEW] as never, [], MOCK_ROBOT.name),
+      views: 1,
+    });
+    mockInvoke.mockResolvedValueOnce({ scopes: [], diagnostics: EMPTY_DIAG } satisfies GraphRunResult);
+    await useStore.getState().runGraph();
+    expect(useStore.getState().graphProgram).toBeNull();
+    mockInvoke.mockResolvedValueOnce({ trajectory: traj, scopes: [], diagnostics: EMPTY_DIAG } satisfies GraphRunResult);
+    await useStore.getState().runGraph();
+    mockInvoke.mockRejectedValueOnce("node m: the second clip is empty");
+    await useStore.getState().runGraph();
+    expect(useStore.getState().graphProgram).toBeNull();
+  });
+
+  it("an edit while the graph runs leaves the program it returns stale", async () => {
+    const { graphProgramFor } = await import("./graph/program");
+    const SC = { id: "s", type: "startConfig", position: { x: 0, y: 0 }, data: { kind: "startConfig", params: { q: [0, 0] }, status: "idle" } };
+    useStore.setState({ robot: MOCK_ROBOT, q: [0, 0], graphNodes: [SC, VIEW] as never, graphEdges: [], traj: null });
+    let reply: (r: GraphRunResult) => void = () => {};
+    mockInvoke.mockImplementationOnce(() => new Promise((r) => (reply = r as (r: GraphRunResult) => void)));
+    const running = useStore.getState().runGraph();
+    useStore.getState().updateNodeParams("s", { q: [0.3, 0] });
+    reply({ trajectory: mockTraj(), scopes: [], diagnostics: EMPTY_DIAG });
+    await running;
+    expect(useStore.getState().graphProgram).not.toBeNull();
+    expect(graphProgramFor(useStore.getState())).toMatchObject({ short: "changed: run it again" });
+  });
+
+  it("a graph run still out when another robot loads is not kept for it", async () => {
+    const SC = { id: "s", type: "startConfig", position: { x: 0, y: 0 }, data: { kind: "startConfig", params: { q: [0, 0] }, status: "idle" } };
+    useStore.setState({ robot: MOCK_ROBOT, q: [0, 0], graphNodes: [SC, VIEW] as never, graphEdges: [], traj: null });
+    let reply: (r: GraphRunResult) => void = () => {};
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "graph_run") return new Promise((r) => (reply = r as (r: GraphRunResult) => void));
+      return cmd === "robot_info" ? MOCK_ROBOT : undefined;
+    });
+    const running = useStore.getState().runGraph();
+    await useStore.getState().loadRobot("/fx/other.urdf");
+    reply({ trajectory: mockTraj(), scopes: [], diagnostics: EMPTY_DIAG });
+    await running;
+    const s = useStore.getState();
+    expect(s.graphProgram).toBeNull();
+    expect(s.traj).toBeNull();
+  });
+});
+
 // ---- live sim session (store side of src/sim/live.ts) ----
 
 describe("live session — store wiring", () => {

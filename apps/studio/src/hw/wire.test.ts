@@ -51,7 +51,7 @@ const STATE = {
 } satisfies Record<keyof HwStateEvent, 1>;
 const JOG = { speedDeg: 1, latched: 1, joint: 1, target: 1, run: 1 } satisfies Record<keyof HwJog, 1>;
 const RUN = { id: 1, t: 1, duration: 1, running: 1, peak: 1, off: 1 } satisfies Record<keyof HwRun, 1>;
-const REPORT = { id: 1, rows: 1, held: 1, truncated: 1, joints: 1, series: 1 } satisfies Record<keyof HwRunReport, 1>;
+const REPORT = { id: 1, rows: 1, held: 1, truncated: 1, drive: 1, joints: 1, series: 1 } satisfies Record<keyof HwRunReport, 1>;
 const JOINT_ERROR = { max: 1, rms: 1, atHeld: 1, atT: 1 } satisfies Record<keyof HwJointError, 1>;
 const SERIES = { held: 1, t: 1, goal: 1, measured: 1, starts: 1 } satisfies Record<keyof HwRunSeries, 1>;
 const TARGET = { arrived: 1, short: 1 } satisfies Record<keyof HwTarget, 1>;

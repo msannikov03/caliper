@@ -2242,6 +2242,7 @@ mod tests {
             goal: vec![0.0, 1.0, 0.5, 1.0],
             measured: vec![0.0, 1.0, 0.25, 1.0],
             truncated: false,
+            drive: vec![true, false],
         };
         let run_report = crate::run_report::report(2, &run_log, REPORT_POINTS);
         let run_export_req =

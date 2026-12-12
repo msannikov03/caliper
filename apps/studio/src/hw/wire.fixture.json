@@ -558,6 +558,10 @@
     "sessionId": 7
   },
   "runReport": {
+    "drive": [
+      true,
+      false
+    ],
     "held": 0.01,
     "id": 2,
     "joints": [

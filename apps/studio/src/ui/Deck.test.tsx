@@ -144,9 +144,45 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
     });
   const hint = () => host.querySelector(".deck-hint")?.textContent ?? "";
 
+  // the graph's program, with an arm: Load while the graph is the one it ran
+  // from (one View); otherwise why not, said on the card
+  it("the graph's program is a card among the poses: Load it, or why not", async () => {
+    const { graphKey } = await import("../graph/program");
+    const load = vi.fn();
+    const G = { duration: 2.345, kind: "graph", q: [[0, 0, 0, 0, 0, 0]] };
+    const key = graphKey([], [], "so101");
+    Object.assign(S, { graphNodes: [], graphEdges: [], loadGraphProgram: load, graphProgram: null });
+    render();
+    expect(host.querySelector(".program-card")).toBeNull(); // no graph ran
+    S.graphProgram = { traj: G, key, views: 1 };
+    render();
+    const card = () => host.querySelector(".program-card")!;
+    const loadBtn = () => [...card().querySelectorAll("button")].find((b) => b.textContent === "Load")!;
+    expect(card().textContent).toContain("graph program2.3 s");
+    expect(loadBtn().disabled).toBe(false);
+    act(() => loadBtn().click());
+    expect(load).toHaveBeenCalledTimes(1);
+    // two Views: which clip runs is not said
+    S.graphProgram = { traj: G, key, views: 2 };
+    render();
+    expect(card().textContent).toContain("needs one View");
+    expect(loadBtn().disabled).toBe(true);
+    expect(loadBtn().title).toMatch(/exactly one View/);
+    // the graph edited since it ran
+    S.graphProgram = { traj: G, key: graphKey([], [], "other"), views: 1 };
+    render();
+    expect(card().textContent).toContain("changed: run it again");
+    expect(loadBtn().disabled).toBe(true);
+    // no arm: no card (a program runs on the arm; Graph plays it)
+    S.graphProgram = { traj: G, key, views: 1 };
+    S.hw = null;
+    render();
+    expect(host.querySelector(".program-card")).toBeNull();
+  });
+
   it("held, Go to sends the pose with one hold; let go, that hold is released; Go home sends zeros", () => {
     render();
-    expect(hint()).toMatch(/hold Go.*unchecked.*Plan.*checked for collisions.*the gripper stays/);
+    expect(hint()).toMatch(/hold Go.*unchecked.*Plan.*checked for collisions.*Go and Plan leave the gripper as it is/);
     fire(btn("go to pick")!, "pointerdown");
     expect(move).toHaveBeenCalledTimes(1);
     const [hold, q] = move.mock.calls[0] as unknown as [number, number[]];
@@ -672,6 +708,77 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(note()).toBe("stopped at 50% · hold Run to go on");
   });
 
+  // a graph program runs from where the graph says: off its start, the arm
+  // goes there (held), the session's "plan from where it is" not said
+  it("a graph program off its start: Go to its start, held, sends the program's first pose", () => {
+    const move = vi.fn(async () => true);
+    const start = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+    const G = { ...T, kind: "graph", q: [start, start.map((v) => v + 0.1)] };
+    Object.assign(S, { traj: G, hwMovePress: move });
+    S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: null };
+    const off = "the arm is not at the plan's start (joint 2 is 13.0° off it): plan from where it is";
+    S.hw = arm(run({ t: 0, off }));
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(note()).toBe("the arm is not at the plan's start (joint 2 is 13.0° off it): go to its start first");
+    const go = host.querySelector<HTMLButtonElement>('button[aria-label="go to the program\'s start"]')!;
+    act(() => void go.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
+    expect(move).toHaveBeenCalledTimes(1);
+    expect((move.mock.calls[0] as unknown as [number, number[]])[1]).toEqual(start);
+    act(() => void go.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 })));
+    // there: Run on, the button gone
+    S.hw = arm(run({ t: 0, off: null }));
+    render();
+    expect(runBtn().disabled).toBe(false);
+    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
+    // off only at the gripper (a program driving it; Go to leaves it): no
+    // button, the gripper moved in Jog
+    const grip = "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is";
+    S.hw = arm(run({ t: 0, off: grip }));
+    render();
+    expect(note()).toMatch(/joint 6 is 9.0° off it\): move the gripper to the program's start in Jog/);
+    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
+    // a Motion plan (made from where the arm is): no button either
+    S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "ready", why: null, seen: true, refusal: null };
+    S.traj = (S.hwRunPlan as { traj: unknown }).traj;
+    S.hw = arm(run({ t: 0, off }));
+    render();
+    expect(note()).toBe(off);
+    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
+  });
+
+  it("a program's refusals in its own words: its start, the gripper, a start past a soft limit", () => {
+    const G = { ...T, kind: "graph", q: [[0, 0, 0, 0, 0, 0], [0.1, 0, 0, 0, 0, 0]] };
+    Object.assign(S, { traj: G, hwMovePress: vi.fn() });
+    // a press refused off its start (a race: Run is off while it is): not "plan"
+    const off = "the arm is not at the plan's start (joint 3 is 4.0° off it): plan from where it is";
+    S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: off };
+    render();
+    expect(note()).toBe("the arm is not at the plan's start (joint 3 is 4.0° off it): go to its start first");
+    // the session refused it at load: its start past a soft limit
+    const past = "joint 2 reads -106.0°, past its soft limit at -103.1°: jog it inward (or Go to a pose), then plan again";
+    S.hwRunPlan = { id: 3, traj: G, status: "refused", why: past, seen: false, refusal: null };
+    render();
+    expect(note()).toBe(
+      "the program starts joint 2 at -106.0°, past its soft limit at -103.1°: set its start inside it in Graph, then run the graph again",
+    );
+    // a Motion plan: the session's words as they are
+    S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "refused", why: past, seen: false, refusal: null };
+    S.traj = (S.hwRunPlan as { traj: unknown }).traj;
+    render();
+    expect(note()).toBe(past);
+  });
+
+  it("programWords: the gripper off its start is moved in Jog; other words pass", async () => {
+    const { programWords } = await import("./Deck");
+    expect(programWords("the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is")).toBe(
+      "the arm is not at the plan's start (joint 6 is 9.0° off it): move the gripper to the program's start in Jog, then Load it again",
+    );
+    for (const t of ["the arm left the plan's path (joint 1 is 3.4° off it): plan again", "Stop is latched: clear it first", ""]) {
+      expect(programWords(t)).toBe(t);
+    }
+  });
+
   it("no tooltip over the note while Run can run, nor from its speed slider", () => {
     render();
     expect(runBtn().title).toBe("");
@@ -770,6 +877,8 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     rows: 120,
     held: 1.2,
     truncated: false,
+    // a Motion plan's: the gripper held
+    drive: [true, true, true, true, true, false],
     // joint 3 lagged most
     joints: [0.01, 0.02, 0.05, 0.01, 0.0, 0.001].map((max, i) => ({ max, rms: max / 2, atHeld: 0.1 * (i + 1), atT: 0.05 * (i + 1) })),
     series: {
@@ -884,6 +993,18 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(chart()).toBeNull();
     expect(host.querySelector(".run-errors")).toBeNull();
     expect(host.querySelector(".pose-grid")).not.toBeNull();
+  });
+
+  it("a joint is said held only when the run did not drive it (a program moving the gripper drove it)", () => {
+    S.hwRunReport = R({ drive: [true, true, true, true, true, true] });
+    render();
+    act(() => button("Details").click());
+    expect(rows()[5]).toBe(`${SO101_JOINTS[5]}0.06°0.03°0.60 s`);
+    expect(rows().some((row) => row?.includes("held"))).toBe(false);
+    S.hwRunReport = R({ drive: [true, false, true, true, true, true] });
+    render();
+    expect(rows()[1]).toContain(`${SO101_JOINTS[1]} · held`);
+    expect(rows()[5]).not.toContain("held");
   });
 
   it("the worst joint in the card opens Details on it; the plan's view closes it; a new run starts on its own worst joint", () => {

@@ -1071,10 +1071,14 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(save).toHaveBeenCalledTimes(1);
     // saved: said beside it, for this report only
     expect(host.querySelector(".report-saved")).toBeNull();
-    S.hwRunSaved = { id: 3, name: "run-3.csv" };
+    S.hwRunSaved = { id: 3, rows: 120, name: "run-3.csv" };
     render();
     expect(host.querySelector(".report-saved")?.textContent).toBe("saved run-3.csv");
-    S.hwRunSaved = { id: 2, name: "run-2.csv" };
+    // held on since (more rows): not what was saved
+    S.hwRunSaved = { id: 3, rows: 119, name: "run-3.csv" };
+    render();
+    expect(host.querySelector(".report-saved")).toBeNull();
+    S.hwRunSaved = { id: 2, rows: 120, name: "run-2.csv" };
     render();
     expect(host.querySelector(".report-saved")).toBeNull();
     S.hwRunSaved = null;

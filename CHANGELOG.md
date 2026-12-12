@@ -142,6 +142,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   the virtual arm's Torque off) whose arm let go before the release no longer
   turns the torque on, and a kept hold lost mid-press no longer runs the
   torque cycle instead; the button is clicked again for what it says now.
+  A pointer's press and a key's are told apart, and a held Enter or Space
+  clicks once (its repeats answered the let-go question, then turned the
+  torque back on).
 - Studio arm: a Stop outlives its session. After Stop, Disconnect, Connect,
   the arm starts stopped (Torque on refused) until Clear stop. The virtual
   arm's Stop is its own: clearing it there leaves a real arm's.

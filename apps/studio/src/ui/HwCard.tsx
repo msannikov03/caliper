@@ -203,13 +203,17 @@ function Connected() {
   }, [letGo, c.torque.disabled]);
   // what a click on the torque button does now. A press that began while it
   // meant something else (the arm let go, or its hold was lost, while the
-  // button was held down) does nothing: released on "Torque on", a press
-  // begun on "Let go? Click again" would turn the torque on
-  const torqueMeans = c.torque.keep ? "keep" : c.torque.on ? "on" : "off";
-  const pressedAs = useRef<string | null>(null);
-  const onTorque = () => {
-    const began = pressedAs.current;
-    pressedAs.current = null;
+  // button was held down; the question asked, or withdrawn) does nothing:
+  // released on "Torque on", a press begun on "Let go? Click again" would
+  // turn the torque on. A pointer's press and a key's are told apart (a
+  // click with a count is a pointer's), so neither answers for the other.
+  const torqueMeans = `${askAgain ? "confirm " : ""}${c.torque.keep ? "keep" : c.torque.on ? "on" : "off"}`;
+  const pointerAs = useRef<string | null>(null);
+  const keyAs = useRef<string | null>(null);
+  const onTorque = (e: React.MouseEvent) => {
+    const from = e.detail > 0 ? pointerAs : keyAs;
+    const began = from.current;
+    from.current = null;
     if (began !== null && began !== torqueMeans) return;
     if (letGo && real && !askAgain) {
       setConfirming(true);
@@ -258,12 +262,18 @@ function Connected() {
           className={`btn${askAgain ? " danger" : ""}`}
           disabled={c.torque.disabled || busy}
           title={c.torque.title}
-          onPointerDown={() => (pressedAs.current = torqueMeans)}
+          onPointerDown={() => (pointerAs.current = torqueMeans)}
+          onPointerCancel={() => (pointerAs.current = null)}
           onKeyDown={(e) => {
-            if (isKey(e.key) && !e.repeat) pressedAs.current = torqueMeans;
+            if (!isKey(e.key)) return;
+            // a held key clicks once: its repeats would answer the question
+            // it asked, then turn the torque back on
+            if (e.repeat) e.preventDefault();
+            else keyAs.current = torqueMeans;
           }}
-          onPointerCancel={() => (pressedAs.current = null)}
-          onBlur={() => (pressedAs.current = null)}
+          // a key press ends with the focus; a pointer's does not (it clicks
+          // where it is let go)
+          onBlur={() => (keyAs.current = null)}
           onClick={onTorque}
         >
           {askAgain ? "Let go? Click again" : c.torque.label}

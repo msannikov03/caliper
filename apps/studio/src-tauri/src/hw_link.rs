@@ -944,16 +944,17 @@ impl LinkState {
                 Link::Arm(_) if checking => {
                     Err("end the calibration check first: it needs the arm limp".into())
                 }
-                Link::Arm(_) => {
-                    self.stop_jog();
-                    let Link::Arm(b) = self.link() else {
-                        unreachable!("matched above");
-                    };
+                Link::Arm(b) => {
                     let t0 = std::time::Instant::now();
                     match b.enable_kept() {
-                        // nothing written: the arm is as it was
+                        // nothing written, the jog's state (a hold it still
+                        // owes) untouched: the arm is as it was
                         Ok(false) => Err(HOLD_LOST.to_string()),
-                        r => self.owe(r.map(drop), Redo::Hold, t0),
+                        r => {
+                            // as Torque on: the gate re-anchors where it is held
+                            self.stop_jog();
+                            self.owe(r.map(drop), Redo::Hold, t0)
+                        }
                     }
                 }
                 _ => Err("calibrate the arm first".into()),

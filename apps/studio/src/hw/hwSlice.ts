@@ -70,7 +70,8 @@ export interface HwSlice {
   /** End the session; the arm is left as it is (holding if the torque is on). */
   disconnectHw: () => Promise<void>;
   /** On: hold where it is. Off: limp. */
-  hwTorque: (on: boolean) => Promise<void>;
+  /** `keep`: take over the hold this app keeps, never the torque cycle */
+  hwTorque: (on: boolean, keep?: boolean) => Promise<void>;
   /** Hold and latch. Never waits behind another request. */
   hwStop: () => Promise<void>;
   hwClearStop: () => Promise<void>;
@@ -830,8 +831,8 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         teardown({ hwError: error }, set);
     },
 
-    async hwTorque(on) {
-      await request(get, set, "hw_torque", { on });
+    async hwTorque(on, keep) {
+      await request(get, set, "hw_torque", keep ? { on, keep } : { on });
     },
 
     async hwStop() {

@@ -268,6 +268,9 @@ impl PartialEq for LogOut {
 pub(crate) enum HwRequest {
     /// Hold where the arm is.
     TorqueOn,
+    /// Take over the hold this app keeps (the torque kept on): refused, with
+    /// nothing written, when it is no longer there (never the torque cycle).
+    TorqueKeep,
     /// Let go: the arm goes limp.
     TorqueOff,
     /// Hold and latch until cleared.
@@ -1088,11 +1091,16 @@ pub async fn hw_disconnect(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Torque on: the arm holds where it is. Off: it goes limp.
 #[tauri::command]
-pub async fn hw_torque(session_id: u64, on: bool, app: tauri::AppHandle) -> Result<(), String> {
-    let req = if on {
-        HwRequest::TorqueOn
-    } else {
-        HwRequest::TorqueOff
+pub async fn hw_torque(
+    session_id: u64,
+    on: bool,
+    keep: Option<bool>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let req = match (on, keep.unwrap_or(false)) {
+        (true, true) => HwRequest::TorqueKeep,
+        (true, false) => HwRequest::TorqueOn,
+        (false, _) => HwRequest::TorqueOff,
     };
     blocking(app, move |st| {
         crate::logged("hw_torque", ask(st, Some(session_id), req).map(drop))

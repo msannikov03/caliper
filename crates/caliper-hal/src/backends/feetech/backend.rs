@@ -181,6 +181,70 @@ impl FeetechBackend {
         Ok(quiet && t.len() == 6 && t.iter().all(|&on| on))
     }
 
+    /// [`enable`](RobotBackend::enable)'s work. `kept_only`: by the fast path
+    /// alone (the torque kept on), with no motor alarmed at all; otherwise
+    /// nothing is written and `Ok(false)` says so. `Ok(true)`: enabled.
+    fn enable_inner(&mut self, kept_only: bool) -> Result<bool, Error> {
+        // disabled until every step below has gone through
+        self.enabled = false;
+        if self.estopped {
+            return Err(Error::EStopActive);
+        }
+        check_position_mode(&mut self.bus)?;
+        let raw = self.read_raw()?;
+        if let Some(out) = self.out_of_range(&raw) {
+            return Err(Error::Backend(format!(
+                "{out}: move it back by hand, or calibrate again"
+            )));
+        }
+        // held all along since this backend's own RESET (Clear after a latch,
+        // Torque On after a Stop): no turn count to clear, so the torque stays
+        // on and the arm never goes limp (a loaded joint would sag, and an
+        // error part-way would drop it). Not after an alarm: the torque cycle
+        // below is what clears an overload.
+        let kept =
+            self.held_since_reset && self.holding_quietly()? && (!kept_only || self.alarm_free());
+        if kept {
+            self.set_acceleration()?;
+            self.write_speed_cap(self.speed_cap)?;
+            self.hold()?;
+            self.enabled = true;
+            return Ok(true);
+        }
+        if kept_only {
+            return Ok(false);
+        }
+        self.held_since_reset = false;
+        // RESET drops the torque anyway (the firmware clears torque_enable), so
+        // off first, on purpose; then goal = present, checked, before the torque
+        // comes back, so nothing moves (the goal itself turns the torque on)
+        self.bus.set_torque(false)?;
+        self.bus.reset_turn_count()?;
+        self.set_acceleration()?;
+        self.write_speed_cap(self.speed_cap)?;
+        let raw = self.read_raw()?;
+        let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
+        self.set_goals_checked(&goals)?;
+        self.bus.set_torque(true)?;
+        self.enabled = true;
+        self.held_since_reset = true;
+        Ok(true)
+    }
+
+    /// Enable by the fast path only (the torque kept on: the hold this backend
+    /// keeps since its reset, every motor on, none alarmed). Refused with
+    /// nothing written (`Ok(false)`) otherwise: a press promised to keep the
+    /// arm held never lets it go limp.
+    pub fn enable_kept(&mut self) -> Result<bool, Error> {
+        self.enable_inner(true)
+    }
+
+    /// The last reading shows no motor alarmed at all (voltage, encoder,
+    /// overheating, overload).
+    fn alarm_free(&self) -> bool {
+        self.readings.len() == 6 && self.readings.iter().all(|r| !r.alarms.any())
+    }
+
     /// The hold this backend keeps since its own reset (see `enable`), as the
     /// raw positions now: what a later backend on this arm takes over with
     /// [`take_over_hold`](Self::take_over_hold). `None` when it keeps none (a
@@ -190,7 +254,7 @@ impl FeetechBackend {
             return None;
         }
         let raw = self.read_raw().ok()?;
-        self.holding_quietly().unwrap_or(false).then_some(raw)
+        (self.holding_quietly().unwrap_or(false) && self.alarm_free()).then_some(raw)
     }
 
     /// Take over the hold a backend before this one kept on the arm (`left`,
@@ -204,6 +268,7 @@ impl FeetechBackend {
             let on = self.read_torque()?;
             let raw = self.read_raw()?;
             Ok(on.len() == 6
+                && self.alarm_free()
                 && on.iter().all(|&on| on)
                 && raw
                     .iter()
@@ -218,12 +283,7 @@ impl FeetechBackend {
     /// An enable now would keep the torque on (no limp window): this backend
     /// has held the arm since its reset, and the last reading shows no alarm.
     pub fn keeps_hold(&self) -> bool {
-        self.held_since_reset
-            && self.readings.len() == 6
-            && self
-                .readings
-                .iter()
-                .all(|r| !r.alarms.overload() && !r.alarms.overheating())
+        self.held_since_reset && self.alarm_free()
     }
 
     /// A motor's torque was read off: it may have been turned while limp, so
@@ -560,45 +620,7 @@ impl RobotBackend for FeetechBackend {
     }
 
     fn enable(&mut self) -> Result<(), Error> {
-        // disabled until every step below has gone through
-        self.enabled = false;
-        if self.estopped {
-            return Err(Error::EStopActive);
-        }
-        check_position_mode(&mut self.bus)?;
-        let raw = self.read_raw()?;
-        if let Some(out) = self.out_of_range(&raw) {
-            return Err(Error::Backend(format!(
-                "{out}: move it back by hand, or calibrate again"
-            )));
-        }
-        // held all along since this backend's own RESET (Clear after a latch,
-        // Torque On after a Stop): no turn count to clear, so the torque stays
-        // on and the arm never goes limp (a loaded joint would sag, and an
-        // error part-way would drop it). Not after an alarm: the torque cycle
-        // below is what clears an overload.
-        if self.held_since_reset && self.holding_quietly()? {
-            self.set_acceleration()?;
-            self.write_speed_cap(self.speed_cap)?;
-            self.hold()?;
-            self.enabled = true;
-            return Ok(());
-        }
-        self.held_since_reset = false;
-        // RESET drops the torque anyway (the firmware clears torque_enable), so
-        // off first, on purpose; then goal = present, checked, before the torque
-        // comes back, so nothing moves (the goal itself turns the torque on)
-        self.bus.set_torque(false)?;
-        self.bus.reset_turn_count()?;
-        self.set_acceleration()?;
-        self.write_speed_cap(self.speed_cap)?;
-        let raw = self.read_raw()?;
-        let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
-        self.set_goals_checked(&goals)?;
-        self.bus.set_torque(true)?;
-        self.enabled = true;
-        self.held_since_reset = true;
-        Ok(())
+        self.enable_inner(false).map(drop)
     }
 
     fn disable(&mut self) -> Result<(), Error> {

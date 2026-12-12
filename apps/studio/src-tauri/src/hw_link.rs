@@ -389,6 +389,10 @@ struct Check {
     error: Option<String>,
 }
 
+/// Torque on, promised to keep the hold, finding it gone: nothing was done.
+const HOLD_LOST: &str = "the hold was not kept (a motor let go or reports an alarm): nothing was \
+     changed; support the arm, then Torque off, then on";
+
 /// The hold a session's backend kept on the arm when the session ended
 /// cleanly, for the next connect to the same arm to take over (decision 18b).
 #[derive(Clone)]
@@ -407,6 +411,9 @@ pub(crate) struct LinkState {
     latched: bool,
     /// Where this session leaves its hold, and the port it is on.
     hold_memo: Option<(HoldMemo, String)>,
+    /// The hold at the session's end failed (a goal may be left ahead of a
+    /// joint): no hold is left for the next session.
+    end_hold_failed: bool,
     /// What a failed Stop, Torque Off or Torque On still owes the arm, and the
     /// seconds to its next try; ended by the next of them that goes through.
     redo: Option<(Redo, f64)>,
@@ -465,6 +472,7 @@ impl LinkState {
             link: Some(link),
             latched: false,
             hold_memo: None,
+            end_hold_failed: false,
             redo: None,
             check: None,
             calib_rows: None,
@@ -569,7 +577,10 @@ impl LinkState {
         let Some((memo, port)) = &self.hold_memo else {
             return;
         };
+        // latched, a hold owed, or the end's hold failed: none left
         let latched = self.latched
+            || self.redo.is_some()
+            || self.end_hold_failed
             || self
                 .gate
                 .as_ref()
@@ -928,6 +939,25 @@ impl LinkState {
                 }
                 Ok(Vec::new())
             }
+            HwRequest::TorqueKeep => match self.link() {
+                _ if latched => refuse_latched(),
+                Link::Arm(_) if checking => {
+                    Err("end the calibration check first: it needs the arm limp".into())
+                }
+                Link::Arm(_) => {
+                    self.stop_jog();
+                    let Link::Arm(b) = self.link() else {
+                        unreachable!("matched above");
+                    };
+                    let t0 = std::time::Instant::now();
+                    match b.enable_kept() {
+                        // nothing written: the arm is as it was
+                        Ok(false) => Err(HOLD_LOST.to_string()),
+                        r => self.owe(r.map(drop), Redo::Hold, t0),
+                    }
+                }
+                _ => Err("calibrate the arm first".into()),
+            },
             HwRequest::TorqueOn => match self.link() {
                 _ if latched => refuse_latched(),
                 Link::Arm(_) if checking => {
@@ -1568,7 +1598,7 @@ impl LinkState {
         // top speed again: a cap left in them would slow whatever drives them
         // next (LeRobot never writes it)
         if let Some(Link::Arm(b)) = self.link.as_mut() {
-            uncap(b);
+            self.end_hold_failed = !uncap(b);
         }
         // also when it happened earlier (a cancel, a Stop): the notice said it
         // then, the end says it again
@@ -1583,10 +1613,13 @@ impl LinkState {
 /// The servos' top speed back, once each holding one's goal is where it is: a
 /// goal left ahead of a joint (a jog's, or one it lags) would be run to at full
 /// speed. A hold that fails leaves the cap in.
-fn uncap(b: &mut FeetechBackend) {
-    if b.disable().is_ok() {
+/// Whether the hold went through.
+fn uncap(b: &mut FeetechBackend) -> bool {
+    let held = b.disable().is_ok();
+    if held {
         let _ = b.release_speed_cap();
     }
+    held
 }
 
 fn load(path: &Path) -> Result<So101Calibration, String> {
@@ -1741,6 +1774,70 @@ mod tests {
             "another calibration"
         );
         assert!(next("COM3", left));
+    }
+
+    // Torque on promised to keep the hold: refused with nothing done when it
+    // is not kept (limp, or an alarm), taken over when it is.
+    #[test]
+    fn torque_keep_takes_the_hold_over_or_does_nothing() {
+        let (arm, _, mut l) = arm_link(None);
+        let offs = || torque_offs(&arm);
+        // limp: refused, and still limp
+        let e = refused(&mut l, HwRequest::TorqueKeep);
+        assert!(e.contains("the hold was not kept"), "{e}");
+        assert!(!arm.snapshot(0).torque_on);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        ok(&mut l, HwRequest::Stop);
+        ok(&mut l, HwRequest::ClearStop);
+        tick(&mut l, 1);
+        let o = offs();
+        ok(&mut l, HwRequest::TorqueKeep);
+        assert!(l.is_enabled());
+        assert_eq!(offs(), o, "kept on");
+        // an alarm of any kind (here the supply's): refused, nothing written
+        // (no torque cycle)
+        ok(&mut l, HwRequest::Stop);
+        ok(&mut l, HwRequest::ClearStop);
+        arm.set_voltage(2, 4.0);
+        tick(&mut l, 1);
+        assert!(!l.keeps_hold());
+        let o = offs();
+        let e = refused(&mut l, HwRequest::TorqueKeep);
+        assert!(e.contains("the hold was not kept"), "{e}");
+        assert_eq!(offs(), o, "no cycle");
+    }
+
+    // The hold at the session's end failed (a servo silent then): no hold is
+    // left, even once the bus answers again.
+    #[test]
+    fn a_failed_end_hold_leaves_no_hold() {
+        let (arm, _, l) = arm_link(None);
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        arm.set_mute(2, true);
+        l.close();
+        arm.set_mute(2, false);
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
+    }
+
+    // A hold owed (a Torque on that failed part-way, retried) leaves no hold,
+    // even once the bus answers again.
+    #[test]
+    fn a_hold_owed_leaves_no_hold() {
+        let (arm, _, l) = arm_link(None);
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        arm.set_mute(2, true);
+        assert!(l.serve(HwRequest::TorqueOn, true).is_err());
+        arm.set_mute(2, false);
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
     }
 
     // A jog latched (a joint that could not follow) leaves no hold: the next

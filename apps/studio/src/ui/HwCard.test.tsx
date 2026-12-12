@@ -209,6 +209,13 @@ describe("a connected arm", () => {
     expect(button("Connect").disabled).toBe(true);
   });
 
+  it("a hold kept from before is taken over by asking to keep it, never the torque cycle", () => {
+    S.hw = connected({ enabled: false, keepsHold: true });
+    render(<HwCard />);
+    act(() => button("Torque on").click());
+    expect(S.hwTorque).toHaveBeenCalledWith(true, true);
+  });
+
   it("lets the virtual arm go at once", () => {
     S.hw = connected({ port: VIRTUAL_PORT });
     render(<HwCard />);

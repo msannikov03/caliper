@@ -368,6 +368,8 @@ describe("a connected arm", () => {
     await useStore.getState().hwDoctor();
     await useStore.getState().hwStop();
     expect(invoked("hw_torque")[0][1]).toEqual({ on: true, sessionId: 7 });
+    await useStore.getState().hwTorque(true, true);
+    expect(invoked("hw_torque")[1][1]).toEqual({ on: true, keep: true, sessionId: 7 });
     expect(invoked("hw_clear_stop")[0][1]).toEqual({ sessionId: 7 });
     expect(invoked("hw_doctor")[0][1]).toEqual({ sessionId: 7 });
     expect(invoked("hw_stop")[0][1]).toBeUndefined();

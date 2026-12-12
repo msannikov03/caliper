@@ -141,8 +141,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   Torque on, which takes it over with the torque kept on (after Stop and
   Clear, or on reconnecting, e.g. back from Graph). A reconnect takes the hold
   over only on the same port and calibration, with every motor still on and
-  within 20 steps of where the last session left it; otherwise the full
-  torque cycle runs, as before.
+  within 20 steps of where the last session left it, and none alarmed. That
+  Torque on only keeps the hold: if it is gone, it changes nothing and says
+  so (the full cycle is then Torque off, then on). A session that ends latched,
+  with a hold owed, or whose final hold failed leaves nothing to take over.
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the

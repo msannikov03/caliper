@@ -346,7 +346,9 @@ export interface HwControls {
   tone: HwTone;
   /** one line under the pill, or null */
   detail: string | null;
-  torque: { label: string; on: boolean; disabled: boolean; title: string };
+  /** `keep`: Torque on takes over the hold this app keeps, refused (nothing
+   *  done) if it is gone, never the torque cycle */
+  torque: { label: string; on: boolean; keep?: boolean; disabled: boolean; title: string };
   stop: { label: string; clear: boolean };
   doctor: { disabled: boolean; title: string };
 }
@@ -410,7 +412,7 @@ export function hwControls(hw: HwInfo): HwControls {
       : partly
       ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
       : resume
-      ? "Holding as this app left it: Torque on takes it over without letting go (a motor that let go meanwhile still gets the full torque cycle). To let it go limp, Torque on, then off."
+      ? "Holding as this app left it: Torque on takes it over without letting go; if a motor let go or reports an alarm meanwhile, it changes nothing and says so. To let it go limp, Torque on, then off."
       : hw.holding && !hw.enabled && hw.link === "arm" && !hw.check
       ? "Holding, but the torque was not turned on since a Stop or the connect: nothing moves it until Torque off, then on (support the arm first)."
       : null;
@@ -421,8 +423,9 @@ export function hwControls(hw: HwInfo): HwControls {
     ? {
         label: "Torque on",
         on: true,
+        keep: true,
         disabled: unread || busyLink !== null,
-        title: busyLink ?? "keep holding the arm: the torque stays on, unless a motor let go meanwhile",
+        title: busyLink ?? "keep holding the arm: the torque stays on (if the hold is gone, nothing changes)",
       }
     : letGo
     ? {

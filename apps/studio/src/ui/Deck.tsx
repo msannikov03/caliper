@@ -752,9 +752,11 @@ function RunBar() {
   const hwRunPlan = useStore((s) => s.hwRunPlan);
   const traj = useStore((s) => s.traj);
   const hwJogSpeed = useStore((s) => s.hwJogSpeed);
-  const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed });
+  const q = useStore((s) => s.q);
+  const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed, q });
   if (v.state === "none") return null;
-  const blocked = hwMoveBlocked(hw);
+  // the arm clearly off the plan where it stopped: said before a press
+  const blocked = hwMoveBlocked(hw) ?? (v.state === "ready" ? v.off : null);
   let note: string;
   let bad = false;
   let pct = 0;

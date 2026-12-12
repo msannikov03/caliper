@@ -22,7 +22,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useStore, type RobotInfo } from "../store";
-import { _flushHw, _resetHw, goToNote, hwCanJog, hwGhostFrames, hwOwnsPose, hwRunView } from "./hwSlice";
+import { _flushHw, _resetHw, goToNote, hwCanJog, hwGhostFrames, hwOwnsPose, hwRunView, RUN_OFF_DEG, runOff } from "./hwSlice";
 import type { TrajectoryDto } from "../store";
 import { SO101_JOINTS, VIRTUAL_PORT, type HwConnectDto, type HwInfo, type HwStateEvent } from "./hw";
 import wire from "./wire.fixture.json";
@@ -717,6 +717,59 @@ describe("a plan run on the arm", () => {
     answers();
     expect(await useStore.getState().hwRunPress(2)).toBe(true);
     expect(view()).toMatchObject({ state: "ready", refusal: null });
+    // the Arm card said it too: gone with it (it stayed 9 min, driven 11 Dec)
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("an error that is not the run's own stays when a press goes through; a new plan takes the old refusal away", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const why = "the arm left the plan's path (joint 1 is 35.1° off it): plan again";
+    answers({
+      hw_run: () => {
+        throw why;
+      },
+    });
+    await useStore.getState().hwRunPress(1);
+    expect(useStore.getState().hwError).toBe(why);
+    // another error since: the card's, not the run's
+    useStore.setState({ hwError: "motor 3 timed out" });
+    answers();
+    await useStore.getState().hwRunPress(2);
+    expect(useStore.getState().hwError).toBe("motor 3 timed out");
+    // refused again, then planned again: the refusal goes with its plan
+    answers({
+      hw_run: () => {
+        throw why;
+      },
+    });
+    await useStore.getState().hwRunPress(3);
+    expect(useStore.getState().hwError).toBe(why);
+    answers();
+    await useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    expect(useStore.getState().hwError).toBeNull();
+  });
+
+  it("an arm read clearly off the plan where it stopped is said before a press, in the session's words", () => {
+    const tr = traj();
+    // at t = 0.02 the plan is READ + 0.1 rad (5.7°) on joints 1-5
+    // (joints 1-5 tie: which one is named is the rounding's)
+    expect(runOff(tr, 0.02, READ)).toMatch(/^the arm left the plan's path \(joint [1-5] is 5\.7° off it\): plan again$/);
+    expect(runOff(tr, 0.02, tr.q[1])).toBeNull();
+    // within RUN_OFF_DEG: the session judges it at the press
+    expect(runOff(tr, 0.01, READ)).toBeNull();
+    // between two poses the plan is where it stands between them: at 0.01 s,
+    // READ + 0.05 rad, 2.9° from either pose
+    expect(runOff(tr, 0.01, tr.q[1])).toBeNull();
+    expect(runOff(tr, 0.01, tr.q[2])).toMatch(/joint [1-5] is 8\.6° off it/);
+    expect(RUN_OFF_DEG).toBe(5);
+    // at the start
+    const moved = READ.map((v, i) => (i === 2 ? v + 0.2 : v));
+    expect(runOff(tr, 0, moved)).toBe("the arm is not at the plan's start (joint 3 is 11.5° off it): plan from where it is");
+    // nothing to judge by
+    expect(runOff(tr, 0.02, [0, 0])).toBeNull();
+    expect(runOff({ ...tr, q: [] }, 0, READ)).toBeNull();
   });
 
   it("the load and a press go as the backend reads them (pinned in the wire fixture)", async () => {
@@ -738,6 +791,7 @@ describe("a plan run on the arm", () => {
       playhead: 0.02,
       hwRunPlan: null,
       hwJogSpeed: 30,
+      q: READ,
     };
     expect(hwGhostFrames(at)).toBe(T.frames[1]);
     expect(hwGhostFrames({ ...at, hw: null })).toBeNull();

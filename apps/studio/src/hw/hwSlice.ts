@@ -312,7 +312,7 @@ export function hwArmPlans(s: Pick<StudioState, "hw" | "hwConnecting" | "mode">)
  *  playhead, drawn see-through while the solid robot stays the arm's reading.
  *  Null otherwise. */
 export function hwGhostFrames(
-  s: Pick<StudioState, "mode" | "hw" | "hwConnecting" | "traj" | "playhead" | "hwRunPlan" | "hwJogSpeed">,
+  s: Pick<StudioState, "mode" | "hw" | "hwConnecting" | "traj" | "playhead" | "hwRunPlan" | "hwJogSpeed" | "q">,
 ): Mat4[] | null {
   if (s.mode !== "motion" || !hwOwnsPose(s) || !s.traj) return null;
   // run to its end, the arm is where the plan ends: nothing left to show
@@ -327,13 +327,50 @@ export type HwRunView =
   | { state: "checking" }
   | { state: "refused"; why: string }
   | { state: "dropped" }
-  | { state: "ready" | "running" | "done"; pct: number; secs: number; refusal: string | null };
+  | {
+      state: "ready" | "running" | "done";
+      pct: number;
+      secs: number;
+      refusal: string | null;
+      /** ready, but the arm reads clearly off the plan where it stands: why */
+      off: string | null;
+    };
+
+/** A clear departure from the plan where it stands (the arm moved by Go to, a
+ *  jog, by hand), °: said before a press. The session refuses a run past 2°,
+ *  judging driven joints by its last goal; the reading lags that goal a little
+ *  just after a let-go, so only a clear departure is said here, the rest by
+ *  the session when Run is pressed. */
+export const RUN_OFF_DEG = 5;
+
+/** Why a run of `traj` stopped at `t` cannot go on from reading `q`, or null:
+ *  the session's own words (start, or resume), the joint read farthest off. */
+export function runOff(traj: TrajectoryDto, t: number, q: number[]): string | null {
+  const rows = traj.q;
+  if (!rows?.length || rows[0].length !== q.length || !(traj.dt > 0)) return null;
+  const x = Math.min(Math.max(t / traj.dt, 0), rows.length - 1);
+  const k = Math.min(Math.floor(x), Math.max(rows.length - 2, 0));
+  const f = rows.length > 1 ? x - k : 0;
+  let joint = -1;
+  let off = 0;
+  q.forEach((r, j) => {
+    const a = rows[k][j] + ((rows[k + 1] ?? rows[k])[j] - rows[k][j]) * f;
+    const d = (Math.abs(a - r) * 180) / Math.PI;
+    if (d > off) {
+      off = d;
+      joint = j;
+    }
+  });
+  if (off <= RUN_OFF_DEG) return null;
+  const said = `joint ${joint + 1} is ${off.toFixed(1)}° off it`;
+  return t > 0 ? `the arm left the plan's path (${said}): plan again` : `the arm is not at the plan's start (${said}): plan from where it is`;
+}
 
 /** The Run bar's state for the plan on screen: none (no plan, or one not
  *  loaded for this arm), its load (checking, refused), dropped by the arm (a
  *  new link or new limits since), or how far along it is (0–1) and how long
  *  is left at the jog speed, s. */
-export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hwJogSpeed">): HwRunView {
+export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hwJogSpeed" | "q">): HwRunView {
   const p = s.hwRunPlan;
   if (!p || p.traj !== s.traj) return { state: "none" };
   if (p.status === "checking") return { state: "checking" };
@@ -347,7 +384,13 @@ export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hw
   const left = Math.max(0, run.duration - run.t);
   const pct = run.duration > 0 ? Math.min(1, run.t / run.duration) : 1;
   const state = left <= 0 ? "done" : run.running ? "running" : "ready";
-  return { state, pct, secs: rate > 0 ? left / rate : 0, refusal: state === "ready" ? p.refusal : null };
+  return {
+    state,
+    pct,
+    secs: rate > 0 ? left / rate : 0,
+    refusal: state === "ready" ? p.refusal : null,
+    off: state === "ready" ? runOff(p.traj, run.t, s.q) : null,
+  };
 }
 
 /** The "go to" held, if one is: arrived or not, and the joints that stop short. */
@@ -868,7 +911,12 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         set({ hwRunPlan: { id, traj, status: "refused", why, seen: false, refusal: null } });
         return;
       }
-      set({ hwRunPlan: { id, traj, status: "checking", why: null, seen: false, refusal: null } });
+      // the last plan's refusal, if the Arm card still says it, goes with it
+      const old = get().hwRunPlan?.refusal;
+      set({
+        hwRunPlan: { id, traj, status: "checking", why: null, seen: false, refusal: null },
+        ...(old && get().hwError === old ? { hwError: null } : {}),
+      });
       // a Motion plan runs the arm joints; the gripper stays, as with Go to
       const drive = traj.q[0].map((_, i) => i !== GRIPPER);
       const mine = () => still(get, sid) && get().hwRunPlan?.id === id;
@@ -889,7 +937,10 @@ export function hwSlice(set: Set, get: Get): HwSlice {
       // a press refused is said in the Run bar too (and in the Arm card, as any)
       const note = (refusal: string | null) => {
         const cur = get().hwRunPlan;
-        if (still(get, sid) && cur?.id === plan.id && cur.refusal !== refusal) set({ hwRunPlan: { ...cur, refusal } });
+        if (!still(get, sid) || cur?.id !== plan.id || cur.refusal === refusal) return;
+        // its last refusal, said in the Arm card too, goes when a press is taken
+        const said = refusal === null && cur.refusal !== null && get().hwError === cur.refusal;
+        set({ hwRunPlan: { ...cur, refusal }, ...(said ? { hwError: null } : {}) });
       };
       try {
         const on = await invoke<boolean>("hw_run", { sessionId: sid, hold, id: plan.id });

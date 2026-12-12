@@ -276,6 +276,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sets it.
 
 ### Fixed
+- Studio Run bar: a Run press refused because Stop was latched no longer
+  keeps saying "Stop is latched" after the Stop is cleared; it says what
+  blocks the run now (found driving the app, 12 Dec).
 - Studio arm: a plan whose collision check ends after a newer plan was
   asked for is not loaded, even when the newer one was refused; before, it
   replaced the plan on the arm and its run report.

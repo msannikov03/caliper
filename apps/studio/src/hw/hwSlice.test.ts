@@ -835,6 +835,23 @@ describe("a plan run on the arm", () => {
     expect(useStore.getState().hwError).toBeNull();
   });
 
+  it("a press refused for a Stop is not said once the Stop is cleared", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0.01, duration: 0.04, running: false, peak: 1 });
+    const latched = "Stop is latched: clear it first";
+    answers({
+      hw_run: () => {
+        throw latched;
+      },
+    });
+    useStore.setState({ hw: { ...useStore.getState().hw!, estopped: true } });
+    expect(await useStore.getState().hwRunPress(1)).toBe(false);
+    expect(view()).toMatchObject({ state: "ready", refusal: latched });
+    useStore.setState({ hw: { ...useStore.getState().hw!, estopped: false } });
+    expect(view()).toMatchObject({ state: "ready", refusal: null });
+  });
+
   it("a refusal for an older hold, answered after a newer hold went through, is not said", async () => {
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
     const id = loads()[0].id;

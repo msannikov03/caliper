@@ -223,6 +223,8 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
     const cases: [Record<string, unknown>, RegExp][] = [
       // holding, but not turned on since a Stop or the connect: off, then on
       [{ enabled: false }, /not turned on since a Stop.*Torque off, then on/],
+      // held as this app left it: Torque on takes it over, as the Arm card says
+      [{ enabled: false, keepsHold: true }, /not turned on since a Stop.*Torque on in the Arm card takes the hold over/],
       [{ holding: false, enabled: false }, /^turn the torque on/],
       [{ estopped: true, enabled: false }, /Stop is latched/],
       [{ check: { final: false }, enabled: false }, /calibration check/],

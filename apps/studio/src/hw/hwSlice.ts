@@ -306,8 +306,12 @@ export function hwMoveBlocked(hw: HwInfo | null): string | null {
   if (hw.link !== "arm") return "calibrate the arm first";
   if (hw.jog?.latched) return `${hw.jog.latched}: Clear it in Jog first`;
   if (!hw.holding) return "turn the torque on to move the arm";
-  // it holds, but the torque was not turned on since a Stop (or this connect)
-  if (!hw.enabled) return "the torque was not turned on since a Stop or the connect: support the arm, Torque off, then on";
+  // it holds, but the torque was not turned on since a Stop (or this connect):
+  // held as this app left it, Torque on takes it over (the Arm card offers it)
+  if (!hw.enabled)
+    return hw.keepsHold
+      ? "the torque was not turned on since a Stop or the connect: Torque on in the Arm card takes the hold over"
+      : "the torque was not turned on since a Stop or the connect: support the arm, Torque off, then on";
   return hw.notice ?? "the arm cannot be moved yet: see the Arm card";
 }
 

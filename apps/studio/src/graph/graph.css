@@ -554,3 +554,9 @@
 .graph-editor .react-flow__attribution a {
   color: var(--faint);
 }
+
+/* sets a config node from the robot's pose (the arm's reading, connected) */
+.graph-editor .gconf-use {
+  align-self: flex-start;
+  margin-bottom: 2px;
+}

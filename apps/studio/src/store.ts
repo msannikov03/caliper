@@ -22,7 +22,7 @@ import { diagnosticsOk } from "./graph/types";
 import type { KindName } from "./graph/spec";
 import { defaultParams, outPortType, inPortTypes, PORT_COLORS, NODE_SPECS } from "./graph/spec";
 import { serializeGraph, parseGraph } from "./graph/serialize";
-import { hasContactEngine, withProp } from "./sim/props";
+import { frameAt, hasContactEngine, withProp } from "./sim/props";
 import type { PropKind, PropTrack, SimProp } from "./sim/props";
 import { taskInfoFromDto, taskLiveStartFields } from "./sim/task";
 import type { TaskInfo, TaskSpecDto } from "./sim/task";
@@ -1121,8 +1121,7 @@ export const useStore = create<StudioState>((set, get) => ({
     const traj = activeClip(get());
     if (!traj) return;
     // pick the nearest baked frame row (render-only; no engine round-trip)
-    let k = Math.round(t / traj.dt);
-    k = Math.max(0, Math.min(k, traj.frames.length - 1));
+    const k = frameAt(t, traj, traj.frames.length);
     // bump _reqId so any in-flight get_frames/solve_ik reply can't clobber this pose
     set({ q: traj.q[k], frames: traj.frames[k], _reqId: get()._reqId + 1 });
     // throttle analysis: only re-run when the baked frame actually changes (or the

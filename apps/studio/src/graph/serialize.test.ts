@@ -143,6 +143,11 @@ describe("kindParams — params match Rust variant fields", () => {
     expect(p2.ground).toBeCloseTo(-0.05, 10);
   });
 
+  it("endConfig and sequence emit empty params", () => {
+    expect(kindParams("endConfig", {})).toEqual({});
+    expect(kindParams("sequence", {})).toEqual({});
+  });
+
   it("view emits empty params", () => {
     const p = kindParams("view", {});
     expect(Object.keys(p)).toHaveLength(0);
@@ -219,6 +224,8 @@ describe("NODE_SPECS port names match Rust in_port_names / out_port_names", () =
     control: ["start", "goal"],
     gravityDrop: ["start"],
     collisionCheck: ["config"],
+    endConfig: ["clip"],
+    sequence: ["first", "then"],
     view: ["clip"],
     scope: ["clip"],
   };
@@ -233,6 +240,8 @@ describe("NODE_SPECS port names match Rust in_port_names / out_port_names", () =
     control: ["clip"],
     gravityDrop: ["clip"],
     collisionCheck: ["report"],
+    endConfig: ["config"],
+    sequence: ["clip"],
   };
 
   for (const [kind, names] of Object.entries(RUST_IN_PORTS)) {
@@ -252,6 +261,45 @@ describe("NODE_SPECS port names match Rust in_port_names / out_port_names", () =
 // ---- round-trip: parseGraph(serializeGraph(x)) ----
 
 describe("parseGraph round-trip", () => {
+  it("a program's Sequence and End Config survive, wired by their named ports", () => {
+    const nodes: CNode[] = [
+      makeNode("moveJ", "mj_0"),
+      makeNode("endConfig", "ec_0"),
+      makeNode("moveJ", "mj_1"),
+      makeNode("sequence", "sq_0"),
+    ];
+    const e = (id: string, source: string, sourceHandle: string, target: string, targetHandle: string): CEdge => ({
+      id,
+      source,
+      target,
+      sourceHandle,
+      targetHandle,
+    });
+    const edges = [
+      e("e0", "mj_0", "clip", "ec_0", "clip"),
+      e("e1", "ec_0", "config", "mj_1", "start"),
+      e("e2", "mj_0", "clip", "sq_0", "first"),
+      e("e3", "mj_1", "clip", "sq_0", "then"),
+    ];
+    const json = serializeGraph(nodes, edges, "program");
+    const doc = JSON.parse(json);
+    expect(doc.nodes.map((n: { kind: { type: string } }) => n.kind)).toEqual([
+      { type: "moveJ" },
+      { type: "endConfig" },
+      { type: "moveJ" },
+      { type: "sequence" },
+    ]);
+    expect(doc.edges.map((x: { fromPort: string; toPort: string }) => `${x.fromPort}>${x.toPort}`)).toEqual([
+      "clip>clip",
+      "config>start",
+      "clip>first",
+      "clip>then",
+    ]);
+    const back = parseGraph(json, 6);
+    expect(back.nodes.map((n) => n.data.kind)).toEqual(["moveJ", "endConfig", "moveJ", "sequence"]);
+    expect(back.edges.map((x) => x.targetHandle)).toEqual(["clip", "start", "first", "then"]);
+  });
+
   it("nodes, params, and layout survive serialize → parse", () => {
     const nodes: CNode[] = [
       { ...makeNode("startConfig", "sc_0"), position: { x: 100, y: 200 } },

@@ -182,7 +182,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   held again it goes on from there. A run starts only within 2° of the plan's
   start and goes on only from its own path; a joint past the soft limits, a
   plan that stopped short, or one that moves the gripper is refused. The Run
-  bar shows how far along it is and the time left. **Tested against the
+  bar shows how far along it is and the time left, and says before a press,
+  in the session's own words, when the arm is no longer where a hold could
+  start or go on (moved off by a Go, a jog, a hand). **Tested against the
   virtual arm only.**
 - Studio: a key held on a hold button (Space or Enter on Jog's −/+, Go to,
   Run) has its repeats and release caught wherever the focus went. Holding

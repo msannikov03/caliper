@@ -109,7 +109,13 @@ pub struct Planner {
     collision: CollisionModel,
     cfg: PlannerConfig,
     bounds: Vec<(f64, f64)>,
+    /// A rule every configuration keeps besides being collision-free (see
+    /// [`Planner::with_rule`]).
+    rule: Option<Rule>,
 }
+
+/// A configuration rule a [`Planner`] keeps: `true` where `q` is allowed.
+type Rule = Box<dyn Fn(&[f64]) -> bool + Send + Sync>;
 
 impl Planner {
     /// Build a planner. `scene` holds the world obstacles (ground/boxes); `cfg`
@@ -124,7 +130,49 @@ impl Planner {
             collision,
             cfg,
             bounds,
+            rule: None,
         }
+    }
+
+    /// Also refuse every configuration `rule` refuses: for what the collision
+    /// model cannot say (a margin kept by some pairs only, the world for some
+    /// links only). Planning, smoothing, endpoints and
+    /// [`verify_path`](Self::verify_path) all keep it.
+    pub fn with_rule(mut self, rule: impl Fn(&[f64]) -> bool + Send + Sync + 'static) -> Self {
+        self.rule = Some(Box::new(rule));
+        self
+    }
+
+    /// Keep joint `j` at `v`: sampled only there, so a path moves it nowhere
+    /// (its endpoints must have it there too). See [`bounding_joint`](Self::bounding_joint).
+    pub fn holding_joint(self, j: usize, v: f64) -> Result<Self, PlanError> {
+        self.bounding_joint(j, v, v)
+    }
+
+    /// Keep joint `j` within `[lo, hi]`, inside its bounds: sampled only
+    /// there, and an endpoint outside it is refused. A range not finite, or
+    /// not inside the joint's bounds, is refused; a joint the robot has not
+    /// is left as it is.
+    pub fn bounding_joint(mut self, j: usize, lo: f64, hi: f64) -> Result<Self, PlanError> {
+        if let Some(b) = self.bounds.get_mut(j) {
+            for value in [lo, hi] {
+                if !(value.is_finite() && b.0 <= value && value <= b.1) || lo > hi {
+                    return Err(PlanError::OutOfBounds {
+                        which: "kept range",
+                        joint: j,
+                        value,
+                        lo: b.0,
+                        hi: b.1,
+                    });
+                }
+            }
+            *b = (lo, hi);
+        }
+        Ok(self)
+    }
+
+    fn rule_keeps(&self, q: &[f64]) -> bool {
+        self.rule.as_ref().is_none_or(|r| r(q))
     }
 
     pub fn ndof(&self) -> usize {
@@ -416,15 +464,16 @@ impl Planner {
     }
 
     fn check_endpoint(&self, q: &[f64], is_start: bool) -> Result<(), PlanError> {
+        let fail = |msg: String| {
+            Err(if is_start {
+                PlanError::StartInCollision(msg)
+            } else {
+                PlanError::GoalInCollision(msg)
+            })
+        };
         match self.collision.query(q) {
-            Ok(r) if r.has_collision() => {
-                let msg = format!("frames {:?}", r.colliding_frames);
-                Err(if is_start {
-                    PlanError::StartInCollision(msg)
-                } else {
-                    PlanError::GoalInCollision(msg)
-                })
-            }
+            Ok(r) if r.has_collision() => fail(format!("frames {:?}", r.colliding_frames)),
+            Ok(_) if !self.rule_keeps(q) => fail("refused by the planner's rule".into()),
             Ok(_) => Ok(()),
             Err(e) => Err(PlanError::Collision(e.to_string())),
         }
@@ -438,6 +487,7 @@ impl Planner {
             .query(q)
             .map(|r| !r.has_collision())
             .unwrap_or(false)
+            && self.rule_keeps(q)
     }
 
     fn motion_valid(&self, a: &[f64], b: &[f64]) -> bool {
@@ -545,6 +595,67 @@ mod tests {
         let path = p.plan(&start, &[0.0; 6]).unwrap();
         assert_eq!(path.first().unwrap(), &start);
         assert!(path.last().unwrap().iter().all(|v| v.abs() < 1e-9));
+    }
+
+    #[test]
+    fn a_rule_is_kept_and_a_held_joint_stays_where_it_is() {
+        // a wall across joint 0 at 0.2, open only below -0.3 on joint 1
+        let wall = |q: &[f64]| (q[0] - 0.2).abs() >= 0.05 || q[1] < -0.3;
+        let p = arm_planner(WorldScene::new())
+            .with_rule(wall)
+            .holding_joint(2, 0.1)
+            .unwrap();
+        let (start, goal) = (vec![0.0, 0.0, 0.1], vec![0.4, 0.0, 0.1]);
+        assert!(!p.verify_path(&[start.clone(), goal.clone()]));
+        let path = p.plan(&start, &goal).unwrap();
+        assert_eq!((&path[0], path.last().unwrap()), (&start, &goal));
+        assert!(p.verify_path(&path));
+        assert!(path.iter().all(|q| q[2] == 0.1), "{path:?}");
+        for w in path.windows(2) {
+            for k in 0..=100 {
+                let q = lerp(&w[0], &w[1], k as f64 / 100.0);
+                assert!(wall(&q), "{q:?}");
+            }
+        }
+        // an end the rule refuses; a held joint elsewhere at an end
+        let mut bad = goal.clone();
+        bad[0] = 0.2;
+        assert!(matches!(
+            p.plan(&start, &bad),
+            Err(PlanError::GoalInCollision(_))
+        ));
+        assert!(matches!(
+            p.plan(&bad, &goal),
+            Err(PlanError::StartInCollision(_))
+        ));
+        let mut off = goal.clone();
+        off[2] = 0.2;
+        assert!(matches!(
+            p.plan(&start, &off),
+            Err(PlanError::OutOfBounds { .. })
+        ));
+        // a joint the robot has not: nothing held
+        let q = arm_planner(WorldScene::new())
+            .holding_joint(9, 0.0)
+            .unwrap();
+        assert!(q.plan(&start, &[0.4, -0.4, 0.4]).is_ok());
+        // held or kept past the joint's limits (±3.3), or at no number: refused
+        for (lo, hi) in [(4.0, 4.0), (f64::NAN, f64::NAN), (-4.0, 0.0), (0.2, 0.1)] {
+            assert!(matches!(
+                arm_planner(WorldScene::new()).bounding_joint(0, lo, hi),
+                Err(PlanError::OutOfBounds { joint: 0, .. })
+            ));
+        }
+        // kept inside: an end outside the range is refused, a path stays in it
+        let k = arm_planner(WorldScene::new())
+            .bounding_joint(1, -0.5, 0.5)
+            .unwrap();
+        assert!(matches!(
+            k.plan(&start, &[0.4, -0.6, 0.4]),
+            Err(PlanError::OutOfBounds { .. })
+        ));
+        let path = k.plan(&start, &[0.4, -0.4, 0.4]).unwrap();
+        assert!(path.iter().all(|q| (-0.5..=0.5).contains(&q[1])));
     }
 
     #[test]

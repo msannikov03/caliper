@@ -178,11 +178,30 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   the plan has it (up to 2° apart before, as a run's start allows). A plan
   moving such a joint, one more than 2° from the arm there, or a pose that
   is not one, is refused before the check, as the arm would refuse it.
+- Studio arm: Motion's Plan and Plan home for a connected arm plan around what
+  the load would refuse. The straight joint move is kept when it passes the
+  load's own collision check (the 10 mm margin, the surface the arm stands on).
+  Otherwise the planner (RRT-Connect, 1° edges, 2 seeds of 5,000 iterations)
+  searches under the same rules, with the gripper held and the driven joints
+  kept 3° inside their limits. The result is retimed and checked again as the
+  load will check it. A goal that breaks the rules itself is refused at once
+  ("pick another goal"), as is a start the load would refuse. In a probe of
+  random SO-101 pose pairs whose straight move went through the table, a way
+  around took 0.1–3.7 s in a release build. While a plan is being made, the
+  last one is off Run, and a refusal is said on it in the Run bar.
+  `caliper-planning`: `Planner::with_rule` (a rule on every configuration
+  besides collision) and `Planner::holding_joint` / `bounding_joint`.
 - Studio arm: a plan for the arm keeps its links 10 mm apart along its path
   (a run starts up to 2° off and lags up to 10°), and keeps every moving link
   above the surface the arm stands on (z = 0, no margin; only the base stands
-  on it). A pair already that close where the plan starts (the SO-101's wrist
-  and moving jaw always are) is held to contact only, until the path parts it.
+  on it). A pair already that close where the plan starts is held to contact
+  only, until the path parts it. So is a pair that cannot touch anywhere in
+  the range of the one or two joints between them (sampled every degree or
+  finer, so that no point moves 2 mm between samples, each shape grown 1 mm;
+  worked out once per run of the app): the SO-101's wrist and
+  moving jaw, within 10 mm for about half the wrist roll's range but never within
+  2 mm (on a 1° grid). Without this, a plan from a wrist rolled below -5.6° to one above it
+  (Plan home from -17°, say) was refused.
   A plan starting with a link below the surface is refused ("jog it up"), as
   is a robot whose collision shapes did not all load. Each pose where a joint
   turns back is checked too, besides one every degree. On the SO-101, the

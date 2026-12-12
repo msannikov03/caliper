@@ -654,7 +654,7 @@ describe("a plan run on the arm", () => {
   const answers = (more: Record<string, (args: unknown) => unknown> = {}) =>
     mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (more[cmd]) return more[cmd](args);
-      if (cmd === "plan_move_j") return T;
+      if (cmd === "plan_for_arm") return T;
       if (cmd === "hw_run") return true;
       return undefined;
     });
@@ -772,7 +772,7 @@ describe("a plan run on the arm", () => {
     const G = { ...traj(), kind: "graph" } as TrajectoryDto;
     useStore.setState({ graphProgram: { traj: G, key: graphKey(s0.graphNodes, s0.graphEdges, s0.robot?.name), views: 1 } });
     let reply: (t: TrajectoryDto) => void = () => {};
-    answers({ plan_move_j: () => new Promise<TrajectoryDto>((r) => (reply = r)) });
+    answers({ plan_for_arm: () => new Promise<TrajectoryDto>((r) => (reply = r)) });
     const planning = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
     await useStore.getState().loadGraphProgram();
     reply(T);
@@ -786,9 +786,11 @@ describe("a plan run on the arm", () => {
     const frames = [[1, 0, 0, 0]]; // the reading's
     expect(useStore.getState().frames).toEqual(frames);
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
-    const req = (invoked("plan_move_j")[0][1] as { req: { qStart: number[]; qGoal: number[] } }).req;
+    const req = (invoked("plan_for_arm")[0][1] as { req: { qStart: number[]; qGoal: number[]; drive: boolean[] } }).req;
     expect(req.qStart).toEqual(READ);
     expect(req.qGoal).toEqual([1, 1, 1, 1, 1, 0.6]);
+    expect(req.drive).toEqual([true, true, true, true, true, false]);
+    expect(invoked("plan_move_j")).toHaveLength(0);
     let s = useStore.getState();
     expect(s.traj).toBe(T);
     expect(s.q).toEqual(READ);
@@ -817,6 +819,43 @@ describe("a plan run on the arm", () => {
     // a state without it (a new calibration: a new gate): the arm let it go
     onArm(null);
     expect(view().state).toBe("dropped");
+  });
+
+  it("a plan asked for takes the last one off Run until it lands; its refusal is said on it", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    expect(view().state).toBe("ready");
+    let fail!: (e: unknown) => void;
+    answers({ plan_for_arm: () => new Promise((_, no) => (fail = no)) });
+    const p = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    await vi.waitFor(() => expect(invoked("plan_for_arm")).toHaveLength(2));
+    expect(view().state).toBe("checking");
+    expect(await useStore.getState().hwRunPress(1)).toBe(false);
+    const why = "the plan takes gripper_link below the surface the arm stands on (at its end): pick another goal";
+    fail(why);
+    await p;
+    expect(view()).toEqual({ state: "refused", why });
+    expect(useStore.getState().error).toBe(why);
+    expect(await useStore.getState().hwRunPress(2)).toBe(false);
+    expect(invoked("hw_run")).toHaveLength(0);
+    useStore.setState({ error: null });
+  });
+
+  it("a plan failing after the arm stopped taking plans is not said, and the last one is as it was", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const before = useStore.getState().hwRunPlan;
+    let fail!: (e: unknown) => void;
+    answers({ plan_for_arm: () => new Promise((_, no) => (fail = no)) });
+    const p = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    await vi.waitFor(() => expect(invoked("plan_for_arm")).toHaveLength(2));
+    useStore.setState((st) => ({ hw: { ...st.hw!, jog: null } }));
+    fail("no way around it was found");
+    await p;
+    expect(useStore.getState().error).toBeNull();
+    expect(useStore.getState().hwRunPlan).toBe(before);
   });
 
   it("a press refused is said in the Run bar until one goes through", async () => {
@@ -972,7 +1011,7 @@ describe("a plan run on the arm", () => {
     useStore.setState({ poses: [{ name: "pick", q: [0.5, 0.5, 0.5, 0.5, 0.5, 0.9] }] });
     await useStore.getState().planMoveToPose("pick");
     expect(invoked("plan_move_to_pose")).toHaveLength(0);
-    const req = (invoked("plan_move_j")[0][1] as { req: { qStart: number[]; qGoal: number[] } }).req;
+    const req = (invoked("plan_for_arm")[0][1] as { req: { qStart: number[]; qGoal: number[] } }).req;
     expect(req.qGoal).toEqual([0.5, 0.5, 0.5, 0.5, 0.5, 0.6]);
     expect(loads()).toHaveLength(1);
   });
@@ -983,15 +1022,15 @@ describe("a plan run on the arm", () => {
     useStore.getState().setMode("motion");
     useStore.setState((st) => ({ hw: { ...st.hw!, jog: null } }));
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
-    expect(invoked("plan_move_j")).toHaveLength(0);
+    expect(invoked("plan_for_arm")).toHaveLength(0);
     expect(hwGhostFrames(useStore.getState())).toBeNull();
   });
 
   it("a plan that lands after the arm stopped taking plans is dropped", async () => {
     let reply!: (t: TrajectoryDto) => void;
-    answers({ plan_move_j: () => new Promise((r) => (reply = r)) });
+    answers({ plan_for_arm: () => new Promise((r) => (reply = r)) });
     const p = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
-    await vi.waitFor(() => expect(invoked("plan_move_j")).toHaveLength(1));
+    await vi.waitFor(() => expect(invoked("plan_for_arm")).toHaveLength(1));
     useStore.getState().setMode("jog");
     reply(T);
     await p;
@@ -1219,7 +1258,7 @@ describe("a plan run on the arm", () => {
     const replies: ((t: unknown) => void)[] = [];
     const fails: ((e: unknown) => void)[] = [];
     mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "plan_move_j") return new Promise((ok, no) => (replies.push(ok), fails.push(no)));
+      if (cmd === "plan_for_arm") return new Promise((ok, no) => (replies.push(ok), fails.push(no)));
       return undefined;
     });
     const A = { ...traj(), duration: 0.04 } as TrajectoryDto;

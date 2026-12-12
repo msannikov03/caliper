@@ -37,7 +37,7 @@ const HAND_DEG_PER_S: f64 = 150.0;
 
 /// Jogging (0.5, PR5; decision 6): no goal within this of a joint's recorded
 /// stops, or past the model's limits.
-const JOG_MARGIN_DEG: f64 = 3.0;
+pub(crate) const JOG_MARGIN_DEG: f64 = 3.0;
 /// The jog speed at connect, and the slider's range, °/s.
 pub(crate) const JOG_SPEED_DEG: f64 = 30.0;
 pub(crate) const JOG_SPEED_MIN_DEG: f64 = 5.0;

@@ -843,8 +843,9 @@ impl Jog {
         run.log.write(cap, start, held, run.t, last, measured);
     }
 
-    /// The row a held run logs at a tick that latches it.
-    fn log_run_row(&mut self, dt: f64, last: &[f64], measured: &[f64]) {
+    /// The row a held run logs at a tick that latches it (the lag check's
+    /// here; a servo's alarm's from the session).
+    pub fn log_run_row(&mut self, dt: f64, last: &[f64], measured: &[f64]) {
         let Some(p) = &self.press else { return };
         let Motion::Run(id) = p.motion else { return };
         let elapsed = if dt.is_finite() { dt.max(0.0) } else { 0.0 };

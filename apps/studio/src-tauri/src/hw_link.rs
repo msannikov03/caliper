@@ -510,7 +510,10 @@ impl LinkState {
         Some(JogDto {
             speed_deg: self.jog_speed_deg,
             latched: g.jog.latched().map(str::to_string),
-            held: self.all_hold && !matches!(g.hold, LatchHold::Retry { .. }),
+            // a hold (or torque off) still owed is not a hold that went through
+            held: self.all_hold
+                && !matches!(g.hold, LatchHold::Retry { .. })
+                && self.redo.is_none(),
             joint: g.jog.jogging().map(|(j, _)| j),
             target: g.jog.arrived(g.monitor.last()).map(|arrived| TargetDto {
                 arrived,
@@ -755,6 +758,8 @@ impl LinkState {
             None
         };
         if let Some(why) = alarm {
+            // a run's report keeps the row its alarm latched it at
+            g.jog.log_run_row(dt, g.monitor.last(), q);
             g.jog.fault(why.clone());
             g.armed = false;
             g.hold = hold_for_latch(b, &mut g.jog, why, all_hold);
@@ -2534,6 +2539,71 @@ mod tests {
             );
         }
         Ok(lag)
+    }
+
+    // A servo's alarm that latches a held run is in the run's log: the row it
+    // was seen at is written before the latch ends the hold.
+    #[test]
+    fn a_run_latched_by_an_alarm_logs_the_row_it_was_seen_at() {
+        let (arm, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        load_plan(&mut l, 3, eased(&q0, [0.4, -0.2, 0.25, 0.2, 0.3], 25)).unwrap();
+        run(&mut l, 1, 3).unwrap();
+        tick(&mut l, 5);
+        let rows = |l: &LinkState| l.gate.as_ref().unwrap().jog.run_log(3).unwrap().rows();
+        let before = rows(&l);
+        assert!(before > 0);
+        arm.set_temperature(0, 90.0);
+        let mut k = 0;
+        while l.jog().unwrap().latched.is_none() {
+            tick(&mut l, 1);
+            k += 1;
+            assert!(k < 5);
+        }
+        assert_eq!(
+            l.jog().unwrap().latched.as_deref(),
+            Some("joint 1 (shoulder_pan) reports overheating")
+        );
+        assert_eq!(
+            rows(&l),
+            before + k,
+            "one row per tick held, the latch's too"
+        );
+    }
+
+    // A latch whose hold failed, then a Torque Off that failed too: nothing
+    // held the arm, and it is not said to be held.
+    #[test]
+    fn a_latch_is_not_said_held_while_a_torque_off_is_owed() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 2.0);
+        let mut k = 0;
+        while arm.snapshot(0).goal - arm.snapshot(0).present < 50 {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick(&mut l, 1);
+            k += 1;
+            assert!(k < 100, "{:?}", arm.snapshot(0));
+        }
+        k = 0;
+        while l.jog().unwrap().latched.is_none() {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick_deaf(&mut l, &arm, 0);
+            k += 1;
+            assert!(k < 100);
+        }
+        assert!(!l.jog().unwrap().held);
+        arm.set_mute(0, true);
+        l.serve(HwRequest::TorqueOff, true).unwrap_err();
+        arm.set_mute(0, false);
+        assert!(l.jog().unwrap().latched.is_some());
+        assert!(
+            !l.jog().unwrap().held,
+            "neither the hold nor the torque off went through"
+        );
     }
 
     // A run's report, asked of the session: its largest error is the arm's

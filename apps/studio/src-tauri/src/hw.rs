@@ -602,7 +602,9 @@ fn run<E: HwEmitter>(
                     || robot
                         .as_ref()
                         .is_some_and(|(now, mine)| now.load(Ordering::Acquire) != *mine);
-                if let (Some(q), false) = (&st.q, ending) {
+                if let (Some(q), false, true) =
+                    (&st.q, ending, jog_may_tick(link.moving(), &torque))
+                {
                     let now = Instant::now();
                     // a motor known to have let go (an overload trip): no goal
                     // drives it on again
@@ -731,6 +733,14 @@ fn all_hold(off: &[bool]) -> bool {
 /// is seen off before the next goal would turn it on again).
 fn torque_read_due(now: Instant, due: Instant, moving: bool) -> bool {
     moving || now >= due
+}
+
+/// Whether the jog may take its step this tick: while goals go out, only on a
+/// torque read that went through this tick (a failed one leaves the flags
+/// unknown, and a goal would turn a servo that reset meanwhile on again). The
+/// time skipped counts toward the press's heartbeat at the next step.
+fn jog_may_tick(moving: bool, torque: &[Option<bool>]) -> bool {
+    !moving || torque.iter().all(Option::is_some)
 }
 
 /// Read the motors' torque flags; say when to read them next. A failed read
@@ -1611,6 +1621,18 @@ mod tests {
     // The torque is read every tick while goals go out, before the goal: a
     // servo that reset (or tripped) mid-jog is seen before the jog's next goal
     // would turn it on again; otherwise every TORQUE_EVERY.
+    #[test]
+    fn a_moving_jog_takes_no_step_on_a_failed_torque_read() {
+        assert!(jog_may_tick(true, &[Some(true); 6]));
+        let mut t = [Some(true); 6];
+        t[3] = None;
+        assert!(!jog_may_tick(true, &t));
+        assert!(
+            jog_may_tick(false, &t),
+            "idle: the alarm check and retries go on"
+        );
+    }
+
     #[test]
     fn the_torque_is_read_every_tick_while_the_arm_is_moved() {
         let now = Instant::now();

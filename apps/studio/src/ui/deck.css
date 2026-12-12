@@ -376,7 +376,7 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
-  /* the row fits the deck at its cap, so the side column can shrink */
+  /* the row fits the deck at its cap (38vh), so a column can shrink */
   grid-template-rows: minmax(0, 1fr);
   gap: 16px;
 }
@@ -426,15 +426,21 @@
 .motion-side .run-bar {
   flex: none;
 }
-/* full width under the run bar (alone it keeps to its content), one height
-   whatever it shows, shrinking (its body scrolls) when the deck is at its
-   cap: nothing below it moves, nothing in it is cut off */
+/* full width under the run bar (alone it keeps to its content); with the
+   deck at its cap (a 1280x800 window: the run bar leaves it ~100 px) it
+   shrinks, its body scrolling, never runs off the window's foot */
 .motion-side .plan-report {
   align-self: stretch;
-  flex: 0 1 176px;
+  flex: 0 1 auto;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+/* under the run bar, one height whatever it shows: a report landing (or a
+   tab) grew it, and moved Run up under a still pointer (driven 11 Dec) */
+.motion-side .run-bar + .plan-report {
+  flex-basis: 176px;
 }
 .motion-side .report-body {
   min-height: 0;

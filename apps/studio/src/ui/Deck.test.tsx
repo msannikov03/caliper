@@ -1069,6 +1069,15 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(button("Export…").disabled).toBe(false);
     act(() => button("Export…").click());
     expect(save).toHaveBeenCalledTimes(1);
+    // saved: said beside it, for this report only
+    expect(host.querySelector(".report-saved")).toBeNull();
+    S.hwRunSaved = { id: 3, name: "run-3.csv" };
+    render();
+    expect(host.querySelector(".report-saved")?.textContent).toBe("saved run-3.csv");
+    S.hwRunSaved = { id: 2, name: "run-2.csv" };
+    render();
+    expect(host.querySelector(".report-saved")).toBeNull();
+    S.hwRunSaved = null;
     S.hwRunPlan = { id: 4, traj: T, status: "ready", why: null, seen: true, refusal: null };
     S.hw = arm(4);
     render();

@@ -789,6 +789,7 @@ function ReportCard({
   const blocked = useStore(hwRunExportBlocked);
   const busy = useStore((s) => s.hwBusy);
   const save = useStore((s) => s.hwRunExport);
+  const saved = useStore((s) => s.hwRunSaved);
   const body = useRef<HTMLDivElement>(null);
   const showRun = view === "run" && run !== null;
   // a new report (or the other tab) is read from its top
@@ -833,6 +834,7 @@ function ReportCard({
             >
               Export…
             </button>
+            {saved && saved.id === run.id && <span className="deck-label report-saved">saved {saved.name}</span>}
           </>
         )}
       </div>

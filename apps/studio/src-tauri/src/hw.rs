@@ -2100,6 +2100,7 @@ mod tests {
                     duration: 1.0,
                     running: true,
                     peak: 2.0,
+                    off: None,
                 }),
             }),
             ..state.clone()

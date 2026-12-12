@@ -100,6 +100,17 @@ struct ArmGate {
 }
 
 impl ArmGate {
+    /// Where a hold of a run judges a driven joint from: the gate's last goal
+    /// (left on the path by the run); not anchored yet, the pose read, which
+    /// the gate anchors at. A press and the state's word on it alike.
+    fn run_from(&self) -> &[f64] {
+        if self.armed {
+            self.monitor.last()
+        } else {
+            &self.measured
+        }
+    }
+
     fn new(
         b: &mut FeetechBackend,
         limits: &[Option<(f64, f64)>],
@@ -168,6 +179,9 @@ pub struct RunDto {
     pub(crate) running: bool,
     /// Its fastest driven joint, rad/s of its own timing.
     pub(crate) peak: f64,
+    /// Why a new hold would be refused from where the arm is, in the words a
+    /// press is refused with; null when it would run (or it is held, or done).
+    pub(crate) off: Option<String>,
 }
 
 /// A held "go to", as the UI shows it.
@@ -415,6 +429,8 @@ impl LinkState {
                 duration: r.duration,
                 running: r.running,
                 peak: r.peak,
+                // judged as a press is (run_press), from the same place
+                off: g.jog.run_off(g.run_from(), &g.measured),
             }),
         })
     }
@@ -977,13 +993,7 @@ impl LinkState {
         let Some(g) = self.gate.as_mut() else {
             unreachable!("refused without a gate");
         };
-        // a driven joint goes on from the gate's last goal; not anchored yet,
-        // from the pose read, which the gate anchors at
-        let start = if g.armed {
-            g.monitor.last().to_vec()
-        } else {
-            g.measured.clone()
-        };
+        let start = g.run_from().to_vec();
         let pressed = g.jog.press_run(hold, id, &start, &g.measured);
         self.pressed(hold, pressed)
     }
@@ -1925,6 +1935,8 @@ mod tests {
         load_plan(&mut l, 3, plan).unwrap();
         let r = l.jog().unwrap().run.unwrap();
         assert!(r.id == 3 && r.t == 0.0 && !r.running && (r.duration - 0.48).abs() < 1e-12);
+        // at its start: nothing to say before a press
+        assert_eq!(r.off, None);
         let grip = arm.joint_deg(5);
         // 0.4 rad eased over 0.48 s peaks near 1.25 rad/s: at 30°/s, ~1 s
         let lag = run_plan_for(&mut l, 1, 3, 1.5).unwrap();
@@ -2015,7 +2027,10 @@ mod tests {
         let mut away = q0.clone();
         away[1] += 5f64.to_radians();
         load_plan(&mut l, 1, eased(&away, [0.2, 0.0, 0.0, 0.0, 0.0], 10)).unwrap();
+        // said before a press, in the words a press is then refused with
+        let said = l.jog().unwrap().run.unwrap().off.unwrap();
         let e = run(&mut l, 1, 1).unwrap_err();
+        assert_eq!(said, e);
         assert!(
             e.contains("not at the plan's start") && e.contains("joint 2"),
             "{e}"

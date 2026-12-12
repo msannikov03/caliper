@@ -327,7 +327,7 @@ export function hwArmPlans(s: Pick<StudioState, "hw" | "hwConnecting" | "mode">)
  *  playhead, drawn see-through while the solid robot stays the arm's reading.
  *  Null otherwise. */
 export function hwGhostFrames(
-  s: Pick<StudioState, "mode" | "hw" | "hwConnecting" | "traj" | "playhead" | "hwRunPlan" | "hwJogSpeed" | "q">,
+  s: Pick<StudioState, "mode" | "hw" | "hwConnecting" | "traj" | "playhead" | "hwRunPlan" | "hwJogSpeed">,
 ): Mat4[] | null {
   if (s.mode !== "motion" || !hwOwnsPose(s) || !s.traj) return null;
   // run to its end, the arm is where the plan ends: nothing left to show
@@ -347,39 +347,11 @@ export type HwRunView =
       pct: number;
       secs: number;
       refusal: string | null;
-      /** ready, but the arm reads clearly off the plan where it stands: why */
+      /** ready, but a hold would be refused from where the arm is: the
+       *  session's own words, before a press */
       off: string | null;
     };
 
-/** A clear departure from the plan where it stands (the arm moved by Go to, a
- *  jog, by hand), °: said before a press. The session refuses a run past 2°,
- *  judging driven joints by its last goal; the reading lags that goal a little
- *  just after a let-go, so only a clear departure is said here, the rest by
- *  the session when Run is pressed. */
-export const RUN_OFF_DEG = 5;
-
-/** Why a run of `traj` stopped at `t` cannot go on from reading `q`, or null:
- *  the session's own words (start, or resume), the joint read farthest off. */
-export function runOff(traj: TrajectoryDto, t: number, q: number[]): string | null {
-  const rows = traj.q;
-  if (!rows?.length || rows[0].length !== q.length || !(traj.dt > 0)) return null;
-  const x = Math.min(Math.max(t / traj.dt, 0), rows.length - 1);
-  const k = Math.min(Math.floor(x), Math.max(rows.length - 2, 0));
-  const f = rows.length > 1 ? x - k : 0;
-  let joint = -1;
-  let off = 0;
-  q.forEach((r, j) => {
-    const a = rows[k][j] + ((rows[k + 1] ?? rows[k])[j] - rows[k][j]) * f;
-    const d = (Math.abs(a - r) * 180) / Math.PI;
-    if (d > off) {
-      off = d;
-      joint = j;
-    }
-  });
-  if (off <= RUN_OFF_DEG) return null;
-  const said = `joint ${joint + 1} is ${off.toFixed(1)}° off it`;
-  return t > 0 ? `the arm left the plan's path (${said}): plan again` : `the arm is not at the plan's start (${said}): plan from where it is`;
-}
 
 /** Why the shown run report cannot be saved now, or null. Its rows are the
  *  session's, and go with its plan: another plan loaded (or the plan dropped,
@@ -397,7 +369,7 @@ export function hwRunExportBlocked(s: Pick<StudioState, "hw" | "hwRunPlan" | "hw
  *  loaded for this arm), its load (checking, refused), dropped by the arm (a
  *  new link or new limits since), or how far along it is (0–1) and how long
  *  is left at the jog speed, s. */
-export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hwJogSpeed" | "q">): HwRunView {
+export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hwJogSpeed">): HwRunView {
   const p = s.hwRunPlan;
   if (!p || p.traj !== s.traj) return { state: "none" };
   if (p.status === "checking") return { state: "checking" };
@@ -416,7 +388,7 @@ export function hwRunView(s: Pick<StudioState, "hw" | "hwRunPlan" | "traj" | "hw
     pct,
     secs: rate > 0 ? left / rate : 0,
     refusal: state === "ready" ? p.refusal : null,
-    off: state === "ready" ? runOff(p.traj, run.t, s.q) : null,
+    off: state === "ready" ? (run.off ?? null) : null,
   };
 }
 
@@ -984,7 +956,8 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         if (on === true) note(null);
         return still(get, sid) && on === true;
       } catch (e) {
-        if (still(get, sid)) set({ hwError: String(e) });
+        // a reply for a plan since replaced is not said (nothing would clear it)
+        if (still(get, sid) && get().hwRunPlan?.id === plan.id) set({ hwError: String(e) });
         note(String(e));
         return false;
       }

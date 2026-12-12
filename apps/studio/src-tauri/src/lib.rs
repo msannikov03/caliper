@@ -2331,32 +2331,12 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             return Err(format!("the plan's pose {k} is not {n} joint values"));
         }
     }
-    let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+    let Some(first) = samples.first() else {
         return Ok(());
     };
     let step = 1f64.to_radians();
-    let far = |a: &[f64], b: &[f64]| {
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| (y - x).abs())
-            .fold(0.0, f64::max)
-    };
-    let travel: f64 = samples.windows(2).map(|w| far(&w[0], &w[1])).sum();
-    // the poses where a joint turns back (the farthest it goes): a sub-degree
-    // excursion there would fall between two checks
-    let mut turns = HashSet::new();
-    let mut dir = vec![0.0f64; n];
-    for k in 1..samples.len() {
-        for (j, d) in dir.iter_mut().enumerate() {
-            let m = samples[k][j] - samples[k - 1][j];
-            if m != 0.0 {
-                if *d * m < 0.0 {
-                    turns.insert(k - 1);
-                }
-                *d = m.signum();
-            }
-        }
-    }
+    let travel: f64 = samples.windows(2).map(|w| farthest(&w[0], &w[1])).sum();
+    let turns = turn_poses(samples);
     let checks = (travel / step).floor() + turns.len() as f64 + 2.0;
     if checks > PATH_CHECKS_MAX {
         return Err(format!(
@@ -2425,11 +2405,46 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             name(f)
         ));
     }
-    // travel since the pose last checked: each joint moves at most that much
-    // between two checks
+    for (q, at) in path_poses(samples, &turns, step) {
+        check(&q, &at)?;
+    }
+    Ok(())
+}
+
+/// The poses where a joint turns back: the farthest it goes, at both ends of
+/// a pause there. A sub-degree excursion would otherwise fall between two
+/// checks.
+fn turn_poses(samples: &[Vec<f64>]) -> HashSet<usize> {
+    let n = samples.first().map_or(0, Vec::len);
+    let mut turns = HashSet::new();
+    let mut dir = vec![0.0f64; n];
+    let mut reached = vec![0usize; n];
+    for k in 1..samples.len() {
+        for j in 0..n {
+            let m = samples[k][j] - samples[k - 1][j];
+            if m != 0.0 {
+                if dir[j] * m < 0.0 {
+                    turns.insert(reached[j]);
+                    turns.insert(k - 1);
+                }
+                dir[j] = m.signum();
+                reached[j] = k;
+            }
+        }
+    }
+    turns
+}
+
+/// The poses a plan's path is checked at, in order, each named: one every
+/// `step` of travel on the joint moving farthest (straight between the
+/// plan's poses, so a joint moves at most `step` between two), each pose in
+/// `turns` besides, and the last.
+fn path_poses(samples: &[Vec<f64>], turns: &HashSet<usize>, step: f64) -> Vec<(Vec<f64>, String)> {
+    let mut out = Vec::new();
+    // travel since the last of the regular checks (a turn's is extra)
     let mut since = 0.0;
     for (k, w) in samples.windows(2).enumerate() {
-        let d = far(&w[0], &w[1]);
+        let d = farthest(&w[0], &w[1]);
         if d > 0.0 {
             let mut f = 0.0;
             while since + (1.0 - f) * d >= step {
@@ -2440,16 +2455,26 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
                     .zip(&w[1])
                     .map(|(a, b)| a + (b - a) * f)
                     .collect();
-                check(&q, &format!("between its poses {k} and {}", k + 1))?;
+                out.push((q, format!("between its poses {k} and {}", k + 1)));
             }
             since += (1.0 - f) * d;
         }
         if turns.contains(&(k + 1)) {
-            check(&w[1], &format!("at its pose {}", k + 1))?;
-            since = 0.0;
+            out.push((w[1].clone(), format!("at its pose {}", k + 1)));
         }
     }
-    check(last, "at its end")
+    if let Some(last) = samples.last() {
+        out.push((last.clone(), "at its end".into()));
+    }
+    out
+}
+
+/// How far the joint moving farthest goes from `a` to `b`.
+fn farthest(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (y - x).abs())
+        .fold(0.0, f64::max)
 }
 
 fn scene_from(ground: Option<f64>, boxes: Option<Vec<([f64; 3], [f64; 3])>>) -> WorldScene {
@@ -5227,6 +5252,48 @@ mod tests {
     // and wrist in is refused (its gripper goes below the table first). What
     // is not a plan, too long a path, or a robot with nothing to check, is
     // refused.
+    // Where a joint turns back is checked at both ends of a pause there, and
+    // those checks are extra: the one every degree stays where it was.
+    #[test]
+    fn a_plan_is_checked_where_a_joint_turns_back_besides_every_degree() {
+        let deg = |v: &[f64]| -> Vec<f64> { v.iter().map(|x| x.to_radians()).collect() };
+        // the shoulder goes out, pauses while the elbow moves, comes back
+        let paused = [
+            deg(&[0.0, 0.0]),
+            deg(&[0.3, 0.0]),
+            deg(&[0.3, -0.3]),
+            deg(&[0.0, -0.3]),
+        ];
+        let turns = turn_poses(&paused);
+        assert_eq!(turns, HashSet::from([1, 2]));
+        // out and back on one joint, a degree's travel in all: its turn, then
+        // the regular check where it falls (pose 2), then the end
+        let path = [
+            deg(&[0.0, 0.0, 0.0]),
+            deg(&[0.5, 0.0, 0.0]),
+            deg(&[0.0, 0.5, 0.0]),
+            deg(&[0.0, 0.5, -0.5]),
+        ];
+        let turns = turn_poses(&path);
+        assert_eq!(turns, HashSet::from([1]));
+        let at: Vec<String> = path_poses(&path, &turns, 1f64.to_radians())
+            .into_iter()
+            .map(|(q, at)| {
+                let close = |p: &Vec<f64>| farthest(&q, p) < 1e-9;
+                let which = (0..path.len()).find(|&k| close(&path[k]));
+                format!("{at} = {which:?}")
+            })
+            .collect();
+        assert_eq!(
+            at,
+            [
+                "at its pose 1 = Some(1)",
+                "between its poses 1 and 2 = Some(2)",
+                "at its end = Some(3)"
+            ]
+        );
+    }
+
     // A fixture lifted 0.1 m off the surface a plan for the arm keeps above
     // (collide_arm's first link stands on it, and moves).
     fn raised(name: &str) -> Model {

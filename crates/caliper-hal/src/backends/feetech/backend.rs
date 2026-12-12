@@ -178,9 +178,11 @@ impl FeetechBackend {
     }
 
     /// A motor's torque was read off: it may have been turned while limp, so
-    /// the next enable clears the turn counts again (the full cycle).
+    /// nothing is commanded until an enable, and that enable clears the turn
+    /// counts again (the full cycle), though the motor reads on by then.
     pub fn torque_seen_off(&mut self) {
         self.held_since_reset = false;
+        self.enabled = false;
     }
 
     /// The bus, for what the backend does not cover (diagnostics). Writes through
@@ -1062,6 +1064,23 @@ mod tests {
         let o = offs(&arm);
         b.enable().unwrap();
         assert!(more(&offs(&arm), &o));
+        // and that cycle is what clears a turn retained meanwhile (#5324),
+        // though every motor reads on again by the enable
+        let h = b.calibration().motors()[1].homing_offset;
+        b.release_torque().unwrap();
+        // RESET with the torque off: the shoulder starts from no turn
+        let bus = b.bus_mut();
+        bus.reset_turn_count().unwrap();
+        pose(&arm, [0.0; 6]);
+        bus.write_register(2, "homing_offset", 0).unwrap();
+        arm.hand_to(1, 30.0, 60.0);
+        arm.step(1.0);
+        arm.let_go(1);
+        bus.write_register(2, "homing_offset", h).unwrap();
+        assert_eq!(arm.snapshot(1).turns, 1, "retained");
+        probe.set_torque(true).unwrap();
+        b.enable().unwrap();
+        assert_eq!(arm.snapshot(1).turns, 0);
     }
 
     // Held since its reset, a torque read that fails refuses the enable: the

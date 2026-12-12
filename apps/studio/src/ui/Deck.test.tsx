@@ -341,14 +341,32 @@ describe("jogging a real arm (hold-to-run)", () => {
     }
   });
 
-  it("a latch is not shown as holding the arm once it is limp, stopped or checked", () => {
+  it("a latch is not shown under a Stop or a check, which say so themselves", () => {
     const latched = { speedDeg: 30, latched: "joint 3 is 12.0° from where it was sent", joint: null };
-    for (const p of [{ holding: false }, { estopped: true }, { check: { final: false, rows: [], error: null } }]) {
+    for (const p of [{ estopped: true }, { check: { final: false, rows: [], error: null } }]) {
       S.hw = { ...holdingArm, enabled: false, jog: latched, ...p };
       render();
       expect(host.querySelector(".deck-latch"), JSON.stringify(p)).toBeNull();
       expect([...host.querySelectorAll("button")].some((b) => b.textContent === "Clear")).toBe(false);
     }
+  });
+
+  // limp (a torque off, or a reconnect to a limp arm): a press is told to
+  // clear it first, so Clear is there, and the arm is not said to be held
+  it("a latch on a limp arm is shown with its Clear, and says the torque is off", () => {
+    const clear = vi.fn(async () => {});
+    const why = "joint 3 is 12.0° from where it was sent";
+    for (const held of [undefined, true, false]) {
+      Object.assign(S, {
+        hwJogClear: clear,
+        hw: { ...holdingArm, enabled: false, holding: false, jog: { speedDeg: 30, latched: why, held, joint: null } },
+      });
+      render();
+      expect(host.querySelector(".deck-latch")?.textContent, String(held)).toBe(`${why} · the torque is off`);
+    }
+    const btn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Clear")!;
+    fire(btn, "click");
+    expect(clear).toHaveBeenCalledTimes(1);
   });
 
   it("jogs only under this session's torque on, with nothing stopping it", () => {

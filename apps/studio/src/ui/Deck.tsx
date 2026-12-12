@@ -834,7 +834,7 @@ function ReportCard({
             >
               Export…
             </button>
-            {saved && saved.id === run.id && <span className="deck-label report-saved">saved {saved.name}</span>}
+            {saved && saved.id === run.id && saved.rows === run.rows && <span className="deck-label report-saved">saved {saved.name}</span>}
           </>
         )}
       </div>

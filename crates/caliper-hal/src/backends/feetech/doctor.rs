@@ -506,6 +506,19 @@ fn regs<const N: usize>(
     Some(values)
 }
 
+/// The gripper's caps read (`None`: the read failed) that are not LeRobot's,
+/// as `name got (want)`.
+fn caps_differ(got: [Option<i64>; 3]) -> Vec<String> {
+    GRIPPER_SETTINGS
+        .into_iter()
+        .zip(got)
+        .filter_map(|((name, want), got)| {
+            got.filter(|&g| g != want)
+                .map(|g| format!("{name} {g} ({want})"))
+        })
+        .collect()
+}
+
 /// One STS3215's own checks. Each reads only what it needs, so a failed read skips
 /// the checks that needed it and no other.
 fn check_motor(
@@ -625,15 +638,11 @@ fn check_motor(
 
     // the gripper's caps (LeRobot's configure writes them): uncapped, a
     // gripper closing on something squeezes at the servo's full torque
-    if SO101_MOTORS[i] == "gripper"
-        && let Some(got) = regs(bus, id, GRIPPER_SETTINGS.map(|(n, _)| n), &mut f.failed)
-    {
-        let differ: Vec<String> = GRIPPER_SETTINGS
-            .into_iter()
-            .zip(got)
-            .filter(|((_, want), got)| got != want)
-            .map(|((name, want), got)| format!("{name} {got} ({want})"))
-            .collect();
+    if SO101_MOTORS[i] == "gripper" {
+        // each read on its own: one that fails does not hide another that differs
+        let got =
+            GRIPPER_SETTINGS.map(|(name, _)| regs(bus, id, [name], &mut f.failed).map(|[v]| v));
+        let differ = caps_differ(got);
         if !differ.is_empty() {
             out.push(finding(
                 code::GRIPPER_CAPS,
@@ -947,6 +956,17 @@ mod tests {
             "{}",
             r.findings[0].message
         );
+    }
+
+    // A cap read that failed does not hide those read that differ.
+    #[test]
+    fn a_failed_cap_read_keeps_the_caps_that_differ() {
+        assert_eq!(
+            caps_differ([Some(1000), None, Some(99)]),
+            ["max_torque_limit 1000 (500)", "overload_torque 99 (25)"]
+        );
+        assert!(caps_differ([None, Some(250), None]).is_empty());
+        assert!(caps_differ(GRIPPER_SETTINGS.map(|(_, v)| Some(v))).is_empty());
     }
 
     #[test]

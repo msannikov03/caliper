@@ -2311,7 +2311,7 @@ const PATH_CHECKS_MAX: f64 = 5_000.0;
 /// off its plan and lag up to 10° behind it, so a path that only just clears
 /// contact is refused. A pair already closer where the plan starts (the
 /// SO-101's wrist and moving jaw always are, by design) is held to contact
-/// only.
+/// only, until the path parts it.
 const SELF_MARGIN_M: f64 = 0.010;
 
 /// Whether the arm stays clear of itself, and above the surface it stands on
@@ -2319,8 +2319,8 @@ const SELF_MARGIN_M: f64 = 0.010;
 /// the last, and between at every degree of travel (on the joint moving
 /// farthest), however the plan's poses are spaced. Its links keep
 /// [`SELF_MARGIN_M`] apart. A link on the surface where the plan starts (the
-/// base; a gripper resting on the table) is not held off it. Names the first
-/// pose in collision.
+/// base; a gripper resting on the table) is not held off it until it leaves
+/// it. Names the first pose in collision.
 pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), String> {
     let n = model.ndof;
     for (k, q) in samples.iter().enumerate() {
@@ -2354,10 +2354,10 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
     let name = |f: usize| model.frame_name(f).to_string();
     let query = |c: &CollisionModel, q: &[f64]| c.query(q).map_err(|e| e.to_string());
     // already close, or on the surface, where the plan starts (the arm is
-    // there): held to contact only
-    let close: HashSet<_> = query(&wide, first)?.self_pairs.into_iter().collect();
-    let grounded: HashSet<_> = query(&cm, first)?.world_hits.into_iter().collect();
-    let check = |q: &[f64], at: &str| -> Result<(), String> {
+    // there): held to contact only, until they part (checked in path order)
+    let mut close: HashSet<_> = query(&wide, first)?.self_pairs.into_iter().collect();
+    let mut grounded: HashSet<_> = query(&cm, first)?.world_hits.into_iter().collect();
+    let mut check = |q: &[f64], at: &str| -> Result<(), String> {
         let rep = query(&cm, q)?;
         if let Some(&(a, b)) = rep.self_pairs.first() {
             return Err(format!(
@@ -2372,7 +2372,9 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
                 name(f)
             ));
         }
+        grounded.retain(|f| rep.world_hits.contains(f));
         let near = query(&wide, q)?;
+        close.retain(|p| near.self_pairs.contains(p));
         match near.self_pairs.iter().find(|p| !close.contains(*p)) {
             Some(&(a, b)) => Err(format!(
                 "the plan takes {} within {:.0} mm of {} ({at})",
@@ -5237,7 +5239,17 @@ mod tests {
         assert!(wide.query(&from).unwrap().has_collision());
         let e = path_collision(&arm, &[from.clone(), into]).unwrap_err();
         assert!(e.contains("into itself") && e.contains("at its end"), "{e}");
-        assert_eq!(path_collision(&arm, &[from, at(clear - 2.0 * d)]), Ok(()));
+        assert_eq!(
+            path_collision(&arm, &[from.clone(), at(clear - 2.0 * d)]),
+            Ok(())
+        );
+        // parted, then back within it: held to the margin again
+        assert!(!wide.query(&a).unwrap().has_collision());
+        let e = path_collision(&arm, &[from.clone(), a.clone(), from]).unwrap_err();
+        assert!(
+            e.contains("within 10 mm") && e.contains("between its poses 1 and 2"),
+            "{e}"
+        );
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
         let home = vec![0.0; 6];
         let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
@@ -5252,8 +5264,14 @@ mod tests {
             path_collision(&m, &[low.clone(), vec![0.0, 0.0, 1.05, 0.0, 0.0, 0.0]]),
             Ok(())
         );
-        let e = path_collision(&m, &[low, vec![0.0, 0.8, 0.8, 0.5, 0.0, 0.0]]).unwrap_err();
+        let e = path_collision(&m, &[low.clone(), vec![0.0, 0.8, 0.8, 0.5, 0.0, 0.0]]).unwrap_err();
         assert!(e.contains("wrist_link below the surface"), "{e}");
+        // lifted off it, then back down: held off it again
+        let e = path_collision(&m, &[low.clone(), home.clone(), low]).unwrap_err();
+        assert!(
+            e.contains("below the surface") && e.contains("between its poses 1 and 2"),
+            "{e}"
+        );
         // a plan from a folded pose: the arm is there already, not taken there
         let e = path_collision(&m, &[folded.clone(), home.clone()]).unwrap_err();
         assert!(

@@ -147,7 +147,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   surface it stands on (z = 0, no margin). A pair already that close where the
   plan starts (the SO-101's wrist and moving jaw always are) is held to contact
   only, and a link already on the surface there (the base, a gripper on the
-  table) is not held off it. On the SO-101, 10 mm refuses 6.6% of random
+  table) is not held off it, each until the path parts them. On the SO-101, 10 mm refuses 6.6% of random
   collision-free poses, mostly the elbow folded onto the shoulder.
 - Studio (backend; no UI yet): the hardware session calibrates and checks the
   arm. A real arm connects without a calibration file too (its motors scanned:

@@ -821,6 +821,43 @@ describe("a plan run on the arm", () => {
     expect(view().state).toBe("dropped");
   });
 
+  it("a plan asked for takes the last one off Run until it lands; its refusal is said on it", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    expect(view().state).toBe("ready");
+    let fail!: (e: unknown) => void;
+    answers({ plan_for_arm: () => new Promise((_, no) => (fail = no)) });
+    const p = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    await vi.waitFor(() => expect(invoked("plan_for_arm")).toHaveLength(2));
+    expect(view().state).toBe("checking");
+    expect(await useStore.getState().hwRunPress(1)).toBe(false);
+    const why = "the plan takes gripper_link below the surface the arm stands on (at its end): pick another goal";
+    fail(why);
+    await p;
+    expect(view()).toEqual({ state: "refused", why });
+    expect(useStore.getState().error).toBe(why);
+    expect(await useStore.getState().hwRunPress(2)).toBe(false);
+    expect(invoked("hw_run")).toHaveLength(0);
+    useStore.setState({ error: null });
+  });
+
+  it("a plan failing after the arm stopped taking plans is not said, and the last one is as it was", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const id = loads()[0].id;
+    onArm({ id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const before = useStore.getState().hwRunPlan;
+    let fail!: (e: unknown) => void;
+    answers({ plan_for_arm: () => new Promise((_, no) => (fail = no)) });
+    const p = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    await vi.waitFor(() => expect(invoked("plan_for_arm")).toHaveLength(2));
+    useStore.setState((st) => ({ hw: { ...st.hw!, jog: null } }));
+    fail("no way around it was found");
+    await p;
+    expect(useStore.getState().error).toBeNull();
+    expect(useStore.getState().hwRunPlan).toBe(before);
+  });
+
   it("a press refused is said in the Run bar until one goes through", async () => {
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
     const id = loads()[0].id;

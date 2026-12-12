@@ -2814,16 +2814,33 @@ async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>)
   const qGoal = goal.map((v, i) => (i === GRIPPER ? qStart[i] : v));
   // the arm joints; the gripper stays, as with Go to
   const drive = qStart.map((_, i) => i !== GRIPPER);
+  // the plan on screen is not the one asked for now: it does not run while
+  // this one is made (a way around takes seconds; a run under way stops),
+  // and this one's refusal is said on it
+  const prev = s.hwRunPlan;
+  if (prev) set({ hwRunPlan: { ...prev, status: "checking", why: null } });
+  const marked = () => {
+    const cur = get().hwRunPlan;
+    return prev && cur?.id === prev.id && cur.status === "checking" ? cur : null;
+  };
+  // this one's, still: not since replaced, nor for another session
+  const mine = () => seq === armPlanSeq && get().hw?.sessionId === sid;
+  // dropped (the arm stopped taking plans): the last one is as it was
+  const drop = () => {
+    if (mine() && marked()) set({ hwRunPlan: prev });
+  };
   try {
     // the straight move, or a way around under the rules its load checks
     const traj = await invoke<TrajectoryDto>("plan_for_arm", { req: { qStart, qGoal, drive } });
-    if (seq !== armPlanSeq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
+    if (!mine() || !hwArmPlans(get())) return drop();
     stopClock();
     set({ traj, simTraj: null, playhead: 0, playing: false });
     get().play();
     await get().hwRunLoad(traj, drive);
   } catch (e) {
-    if (seq === armPlanSeq && get().hw?.sessionId === sid) set({ error: String(e) });
+    if (!mine() || !hwArmPlans(get())) return drop();
+    const cur = marked();
+    set({ error: String(e), ...(cur ? { hwRunPlan: { ...cur, status: "refused", why: String(e) } } : {}) });
   }
 }
 

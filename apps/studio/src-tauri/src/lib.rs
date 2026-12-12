@@ -1343,6 +1343,27 @@ fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, 
         }
         let path = match planner.plan(&req.q_start, &req.q_goal) {
             Ok(p) => p,
+            // an end within 3° of a limit: no seed helps (the load refuses
+            // a start or goal there too)
+            Err(caliper::planning::PlanError::OutOfBounds {
+                which: which @ ("start" | "goal"),
+                joint,
+                value,
+                ..
+            }) => {
+                let deg = value.to_degrees();
+                return Err(if which == "start" {
+                    format!(
+                        "{why}; no way around it either: joint {} reads {deg:.1}°, within 3° of its limit: jog it inward, then plan again",
+                        joint + 1
+                    )
+                } else {
+                    format!(
+                        "{why}; no way around it either: the goal puts joint {} at {deg:.1}°, within 3° of its limit: pick another goal",
+                        joint + 1
+                    )
+                });
+            }
             Err(e) => {
                 last = e.to_string();
                 continue;
@@ -5714,6 +5735,70 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_for_the_arm_goes_around_where_the_straight_move_breaks_the_rules() {
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b)) {
+            Ok(_) => panic!("planned {a:?} to {b:?}"),
+            Err(e) => e,
+        };
+        // the straight move takes the gripper through the table
+        let a = vec![
+            1.8533023812276515,
+            0.3453064803192514,
+            0.10163979788310962,
+            0.7752456477908527,
+            0.8589468064351911,
+            0.0,
+        ];
+        let b = vec![
+            0.3484057057573682,
+            0.5969308123917814,
+            0.17681134848832358,
+            -0.2666805532366707,
+            0.19437896012438483,
+            0.0,
+        ];
+        let limits = default_limits(&m).unwrap();
+        let tr = move_j(&m, &a, &b, &limits).unwrap();
+        let straight = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();
+        let e = path_collision(&m, &straight.q).unwrap_err();
+        assert!(e.contains("below the surface the arm stands on"), "{e}");
+        let d = plan_for_arm_on(&m, &arm_req(&a, &b)).unwrap();
+        // from where the arm is, to the goal, as its load will check it, the
+        // gripper held, the driven joints 3° inside their limits
+        assert_eq!(d.q.first(), Some(&a));
+        let end = d.q.last().unwrap();
+        assert!(
+            end.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9),
+            "{end:?}"
+        );
+        assert_eq!(path_collision(&m, &d.q), Ok(()));
+        assert!(d.q.iter().all(|q| q[5] == a[5]));
+        for j in 0..5 {
+            let (lo, hi) = keep_inside(&m, j).unwrap();
+            assert!(d.q.iter().all(|q| (lo..=hi).contains(&q[j])), "joint {j}");
+        }
+        // a start within 3° of a joint's limit: the way around keeps out of
+        // there, so it has none (the load refuses that start anyway)
+        let mut edge = a.clone();
+        edge[0] = 1.90;
+        let e = err(&m, &edge, &b);
+        assert!(
+            e.contains("below the surface")
+                && e.contains("joint 1 reads 108.9°, within 3° of its limit"),
+            "{e}"
+        );
+        let mut far = b.clone();
+        far[0] = -1.90;
+        let e = err(&m, &a, &far);
+        assert!(e.contains("the goal puts joint 1 at -108.9°"), "{e}");
+        // what dt says it is sampled at, whatever was asked
+        let mut req = arm_req(&a, &b);
+        req.dt = Some(1e-12);
+        assert_eq!(plan_for_arm_on(&m, &req).unwrap().dt, 0.02);
+    }
+
+    #[test]
     fn a_plan_for_the_arm_is_the_straight_move_where_that_keeps_the_rules() {
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
         let err = |m: &Model, a: &[f64], b: &[f64]| match plan_for_arm_on(m, &arm_req(a, b)) {
@@ -5757,204 +5842,6 @@ mod tests {
         // the SO-101 without its meshes: nothing to plan around with
         let e = err(&so101(), &home, &near);
         assert!(e.contains("no collision shapes"), "{e}");
-    }
-
-    #[test]
-    #[ignore]
-    fn probe_wrist_jaw_grid() {
-        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
-        let arc = Arc::new(m.clone());
-        let cm = CollisionModel::new(arc.clone(), WorldScene::new(), 0.0);
-        let wide = CollisionModel::new(arc.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
-        let mut pairs: std::collections::BTreeMap<(String, String), (usize, usize)> =
-            Default::default();
-        let (nr, ng) = (57, 20);
-        for flex in [-1.6, 0.0, 1.6] {
-            for i in 0..=nr {
-                let roll = -2.74385 + (2.84121 + 2.74385) * i as f64 / nr as f64;
-                let mut line = String::new();
-                for g in 0..=ng {
-                    let grip = -0.174533 + (1.74533 + 0.174533) * g as f64 / ng as f64;
-                    let q = vec![0.0, 0.0, 0.0, flex, roll, grip];
-                    let c = cm.query(&q).unwrap().self_pairs;
-                    let w = wide.query(&q).unwrap().self_pairs;
-                    for p in &w {
-                        let e = pairs
-                            .entry((m.frame_name(p.0).into(), m.frame_name(p.1).into()))
-                            .or_default();
-                        e.1 += 1;
-                        if c.contains(p) {
-                            e.0 += 1;
-                        }
-                    }
-                    line.push(if !c.is_empty() {
-                        'X'
-                    } else if !w.is_empty() {
-                        'o'
-                    } else {
-                        '.'
-                    });
-                }
-                if flex == 0.0 && i % 4 == 0 {
-                    eprintln!("roll {roll:+.2} {line}");
-                }
-            }
-        }
-        eprintln!("cells per flex {}", (nr + 1) * (ng + 1));
-        for (k, v) in pairs {
-            eprintln!("PAIR {k:?} contact {} within {}", v.0, v.1);
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn probe_wrist_band() {
-        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
-        let home = vec![0.0; 6];
-        for r in [-0.3, -0.1, -0.05, -0.02] {
-            let mut q = home.clone();
-            q[4] = r;
-            eprintln!(
-                "HOME from roll {r}: {:?}",
-                path_collision(&m, &[q.clone(), home.clone()])
-            );
-        }
-        let arc = Arc::new(m.clone());
-        let wide = CollisionModel::new(arc.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
-        let near = |r: f64, g: f64| {
-            !wide
-                .query(&[0.0, 0.0, 0.0, 0.0, r, g])
-                .unwrap()
-                .self_pairs
-                .is_empty()
-        };
-        for g in [-0.174533, 0.0, 0.8, 1.74533] {
-            let (mut lo, mut hi) = (-0.39, 0.0);
-            if near(lo, g) || !near(hi, g) {
-                eprintln!(
-                    "EDGE g={g}: not bracketed ({} {})",
-                    near(lo, g),
-                    near(hi, g)
-                );
-                continue;
-            }
-            for _ in 0..40 {
-                let mid = (lo + hi) / 2.0;
-                if near(mid, g) {
-                    hi = mid
-                } else {
-                    lo = mid
-                }
-            }
-            eprintln!(
-                "EDGE g={g}: margin band starts at roll {:.4} rad ({:.2} deg)",
-                hi,
-                hi.to_degrees()
-            );
-        }
-        // fine grid: roll and gripper at <= 1 deg, contact with 1 mm per hull
-        let tight = CollisionModel::new(arc.clone(), WorldScene::new(), 0.001);
-        let cm = CollisionModel::new(arc, WorldScene::new(), 0.0);
-        let (lr, ur, lg, ug) = (-2.74385f64, 2.84121f64, -0.174533f64, 1.74533f64);
-        let nr = ((ur - lr).to_degrees()).ceil() as usize;
-        let ng = ((ug - lg).to_degrees()).ceil() as usize;
-        let (mut t, mut c, mut n) = (0, 0, 0);
-        for i in 0..=nr {
-            for k in 0..=ng {
-                let q = [
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    lr + (ur - lr) * i as f64 / nr as f64,
-                    lg + (ug - lg) * k as f64 / ng as f64,
-                ];
-                n += 1;
-                if !tight.query(&q).unwrap().self_pairs.is_empty() {
-                    t += 1;
-                }
-                if !cm.query(&q).unwrap().self_pairs.is_empty() {
-                    c += 1;
-                }
-            }
-        }
-        eprintln!("FINE {n} poses ({nr}x{ng} steps): within 2 mm {t}, contact {c}");
-    }
-
-    #[test]
-    #[ignore]
-    fn probe_plan_for_arm() {
-        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
-        let lim: Vec<(f64, f64)> = m.limits.iter().map(|l| l.unwrap()).collect();
-        let mut x: u64 = 0x1234_5678;
-        let mut r = move || {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let rules = ArmRules::new(&m).unwrap();
-        let free = |q: &[f64]| {
-            rules
-                .start(q)
-                .is_ok_and(|mut c| rules.check(q, &mut c, "").is_ok())
-        };
-        let limits = default_limits(&m).unwrap();
-        let (mut pairs, mut around, mut refused) = (0, 0, 0);
-        let mut worst = 0f64;
-        for k in 0..4000 {
-            let mut pose = || -> Vec<f64> {
-                (0..6)
-                    .map(|j| {
-                        if j == 5 {
-                            0.0
-                        } else {
-                            lim[j].0 + (lim[j].1 - lim[j].0) * r()
-                        }
-                    })
-                    .collect()
-            };
-            let (a, b) = (pose(), pose());
-            if !free(&a) || !free(&b) {
-                continue;
-            }
-            let tr = move_j(&m, &a, &b, &limits).unwrap();
-            let st = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();
-            let Err(e0) = path_collision(&m, &st.q) else {
-                continue;
-            };
-            if !e0.starts_with("the plan takes") {
-                continue;
-            }
-            pairs += 1;
-            let req = PlanForArmReq {
-                q_start: a.clone(),
-                q_goal: b.clone(),
-                drive: vec![true, true, true, true, true, false],
-                dt: None,
-            };
-            let t = std::time::Instant::now();
-            let res = plan_for_arm_on(&m, &req);
-            let el = t.elapsed().as_secs_f64();
-            worst = worst.max(el);
-            match res {
-                Ok(d) => {
-                    around += 1;
-                    eprintln!(
-                        "AROUND k={k} {el:.2}s {:.1}s long [{e0}] a={a:?} b={b:?}",
-                        d.duration
-                    );
-                }
-                Err(e) => {
-                    refused += 1;
-                    eprintln!("REFUSED k={k} {el:.2}s {e}");
-                }
-            }
-            if pairs >= 40 {
-                break;
-            }
-        }
-        eprintln!("SUMMARY pairs={pairs} around={around} refused={refused} worst={worst:.2}s");
     }
 
     #[test]

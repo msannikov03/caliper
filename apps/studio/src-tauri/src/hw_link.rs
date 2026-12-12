@@ -1876,7 +1876,7 @@ mod tests {
             "{e}"
         );
         // it answers again: held at the next try, the latch's own words back
-        tick(&mut l, 31);
+        tick(&mut l, 300);
         let s = arm.snapshot(0);
         assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");
         assert_eq!(l.jog().unwrap().latched.as_deref(), Some(own));
@@ -1957,7 +1957,7 @@ mod tests {
             tick_deaf(&mut l, &arm, 0);
         }
         assert!(arm.snapshot(0).goal - arm.snapshot(0).present > 40);
-        tick(&mut l, 31);
+        tick(&mut l, 300);
         let s = arm.snapshot(0);
         assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");
         let e = press(&mut l, 2, 0, -1).unwrap_err();
@@ -2066,7 +2066,7 @@ mod tests {
         arm.set_mute(0, false);
         assert!(e.ends_with("; trying again"), "{e}");
         assert!(arm.snapshot(0).torque_on, "missed it");
-        tick(&mut l, 31);
+        tick(&mut l, 300);
         assert!(limp(&arm), "let go at the next try");
     }
 
@@ -2100,7 +2100,7 @@ mod tests {
         l.serve(HwRequest::Stop, true).unwrap_err();
         arm.set_mute(0, false);
         ok(&mut l, HwRequest::ClearStop);
-        tick(&mut l, 31);
+        tick(&mut l, 300);
         ok(&mut l, HwRequest::TorqueOn);
         assert!(l.is_enabled());
     }

@@ -288,6 +288,17 @@ mod tests {
         let one = join_clips(&clip(&[1.0], &[[0.2, 0.1]]), &b).unwrap();
         assert_eq!(one.times, vec![1.0, 1.01, 1.015]);
         assert_eq!(one.qs, b.qs);
+        // a tiny move baked to two samples (one step, shorter than the
+        // grid's): no step of its own to differ, joined either side
+        let tiny = clip(&[0.0, 0.004], &[[0.0, 0.0], [0.0, 1e-7]]);
+        let after = clip(&[0.0, 0.01, 0.02], &[[0.0, 1e-7], [0.1, 0.0], [0.2, 0.0]]);
+        assert_eq!(
+            join_clips(&tiny, &after).unwrap().times,
+            vec![0.0, 0.004, 0.014, 0.024]
+        );
+        let before = clip(&[0.0, 0.01, 0.02], &[[0.2, 0.0], [0.1, 0.0], [0.0, 0.0]]);
+        let tiny0 = clip(&[0.0, 0.004], &[[0.0, 0.0], [0.0, 1e-7]]);
+        assert_eq!(join_clips(&before, &tiny0).unwrap().len(), 4);
         // within SEQ_TOL: joined, the first's sample kept
         let near = clip(&[0.0, 0.01], &[[0.2 + 0.5e-6, 0.1], [0.5, 0.5]]);
         assert_eq!(join_clips(&a, &near).unwrap().qs[2], vec![0.2, 0.1]);
@@ -304,10 +315,17 @@ mod tests {
             "the second clip starts 0.57° off where the first ends (joint 2): \
              start it from an End Config of the first"
         );
-        let slow = clip(&[0.0, 0.02], &[[0.2, 0.1], [0.5, 0.5]]);
+        let slow = clip(&[0.0, 0.02, 0.04], &[[0.2, 0.1], [0.5, 0.5], [0.6, 0.5]]);
         assert_eq!(
             join_clips(&a, &slow).unwrap_err(),
             "the clips' time steps differ (0.01 s and 0.02 s)"
+        );
+        // a gap too small for two decimals is still said (two solves of a pose)
+        let hair = clip(&[0.0, 0.01], &[[0.2, 0.1 + 2e-6], [0.5, 0.5]]);
+        assert_eq!(
+            join_clips(&a, &hair).unwrap_err(),
+            "the second clip starts 1.1e-4° off where the first ends (joint 2): \
+             start it from an End Config of the first"
         );
         let three = ClipData {
             times: vec![0.0],
@@ -787,6 +805,8 @@ mod fuzz {
             (opt_frame(), proptest::option::of(any_qvec()))
                 .prop_map(|(frame, seed)| NodeKind::Ik { frame, seed }),
             Just(NodeKind::MoveJ {}),
+            Just(NodeKind::EndConfig {}),
+            Just(NodeKind::Sequence {}),
             opt_frame().prop_map(|frame| NodeKind::MoveL { frame }),
             (any::<u64>(), proptest::option::of(any_f64()), boxes()).prop_map(
                 |(seed, ground, boxes)| NodeKind::PlanRrt {

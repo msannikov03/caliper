@@ -1115,6 +1115,25 @@ describe("runGraph success", () => {
   });
 });
 
+describe("frameAt (the baked row shown at a playhead)", () => {
+  it("goes by the clip's times: a short step inside or at the end, the last row reached", async () => {
+    const { frameAt } = await import("./store");
+    // two moves joined: 0.004 s steps at each one's end
+    const times = [0, 0.01, 0.014, 0.024, 0.028];
+    const clip = { times, dt: 0.01, frames: times.map(() => []) };
+    expect(frameAt(clip, 0)).toBe(0);
+    expect(frameAt(clip, 0.011)).toBe(1);
+    expect(frameAt(clip, 0.013)).toBe(2);
+    expect(frameAt(clip, 0.0275)).toBe(4);
+    // at the end (the playhead stops at the duration): the last row
+    expect(frameAt(clip, 0.028)).toBe(4);
+    expect(frameAt(clip, 9)).toBe(4);
+    expect(frameAt(clip, -1)).toBe(0);
+    // no times to go by: t / dt, clamped
+    expect(frameAt({ times: [], dt: 0.01, frames: [[], [], []] }, 0.016)).toBe(2);
+  });
+});
+
 // ---- live sim session (store side of src/sim/live.ts) ----
 
 describe("live session — store wiring", () => {

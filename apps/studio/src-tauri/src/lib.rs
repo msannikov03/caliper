@@ -2748,8 +2748,16 @@ fn clip_to_trajectory(model: &Model, clip: &caliper::graph::ClipData) -> Traject
         tip_path.push(tp);
     }
     let duration = clip.times.last().copied().unwrap_or(0.0);
-    let dt = if clip.times.len() > 1 {
-        clip.times[1] - clip.times[0]
+    // the clip's longest step: a baked clip ends on a shorter one, and a
+    // Sequence keeps each first clip's inside it (a run on the arm takes its
+    // samples a dt apart, so a step taken longer is only slower)
+    let dt = clip
+        .times
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(0.0, f64::max);
+    let dt = if dt > 0.0 {
+        dt
     } else {
         caliper::graph::CLIP_DT
     };
@@ -5273,6 +5281,31 @@ mod tests {
             .any(|q| (q[0] - 0.4).abs() < 1e-9 && (q[1] + 0.3).abs() < 1e-9));
         assert!(traj.times.windows(2).all(|w| w[1] > w[0]));
         assert_eq!(traj.frames.len(), traj.q.len());
+        // its dt is its longest step: the grid's, though the first move's
+        // shorter last step is inside it (a run takes the samples a dt apart)
+        let steps: Vec<f64> = traj.times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            steps.iter().any(|s| *s < caliper::graph::CLIP_DT - 1e-9),
+            "{steps:?}"
+        );
+        assert!(
+            (traj.dt - caliper::graph::CLIP_DT).abs() < 1e-12,
+            "{}",
+            traj.dt
+        );
+        // a program opening on a tiny move (two samples, 0.004 s apart): the
+        // dt is still the grid's, never its first step (a run 2.5× too fast)
+        let tiny = caliper::graph::ClipData {
+            times: vec![0.0, 0.004, 0.014, 0.024],
+            qs: vec![
+                vec![0.0, 0.0],
+                vec![0.0, 1e-7],
+                vec![0.1, 0.0],
+                vec![0.2, 0.0],
+            ],
+            qds: vec![vec![0.0; 2]; 4],
+        };
+        assert!((clip_to_trajectory(&robot.model, &tiny).dt - 0.01).abs() < 1e-12);
         // the tags round-trip as saved
         let back = serde_json::to_value(&doc).unwrap();
         assert_eq!(

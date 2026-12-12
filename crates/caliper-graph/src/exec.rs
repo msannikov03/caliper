@@ -190,14 +190,22 @@ pub fn join_clips(first: &ClipData, then: &ClipData) -> Result<ClipData, String>
             |m, (j, d)| if d > m.1 || d.is_nan() { (j, d) } else { m },
         );
     if gap.is_nan() || gap > SEQ_TOL {
+        // a gap under 0.005° (two solves of one pose) is not said as "0.00°"
+        let d = gap.to_degrees();
+        let off = if d >= 0.005 {
+            format!("{d:.2}°")
+        } else {
+            format!("{d:.1e}°")
+        };
         return Err(format!(
-            "the second clip starts {:.2}° off where the first ends (joint {}): \
+            "the second clip starts {off} off where the first ends (joint {}): \
              start it from an End Config of the first",
-            gap.to_degrees(),
             joint + 1
         ));
     }
-    let step = |c: &ClipData| (c.times.len() > 1).then(|| c.times[1] - c.times[0]);
+    // a clip's step: its first (a baked clip's last step can be shorter); a
+    // clip of two samples is one short step, any step is slower than its own
+    let step = |c: &ClipData| (c.times.len() > 2).then(|| c.times[1] - c.times[0]);
     if let (Some(a), Some(b)) = (step(first), step(then))
         && (a - b).abs() > 1e-9
     {

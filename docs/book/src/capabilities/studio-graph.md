@@ -30,7 +30,10 @@ engine functionality:
 
 - **Sources / configs** — `StartConfig`, `GoalPose`, `NamedConfig`.
 - **Compute** — `Ik`, `MoveJ`, `MoveL`, `PlanRrt`, `Control` (`kp`/`kd`),
-  `GravityDrop`, `CollisionCheck`.
+  `GravityDrop`, `CollisionCheck`, `EndConfig` (the pose a clip ends at),
+  `Sequence` (one clip, then the next from where it ends: a program of moves;
+  the second must start where the first ends, within 1e-6 rad, at the same
+  time step).
 - **Sinks / views** — `View` (3D scene), `Scope` (a named signal plotted over
   time), `Report`.
 

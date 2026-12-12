@@ -117,7 +117,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   ends (joint 1)"), as are clips at different time steps. Start Config and
   Named Config have **Use current pose**, which sets them from the robot's
   pose on screen: coming from Jog or Motion with the arm, where it was last
-  read (Graph mode itself has no arm session).
+  read, until a graph run plays (Graph mode itself has no arm session).
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the

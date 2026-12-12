@@ -59,8 +59,8 @@ const button = (name: string) =>
   [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === name);
 
 describe("graph nodes", () => {
-  // a program set from the pose on screen starts where the arm stands (the
-  // store's pose stays the arm's last reading after its session ends)
+  // the pose on screen: the arm's last reading after its session ends, until
+  // a graph run plays a clip
   it("Start Config and Named Config take the robot's current pose", () => {
     for (const kind of ["startConfig", "namedConfig"]) {
       update.mockClear();

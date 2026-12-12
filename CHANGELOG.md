@@ -58,7 +58,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   **Tested against the virtual arm only.**
 - `caliper-hal` (`feetech`): a hardware doctor for the SO-101, `diagnose` /
   `diagnose_port`. In one read-only pass it reports what is wrong, on which
-  motor, and what to do, with stable codes H001-H013: the port, motors not
+  motor, and what to do, with stable codes H001-H014: the port, motors not
   answering (and at which baud rate they do), several motors sharing an id,
   the model, supply voltage and temperature against each servo's own limits,
   servo alarms, calibration, a joint outside its range, the operating mode,
@@ -140,6 +140,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio arm: a Stop outlives its session. After Stop, Disconnect, Connect,
   the arm starts stopped (Torque on refused) until Clear stop. The virtual
   arm's Stop is its own: clearing it there leaves a real arm's.
+- Hardware doctor: H014 (warning) when the SO-101 gripper's force caps are
+  not the ones LeRobot's configure writes (torque limit 500, protection
+  current 250, overload torque 25): uncapped, it squeezes at full torque.
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the

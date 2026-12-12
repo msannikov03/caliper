@@ -147,6 +147,48 @@ export interface HwRun {
   off?: string | null;
 }
 
+/** One joint's error over a run (goal against reading), rad. */
+export interface HwJointError {
+  /** the largest |goal − reading| */
+  max: number;
+  /** the root mean square over every row */
+  rms: number;
+  /** when the largest was: the time held, s */
+  atHeld: number;
+  /** when the largest was: the plan's clock, s */
+  atT: number;
+}
+
+/** A run's rows thinned for a chart (the peaks, the hold starts and the end
+ *  kept). */
+export interface HwRunSeries {
+  /** the time held at each, s */
+  held: number[];
+  /** the plan's clock at each, s */
+  t: number[];
+  /** per row, the goal of each joint, rad */
+  goal: number[][];
+  /** per row, the reading of each joint, rad */
+  measured: number[][];
+  /** the rows a hold began at */
+  starts: number[];
+}
+
+/** What the arm did while a plan's Run was held: `hw_run_report`. */
+export interface HwRunReport {
+  /** the plan's id */
+  id: number;
+  /** rows logged (all, not only the series') */
+  rows: number;
+  /** the time held in all, s */
+  held: number;
+  /** rows past the log's cap were not kept: it covers the first ones */
+  truncated: boolean;
+  /** per joint, over every row */
+  joints: HwJointError[];
+  series: HwRunSeries;
+}
+
 /** A held "go to" (hold-to-run, a straight line in joint space). */
 export interface HwTarget {
   /** the arm's goals are at the pose, as far as it reaches */

@@ -874,6 +874,12 @@ impl LinkState {
                 drive,
             } => self.run_load(id, samples, dt, drive),
             HwRequest::Run { hold, id } => self.run_press(hold, id, holding),
+            HwRequest::RunReport { id, out } => {
+                let log = self.gate.as_ref().and_then(|g| g.jog.run_log(id)).cloned();
+                // the asker may have given up: nothing to send to then
+                let _ = out.0.send(log);
+                Ok(Vec::new())
+            }
             HwRequest::JogRelease { hold } => {
                 self.end_hold(hold);
                 Ok(Vec::new())
@@ -1878,6 +1884,43 @@ mod tests {
             );
         }
         Ok(lag)
+    }
+
+    // A run's report, asked of the session: its largest error is the arm's
+    // lag behind the goal it was last sent, measured here on the way from
+    // the link's own state (no code shared with the report: the goal before
+    // each tick against the reading the tick took). Another plan's: none.
+    #[test]
+    fn a_runs_report_is_its_lag_on_the_way() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        load_plan(&mut l, 3, eased(&q0, [0.4, -0.2, 0.25, 0.2, 0.3], 25)).unwrap();
+        let mut lag = 0.0f64;
+        for k in 0..150 {
+            if k % 10 == 0 {
+                run(&mut l, 1, 3).unwrap();
+            }
+            let sent = l.gate.as_ref().unwrap().monitor.last().to_vec();
+            tick(&mut l, 1);
+            let read = l.gate.as_ref().unwrap().measured.clone();
+            let off = sent.iter().zip(&read).map(|(a, b)| (a - b).abs());
+            lag = lag.max(off.fold(0.0, f64::max));
+        }
+        let ask = |l: &mut LinkState, id: u64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let out = crate::hw::LogOut(tx);
+            l.serve(HwRequest::RunReport { id, out }, true).unwrap();
+            rx.try_recv().unwrap()
+        };
+        let log = ask(&mut l, 3).expect("the plan loaded has its log");
+        assert!(log.rows() > 100, "{}", log.rows());
+        let r = crate::run_report::report(3, &log, 2_000);
+        let max = r.joints.iter().map(|e| e.max).fold(0.0, f64::max);
+        assert!(
+            max > 0.0 && (max - lag).abs() < 1e-9,
+            "report {max} vs measured {lag}"
+        );
+        assert!(ask(&mut l, 4).is_none());
     }
 
     // Held, a plan runs on the virtual arm to its end at the jog speed (30°/s

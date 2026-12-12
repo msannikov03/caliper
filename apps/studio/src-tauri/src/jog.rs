@@ -96,6 +96,67 @@ struct Run {
     peak: f64,
     /// How far along the arm has gone, s of its own timing.
     t: f64,
+    /// What it did while held.
+    log: RunLog,
+    /// The hold its log last wrote a row for.
+    logged: Option<u64>,
+}
+
+/// Rows a run's log keeps: 10 minutes held at the session's 100 Hz. Past it
+/// the first rows are kept and the log says it was cut.
+pub const RUN_LOG_ROWS: usize = 60_000;
+
+/// What a run did while held, tick by tick: the goal the arm was last sent
+/// and its reading, the pair the lag latch judges, against the time held. The
+/// tick only writes it: nothing in it steers the run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunLog {
+    /// Joints per row.
+    pub n: usize,
+    /// The time held at each row, s: the time that really passed, summed over
+    /// the holds (the gaps between them left out).
+    pub held: Vec<f64>,
+    /// The plan's clock at each row, s (it waits while the arm goes back onto
+    /// the path).
+    pub t: Vec<f64>,
+    /// The rows a hold began at: a chart breaks its lines there.
+    pub starts: Vec<usize>,
+    /// The goals, `n` per row, rad.
+    pub goal: Vec<f64>,
+    /// The readings, `n` per row, rad.
+    pub measured: Vec<f64>,
+    /// Rows past the cap were not kept.
+    pub truncated: bool,
+}
+
+impl RunLog {
+    /// Rows kept.
+    pub fn rows(&self) -> usize {
+        self.held.len()
+    }
+
+    /// A row: the plan's clock, the goal and the reading, at `held`.
+    fn write(
+        &mut self,
+        cap: usize,
+        start: bool,
+        held: f64,
+        t: f64,
+        goal: &[f64],
+        measured: &[f64],
+    ) {
+        if self.rows() >= cap {
+            self.truncated = true;
+            return;
+        }
+        if start {
+            self.starts.push(self.rows());
+        }
+        self.held.push(held);
+        self.t.push(t);
+        self.goal.extend_from_slice(goal);
+        self.measured.extend_from_slice(measured);
+    }
 }
 
 /// How far off the plan's path (straight between its poses) the line from one
@@ -233,6 +294,8 @@ pub struct Jog {
     over: u64,
     latched: Option<String>,
     run: Option<Run>,
+    /// Rows a run's log keeps ([`RUN_LOG_ROWS`]).
+    log_cap: usize,
 }
 
 impl Jog {
@@ -267,6 +330,7 @@ impl Jog {
             over: 0,
             latched: None,
             run: None,
+            log_cap: RUN_LOG_ROWS,
         };
         jog.set_speed(speed)?;
         Ok(jog)
@@ -442,6 +506,11 @@ impl Jog {
             drive,
             peak,
             t: 0.0,
+            log: RunLog {
+                n,
+                ..RunLog::default()
+            },
+            logged: None,
         });
         Ok(())
     }
@@ -512,6 +581,18 @@ impl Jog {
     }
 
     /// The plan loaded, if one is.
+    /// What the run of plan `id` did while held; `None` unless it is the
+    /// plan loaded.
+    pub fn run_log(&self, id: u64) -> Option<&RunLog> {
+        self.run.as_ref().filter(|r| r.id == id).map(|r| &r.log)
+    }
+
+    /// Rows a run's log keeps, from the next load (tests).
+    #[cfg(test)]
+    pub fn set_log_cap(&mut self, rows: usize) {
+        self.log_cap = rows;
+    }
+
     pub fn run(&self) -> Option<RunState> {
         let r = self.run.as_ref()?;
         Some(RunState {
@@ -657,6 +738,18 @@ impl Jog {
                 self.end_press();
                 return JogStep::Idle;
             };
+            // the row: the goal last sent and the reading, as the latch above
+            // judged them; a hold's first tick adds no time (the gap before it
+            // was not held)
+            let start = run.logged != Some(p.hold);
+            run.logged = Some(p.hold);
+            let held = run
+                .log
+                .held
+                .last()
+                .map_or(0.0, |h| if start { *h } else { h + elapsed });
+            run.log
+                .write(self.log_cap, start, held, run.t, last, measured);
             let aim = run.aim(run.t);
             let off = far(&aim, last);
             if off > ARRIVED {
@@ -1691,6 +1784,82 @@ mod tests {
         assert!(matches!(j.tick(0.01, &g, &sagged), JogStep::Latch(_)));
         let r = j.run().unwrap();
         assert!(!r.running && r.t == t);
+    }
+
+    // A run logs, per tick held, the goal last sent and the reading (as the
+    // latch judges them) against the time held. Holding again starts a new
+    // stretch, the time let go left out; another plan's log is not this one;
+    // a new load starts an empty log.
+    #[test]
+    fn a_run_logs_what_the_arm_did_while_held() {
+        let mut j = loaded();
+        let p = plan();
+        j.press_run(1, 9, &p[0], &p[0]).unwrap();
+        let mut sent = p[0].clone();
+        let (mut goals, mut readings) = (vec![], vec![]);
+        for k in 0..4 {
+            let mut m = sent.clone();
+            if k == 2 {
+                m[1] -= 0.05; // behind by a known amount, once
+            }
+            goals.extend_from_slice(&sent);
+            readings.extend_from_slice(&m);
+            sent = goal(j.tick(0.01, &sent, &m));
+        }
+        let log = j.run_log(9).unwrap().clone();
+        assert_eq!((log.n, log.rows(), log.truncated), (6, 4, false));
+        assert_eq!(log.starts, vec![0]);
+        assert_eq!((log.goal, log.measured), (goals, readings));
+        for (k, h) in log.held.iter().enumerate() {
+            assert!((h - 0.01 * k as f64).abs() < 1e-12, "{:?}", log.held);
+        }
+        assert!(log.t[0] == 0.0 && log.t.windows(2).all(|w| w[1] > w[0]));
+        // let go a while, hold again
+        j.release(1);
+        assert_eq!(j.tick(0.5, &sent, &sent), JogStep::Idle);
+        j.press_run(2, 9, &sent, &sent).unwrap();
+        sent = goal(j.tick(0.01, &sent, &sent));
+        goal(j.tick(0.01, &sent, &sent));
+        let log = j.run_log(9).unwrap();
+        assert_eq!((log.rows(), log.starts.clone()), (6, vec![0, 4]));
+        assert!(
+            (log.held[4] - 0.03).abs() < 1e-12 && (log.held[5] - 0.04).abs() < 1e-12,
+            "{:?}",
+            log.held
+        );
+        assert!(j.run_log(8).is_none());
+        j.release(2);
+        j.load(10, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
+        assert!(j.run_log(9).is_none());
+        assert_eq!(j.run_log(10).unwrap().rows(), 0);
+    }
+
+    // At its cap the log keeps its first rows and says it was cut; the run
+    // goes on exactly as it would have.
+    #[test]
+    fn a_log_at_its_cap_is_cut_and_the_run_goes_on_the_same() {
+        let go = |cap: Option<usize>| {
+            let mut j = jog();
+            if let Some(c) = cap {
+                j.set_log_cap(c);
+            }
+            j.load(9, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
+            let p = plan();
+            j.press_run(1, 9, &p[0], &p[0]).unwrap();
+            let mut sent = p[0].clone();
+            let mut out = vec![];
+            for _ in 0..6 {
+                sent = goal(j.tick(0.01, &sent, &sent));
+                out.push(sent.clone());
+            }
+            (out, j.run_log(9).unwrap().clone())
+        };
+        let (free, all) = go(None);
+        let (cut, log) = go(Some(3));
+        assert_eq!(free, cut);
+        assert_eq!((all.rows(), all.truncated), (6, false));
+        assert_eq!((log.rows(), log.truncated), (3, true));
+        assert_eq!(log.goal[..], all.goal[..3 * 6]);
     }
 
     // What a plan must be to load: refused while anything is held, and for

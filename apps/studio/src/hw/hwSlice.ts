@@ -33,6 +33,7 @@ import {
   type HwFinding,
   type HwInfo,
   type HwPort,
+  type HwRunReport,
   type HwStateEvent,
   type HwTarget,
 } from "./hw";
@@ -114,6 +115,9 @@ export interface HwSlice {
   hwJogRelease: (hold: number) => void;
   /** The plan last loaded to run on the arm, and how its load went. */
   hwRunPlan: HwRunPlan | null;
+  /** what the arm did over the last run's holds, fetched as each ends; kept
+   *  when another plan loads (its export goes with its plan) */
+  hwRunReport: HwRunReport | null;
   /** Load `traj` (a Motion plan made from the arm's reading) to run on the
    *  arm: its path checked for the arm hitting itself, its arm joints against
    *  the soft limits; the gripper is not driven. Not through the busy flag
@@ -122,6 +126,13 @@ export interface HwSlice {
   /** One press of Run (holdToRun's heartbeat) for the plan on screen, once it
    *  is loaded. As hwJogPress otherwise; let go with hwJogRelease. */
   hwRunPress: (hold: number) => Promise<boolean>;
+  /** Fetch what the arm did over plan `id`'s holds (flush calls it as one
+   *  ends). A plan gone from the arm meanwhile has nothing to report: not an
+   *  error, the report shown stays. */
+  hwRunReportFetch: (id: number) => Promise<void>;
+  /** Save the shown report's rows to a file (CSV or JSON, by its extension).
+   *  Only while its plan is still on the arm: the rows are the session's. */
+  hwRunExport: () => Promise<void>;
   /** A new jog speed, °/s (clamped to JOG_SPEED); kept once the session took it. */
   hwSetJogSpeed: (degPerS: number) => Promise<void>;
   /** Clear a jog latch (a joint that did not follow). Nothing resumes. */
@@ -153,6 +164,10 @@ export function clampJogSpeed(degPerS: number): number {
 }
 
 const CAL_FILTER = [{ name: "LeRobot calibration (*.json)", extensions: ["json"] }];
+const RUN_FILTER = [
+  { name: "Table (*.csv)", extensions: ["csv"] },
+  { name: "JSON (*.json)", extensions: ["json"] },
+];
 
 // ---- module state (one Studio window, one session) ----
 let rafId = 0;
@@ -337,6 +352,19 @@ export type HwRunView =
       off: string | null;
     };
 
+
+/** Why the shown run report cannot be saved now, or null. Its rows are the
+ *  session's, and go with its plan: another plan loaded (or the plan dropped,
+ *  or the arm gone) leaves the report on screen, but nothing to save. Judged
+ *  by the plan the session holds: a next one it refused (a collision) leaves
+ *  this one, and its rows, on the arm (Codex 11 Dec). */
+export function hwRunExportBlocked(s: Pick<StudioState, "hw" | "hwRunReport">): string | null {
+  const r = s.hwRunReport;
+  if (!r) return "no run yet";
+  if (!s.hw) return "the arm is not connected: its rows went with the session";
+  if (s.hw.jog?.run?.id !== r.id) return "its plan is no longer on the arm: export a run before planning the next";
+  return null;
+}
 
 /** The Run bar's state for the plan on screen: none (no plan, or one not
  *  loaded for this arm), its load (checking, refused), dropped by the arm (a
@@ -527,12 +555,20 @@ function flush(get: Get, set: Set): void {
       // the plan loaded to run, once the session's state carries it
       const rp = get().hwRunPlan;
       const carried = rp && !rp.seen && ev!.jog?.run?.id === rp.id;
+      // a hold of it ended (let go, Stop, a lost heartbeat): what the arm did,
+      // as the session logged it. Taken from the state, not the button: the
+      // session logs until it sees the end. A hold begun and ended between two
+      // frames shows only as the clock having moved.
+      const was = cur!.jog?.run;
+      const is = ev!.jog?.run;
+      const ended = rp && was?.id === rp.id && is?.id === rp.id && !is.running && (was.running || was.t !== is.t);
       set({
         ...hwStatePatch(cur!, ev!),
         ...(adopt ? { hwCalibration: file } : {}),
         ...(carried ? { hwRunPlan: { ...rp, seen: true } } : {}),
         _reqId: get()._reqId + 1,
       });
+      if (ended) void get().hwRunReportFetch(rp.id);
       const now = performance.now();
       if (now - lastAnalyze >= ANALYZE_EVERY_MS) {
         lastAnalyze = now;
@@ -569,6 +605,7 @@ const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
 
 /** Ids of plans loaded to run, rising: a load that lands late is not taken
  *  for a newer one. */
+let reportSeq = 0;
 let runSeq = 0;
 
 /** A hold-to-run press out to the session: never waits for busy (like Stop)
@@ -872,6 +909,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     },
 
     hwRunPlan: null,
+    hwRunReport: null,
 
     async hwRunLoad(traj) {
       const sid = get().hw?.sessionId;
@@ -924,6 +962,31 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         note(String(e));
         return false;
       }
+    },
+
+    async hwRunReportFetch(id) {
+      const sid = get().hw?.sessionId;
+      if (sid === undefined) return;
+      // holds end one after another: only the newest reply is shown
+      const seq = ++reportSeq;
+      try {
+        const r = await invoke<HwRunReport>("hw_run_report", { sessionId: sid, id });
+        if (seq === reportSeq && still(get, sid) && get().hwRunPlan?.id === id) set({ hwRunReport: r });
+      } catch {
+        // gone from the arm meanwhile (another plan, a Stop that dropped it)
+      }
+    },
+
+    async hwRunExport() {
+      const s = get();
+      const r = s.hwRunReport;
+      if (!s.hw || !r || hwRunExportBlocked(s) !== null) return;
+      const sid = s.hw.sessionId;
+      const path = await whileBusy(get, set, () =>
+        saveDialog({ defaultPath: `run-${r.id}.csv`, filters: RUN_FILTER }),
+      );
+      if (typeof path !== "string" || !still(get, sid)) return; // cancelled, busy, or gone
+      await request(get, set, "hw_run_export", { id: r.id, path });
     },
 
     hwJogRelease(hold) {

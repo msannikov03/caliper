@@ -210,6 +210,8 @@ function Connected() {
   const torqueMeans = `${askAgain ? "confirm " : ""}${c.torque.keep ? "keep" : c.torque.on ? "on" : "off"}`;
   const pointerAs = useRef<string | null>(null);
   const keyAs = useRef<string | null>(null);
+  // the activation keys gone down on this button and not up yet
+  const keysDown = useRef(new Set<string>());
   const onTorque = (e: React.MouseEvent) => {
     const from = e.detail > 0 ? pointerAs : keyAs;
     const began = from.current;
@@ -267,13 +269,28 @@ function Connected() {
           onKeyDown={(e) => {
             if (!isKey(e.key)) return;
             // a held key clicks once: its repeats would answer the question
-            // it asked, then turn the torque back on
-            if (e.repeat) e.preventDefault();
-            else keyAs.current = torqueMeans;
+            // it asked, then turn the torque back on (one still held is a
+            // repeat too, whatever the event says: WebKitGTK loses track of
+            // repeats when another key is let go)
+            if (e.repeat || keysDown.current.has(e.key)) {
+              e.preventDefault();
+              return;
+            }
+            keysDown.current.add(e.key);
+            keyAs.current = torqueMeans;
+          }}
+          onKeyUp={(e) => {
+            if (!isKey(e.key)) return;
+            // a key that went down elsewhere does not click here (Space
+            // clicks at its release in WebView2)
+            if (!keysDown.current.delete(e.key)) e.preventDefault();
           }}
           // a key press ends with the focus; a pointer's does not (it clicks
           // where it is let go)
-          onBlur={() => (keyAs.current = null)}
+          onBlur={() => {
+            keyAs.current = null;
+            keysDown.current.clear();
+          }}
           onClick={onTorque}
         >
           {askAgain ? "Let go? Click again" : c.torque.label}

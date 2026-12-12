@@ -285,6 +285,19 @@ describe("a connected arm", () => {
     const repeat = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", repeat: true });
     fireOn(button("Let go? Click again"), repeat);
     expect(repeat.defaultPrevented).toBe(true);
+    // Enter still held, though an event says no repeat: nothing
+    const again = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter" });
+    fireOn(button("Let go? Click again"), new KeyboardEvent("keyup", { bubbles: true, key: "Enter" }));
+    fireOn(button("Let go? Click again"), new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
+    fireOn(button("Let go? Click again"), again);
+    expect(again.defaultPrevented).toBe(true);
+    // a Space gone down elsewhere is not let go as a click here
+    const spaceUp = new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key: " " });
+    fireOn(button("Let go? Click again"), spaceUp);
+    expect(spaceUp.defaultPrevented).toBe(true);
+    // (jsdom clicks on no key: the focus leaving ends the key's press)
+    act(() => button("Let go? Click again").focus());
+    act(() => button("Let go? Click again").blur());
     // an abandoned pointer press does not hold back a click by assistive tech
     S.hw = connected({ enabled: false, keepsHold: true });
     render(<HwCard />);

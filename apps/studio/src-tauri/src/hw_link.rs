@@ -1728,10 +1728,16 @@ mod tests {
         assert!(why.ends_with(": trying again"), "{why}");
         let s = arm.snapshot(0);
         assert!(s.goal - s.present > 40, "left pushing: {s:?}");
-        // still deaf at the next try: still trying, still said
+        // still deaf at the next try: still trying, still said; a motor
+        // read off meanwhile does not end it (it holds the motors still on)
         for _ in 0..40 {
             tick_deaf(&mut l, &arm, 0);
         }
+        l.step(0.01).unwrap();
+        let q = l.read().unwrap().q.unwrap();
+        arm.set_mute(0, true);
+        l.jog_tick(0.01, &q, false);
+        arm.set_mute(0, false);
         assert!(l
             .jog()
             .unwrap()
@@ -1747,6 +1753,40 @@ mod tests {
         l.serve(HwRequest::JogClear, true).unwrap();
         assert!(l.is_enabled());
         assert_eq!(l.jog().unwrap().latched, None);
+    }
+
+    // Clear while the hold is still failing takes the arm back under torque
+    // on (goal = present): the latch does not go with a servo left pushing.
+    #[test]
+    fn clear_while_a_hold_still_fails_takes_the_arm_back() {
+        let (arm, mut l) = jog_link();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 2.0);
+        let mut k = 0;
+        while arm.snapshot(0).goal - arm.snapshot(0).present < 50 {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick(&mut l, 1);
+            k += 1;
+            assert!(k < 100);
+        }
+        k = 0;
+        while l.jog().unwrap().latched.is_none() {
+            if k % 10 == 0 {
+                press(&mut l, 1, 0, 1).unwrap();
+            }
+            tick_deaf(&mut l, &arm, 0);
+            k += 1;
+            assert!(k < 100);
+        }
+        let why = l.jog().unwrap().latched.unwrap();
+        assert!(why.contains("holding it failed"), "{why}");
+        // answering again, Clear before the next try
+        l.serve(HwRequest::JogClear, true).unwrap();
+        assert!(l.is_enabled());
+        assert_eq!(l.jog().unwrap().latched, None);
+        let s = arm.snapshot(0);
+        assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");
     }
 
     // A Torque Off ends the retry: the arm let go on purpose stays limp.

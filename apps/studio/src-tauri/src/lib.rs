@@ -2600,7 +2600,8 @@ impl ArmRules {
 
 /// Whether links `a` and `b` cannot touch anywhere in the range of the joints
 /// that move one against the other: at most two revolute joints with limits,
-/// each sampled every degree, each shape grown 1 mm. The margin is there for
+/// each sampled every degree or finer (see [`joint_step`]), each shape grown
+/// 1 mm. The margin is there for
 /// a run that lags or starts off: it cannot bring such a pair into contact.
 /// The SO-101's wrist and moving jaw are one (across the wrist roll and the
 /// gripper), within 10 mm for half the roll's range.
@@ -2608,7 +2609,13 @@ fn cannot_touch(model: &Model, a: usize, b: usize) -> bool {
     let Some(between) = joints_between(model, a, b) else {
         return false;
     };
+    const GROWN: f64 = 0.001;
+    let step = joint_step(model, a, b, &between, 2.0 * GROWN);
+    if !(step.is_finite() && step > 0.0) {
+        return false;
+    }
     let mut ranges = vec![];
+    let mut poses = 1.0;
     for &j in &between {
         match model.limits[j] {
             Some((lo, hi))
@@ -2617,14 +2624,20 @@ fn cannot_touch(model: &Model, a: usize, b: usize) -> bool {
                     && hi.is_finite()
                     && lo <= hi =>
             {
-                ranges.push((lo, hi, ((hi - lo).to_degrees().ceil() as usize).max(1)))
+                let n = ((hi - lo) / step).ceil().max(1.0);
+                poses *= n + 1.0;
+                ranges.push((lo, hi, n as usize))
             }
             _ => return false,
         }
     }
+    // too many to look at: not worked out, so not held to contact only
+    if poses > CANNOT_TOUCH_POSES_MAX {
+        return false;
+    }
     let mut two = model.clone();
     two.collision.retain(|g| g.frame == a || g.frame == b);
-    let cm = CollisionModel::new(Arc::new(two), WorldScene::new(), 0.001);
+    let cm = CollisionModel::new(Arc::new(two), WorldScene::new(), GROWN);
     let at = |(lo, hi, n): (f64, f64, usize), i: usize| lo + (hi - lo) * i as f64 / n as f64;
     let mut q = vec![0.0; model.ndof];
     let (r0, r1) = (ranges[0], ranges.get(1).copied());
@@ -2647,6 +2660,85 @@ fn cannot_touch(model: &Model, a: usize, b: usize) -> bool {
         }
     }
     true
+}
+
+/// The most poses [`cannot_touch`] looks at for a pair.
+const CANNOT_TOUCH_POSES_MAX: f64 = 400_000.0;
+
+/// A step for every joint in `between` (at most 1°) such that, from a pose
+/// off the grid to the nearest on it (half a step on each joint), no point of
+/// links `a` and `b` moves `gap` or more: a point r from a joint's axis
+/// moves r·θ for θ of it. r is bounded from the zero pose: a shape's farthest
+/// point from its own origin, plus that origin's distance from the joint
+/// (through the joint after it on the same chain, which turns it about its
+/// own axis).
+fn joint_step(model: &Model, a: usize, b: usize, between: &[usize], gap: f64) -> f64 {
+    use caliper::model::CollisionShape as S;
+    let q0 = vec![0.0; model.ndof];
+    let mut js = vec![Se3::identity(); model.ndof];
+    fk_joints(model, &q0, &mut js);
+    let origin = |j: usize| js[j].0.translation.vector;
+    let moves = |j: usize, f: usize| {
+        let mut k = model.frames[f].anchor;
+        while let Some(x) = k {
+            if x == j {
+                return true;
+            }
+            k = model.parent[x];
+        }
+        false
+    };
+    // farthest a point of the shapes `j` turns is from `from`
+    let reach = |j: usize, from: nalgebra::Vector3<f64>| {
+        model
+            .collision
+            .iter()
+            .filter(|g| (g.frame == a || g.frame == b) && moves(j, g.frame))
+            .map(|g| {
+                let c = (fk_frame(model, &q0, g.frame).0 * g.origin.0)
+                    .translation
+                    .vector;
+                let r = match &g.shape {
+                    S::Box { half } => half.norm(),
+                    S::Sphere { radius } => *radius,
+                    S::Cylinder { radius, length } => radius.hypot(length / 2.0),
+                    S::Capsule { radius, length } => radius + length / 2.0,
+                    S::ConvexHull { points } => {
+                        points.iter().map(|p| p.coords.norm()).fold(0.0, f64::max)
+                    }
+                };
+                (c - from).norm() + r
+            })
+            .fold(0.0, f64::max)
+    };
+    let mut sum = 0.0;
+    for &j in between {
+        // a joint after `j` on its chain turns the shapes too: through it
+        let after = between.iter().copied().find(|&k| {
+            k != j && model.parent[k].is_some() && {
+                let mut x = model.parent[k];
+                let mut found = false;
+                while let Some(p) = x {
+                    if p == j {
+                        found = true;
+                        break;
+                    }
+                    x = model.parent[p];
+                }
+                found
+            }
+        });
+        sum += match after {
+            Some(k) => (origin(k) - origin(j)).norm() + reach(k, origin(k)),
+            None => reach(j, origin(j)),
+        };
+    }
+    // Σ r·(step/2) < gap, with a tenth to spare
+    if sum > 0.0 {
+        (0.9 * 2.0 * gap / sum).min(1f64.to_radians())
+    } else {
+        1f64.to_radians()
+    }
 }
 
 /// [`cannot_touch`], worked out once per process for what it depends on
@@ -5864,6 +5956,12 @@ mod tests {
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
         let f = |n: &str| m.frame_index[n];
         let (wrist, jaw) = (f("wrist_link"), f("moving_jaw_so101_v1_link"));
+        // the step keeps a point's move under the 2 mm the growth leaves:
+        // the jaw is some 0.1 m from the roll's axis and the gripper's
+        let between = joints_between(&m, wrist, jaw).unwrap();
+        let step = joint_step(&m, wrist, jaw, &between, 0.002);
+        eprintln!("step {:.3} deg", step.to_degrees());
+        assert!(step > 0.5f64.to_radians() && step < 0.95f64.to_radians());
         let t = std::time::Instant::now();
         assert!(cannot_touch_kept(&m, wrist, jaw));
         eprintln!("cannot_touch_kept took {:.2}s", t.elapsed().as_secs_f64());

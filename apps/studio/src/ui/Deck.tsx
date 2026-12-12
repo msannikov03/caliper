@@ -603,6 +603,7 @@ function JointDeck() {
   const jogs = useStore((s) => hwCanJog(s.hw));
   const latch = useStore((s) => hwJogLatch(s.hw));
   const latchHeld = useStore((s) => s.hw?.jog?.held !== false);
+  const limp = useStore((s) => s.hw?.holding === false);
   const busy = useStore((s) => s.hwBusy);
   if (!robot) return null;
   const n = robot.ndof;
@@ -629,7 +630,13 @@ function JointDeck() {
   } else if (latch) {
     title = "Jogging stopped";
     // a hold still tried again says so in the latch's own words
-    const tail = latchHeld ? " · held where it is" : latch.includes("trying again") ? "" : " · a motor let go";
+    const tail = limp
+      ? " · the torque is off"
+      : latchHeld
+        ? " · held where it is"
+        : latch.includes("trying again")
+          ? ""
+          : " · a motor let go";
     hint = <span className="deck-latch">{latch + tail}</span>;
   } else if (jogs) {
     title = "Jogging the arm";

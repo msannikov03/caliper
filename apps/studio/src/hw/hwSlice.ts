@@ -611,6 +611,9 @@ function flush(get: Get, set: Set): void {
         ...hwStatePatch(cur!, ev!),
         ...(adopt ? { hwCalibration: file } : {}),
         ...(carried ? { hwRunPlan: { ...rp, seen: true } } : {}),
+        // and again as it is drawn: one asked for since it arrived saw the
+        // jog it had before
+        ...(get().hwArmPlanning && !ev!.jog ? { hwArmPlanning: null } : {}),
         _reqId: get()._reqId + 1,
       });
       if (ended) void get().hwRunReportFetch(rp.id);

@@ -952,6 +952,22 @@ describe("a plan run on the arm", () => {
     expect(loads()).toHaveLength(2);
   });
 
+  // Codex 12 Dec: one asked for after a jog-less state arrived but before it
+  // was drawn saw the jog from before
+  it("a plan asked for as a calibration begins is dropped when its state is drawn", async () => {
+    let reply!: (t: TrajectoryDto) => void;
+    answers({ plan_for_arm: () => new Promise<TrajectoryDto>((r) => (reply = r)) });
+    emit("hw://state", state({ jog: null, holding: true, enabled: true, q: READ }));
+    const p = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    await vi.waitFor(() => expect(useStore.getState().hwArmPlanning).not.toBeNull());
+    flush();
+    expect(useStore.getState().hwArmPlanning).toBeNull();
+    onArm(null);
+    reply(traj());
+    await p;
+    expect(loads()).toHaveLength(0);
+  });
+
   it("a graph's program whose frames were made across a calibration is not loaded", async () => {
     const { graphKey } = await import("../graph/program");
     let framed!: (f: unknown) => void;

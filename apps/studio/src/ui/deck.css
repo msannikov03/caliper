@@ -376,6 +376,8 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
+  /* the row fits the deck at its cap (38vh), so a column can shrink */
+  grid-template-rows: minmax(0, 1fr);
   gap: 16px;
 }
 .pose-grid {
@@ -419,11 +421,19 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  align-self: start;
+  overflow: hidden;
 }
-/* full width under the run bar (alone it keeps to its content) */
+.motion-side .run-bar {
+  flex: none;
+}
+/* full width under the run bar (alone it keeps to its content); with the
+   deck at its cap (a 1280x800 window: the run bar leaves it ~100 px) it
+   shrinks and scrolls, never runs off the window's foot */
 .motion-side .plan-report {
   align-self: stretch;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 .run-bar {
   padding: 10px 14px;

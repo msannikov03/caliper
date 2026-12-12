@@ -64,10 +64,28 @@ export function hasContactEngine(engines: string[]): boolean {
   return engines.includes("mujoco");
 }
 
-/** Baked-frame index at playback time `t`: nearest sample, clamped into
- *  [0, n-1] — the same rounding `_applyTrajAt` uses for the robot pose, so a
- *  prop and the arm always read the SAME baked instant. Degenerate inputs
- *  (dt ≤ 0, n ≤ 0, t < 0) pin to 0; callers index only when n ≥ 1. */
+/** The baked row shown at playback time `t`, of `n` rows: the nearest by the
+ *  clip's own `times`, else by `t / dt`.
+ *  A clip's steps are not all `dt` (a baked clip ends on a shorter one, and a
+ *  graph's Sequence keeps them inside), so `t / dt` drifts and can stop short
+ *  of the last row. The robot (`_applyTrajAt`), the props and the contact
+ *  count all read their row here: the SAME baked instant. */
+export function frameAt(t: number, clip: { times?: readonly number[]; dt: number }, n: number): number {
+  const ts = clip.times;
+  if (!ts || ts.length !== n || n < 2) return frameIndexAt(t, clip.dt, n);
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (ts[mid] <= t) lo = mid;
+    else hi = mid;
+  }
+  return t - ts[lo] < ts[hi] - t ? lo : hi;
+}
+
+/** Baked-frame index at playback time `t` by `t / dt`: nearest sample,
+ *  clamped into [0, n-1] (frameAt's way when a clip has no times). Degenerate
+ *  inputs (dt ≤ 0, n ≤ 0, t < 0) pin to 0; callers index only when n ≥ 1. */
 export function frameIndexAt(t: number, dt: number, n: number): number {
   if (!(dt > 0) || n <= 0) return 0;
   return Math.max(0, Math.min(Math.round(t / dt), n - 1));

@@ -6,14 +6,14 @@
 // matrices, so the same display rotation applies. Each prop is one group with
 // matrixAutoUpdate={false} whose LOCAL matrix is composed from the baked
 // [x,y,z,qw,qx,qy,qz] row at the current playback instant (same nearest-frame
-// rounding as _applyTrajAt, via frameIndexAt) — mirroring FrameNode's
+// rounding as _applyTrajAt, via frameAt) — mirroring FrameNode's
 // discipline. Cylinders are Z-aligned on the wire (MJCF/URDF convention);
 // three's are Y-aligned, bridged by the same +90° X wrapper Visuals uses.
 import { useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { useStore } from "../store";
 import { DISPLAY_UP } from "../coords";
-import { frameIndexAt } from "../sim/props";
+import { frameAt } from "../sim/props";
 import type { PropTrack } from "../sim/props";
 import { usePalette } from "../theme";
 
@@ -104,7 +104,7 @@ export function PropsLayer() {
         const pose = live
           ? livePropPoses[i]
           : tr.frames.length > 0
-            ? tr.frames[frameIndexAt(playhead, baked!.dt, tr.frames.length)]
+            ? tr.frames[frameAt(playhead, baked!, tr.frames.length)]
             : undefined;
         return pose ? <PropNode key={tr.name} track={tr} pose={pose} /> : null;
       })}

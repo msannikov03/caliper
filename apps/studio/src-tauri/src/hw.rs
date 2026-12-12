@@ -2888,8 +2888,6 @@ mod tests {
         disconnect(&state).unwrap();
     }
 
-    // A connect waits out a disconnect before it takes the old session from the
-    // slot: a disconnect returns only once that session has let go of the port.
     // The hold a session's clean end leaves is taken over by the next connect:
     // Torque On keeps the torque on (no limp window). Not after a power cut.
     #[test]
@@ -2930,6 +2928,8 @@ mod tests {
         disconnect(&state).unwrap();
     }
 
+    // A connect waits out a disconnect before it takes the old session from the
+    // slot: a disconnect returns only once that session has let go of the port.
     #[test]
     fn a_connect_takes_the_old_session_only_after_a_disconnect() {
         let state = AppState::default();

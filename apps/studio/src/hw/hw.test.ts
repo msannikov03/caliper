@@ -168,7 +168,7 @@ describe("controls", () => {
     const kept = hwControls(info({ holding: true, enabled: false, keepsHold: true, motors: all, link: "arm" }));
     expect(kept.torque).toMatchObject({ label: "Torque on", on: true, disabled: false });
     expect(kept.torque.title).toContain("the torque stays on");
-    expect(kept.detail).toMatch(/Torque on takes it from here/);
+    expect(kept.detail).toMatch(/Torque on takes it over without letting go/);
     // stopped: Clear first, and the torque button lets go as before
     const stopped = hwControls(info({ holding: true, enabled: false, keepsHold: true, estopped: true, motors: all, link: "arm" }));
     expect(stopped.torque.label).toBe("Torque off");

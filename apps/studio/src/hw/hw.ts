@@ -410,7 +410,7 @@ export function hwControls(hw: HwInfo): HwControls {
       : partly
       ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
       : resume
-      ? "Held since this app turned the torque on: Torque on takes it from here, and the torque stays on."
+      ? "Holding as this app left it: Torque on takes it over without letting go (a motor that let go meanwhile still gets the full torque cycle). To let it go limp, Torque on, then off."
       : hw.holding && !hw.enabled && hw.link === "arm" && !hw.check
       ? "Holding, but the torque was not turned on since a Stop or the connect: nothing moves it until Torque off, then on (support the arm first)."
       : null;
@@ -422,7 +422,7 @@ export function hwControls(hw: HwInfo): HwControls {
         label: "Torque on",
         on: true,
         disabled: unread || busyLink !== null,
-        title: busyLink ?? "keep holding the arm: the torque stays on",
+        title: busyLink ?? "keep holding the arm: the torque stays on, unless a motor let go meanwhile",
       }
     : letGo
     ? {

@@ -546,7 +546,6 @@ impl LinkState {
         })
     }
 
-    /// The virtual arm's: keep `cache` true to its motors.
     /// Take over the hold the session before kept on this arm (same port, same
     /// calibration, every motor still on and where it was left): Torque On then
     /// keeps the torque on, with no limp window. The memory is used up either
@@ -563,13 +562,20 @@ impl LinkState {
     }
 
     /// At a clean session end: the hold this session's backend keeps since its
-    /// own reset, if any, for the next connect to take over.
+    /// own reset, if any, for the next connect to take over. None after a
+    /// Stop or a latched jog or run: the next session's Torque On then runs
+    /// the full cycle, as a clear here would have had to come first.
     pub(crate) fn leave_hold(&mut self) {
         let Some((memo, port)) = &self.hold_memo else {
             return;
         };
+        let latched = self.latched
+            || self
+                .gate
+                .as_ref()
+                .is_some_and(|g| g.jog.latched().is_some());
         let left = match self.link.as_mut() {
-            Some(Link::Arm(b)) => b.held_raw().map(|raw| LeftHeld {
+            Some(Link::Arm(b)) if !latched => b.held_raw().map(|raw| LeftHeld {
                 port: port.clone(),
                 cal: *b.calibration(),
                 raw,
@@ -586,6 +592,7 @@ impl LinkState {
         matches!(&self.link, Some(Link::Arm(b)) if b.keeps_hold())
     }
 
+    /// The virtual arm's: keep `cache` true to its motors.
     pub(crate) fn keeping(mut self, cache: VirtualCache) -> Self {
         self.virtual_cache = Some(cache);
         self
@@ -1689,8 +1696,6 @@ mod tests {
             .clone()
     }
 
-    /// A calibrated virtual arm under the session's torque on, read once (its
-    /// jog made).
     // A hold left on the arm is taken over on its own port with its own
     // calibration only; the next connect uses the memory up either way.
     #[test]
@@ -1704,6 +1709,11 @@ mod tests {
         ok(&mut l, HwRequest::TorqueOn);
         tick(&mut l, 1);
         assert!(l.keeps_hold());
+        // stopped: the next session clears it first, so leaves nothing
+        ok(&mut l, HwRequest::Stop);
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
+        ok(&mut l, HwRequest::ClearStop);
         l.leave_hold();
         let left = memo.lock().unwrap().clone().unwrap();
         drop(l);
@@ -1733,6 +1743,22 @@ mod tests {
         assert!(next("COM3", left));
     }
 
+    // A jog latched (a joint that could not follow) leaves no hold: the next
+    // session goes through the full cycle, as a clear here would have.
+    #[test]
+    fn a_latched_jog_leaves_no_hold() {
+        let (arm, l) = jog_link();
+        let memo: HoldMemo = Default::default();
+        let mut l = l.taking_over_hold(memo.clone(), "COM3");
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
+        assert!(l.jog().unwrap().latched.is_some());
+        l.leave_hold();
+        assert!(memo.lock().unwrap().is_none());
+    }
+
+    /// A calibrated virtual arm under the session's torque on, read once (its
+    /// jog made).
     fn jog_link() -> (VirtualArm, LinkState) {
         let (arm, _, mut l) = arm_link(None);
         l.set_model_limits(so101_limits());

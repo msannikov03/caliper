@@ -2305,25 +2305,25 @@ fn se3_from_12(t: &[f64; 12]) -> Result<Se3, String> {
 }
 
 /// The most poses a plan's path is checked at (one per degree of travel on
-/// the joint moving farthest): past it the plan is refused. A pose costs ~13
-/// ms in a debug build, so the most is about a minute (well under in a
-/// release build).
-const PATH_CHECKS_MAX: f64 = 5_000.0;
+/// the joint moving farthest, and each pose where a joint turns back): past it
+/// the plan is refused. A pose costs two queries, ~26 ms in a debug build, so
+/// the most is about a minute (well under in a release build).
+const PATH_CHECKS_MAX: f64 = 2_500.0;
 
-/// How far apart a plan for the arm keeps its links, m. A run may start 2°
-/// off its plan and lag up to 10° behind it, so a path that only just clears
-/// contact is refused. A pair already closer where the plan starts (the
-/// SO-101's wrist and moving jaw always are, by design) is held to contact
-/// only, until the path parts it.
+/// How far apart a plan for the arm keeps its links, m (each link's shape
+/// grows by half of it). A run may start 2° off its plan and lag up to 10°
+/// behind it, so a path that only just clears contact is refused. A pair
+/// already closer where the plan starts (the SO-101's wrist and moving jaw
+/// always are, by design) is held to contact only, until the path parts it.
 const SELF_MARGIN_M: f64 = 0.010;
 
 /// Whether the arm stays clear of itself, and above the surface it stands on
-/// (z = 0), along `samples`, straight between them: checked at the first and
-/// the last, and between at every degree of travel (on the joint moving
-/// farthest), however the plan's poses are spaced. Its links keep
-/// [`SELF_MARGIN_M`] apart. A link on the surface where the plan starts (the
-/// base; a gripper resting on the table) is not held off it until it leaves
-/// it. Names the first pose in collision.
+/// (z = 0), along `samples`, straight between them: checked at the last, at
+/// each pose where a joint turns back, and between at every degree of travel
+/// (on the joint moving farthest), however the plan's poses are spaced. Its
+/// links keep [`SELF_MARGIN_M`] apart; only the base (fixed to the world) may
+/// be on the surface. A robot whose collision shapes did not all load is
+/// refused. Names the first pose in collision.
 pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), String> {
     let n = model.ndof;
     for (k, q) in samples.iter().enumerate() {
@@ -2342,7 +2342,22 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             .fold(0.0, f64::max)
     };
     let travel: f64 = samples.windows(2).map(|w| far(&w[0], &w[1])).sum();
-    let checks = (travel / step).floor() + 2.0;
+    // the poses where a joint turns back (the farthest it goes): a sub-degree
+    // excursion there would fall between two checks
+    let mut turns = HashSet::new();
+    let mut dir = vec![0.0f64; n];
+    for k in 1..samples.len() {
+        for (j, d) in dir.iter_mut().enumerate() {
+            let m = samples[k][j] - samples[k - 1][j];
+            if m != 0.0 {
+                if *d * m < 0.0 {
+                    turns.insert(k - 1);
+                }
+                *d = m.signum();
+            }
+        }
+    }
+    let checks = (travel / step).floor() + turns.len() as f64 + 2.0;
     if checks > PATH_CHECKS_MAX {
         return Err(format!(
             "the plan is too long to check for collisions ({checks:.0} poses, {PATH_CHECKS_MAX:.0} at most)"
@@ -2353,13 +2368,20 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
     if cm.num_colliders() == 0 {
         return Err("the robot has no collision shapes, so a plan's path cannot be checked".into());
     }
-    let wide = CollisionModel::new(model.clone(), WorldScene::new(), SELF_MARGIN_M);
+    if let Some(&f) = model.dropped_collider_frames.first() {
+        return Err(format!(
+            "some of the robot's collision shapes did not load ({}'s), so a plan's path cannot be checked",
+            model.frame_name(f)
+        ));
+    }
+    let wide = CollisionModel::new(model.clone(), WorldScene::new(), SELF_MARGIN_M / 2.0);
     let name = |f: usize| model.frame_name(f).to_string();
     let query = |c: &CollisionModel, q: &[f64]| c.query(q).map_err(|e| e.to_string());
-    // already close, or on the surface, where the plan starts (the arm is
-    // there): held to contact only, until they part (checked in path order)
+    // a link that moves; the base is fixed to the world and stands on the surface
+    let moving = |f: &&usize| model.frames[**f].anchor.is_some();
+    // already close where the plan starts (the arm is there): held to contact
+    // only, until they part (checked in path order)
     let mut close: HashSet<_> = query(&wide, first)?.self_pairs.into_iter().collect();
-    let mut grounded: HashSet<_> = query(&cm, first)?.world_hits.into_iter().collect();
     let mut check = |q: &[f64], at: &str| -> Result<(), String> {
         let rep = query(&cm, q)?;
         if let Some(&(a, b)) = rep.self_pairs.first() {
@@ -2369,13 +2391,12 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
                 name(b)
             ));
         }
-        if let Some(&f) = rep.world_hits.iter().find(|f| !grounded.contains(*f)) {
+        if let Some(&f) = rep.world_hits.iter().find(moving) {
             return Err(format!(
                 "the plan takes {} below the surface the arm stands on ({at})",
                 name(f)
             ));
         }
-        grounded.retain(|f| rep.world_hits.contains(f));
         let near = query(&wide, q)?;
         close.retain(|p| near.self_pairs.contains(p));
         match near.self_pairs.iter().find(|p| !close.contains(*p)) {
@@ -2390,16 +2411,18 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
     };
     // where it starts is where the arm is: that pose touching is the arm's
     // reading (a parked arm can read so), not something the plan does
-    if let Some(&(a, b)) = cm
-        .query(first)
-        .map_err(|e| e.to_string())?
-        .self_pairs
-        .first()
-    {
+    let start = query(&cm, first)?;
+    if let Some(&(a, b)) = start.self_pairs.first() {
         return Err(format!(
             "the arm reads as touching itself where the plan starts ({} and {}): jog it clear, then plan again",
             name(a),
             name(b)
+        ));
+    }
+    if let Some(&f) = start.world_hits.iter().find(moving) {
+        return Err(format!(
+            "the arm reads as below the surface it stands on where the plan starts ({}): jog it up, then plan again",
+            name(f)
         ));
     }
     // travel since the pose last checked: each joint moves at most that much
@@ -2407,21 +2430,24 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
     let mut since = 0.0;
     for (k, w) in samples.windows(2).enumerate() {
         let d = far(&w[0], &w[1]);
-        if d <= 0.0 {
-            continue;
+        if d > 0.0 {
+            let mut f = 0.0;
+            while since + (1.0 - f) * d >= step {
+                f += (step - since) / d;
+                since = 0.0;
+                let q: Vec<f64> = w[0]
+                    .iter()
+                    .zip(&w[1])
+                    .map(|(a, b)| a + (b - a) * f)
+                    .collect();
+                check(&q, &format!("between its poses {k} and {}", k + 1))?;
+            }
+            since += (1.0 - f) * d;
         }
-        let mut f = 0.0;
-        while since + (1.0 - f) * d >= step {
-            f += (step - since) / d;
+        if turns.contains(&(k + 1)) {
+            check(&w[1], &format!("at its pose {}", k + 1))?;
             since = 0.0;
-            let q: Vec<f64> = w[0]
-                .iter()
-                .zip(&w[1])
-                .map(|(a, b)| a + (b - a) * f)
-                .collect();
-            check(&q, &format!("between its poses {k} and {}", k + 1))?;
         }
-        since += (1.0 - f) * d;
     }
     check(last, "at its end")
 }
@@ -5201,9 +5227,73 @@ mod tests {
     // and wrist in is refused (its gripper goes below the table first). What
     // is not a plan, too long a path, or a robot with nothing to check, is
     // refused.
+    // A fixture lifted 0.1 m off the surface a plan for the arm keeps above
+    // (collide_arm's first link stands on it, and moves).
+    fn raised(name: &str) -> Model {
+        let mut m = load(name);
+        m.parent_to_joint[0].0.translation.vector.z += 0.1;
+        m
+    }
+
+    // The margin is the gap between two links (each shape grows by half of
+    // it): a pose 10 to 20 mm clear passes. A joint turning back within a
+    // degree is checked where it turns, so a short poke into contact is seen.
+    #[test]
+    fn a_plan_keeps_its_links_the_margin_apart_and_is_checked_where_it_turns() {
+        let arm = raised("collide_arm.urdf");
+        let pi = std::f64::consts::PI;
+        let a = vec![0.0, pi - 0.5, pi + 0.5];
+        let mid = [0.0, pi, pi];
+        let at =
+            |f: f64| -> Vec<f64> { a.iter().zip(&mid).map(|(x, y)| x + (y - x) * f).collect() };
+        let model = |grow: f64| {
+            CollisionModel::new(std::sync::Arc::new(arm.clone()), WorldScene::new(), grow)
+        };
+        // where along a→mid a shape grown by `grow` first touches
+        let edge = |grow: f64| {
+            let c = model(grow);
+            let (mut clear, mut hit) = (0.0, 1.0);
+            for _ in 0..40 {
+                let f = (clear + hit) / 2.0;
+                if c.query(&at(f)).unwrap().has_collision() {
+                    hit = f;
+                } else {
+                    clear = f;
+                }
+            }
+            (clear, hit)
+        };
+        let (half, full) = (edge(SELF_MARGIN_M / 2.0).0, edge(SELF_MARGIN_M).0);
+        assert!(full < half, "{full} {half}");
+        assert!(!model(SELF_MARGIN_M).query(&a).unwrap().has_collision());
+        // 10 to 20 mm apart: kept the margin
+        assert_eq!(
+            path_collision(&arm, &[a.clone(), at((full + half) / 2.0)]),
+            Ok(())
+        );
+        let e = path_collision(&arm, &[a.clone(), at(half + 0.02)]).unwrap_err();
+        assert!(e.contains("within 10 mm"), "{e}");
+        // a poke into contact and back, under a degree each way, from just
+        // clear of it: seen where it turns
+        let (clear, hit) = edge(0.0);
+        let d = 0.1f64.to_radians() / 0.5;
+        let (out, poke) = (at(clear - d), at(hit + d));
+        let apart = out
+            .iter()
+            .zip(&poke)
+            .map(|(x, y)| (y - x).abs())
+            .fold(0.0, f64::max);
+        assert!(apart < 0.5f64.to_radians(), "{apart}");
+        let e = path_collision(&arm, &[out.clone(), poke, out]).unwrap_err();
+        assert!(
+            e.contains("into itself") && e.contains("at its pose 1"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn a_plans_path_is_checked_for_collisions_on_the_way() {
-        let arm = load("collide_arm.urdf");
+        let arm = raised("collide_arm.urdf");
         let pi = std::f64::consts::PI;
         let (a, b) = (vec![0.0, pi - 0.5, pi + 0.5], vec![0.0, pi + 0.5, pi - 0.5]);
         let cm = CollisionModel::new(std::sync::Arc::new(arm.clone()), WorldScene::new(), 0.0);
@@ -5238,7 +5328,11 @@ mod tests {
         // `from` is within the margin already: held to contact only, so
         // only the contact at the end is refused, and moving about that close
         // is not
-        let wide = CollisionModel::new(std::sync::Arc::new(arm.clone()), WorldScene::new(), 0.010);
+        let wide = CollisionModel::new(
+            std::sync::Arc::new(arm.clone()),
+            WorldScene::new(),
+            SELF_MARGIN_M / 2.0,
+        );
         assert!(wide.query(&from).unwrap().has_collision());
         let e = path_collision(&arm, &[from.clone(), into]).unwrap_err();
         assert!(e.contains("into itself") && e.contains("at its end"), "{e}");
@@ -5260,21 +5354,21 @@ mod tests {
         let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
         let e = path_collision(&m, &[home.clone(), folded.clone()]).unwrap_err();
         assert!(e.contains("below the surface the arm stands on"), "{e}");
-        // the gripper below the table where the plan starts (the arm is
-        // there): not held off it; the wrist going below too is refused
+        // the gripper below the table where the plan starts: jog it up first
+        // (only the base stands on it: home passes with it there)
         let low = vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
-        assert_eq!(
-            path_collision(&m, &[low.clone(), vec![0.0, 0.0, 1.05, 0.0, 0.0, 0.0]]),
-            Ok(())
-        );
-        let e = path_collision(&m, &[low.clone(), vec![0.0, 0.8, 0.8, 0.5, 0.0, 0.0]]).unwrap_err();
-        assert!(e.contains("wrist_link below the surface"), "{e}");
-        // lifted off it, then back down: held off it again
-        let e = path_collision(&m, &[low.clone(), home.clone(), low]).unwrap_err();
+        let e = path_collision(&m, &[low.clone(), home.clone()]).unwrap_err();
         assert!(
-            e.contains("below the surface") && e.contains("between its poses 1 and 2"),
+            e.contains("where the plan starts") && e.contains("jog it up"),
             "{e}"
         );
+        let e = path_collision(&m, &[home.clone(), low]).unwrap_err();
+        assert!(e.contains("below the surface the arm stands on"), "{e}");
+        // a collision shape that did not load: nothing is checked
+        let mut torn = m.clone();
+        torn.dropped_collider_frames.push(5);
+        let e = path_collision(&torn, &[home.clone(), home.clone()]).unwrap_err();
+        assert!(e.contains("did not load"), "{e}");
         // a plan from a folded pose: the arm is there already, not taken there
         let e = path_collision(&m, &[folded.clone(), home.clone()]).unwrap_err();
         assert!(

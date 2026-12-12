@@ -2750,21 +2750,27 @@ function stopClock() {
  *  moves the 3D arm, which stays the real one: it plays as a preview, then is
  *  loaded to run (hwRunLoad). Dropped if it lands on another arm or after the
  *  arm stopped taking plans. */
+// Plans for the arm asked for, in order: only the newest one's reply is shown
+// and loaded (an older one landing after it would take the screen, and the
+// arm, from the plan last asked for).
+let armPlanSeq = 0;
+
 async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>) => void, goal: number[]) {
   const s = get();
   if (!hwArmPlans(s) || goal.length !== s.q.length) return;
   const sid = s.hw!.sessionId;
+  const seq = ++armPlanSeq;
   const qStart = s.q.slice();
   const qGoal = goal.map((v, i) => (i === GRIPPER ? qStart[i] : v));
   try {
     const traj = await invoke<TrajectoryDto>("plan_move_j", { req: { qStart, qGoal } });
-    if (get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
+    if (seq !== armPlanSeq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
     stopClock();
     set({ traj, simTraj: null, playhead: 0, playing: false });
     get().play();
     await get().hwRunLoad(traj);
   } catch (e) {
-    if (get().hw?.sessionId === sid) set({ error: String(e) });
+    if (seq === armPlanSeq && get().hw?.sessionId === sid) set({ error: String(e) });
   }
 }
 

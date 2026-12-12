@@ -824,6 +824,38 @@ describe("a plan run on the arm", () => {
     expect(await useStore.getState().hwRunPress(2)).toBe(false);
     expect(invoked("hw_run")).toHaveLength(0);
   });
+
+  // two Plans asked for: replies can land out of order (one goal takes the
+  // planner longer); the screen and the arm get the one asked for last
+  it("only the newest Plan's reply is shown and loaded; an older one landing after it, or failing, is dropped", async () => {
+    const replies: ((t: unknown) => void)[] = [];
+    const fails: ((e: unknown) => void)[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_move_j") return new Promise((ok, no) => (replies.push(ok), fails.push(no)));
+      return undefined;
+    });
+    const A = { ...traj(), duration: 0.04 } as TrajectoryDto;
+    const B = { ...traj(), duration: 0.06 } as TrajectoryDto;
+    const first = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const second = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    replies[1](B);
+    await second;
+    expect(useStore.getState().traj).toBe(B);
+    replies[0](A);
+    await first;
+    expect(useStore.getState().traj).toBe(B);
+    expect(loads()).toHaveLength(1);
+    expect(useStore.getState().hwRunPlan!.traj).toBe(B);
+    // an older one failing after a newer one asked for: no error said
+    const third = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const fourth = useStore.getState().planMoveJ([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    fails[2]("no path");
+    await third;
+    expect(useStore.getState().error).toBeNull();
+    replies[3](A);
+    await fourth;
+    expect(useStore.getState().traj).toBe(A);
+  });
 });
 
 describe("dragging the tip of a real arm", () => {

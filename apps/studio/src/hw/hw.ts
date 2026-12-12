@@ -27,7 +27,7 @@ export interface HwPort {
 
 /** Camel-case mirror of `HwFindingDto`: one hardware-doctor finding. */
 export interface HwFinding {
-  /** stable code, H001-H013 */
+  /** stable code, H001-H014 */
   code: string;
   severity: HwSeverity;
   /** "elbow_flex (id 3)", or null for the bus as a whole */

@@ -94,6 +94,11 @@ struct AppState {
     /// plan whose collision check ends after a newer one's was asked for, even
     /// one that check refused, is not loaded over the plan on the arm.
     hw_run_asked: Mutex<(u64, u64)>,
+    /// A Stop not yet cleared, whatever session latched it: the next connect
+    /// starts stopped (decision 19.3). The virtual arm's apart: clearing a Stop
+    /// there does not clear one latched on a real arm.
+    hw_stopped_virtual: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hw_stopped_real: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 // ===== wire types (serde-facing; all kinematics live in the engine) =====

@@ -409,6 +409,8 @@ pub(crate) struct LinkState {
     /// `None` only for the length of a move between links.
     link: Option<Link>,
     latched: bool,
+    /// The app's memory of a Stop not cleared (see [`Self::remembering_stop`]).
+    stop_memo: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Where this session leaves its hold, and the port it is on.
     hold_memo: Option<(HoldMemo, String)>,
     /// The hold at the session's end failed (a goal may be left ahead of a
@@ -471,6 +473,7 @@ impl LinkState {
         LinkState {
             link: Some(link),
             latched: false,
+            stop_memo: None,
             hold_memo: None,
             end_hold_failed: false,
             redo: None,
@@ -552,6 +555,27 @@ impl LinkState {
                 off: g.jog.run_off(g.run_from(), &g.measured),
             }),
         })
+    }
+
+    /// A Stop outlives its session: `memo` is set by a Stop and cleared by
+    /// Clear stop, and a link made while it is set starts stopped (Stop,
+    /// Disconnect, Connect, Torque on held the arm with the Stop never
+    /// cleared; decision 19.3).
+    pub(crate) fn remembering_stop(
+        mut self,
+        memo: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        if memo.load(std::sync::atomic::Ordering::Acquire) {
+            self.latched = true;
+        }
+        self.stop_memo = Some(memo);
+        self
+    }
+
+    fn remember_stop(&self, stopped: bool) {
+        if let Some(m) = &self.stop_memo {
+            m.store(stopped, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Take over the hold the session before kept on this arm (same port, same
@@ -937,6 +961,8 @@ impl LinkState {
                 if let Link::Arm(b) = self.link() {
                     b.clear_estop().map_err(err)?;
                 }
+                // cleared: the next connect starts free too
+                self.remember_stop(false);
                 Ok(Vec::new())
             }
             HwRequest::TorqueKeep => match self.link() {
@@ -1371,7 +1397,9 @@ impl LinkState {
 
     fn stop(&mut self) -> Reply {
         // latch first: whatever fails below, nothing is accepted after a Stop
+        // (and the next connect starts stopped, until it is cleared)
         self.latched = true;
+        self.remember_stop(true);
         self.stop_jog();
         self.check = None;
         if matches!(self.link(), Link::Calibrating { .. }) {

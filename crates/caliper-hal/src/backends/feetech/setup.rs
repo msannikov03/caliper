@@ -202,7 +202,7 @@ const SETTINGS: [(&str, i64); 5] = [
 ];
 
 /// The gripper's caps, so it can squeeze without burning: (register, value).
-const GRIPPER_SETTINGS: [(&str, i64); 3] = [
+pub(crate) const GRIPPER_SETTINGS: [(&str, i64); 3] = [
     ("max_torque_limit", 500),
     ("protection_current", 250),
     ("overload_torque", 25),

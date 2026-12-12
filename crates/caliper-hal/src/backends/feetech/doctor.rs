@@ -30,9 +30,11 @@
 //! | H011 | Error | a motor is not in position mode, or reports multi-turn positions |
 //! | H012 | Error/Warn | reads fail: an unreliable link |
 //! | H013 | Info | settings differ from those LeRobot writes (P, I, D, return delay) |
+//! | H014 | Warn | the gripper's force caps are not LeRobot's (torque limit, protection current, overload torque) |
 
 use serde::Serialize;
 
+use super::setup::GRIPPER_SETTINGS;
 use super::{Alarms, FeetechBus, Probe, SO101_IDS, SO101_MOTORS, STS3215_MODEL, So101Calibration};
 use crate::Error;
 
@@ -51,6 +53,7 @@ pub mod hw_codes {
     pub const NOT_POSITION_MODE: &str = "H011";
     pub const UNRELIABLE_LINK: &str = "H012";
     pub const SETTINGS: &str = "H013";
+    pub const GRIPPER_CAPS: &str = "H014";
 }
 use hw_codes as code;
 
@@ -503,6 +506,19 @@ fn regs<const N: usize>(
     Some(values)
 }
 
+/// The gripper's caps read (`None`: the read failed) that are not LeRobot's,
+/// as `name got (want)`.
+fn caps_differ(got: [Option<i64>; 3]) -> Vec<String> {
+    GRIPPER_SETTINGS
+        .into_iter()
+        .zip(got)
+        .filter_map(|((name, want), got)| {
+            got.filter(|&g| g != want)
+                .map(|g| format!("{name} {g} ({want})"))
+        })
+        .collect()
+}
+
 /// One STS3215's own checks. Each reads only what it needs, so a failed read skips
 /// the checks that needed it and no other.
 fn check_motor(
@@ -617,6 +633,25 @@ fn check_motor(
                 f.unlike_lerobot
                     .push(format!("{} {name} {got} ({want})", SO101_MOTORS[i]));
             }
+        }
+    }
+
+    // the gripper's caps (LeRobot's configure writes them): uncapped, a
+    // gripper closing on something squeezes at the servo's full torque
+    if SO101_MOTORS[i] == "gripper" {
+        // each read on its own: one that fails does not hide another that differs
+        let got =
+            GRIPPER_SETTINGS.map(|(name, _)| regs(bus, id, [name], &mut f.failed).map(|[v]| v));
+        let differ = caps_differ(got);
+        if !differ.is_empty() {
+            out.push(finding(
+                code::GRIPPER_CAPS,
+                HwSeverity::Warn,
+                Some(i),
+                format!("its force caps are not LeRobot's: {}", differ.join(", ")),
+                "Run configure (motor setup) to write them: uncapped, the gripper squeezes at \
+                 full torque and can overheat.",
+            ));
         }
     }
 
@@ -899,6 +934,39 @@ mod tests {
                 Some("shoulder_pan (id 1)")
             )]
         );
+    }
+
+    // The gripper's force caps, as LeRobot's configure writes them: one
+    // different is a warning on the gripper (none on a configured arm).
+    #[test]
+    fn a_grippers_force_caps_unlike_lerobots_are_a_warning() {
+        let (_arm, mut bus, cal) = arm();
+        assert!(diagnose(&mut bus, Some(&cal)).unwrap().is_clean());
+        bus.set_torque(false).unwrap();
+        bus.write_register(6, "max_torque_limit", 1000).unwrap();
+        let r = diagnose(&mut bus, Some(&cal)).unwrap();
+        assert_eq!(
+            codes(&r),
+            [(code::GRIPPER_CAPS, HwSeverity::Warn, Some("gripper (id 6)"))]
+        );
+        assert!(
+            r.findings[0]
+                .message
+                .contains("max_torque_limit 1000 (500)"),
+            "{}",
+            r.findings[0].message
+        );
+    }
+
+    // A cap read that failed does not hide those read that differ.
+    #[test]
+    fn a_failed_cap_read_keeps_the_caps_that_differ() {
+        assert_eq!(
+            caps_differ([Some(1000), None, Some(99)]),
+            ["max_torque_limit 1000 (500)", "overload_torque 99 (25)"]
+        );
+        assert!(caps_differ([None, Some(250), None]).is_empty());
+        assert!(caps_differ(GRIPPER_SETTINGS.map(|(_, v)| Some(v))).is_empty());
     }
 
     #[test]

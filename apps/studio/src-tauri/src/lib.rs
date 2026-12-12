@@ -5458,38 +5458,71 @@ mod tests {
         let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
         let lim: Vec<(f64, f64)> = m.limits.iter().map(|l| l.unwrap()).collect();
         let mut x: u64 = 0x1234_5678;
-        let mut r = || {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut r = move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (x >> 11) as f64 / (1u64 << 53) as f64
         };
         let rules = ArmRules::new(&m).unwrap();
-        let mut found = 0;
-        for k in 0..400 {
-            let mut pose = |r: &mut dyn FnMut() -> f64| -> Vec<f64> {
-                (0..6).map(|j| if j == 5 { 0.0 } else { lim[j].0 + (lim[j].1 - lim[j].0) * r() }).collect()
+        let free = |q: &[f64]| {
+            rules
+                .start(q)
+                .is_ok_and(|mut c| rules.check(q, &mut c, "").is_ok())
+        };
+        let limits = default_limits(&m).unwrap();
+        let (mut pairs, mut around, mut refused) = (0, 0, 0);
+        let mut worst = 0f64;
+        for k in 0..4000 {
+            let mut pose = || -> Vec<f64> {
+                (0..6)
+                    .map(|j| {
+                        if j == 5 {
+                            0.0
+                        } else {
+                            lim[j].0 + (lim[j].1 - lim[j].0) * r()
+                        }
+                    })
+                    .collect()
             };
-            let a = pose(&mut r);
-            let b = pose(&mut r);
-            let ok = |q: &[f64]| rules.start(q).is_ok_and(|c| { let mut c = c; rules.check(q, &mut c, "").is_ok() && c.is_empty() || true }) && { let mut c = rules.start(q).unwrap(); rules.check(q, &mut c, "").is_ok() };
-            if !ok(&a) || !ok(&b) { continue; }
-            let req = PlanForArmReq { q_start: a.clone(), q_goal: b.clone(), drive: vec![true, true, true, true, true, false], dt: None };
+            let (a, b) = (pose(), pose());
+            if !free(&a) || !free(&b) {
+                continue;
+            }
+            let tr = move_j(&m, &a, &b, &limits).unwrap();
+            let st = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();
+            let Err(e0) = path_collision(&m, &st.q) else {
+                continue;
+            };
+            if !e0.starts_with("the plan takes") {
+                continue;
+            }
+            pairs += 1;
+            let req = PlanForArmReq {
+                q_start: a.clone(),
+                q_goal: b.clone(),
+                drive: vec![true, true, true, true, true, false],
+                dt: None,
+            };
             let t = std::time::Instant::now();
             let res = plan_for_arm_on(&m, &req);
             let el = t.elapsed().as_secs_f64();
-            match &res {
-                Ok(d) if d.q.len() > 0 => {
-                    // was the straight one refused?
-                    let limits = default_limits(&m).unwrap();
-                    let tr = move_j(&m, &a, &b, &limits).unwrap();
-                    let st = sample_to_dto(&m, &tr, 0.02, m.tip_frame(), "moveJ").unwrap();
-                    let sw = path_collision(&m, &st.q);
-                    if let Err(e) = sw { found += 1; eprintln!("AROUND k={k} {el:.1}s a={a:?} b={b:?} straight: {e} -> {} samples", d.q.len()); }
+            worst = worst.max(el);
+            match res {
+                Ok(d) => {
+                    around += 1;
+                    eprintln!("AROUND k={k} {el:.2}s {:.1}s long [{e0}]", d.duration);
                 }
-                Err(e) => eprintln!("REFUSED k={k} {el:.1}s {e}"),
-                _ => {}
+                Err(e) => {
+                    refused += 1;
+                    eprintln!("REFUSED k={k} {el:.2}s {e}");
+                }
             }
-            if found >= 3 { break; }
+            if pairs >= 40 {
+                break;
+            }
         }
+        eprintln!("SUMMARY pairs={pairs} around={around} refused={refused} worst={worst:.2}s");
     }
 
     #[test]

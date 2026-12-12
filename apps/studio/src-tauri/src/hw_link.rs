@@ -2061,6 +2061,38 @@ mod tests {
         );
     }
 
+    // A program that starts elsewhere (a graph's, from its own start): off
+    // it, the session says so before a press; held Go to its start (the
+    // program's first pose) takes the arm there on the virtual arm, after
+    // which the start is no longer off and the program runs to its end.
+    #[test]
+    fn a_program_off_its_start_runs_after_go_to_its_start() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        let mut start = q0.clone();
+        start[0] += 15f64.to_radians();
+        start[1] -= 10f64.to_radians();
+        load_plan(&mut l, 1, eased(&start, [0.2, 0.0, 0.0, 0.0, 0.0], 10)).unwrap();
+        let off = l.jog().unwrap().run.unwrap().off.unwrap();
+        assert!(
+            off.starts_with("the arm is not at the plan's start (joint 1 "),
+            "{off}"
+        );
+        assert!(off.ends_with(": plan from where it is"), "{off}");
+        go_for(&mut l, 7, &start, 3.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 7 });
+        tick(&mut l, 50);
+        assert_eq!(
+            l.jog().unwrap().run.unwrap().off,
+            None,
+            "{:?}",
+            q_now(&mut l)
+        );
+        run_plan_for(&mut l, 8, 1, 1.5).unwrap();
+        let r = l.jog().unwrap().run.unwrap();
+        assert_eq!(r.t, r.duration);
+    }
+
     // Off the plan's start, a run is refused and its hold is over; a plan
     // past the soft limits is refused at load, the joint named.
     #[test]

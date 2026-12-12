@@ -459,6 +459,11 @@
 .run-note {
   margin: 6px 0 0;
   font-size: 12px;
+  line-height: 16px;
+  /* two lines kept, whatever it says: the deck sits on the window's foot,
+     so a note going from two lines to one as a run starts moved Run out from
+     under a still pointer, and the hold ended (driven 11 Dec) */
+  min-height: 32px;
   color: var(--muted);
 }
 .run-note.bad {

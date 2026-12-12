@@ -1159,6 +1159,12 @@ impl LinkState {
                 drive,
             } => self.run_load(id, samples, dt, drive),
             HwRequest::Run { hold, id } => self.run_press(hold, id, holding),
+            HwRequest::Measured { out } => {
+                let q = self.gate.as_ref().map(|g| g.measured.clone());
+                // the asker may have given up: nothing to send to then
+                let _ = out.0.send(q.filter(|q| !q.is_empty()));
+                Ok(Vec::new())
+            }
             HwRequest::RunReport { id, out } => {
                 let log = self.gate.as_ref().and_then(|g| g.jog.run_log(id)).cloned();
                 // the asker may have given up: nothing to send to then

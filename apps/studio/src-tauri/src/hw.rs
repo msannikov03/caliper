@@ -263,6 +263,18 @@ impl PartialEq for LogOut {
     }
 }
 
+/// Where the session sends the pose its gate last read: `None` before its
+/// first read (no gate).
+#[derive(Clone, Debug)]
+pub(crate) struct PoseOut(pub(crate) mpsc::Sender<Option<Vec<f64>>>);
+
+impl PartialEq for PoseOut {
+    // as [`LogOut`]: where an answer goes is no part of what is asked
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What a command asks of the session thread.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HwRequest {
@@ -333,6 +345,10 @@ pub(crate) enum HwRequest {
         samples: Vec<Vec<f64>>,
         dt: f64,
         drive: Vec<bool>,
+    },
+    /// The pose the arm was last read at, sent to `out`.
+    Measured {
+        out: PoseOut,
     },
     /// A copy of what the run of plan `id` did while held, sent to `out`.
     RunReport {
@@ -1316,7 +1332,9 @@ pub async fn hw_move_to(
 }
 
 /// A plan loaded to run on the arm, once its path is clear of collisions
-/// (the arm with itself; see [`crate::path_collision`]). Nothing moves.
+/// (the arm with itself and the surface it stands on; see
+/// [`crate::path_collision`]), with each joint it does not drive where the
+/// arm holds it. Nothing moves.
 #[tauri::command]
 pub async fn hw_run_load(
     session_id: u64,
@@ -1366,6 +1384,13 @@ fn run_load_on(
             };
         }
     }
+    // a joint the plan does not drive stays where the arm holds it: checked
+    // there and loaded there (a press then checks it against that), not where
+    // the plan has it
+    let mut samples = samples;
+    if let Some(q) = measured_of(st, session_id) {
+        hold_undriven(&mut samples, &drive, &q)?;
+    }
     crate::path_collision(&model, &samples)?;
     // a newer plan was asked for while this one was checked (the session's
     // own check sees only plans that reach it: a newer one refused here never
@@ -1385,6 +1410,43 @@ fn run_load_on(
         },
     )
     .map(|_| ())
+}
+
+/// The pose the arm was last read at: `None` before its first read, or with
+/// no session to ask (the plan's load is then refused by the session's own
+/// answer, after the check).
+fn measured_of(st: &AppState, session_id: u64) -> Option<Vec<f64>> {
+    let (tx, rx) = mpsc::channel();
+    ask(
+        st,
+        Some(session_id),
+        HwRequest::Measured { out: PoseOut(tx) },
+    )
+    .ok()?;
+    // sent before the reply: here by now, or never
+    rx.try_recv().ok().flatten()
+}
+
+/// Each joint `drive` leaves alone, in every sample, at its reading in `q`:
+/// the arm keeps it there whatever the plan says. A plan moving one is
+/// refused first (as the session would), and so is one read as no angle.
+/// Samples of another length are left for the session to refuse.
+fn hold_undriven(samples: &mut [Vec<f64>], drive: &[bool], q: &[f64]) -> Result<(), String> {
+    if let Some(e) = crate::jog::undriven_moves(samples, drive) {
+        return Err(e);
+    }
+    if drive.len() != q.len() || samples.iter().any(|s| s.len() != q.len()) {
+        return Ok(());
+    }
+    for j in (0..q.len()).filter(|&j| !drive[j]) {
+        if !q[j].is_finite() {
+            return Err(format!("joint {} reads no angle: try again", j + 1));
+        }
+        for s in samples.iter_mut() {
+            s[j] = q[j];
+        }
+    }
+    Ok(())
 }
 
 /// Points a run's report draws its chart from: every row of a run held about
@@ -2002,6 +2064,66 @@ mod tests {
             "{r:?}"
         );
         disconnect(&state).unwrap();
+    }
+
+    // A joint a plan does not drive (here the gripper, 0.5 rad off in the
+    // plan) is checked and loaded where the arm is, which keeps it there: the
+    // run's press is not refused for it. A plan moving it is refused before
+    // the check.
+    #[test]
+    fn a_joint_a_plan_does_not_drive_is_checked_where_the_arm_is() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        let q0 = out
+            .until("a jog ready", |s| s.enabled && s.jog.is_some())
+            .q
+            .unwrap();
+        let plan = |grip: &dyn Fn(f64) -> f64| -> Vec<Vec<f64>> {
+            (0..11)
+                .map(|k| {
+                    let f = k as f64 / 10.0;
+                    let mut q = q0.clone();
+                    q[0] += 0.1 * f;
+                    q[5] = grip(f);
+                    q
+                })
+                .collect()
+        };
+        let drive = vec![true, true, true, true, true, false];
+        let e = run_load_on(
+            &state,
+            sid,
+            1,
+            plan(&|f| q0[5] + 0.5 * f),
+            0.02,
+            drive.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(e, "the plan moves joint 6, which it is not to drive");
+        run_load_on(&state, sid, 2, plan(&|_| q0[5] + 0.5), 0.02, drive).unwrap();
+        ask(&state, Some(sid), HwRequest::Run { hold: 1, id: 2 }).unwrap();
+        ask(&state, Some(sid), HwRequest::JogRelease { hold: 1 }).unwrap();
+        disconnect(&state).unwrap();
+    }
+
+    #[test]
+    fn a_joint_not_driven_takes_the_reading() {
+        let drive = [true, false, true];
+        let mut s = vec![vec![0.0, 1.0, 0.0], vec![0.5, 1.0, 0.5]];
+        hold_undriven(&mut s, &drive, &[9.0, 2.0, 9.0]).unwrap();
+        assert_eq!(s, [vec![0.0, 2.0, 0.0], vec![0.5, 2.0, 0.5]]);
+        let e = hold_undriven(&mut s, &drive, &[0.0, f64::NAN, 0.0]).unwrap_err();
+        assert_eq!(e, "joint 2 reads no angle: try again");
+        // another length: left for the session to refuse
+        let mut odd = vec![vec![0.0, 1.0], vec![0.5, 1.0]];
+        hold_undriven(&mut odd, &drive, &[9.0, 2.0, 9.0]).unwrap();
+        assert_eq!(odd, [vec![0.0, 1.0], vec![0.5, 1.0]]);
     }
 
     // A plan through the session thread as the commands run it: loaded (its

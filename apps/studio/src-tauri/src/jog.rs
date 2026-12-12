@@ -168,6 +168,24 @@ impl RunLog {
 /// steps, and over a move_j's own curve across a tick.
 const CHORD_TOL: f64 = 0.1 * std::f64::consts::PI / 180.0;
 
+/// A joint not driven keeps its goal, so a plan must keep it too: its path,
+/// checked for collisions, is the plan's. The first joint `drive` leaves
+/// alone that `samples` moves, said as a refusal.
+pub fn undriven_moves(samples: &[Vec<f64>], drive: &[bool]) -> Option<String> {
+    let first = samples.first()?;
+    let j = (0..drive.len()).find(|&j| {
+        !drive[j]
+            && samples.iter().any(|q| match (q.get(j), first.get(j)) {
+                (Some(a), Some(b)) => (a - b).abs() > STILL,
+                _ => false,
+            })
+    })?;
+    Some(format!(
+        "the plan moves joint {}, which it is not to drive",
+        j + 1
+    ))
+}
+
 impl Run {
     /// Off the plan where it stands, the first joint past [`RUN_TOL`]: from
     /// the start, every joint by `measured`; going on, a driven joint by
@@ -478,15 +496,8 @@ impl Jog {
                 }
             }
         }
-        // a joint not driven keeps its goal: the plan must keep it too (its
-        // path, checked for collisions, is the plan's)
-        if let Some(j) = (0..n)
-            .find(|&j| !drive[j] && samples.iter().any(|q| (q[j] - samples[0][j]).abs() > STILL))
-        {
-            return Err(format!(
-                "the plan moves joint {}, which it is not to drive",
-                j + 1
-            ));
+        if let Some(e) = undriven_moves(&samples, &drive) {
+            return Err(e);
         }
         let peak = samples
             .windows(2)

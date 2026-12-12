@@ -154,10 +154,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ### Changed
 - Studio arm: a joint a plan does not drive (e.g. the gripper in a Motion
-  plan) is checked for collisions, and loaded, where the arm holds it, not
-  where the plan has it (up to 2° apart before, since a run's start allowed
-  that). A plan moving such a joint is refused before the check, as on the
-  arm.
+  plan) is checked for collisions, and loaded, where the arm is, not where
+  the plan has it (up to 2° apart before, as a run's start allows). A plan
+  moving such a joint, one more than 2° from the arm there, or a pose that
+  is not one, is refused before the check, as the arm would refuse it.
 - Studio arm: a plan for the arm keeps its links 10 mm apart along its path
   (a run starts up to 2° off and lags up to 10°), and keeps every moving link
   above the surface the arm stands on (z = 0, no margin; only the base stands

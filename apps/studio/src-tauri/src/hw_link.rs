@@ -37,7 +37,7 @@ const HAND_DEG_PER_S: f64 = 150.0;
 
 /// Jogging (0.5, PR5; decision 6): no goal within this of a joint's recorded
 /// stops, or past the model's limits.
-const JOG_MARGIN_DEG: f64 = 3.0;
+pub(crate) const JOG_MARGIN_DEG: f64 = 3.0;
 /// The jog speed at connect, and the slider's range, °/s.
 pub(crate) const JOG_SPEED_DEG: f64 = 30.0;
 pub(crate) const JOG_SPEED_MIN_DEG: f64 = 5.0;
@@ -1222,6 +1222,12 @@ impl LinkState {
                 let q = self.gate.as_ref().map(|g| g.measured.clone());
                 // the asker may have given up: nothing to send to then
                 let _ = out.0.send(q.filter(|q| !q.is_empty()));
+                Ok(Vec::new())
+            }
+            HwRequest::SoftLimits { out } => {
+                let soft = self.gate.as_ref().map(|g| g.soft.clone());
+                // the asker may have given up: nothing to send to then
+                let _ = out.0.send(soft.filter(|s| !s.is_empty()));
                 Ok(Vec::new())
             }
             HwRequest::RunReport { id, out } => {

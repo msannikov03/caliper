@@ -1057,6 +1057,11 @@ export const useStore = create<StudioState>((set, get) => ({
     if (!hwArmPlans(s) || !("traj" in p)) return;
     const sid = s.hw!.sessionId;
     const seq = ++armPlanSeq; // a plan asked for before this one is not shown over it
+    // Run is off until this one is loaded (its frames may be made first)
+    set({ hwArmPlanning: { seq, sessionId: sid } });
+    const done = () => {
+      if (get().hwArmPlanning?.seq === seq) set({ hwArmPlanning: null });
+    };
     const drive = planDrive(p.traj);
     // a gripper it does not drive stays where it is (the session gives it no
     // goal): its value in the program is the arm's, or the start check would
@@ -1071,12 +1076,12 @@ export const useStore = create<StudioState>((set, get) => ({
       } catch {
         // kept: only the jaw's frames differ, and the samples loaded are right
       }
-      // a plan or program asked for meanwhile, or the arm gone (or another
-      // session's): not this one
-      if (seq !== armPlanSeq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
+      // a plan or program asked for meanwhile, a calibration begun, or the
+      // arm gone (or another session's): not this one
+      if (get().hwArmPlanning?.seq !== seq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return done();
     }
     stopClock();
-    set({ traj, simTraj: null, playhead: 0, playing: false });
+    set({ traj, simTraj: null, playhead: 0, playing: false, hwArmPlanning: null });
     get().play();
     await get().hwRunLoad(traj, drive);
   },
@@ -2790,7 +2795,8 @@ function stopClock() {
   }
 }
 /** A plan for the connected arm, from its reading to `goal`: a joint move with
- *  the gripper held where it is (a run drives the arm joints only). It never
+ *  the gripper held where it is (a run drives the arm joints only), or a way
+ *  around where that move breaks the rules a load checks. It never
  *  moves the 3D arm, which stays the real one: it plays as a preview, then is
  *  loaded to run (hwRunLoad). Dropped if it lands on another arm or after the
  *  arm stopped taking plans. */
@@ -2811,15 +2817,36 @@ async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>)
   const seq = ++armPlanSeq;
   const qStart = s.q.slice();
   const qGoal = goal.map((v, i) => (i === GRIPPER ? qStart[i] : v));
+  // the arm joints; the gripper stays, as with Go to
+  const drive = qStart.map((_, i) => i !== GRIPPER);
+  // the plan on screen is not the one asked for now: Run is off while this
+  // one is made (a way around takes seconds; a run under way stops), and
+  // this one's refusal is said on it
+  set({ hwArmPlanning: { seq, sessionId: sid } });
+  // this one's, still: not since replaced, nor dropped (the arm can no longer
+  // jog), nor for another session
+  const mine = () => get().hwArmPlanning?.seq === seq && seq === armPlanSeq && get().hw?.sessionId === sid;
+  // not shown (asked for over, the arm stopped taking plans): Run as it was
+  const drop = () => {
+    if (get().hwArmPlanning?.seq === seq) set({ hwArmPlanning: null });
+  };
   try {
-    const traj = await invoke<TrajectoryDto>("plan_move_j", { req: { qStart, qGoal } });
-    if (seq !== armPlanSeq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return;
+    // the straight move, or a way around under the rules its load checks
+    const traj = await invoke<TrajectoryDto>("plan_for_arm", { req: { qStart, qGoal, drive, sessionId: sid } });
+    if (!mine() || !hwArmPlans(get())) return drop();
     stopClock();
-    set({ traj, simTraj: null, playhead: 0, playing: false });
+    // a refusal said for an earlier one goes with it
+    set({ traj, simTraj: null, playhead: 0, playing: false, hwArmPlanning: null, error: null });
     get().play();
-    await get().hwRunLoad(traj);
+    await get().hwRunLoad(traj, drive);
   } catch (e) {
-    if (seq === armPlanSeq && get().hw?.sessionId === sid) set({ error: String(e) });
+    if (!mine() || !hwArmPlans(get())) return drop();
+    const cur = get().hwRunPlan;
+    set({
+      hwArmPlanning: null,
+      error: String(e),
+      ...(cur ? { hwRunPlan: { ...cur, status: "refused", why: String(e) } } : {}),
+    });
   }
 }
 

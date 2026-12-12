@@ -987,9 +987,10 @@ export function programWords(text: string): string {
 function RunBar() {
   const hw = useStore((s) => s.hw);
   const hwRunPlan = useStore((s) => s.hwRunPlan);
+  const hwArmPlanning = useStore((s) => s.hwArmPlanning);
   const traj = useStore((s) => s.traj);
   const hwJogSpeed = useStore((s) => s.hwJogSpeed);
-  const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed });
+  const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed, hwArmPlanning });
   if (v.state === "none") return null;
   // a graph program starts where the graph says, not where the arm is: the
   // session's words for a plan made from the arm, said for it

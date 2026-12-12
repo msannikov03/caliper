@@ -109,7 +109,13 @@ pub struct Planner {
     collision: CollisionModel,
     cfg: PlannerConfig,
     bounds: Vec<(f64, f64)>,
+    /// A rule every configuration keeps besides being collision-free (see
+    /// [`Planner::with_rule`]).
+    rule: Option<Rule>,
 }
+
+/// A configuration rule a [`Planner`] keeps: `true` where `q` is allowed.
+type Rule = Box<dyn Fn(&[f64]) -> bool + Send + Sync>;
 
 impl Planner {
     /// Build a planner. `scene` holds the world obstacles (ground/boxes); `cfg`
@@ -124,7 +130,30 @@ impl Planner {
             collision,
             cfg,
             bounds,
+            rule: None,
         }
+    }
+
+    /// Also refuse every configuration `rule` refuses: for what the collision
+    /// model cannot say (a margin kept by some pairs only, the world for some
+    /// links only). Planning, smoothing, endpoints and
+    /// [`verify_path`](Self::verify_path) all keep it.
+    pub fn with_rule(mut self, rule: impl Fn(&[f64]) -> bool + Send + Sync + 'static) -> Self {
+        self.rule = Some(Box::new(rule));
+        self
+    }
+
+    /// Keep joint `j` at `v`: sampled only there, so a path moves it nowhere
+    /// (its endpoints must have it there too). Out of range: no change.
+    pub fn holding_joint(mut self, j: usize, v: f64) -> Self {
+        if let Some(b) = self.bounds.get_mut(j) {
+            *b = (v, v);
+        }
+        self
+    }
+
+    fn rule_keeps(&self, q: &[f64]) -> bool {
+        self.rule.as_ref().is_none_or(|r| r(q))
     }
 
     pub fn ndof(&self) -> usize {
@@ -416,15 +445,16 @@ impl Planner {
     }
 
     fn check_endpoint(&self, q: &[f64], is_start: bool) -> Result<(), PlanError> {
+        let fail = |msg: String| {
+            Err(if is_start {
+                PlanError::StartInCollision(msg)
+            } else {
+                PlanError::GoalInCollision(msg)
+            })
+        };
         match self.collision.query(q) {
-            Ok(r) if r.has_collision() => {
-                let msg = format!("frames {:?}", r.colliding_frames);
-                Err(if is_start {
-                    PlanError::StartInCollision(msg)
-                } else {
-                    PlanError::GoalInCollision(msg)
-                })
-            }
+            Ok(r) if r.has_collision() => fail(format!("frames {:?}", r.colliding_frames)),
+            Ok(_) if !self.rule_keeps(q) => fail("refused by the planner's rule".into()),
             Ok(_) => Ok(()),
             Err(e) => Err(PlanError::Collision(e.to_string())),
         }
@@ -438,6 +468,7 @@ impl Planner {
             .query(q)
             .map(|r| !r.has_collision())
             .unwrap_or(false)
+            && self.rule_keeps(q)
     }
 
     fn motion_valid(&self, a: &[f64], b: &[f64]) -> bool {

@@ -1417,8 +1417,18 @@ fn run_load_on(
     // there and loaded there (a press then checks it against that), not where
     // the plan has it
     let mut samples = samples;
-    if let Some(q) = measured_of(st, session_id) {
-        hold_undriven(&mut samples, &drive, &q)?;
+    match measured_of(st, session_id) {
+        Some(q) => hold_undriven(&mut samples, &drive, &q)?,
+        // no reading to check them at (no gate yet, or no such session): not
+        // left to the session's answer, which a gate made meanwhile would not
+        // refuse
+        None if drive.contains(&false) => {
+            return Err(
+                "the arm has no reading yet to check the joints this plan does not drive: plan again"
+                    .into(),
+            );
+        }
+        None => {}
     }
     crate::path_collision(&model, &samples)?;
     // a newer plan was asked for while this one was checked (the session's
@@ -2132,6 +2142,31 @@ mod tests {
     // in the plan, it loads and runs. Refused before the check, as the
     // session would: a plan moving it, or one 0.5 rad off (a run's start
     // allows 2°).
+    #[test]
+    fn a_plan_not_driving_a_joint_is_refused_with_no_reading_to_check_it_at() {
+        // Gemini 12 Dec: skipped, the check was left to the session's answer,
+        // which a gate made meanwhile would not give
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let plan = vec![vec![0.0; 6], vec![0.1, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        let e = run_load_on(
+            &state,
+            7,
+            1,
+            plan.clone(),
+            0.02,
+            vec![true, true, true, true, true, false],
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "the arm has no reading yet to check the joints this plan does not drive: plan again"
+        );
+        // every joint driven: nothing to hold, the session's answer says it
+        let e = run_load_on(&state, 7, 1, plan, 0.02, vec![true; 6]).unwrap_err();
+        assert!(!e.contains("no reading yet"), "{e}");
+    }
+
     #[test]
     fn a_session_says_its_soft_limits_once_it_can_jog() {
         let state = AppState::default();

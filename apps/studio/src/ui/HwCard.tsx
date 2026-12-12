@@ -210,8 +210,9 @@ function Connected() {
   const torqueMeans = `${askAgain ? "confirm " : ""}${c.torque.keep ? "keep" : c.torque.on ? "on" : "off"}`;
   const pointerAs = useRef<string | null>(null);
   const keyAs = useRef<string | null>(null);
-  // the activation keys gone down on this button and not up yet
-  const keysDown = useRef(new Set<string>());
+  // the activation keys gone down on this button and not up yet, each with
+  // what the button meant as it went down
+  const keysDown = useRef(new Map<string, string>());
   const onTorque = (e: React.MouseEvent) => {
     const from = e.detail > 0 ? pointerAs : keyAs;
     const began = from.current;
@@ -276,14 +277,18 @@ function Connected() {
               e.preventDefault();
               return;
             }
-            keysDown.current.add(e.key);
+            keysDown.current.set(e.key, torqueMeans);
             keyAs.current = torqueMeans;
           }}
           onKeyUp={(e) => {
             if (!isKey(e.key)) return;
             // a key that went down elsewhere does not click here (Space
-            // clicks at its release in WebView2)
-            if (!keysDown.current.delete(e.key)) e.preventDefault();
+            // clicks at its release in WebView2), nor one that went down
+            // when the button meant something else (Space held over another
+            // key's click: the first click asked, so its release would answer)
+            const began = keysDown.current.get(e.key);
+            keysDown.current.delete(e.key);
+            if (began === undefined || began !== torqueMeans) e.preventDefault();
           }}
           // a key press ends with the focus; a pointer's does not (it clicks
           // where it is let go)

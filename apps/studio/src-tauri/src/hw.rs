@@ -1889,8 +1889,10 @@ mod tests {
         out.until("the run at its end", at_end);
         let log = run_log_of(&state, sid, 7).unwrap();
         let r = crate::run_report::report(7, &log, REPORT_POINTS);
+        // rows while held, one a read (100 Hz if the bus keeps up; a loaded CI
+        // runner read 18 in 0.6 s), not the read rate
         assert!(
-            r.rows > 20 && r.held > 0.2 && !r.truncated,
+            r.rows >= 10 && r.held > 0.2 && !r.truncated,
             "{} rows, {} s",
             r.rows,
             r.held

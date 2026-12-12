@@ -305,18 +305,29 @@ function JogSpeed({ title = "how fast a held − / + turns its joint" }: { title
   const draftRef = useRef<number | null>(null);
   draftRef.current = draft;
   const committing = useRef(false);
+  const again = useRef(false);
   const commit = useCallback(async () => {
     const v = draftRef.current;
-    if (v === null || committing.current) return;
+    if (v === null) return;
+    if (committing.current) {
+      // let go (or a key) while one goes out: sent after it, as it is then
+      again.current = true;
+      return;
+    }
     committing.current = true;
+    again.current = false;
     try {
       await useStore.getState().hwSetJogSpeed(v);
     } finally {
       committing.current = false;
       setDraft((cur) => (cur === v ? null : cur));
     }
-    // moved again (an arrow key) while that went out: this one too
-    if (draftRef.current !== null && draftRef.current !== v) void commit();
+    // only a commit asked for meanwhile: a drag still on is sent when let go
+    // (one mid-drag would set a speed passed over on the way)
+    if (again.current) {
+      again.current = false;
+      if (draftRef.current !== null && draftRef.current !== v) void commit();
+    }
   }, []);
   const dragging = draft !== null;
   // let go anywhere, on the slider or off it
@@ -752,11 +763,12 @@ function RunBar() {
   const hwRunPlan = useStore((s) => s.hwRunPlan);
   const traj = useStore((s) => s.traj);
   const hwJogSpeed = useStore((s) => s.hwJogSpeed);
-  const q = useStore((s) => s.q);
-  const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed, q });
+  const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed });
   if (v.state === "none") return null;
-  // the arm clearly off the plan where it stopped: said before a press
+  // a hold the session would refuse from where the arm is: said before a press
   const blocked = hwMoveBlocked(hw) ?? (v.state === "ready" ? v.off : null);
+  // run no faster than its own timing: a slow plan peaks below the speed
+  const peak = Math.min(hwJogSpeed, ((hw?.jog?.run?.peak ?? Infinity) * 180) / Math.PI);
   let note: string;
   let bad = false;
   let pct = 0;
@@ -785,7 +797,7 @@ function RunBar() {
       else if (blocked !== null) note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
       else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
       // the fastest joint peaks at the speed: a smooth move averages less
-      else note = `about ${v.secs.toFixed(1)} s, its fastest joint peaking at ${hwJogSpeed}°/s · hold Run, let go to stop`;
+      else note = `about ${v.secs.toFixed(1)} s, its fastest joint peaking at ${Number(peak.toFixed(1))}°/s · hold Run, let go to stop`;
     }
   }
   const can = (v.state === "ready" || v.state === "running") && blocked === null;

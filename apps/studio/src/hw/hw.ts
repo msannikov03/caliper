@@ -141,6 +141,10 @@ export interface HwRun {
   /** its fastest driven joint, rad/s of its own timing: at a jog speed below
    *  it, the run takes its time × peak ÷ speed */
   peak: number;
+  /** why a new hold would be refused from where the arm is, in the words a
+   *  press is refused with (the session's own check); null when it would run,
+   *  or it is held, or done */
+  off?: string | null;
 }
 
 /** A held "go to" (hold-to-run, a straight line in joint space). */

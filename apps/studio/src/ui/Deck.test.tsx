@@ -450,11 +450,14 @@ describe("jogging a real arm (hold-to-run)", () => {
     setSpeed.mockImplementation(() => new Promise<void>((ok) => (done = ok)));
     render();
     const slider = drag("45");
+    slider.focus();
+    expect(document.activeElement).toBe(slider);
     act(() => void slider.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true })));
     expect(setSpeed).toHaveBeenCalledWith(45);
     S.hwBusy = true;
     render();
     expect(slider.disabled).toBe(false);
+    expect(document.activeElement).toBe(slider);
     drag("50");
     act(() => void slider.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true })));
     expect(setSpeed).toHaveBeenCalledTimes(1);
@@ -462,6 +465,26 @@ describe("jogging a real arm (hold-to-run)", () => {
     await act(async () => done());
     expect(setSpeed).toHaveBeenCalledTimes(2);
     expect(setSpeed).toHaveBeenLastCalledWith(50);
+    setSpeed.mockImplementation(async () => {});
+  });
+
+  // a value passed over on the way was sent (Codex 11 Dec): dragged on
+  // while one went out, the next goes when let go, as it is then
+  it("dragged on while its speed goes out, nothing more is sent until let go", async () => {
+    let done: () => void = () => {};
+    setSpeed.mockImplementation(() => new Promise<void>((ok) => (done = ok)));
+    render();
+    const slider = drag("45");
+    fire(slider, "pointerup");
+    expect(setSpeed).toHaveBeenCalledWith(45);
+    drag("85");
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(1);
+    drag("30");
+    act(() => void window.dispatchEvent(new MouseEvent("pointerup")));
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(2);
+    expect(setSpeed).toHaveBeenLastCalledWith(30);
     setSpeed.mockImplementation(async () => {});
   });
 
@@ -572,7 +595,8 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     // fastest joint 0.1 rad/s, under the 30°/s jog speed: the plan's 2 s
     S.hw = arm(run({ peak: 0.1 }));
     render();
-    expect(note()).toBe("about 2.0 s, its fastest joint peaking at 30°/s · hold Run, let go to stop");
+    // and its fastest joint peaks at its own 0.1 rad/s, not the 30°/s
+    expect(note()).toBe("about 2.0 s, its fastest joint peaking at 5.7°/s · hold Run, let go to stop");
   });
 
   it("checking, refused (why), or dropped by the arm: Run is off", () => {
@@ -622,22 +646,20 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
 
   // moved away (Go home) after a part run: said before a press, Run off
   // (pressed, it was refused with the same words, driven 11 Dec)
-  it("an arm clearly off the plan where it stopped: Run is off, and the note says why", () => {
-    const rows = [
-      [0, 0, 0, 0, 0, 0],
-      [0.4, 0, 0, 0, 0, 0],
-      [0.8, 0, 0, 0, 0, 0],
-    ];
-    const plan = { ...T, q: rows, dt: 0.2 };
-    S.traj = plan;
-    S.hwRunPlan = { id: 3, traj: plan, status: "ready", why: null, seen: true, refusal: null };
-    S.hw = arm(run({ t: 0.2, duration: 0.4 }));
-    S.q = [0, 0, 0, 0, 0, 0];
+  it("a hold the session would refuse from where the arm is: Run is off, and the note says why", () => {
+    const why = "the arm left the plan's path (joint 1 is 22.9° off it): plan again";
+    S.hw = arm(run({ t: 1, off: why }));
     render();
     expect(runBtn().disabled).toBe(true);
-    expect(note()).toBe("stopped at 50% · the arm left the plan's path (joint 1 is 22.9° off it): plan again");
-    // back where it stopped: on again
-    S.q = [0.4, 0, 0, 0, 0, 0];
+    expect(note()).toBe(`stopped at 50% · ${why}`);
+    // at the start, said alone
+    const start = "the arm is not at the plan's start (joint 2 is 3.0° off it): plan from where it is";
+    S.hw = arm(run({ t: 0, off: start }));
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(note()).toBe(start);
+    // back on it: on again
+    S.hw = arm(run({ t: 1, off: null }));
     render();
     expect(runBtn().disabled).toBe(false);
     expect(note()).toBe("stopped at 50% · hold Run to go on");

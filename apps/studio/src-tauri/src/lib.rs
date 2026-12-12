@@ -1292,11 +1292,12 @@ fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, 
     if !why.starts_with("the plan takes") {
         return Err(why);
     }
-    if why.contains("at its end") {
-        return Err(format!("{why}: the goal itself is refused, pick another"));
-    }
     let rules = Arc::new(ArmRules::new(model)?);
     let close = rules.start(&req.q_start)?;
+    // the goal itself refused: no way around helps
+    if let Err(e) = rules.check(&req.q_goal, &mut close.clone(), "at its end") {
+        return Err(format!("{e}: pick another goal"));
+    }
     let mut last = String::new();
     for seed in ARM_PLAN_SEEDS {
         let cfg = PlannerConfig {

@@ -324,6 +324,21 @@ describe("jogging a real arm (hold-to-run)", () => {
     expect(clear).toHaveBeenCalledTimes(1);
   });
 
+  it("a latch whose hold is tried again, or with a motor let go, is not said to hold the arm", () => {
+    const why = "joint 1 is 12.0° from where it was sent";
+    const cases: [boolean | undefined, string, string][] = [
+      [undefined, why, `${why} · held where it is`],
+      [true, why, `${why} · held where it is`],
+      [false, `${why}; holding it failed (no answer): trying again`, `${why}; holding it failed (no answer): trying again`],
+      [false, "joint 1 (shoulder_pan) reports an overload", "joint 1 (shoulder_pan) reports an overload · a motor let go"],
+    ];
+    for (const [held, latched, said] of cases) {
+      S.hw = { ...holdingArm, enabled: false, jog: { speedDeg: 30, latched, held, joint: null } };
+      render();
+      expect(host.querySelector(".deck-latch")?.textContent, String(held)).toBe(said);
+    }
+  });
+
   it("a latch is not shown as holding the arm once it is limp, stopped or checked", () => {
     const latched = { speedDeg: 30, latched: "joint 3 is 12.0° from where it was sent", joint: null };
     for (const p of [{ holding: false }, { estopped: true }, { check: { final: false, rows: [], error: null } }]) {

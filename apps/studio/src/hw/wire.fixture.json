@@ -217,6 +217,7 @@
     ],
     "holding": false,
     "jog": {
+      "held": true,
       "joint": null,
       "latched": "joint 2 is 12.0° from where it was sent",
       "run": null,
@@ -398,6 +399,7 @@
     ],
     "holding": true,
     "jog": {
+      "held": true,
       "joint": null,
       "latched": null,
       "run": null,
@@ -647,6 +649,7 @@
     ],
     "holding": true,
     "jog": {
+      "held": true,
       "joint": null,
       "latched": null,
       "run": {
@@ -777,6 +780,7 @@
     ],
     "holding": true,
     "jog": {
+      "held": true,
       "joint": 2,
       "latched": null,
       "run": null,

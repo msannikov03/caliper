@@ -242,6 +242,10 @@ pub struct JogDto {
     pub(crate) speed_deg: f64,
     /// Why jogging stopped and the arm is held where it is: Clear to go on.
     pub(crate) latched: Option<String>,
+    /// The latch's hold went through and no motor is known off: the arm is
+    /// held where it is (false while the hold is tried again, or a motor let
+    /// go).
+    pub(crate) held: bool,
     /// The joint being jogged, if one is.
     pub(crate) joint: Option<usize>,
     /// The pose a held "go to" heads for, if one is held.
@@ -506,6 +510,7 @@ impl LinkState {
         Some(JogDto {
             speed_deg: self.jog_speed_deg,
             latched: g.jog.latched().map(str::to_string),
+            held: self.all_hold && !matches!(g.hold, LatchHold::Retry { .. }),
             joint: g.jog.jogging().map(|(j, _)| j),
             target: g.jog.arrived(g.monitor.last()).map(|arrived| TargetDto {
                 arrived,
@@ -555,6 +560,13 @@ impl LinkState {
     }
 
     /// Torque on went through and Stop has not latched since.
+    /// Whether a press is held, so goals go out every tick: the torque is
+    /// then read every tick too, before the goal (a goal would turn a servo
+    /// that reset, or tripped, on again unseen).
+    pub(crate) fn moving(&self) -> bool {
+        self.gate.as_ref().is_some_and(|g| g.jog.pressed())
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
         matches!(&self.link, Some(Link::Arm(b)) if b.is_enabled())
     }
@@ -1850,6 +1862,7 @@ mod tests {
         let (own, _) = why.split_once("; holding it failed").expect(&why);
         assert!(own.starts_with("joint 1 is "), "{why}");
         assert!(why.ends_with(": trying again"), "{why}");
+        assert!(!l.jog().unwrap().held, "not held while tried again");
         let s = arm.snapshot(0);
         assert!(s.goal - s.present > 40, "left pushing: {s:?}");
         // still deaf at the next try: still trying, still said; a motor
@@ -2016,6 +2029,7 @@ mod tests {
         arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
         hold_for(&mut l, 1, 0, 1, 2.0).unwrap_err();
         assert!(l.jog().unwrap().latched.is_some());
+        assert!(l.jog().unwrap().held, "the latch's hold went through");
         let mut probe = FeetechBus::virtual_so101(&arm);
         probe.write_register(4, "torque_enable", 0).unwrap();
         l.serve(HwRequest::JogClear, true).unwrap();
@@ -2049,6 +2063,7 @@ mod tests {
             l.jog().unwrap().latched.as_deref(),
             Some("joint 1 (shoulder_pan) reports an overload")
         );
+        assert!(!l.jog().unwrap().held, "a motor let go: not all of it held");
         let s = arm.snapshot(0);
         assert!((s.goal - s.present).abs() <= 2, "held: {s:?}");
         l.serve(HwRequest::JogClear, false).unwrap();

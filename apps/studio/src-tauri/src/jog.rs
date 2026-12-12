@@ -661,6 +661,11 @@ impl Jog {
         self.over
     }
 
+    /// Whether a press is held (a joint, a target or a run): goals go out.
+    pub fn pressed(&self) -> bool {
+        self.press.is_some()
+    }
+
     /// The joint and direction held, if any.
     pub fn jogging(&self) -> Option<(usize, i8)> {
         match self.press.as_ref()?.motion {
@@ -708,6 +713,8 @@ impl Jog {
             return JogStep::Idle;
         }
         if let Some(why) = self.following_error(last, measured) {
+            // a run's report keeps the row that latched it (its largest gap)
+            self.log_run_row(dt, last, measured);
             self.end_press();
             self.latched = Some(why.clone());
             return JogStep::Latch(why);
@@ -744,15 +751,7 @@ impl Jog {
             // the row: the goal last sent and the reading, as the latch above
             // judged them; a hold's first tick adds no time (the gap before it
             // was not held)
-            let start = run.logged != Some(p.hold);
-            run.logged = Some(p.hold);
-            let held = run
-                .log
-                .held
-                .last()
-                .map_or(0.0, |h| if start { *h } else { h + elapsed });
-            run.log
-                .write(self.log_cap, start, held, run.t, last, measured);
+            Self::write_row(run, p.hold, elapsed, self.log_cap, last, measured);
             let aim = run.aim(run.t);
             let off = far(&aim, last);
             if off > ARRIVED {
@@ -825,6 +824,36 @@ impl Jog {
     }
 
     /// Why the arm is not where it was sent, if it is not.
+    /// One row of `run`'s log for hold `hold`, `elapsed` after the last.
+    fn write_row(
+        run: &mut Run,
+        hold: u64,
+        elapsed: f64,
+        cap: usize,
+        last: &[f64],
+        measured: &[f64],
+    ) {
+        let start = run.logged != Some(hold);
+        run.logged = Some(hold);
+        let held = run
+            .log
+            .held
+            .last()
+            .map_or(0.0, |h| if start { *h } else { h + elapsed });
+        run.log.write(cap, start, held, run.t, last, measured);
+    }
+
+    /// The row a held run logs at a tick that latches it.
+    fn log_run_row(&mut self, dt: f64, last: &[f64], measured: &[f64]) {
+        let Some(p) = &self.press else { return };
+        let Motion::Run(id) = p.motion else { return };
+        let elapsed = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let hold = p.hold;
+        if let Some(run) = self.run.as_mut().filter(|r| r.id == id) {
+            Self::write_row(run, hold, elapsed, self.log_cap, last, measured);
+        }
+    }
+
     fn following_error(&self, last: &[f64], measured: &[f64]) -> Option<String> {
         let n = self.hard.len();
         if last.len() != n || measured.len() != n {
@@ -1814,6 +1843,14 @@ mod tests {
                 JogStep::Latch(why) => {
                     assert!(why.contains("joint 6"), "{why}");
                     assert!(!j.run().unwrap().running);
+                    // the row that latched it is in its log: the report's
+                    // largest gap is the one that stopped it
+                    let log = j.run_log(9).unwrap();
+                    let n = log.rows();
+                    assert_eq!(log.goal[(n - 1) * 6..n * 6], sent[..]);
+                    assert_eq!(log.measured[(n - 1) * 6 + 5], 0.18);
+                    let gap = (sent[5] - 0.18).abs();
+                    assert!(gap > 0.1, "{gap}");
                     return;
                 }
                 step => {

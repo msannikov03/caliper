@@ -1120,6 +1120,16 @@ struct PlanMoveToPoseReq {
 
 /// Bake every frame's world matrix along the trajectory so the UI plays back
 /// render-only (no per-frame engine round-trips). Uses the SAME FK as get_frames.
+/// A sample period that can be sampled with: dt<=0/NaN would make the count
+/// overflow or allocate unbounded.
+fn sample_dt(dt: f64) -> f64 {
+    if dt.is_finite() && dt > 1e-4 {
+        dt.min(10.0)
+    } else {
+        0.02
+    }
+}
+
 fn sample_to_dto(
     model: &Model,
     traj: &caliper::motion::Trajectory,
@@ -1127,12 +1137,7 @@ fn sample_to_dto(
     tip: usize,
     kind: &str,
 ) -> Result<TrajectoryDto, String> {
-    // clamp the sample period: dt<=0/NaN would make n overflow / allocate unbounded.
-    let dt = if dt.is_finite() && dt > 1e-4 {
-        dt.min(10.0)
-    } else {
-        0.02
-    };
+    let dt = sample_dt(dt);
     let dur = traj.duration();
     let n = ((dur / dt).ceil() as usize).max(1) + 1;
     let mut times = vec![];
@@ -1246,6 +1251,14 @@ fn plan_move_j(
     )
 }
 
+/// Joint `j`'s limits 3° in (the arm session's soft limits are at least as
+/// far in, from the calibration's range too), if it has limits that wide.
+fn keep_inside(model: &Model, j: usize) -> Option<(f64, f64)> {
+    let (lo, hi) = model.limits[j]?;
+    let m = crate::hw_link::JOG_MARGIN_DEG.to_radians();
+    (hi - lo > 2.0 * m).then_some((lo + m, hi - m))
+}
+
 /// Seeds tried in turn for a way around (each plan is the same every time).
 const ARM_PLAN_SEEDS: [u64; 3] = [0xCA11, 0x5EED, 0xB0B];
 
@@ -1284,7 +1297,7 @@ fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, 
             j + 1
         ));
     }
-    let dt = req.dt.unwrap_or(0.02);
+    let dt = sample_dt(req.dt.unwrap_or(0.02));
     let limits = default_limits(model)?;
     let tip = model.tip_frame();
     let traj = move_j(model, &req.q_start, &req.q_goal, &limits).map_err(|e| e.to_string())?;
@@ -1314,8 +1327,16 @@ fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, 
         let (r, c) = (rules.clone(), close.clone());
         let mut planner = Planner::new(Arc::new(model.clone()), WorldScene::new(), cfg)
             .with_rule(move |q| r.check(q, &mut c.clone(), "").is_ok());
-        for j in (0..n).filter(|&j| !req.drive[j]) {
-            planner = planner.holding_joint(j, req.q_start[j]);
+        for j in 0..n {
+            planner = if !req.drive[j] {
+                planner.holding_joint(j, req.q_start[j])
+            } else if let Some((lo, hi)) = keep_inside(model, j) {
+                // inside the session's soft limits, which are as far in
+                planner.bounding_joint(j, lo, hi)
+            } else {
+                Ok(planner)
+            }
+            .map_err(|e| e.to_string())?;
         }
         let path = match planner.plan(&req.q_start, &req.q_goal) {
             Ok(p) => p,

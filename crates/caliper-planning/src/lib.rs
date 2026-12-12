@@ -144,12 +144,31 @@ impl Planner {
     }
 
     /// Keep joint `j` at `v`: sampled only there, so a path moves it nowhere
-    /// (its endpoints must have it there too). Out of range: no change.
-    pub fn holding_joint(mut self, j: usize, v: f64) -> Self {
+    /// (its endpoints must have it there too). See [`bounding_joint`](Self::bounding_joint).
+    pub fn holding_joint(self, j: usize, v: f64) -> Result<Self, PlanError> {
+        self.bounding_joint(j, v, v)
+    }
+
+    /// Keep joint `j` within `[lo, hi]`, inside its bounds: sampled only
+    /// there, and an endpoint outside it is refused. A range not finite, or
+    /// not inside the joint's bounds, is refused; a joint the robot has not
+    /// is left as it is.
+    pub fn bounding_joint(mut self, j: usize, lo: f64, hi: f64) -> Result<Self, PlanError> {
         if let Some(b) = self.bounds.get_mut(j) {
-            *b = (v, v);
+            for value in [lo, hi] {
+                if !(value.is_finite() && b.0 <= value && value <= b.1) || lo > hi {
+                    return Err(PlanError::OutOfBounds {
+                        which: "kept range",
+                        joint: j,
+                        value,
+                        lo: b.0,
+                        hi: b.1,
+                    });
+                }
+            }
+            *b = (lo, hi);
         }
-        self
+        Ok(self)
     }
 
     fn rule_keeps(&self, q: &[f64]) -> bool {
@@ -584,7 +603,8 @@ mod tests {
         let wall = |q: &[f64]| (q[0] - 0.2).abs() >= 0.05 || q[1] < -0.3;
         let p = arm_planner(WorldScene::new())
             .with_rule(wall)
-            .holding_joint(2, 0.1);
+            .holding_joint(2, 0.1)
+            .unwrap();
         let (start, goal) = (vec![0.0, 0.0, 0.1], vec![0.4, 0.0, 0.1]);
         assert!(!p.verify_path(&[start.clone(), goal.clone()]));
         let path = p.plan(&start, &goal).unwrap();
@@ -615,8 +635,27 @@ mod tests {
             Err(PlanError::OutOfBounds { .. })
         ));
         // a joint the robot has not: nothing held
-        let q = arm_planner(WorldScene::new()).holding_joint(9, 0.0);
+        let q = arm_planner(WorldScene::new())
+            .holding_joint(9, 0.0)
+            .unwrap();
         assert!(q.plan(&start, &[0.4, -0.4, 0.4]).is_ok());
+        // held or kept past the joint's limits (±3.3), or at no number: refused
+        for (lo, hi) in [(4.0, 4.0), (f64::NAN, f64::NAN), (-4.0, 0.0), (0.2, 0.1)] {
+            assert!(matches!(
+                arm_planner(WorldScene::new()).bounding_joint(0, lo, hi),
+                Err(PlanError::OutOfBounds { joint: 0, .. })
+            ));
+        }
+        // kept inside: an end outside the range is refused, a path stays in it
+        let k = arm_planner(WorldScene::new())
+            .bounding_joint(1, -0.5, 0.5)
+            .unwrap();
+        assert!(matches!(
+            k.plan(&start, &[0.4, -0.6, 0.4]),
+            Err(PlanError::OutOfBounds { .. })
+        ));
+        let path = k.plan(&start, &[0.4, -0.4, 0.4]).unwrap();
+        assert!(path.iter().all(|q| (-0.5..=0.5).contains(&q[1])));
     }
 
     #[test]

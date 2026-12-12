@@ -965,10 +965,12 @@ pub(crate) fn connect_on<E: HwEmitter>(
         return Err(called_off());
     }
     let link = match open(&req, cal, state)? {
-        // a Stop never cleared outlives the session it latched on, and the hold
+        // a Stop or a jog latch never cleared outlives the session it latched
+        // on, and the hold
         // the session before kept on this arm is taken over
         Ok(l) => l
             .remembering_stop(stop_memo_for(state, &req.port))
+            .remembering_latch(latch_memo_for(state, &req.port))
             .taking_over_hold(state.hw_left_held.clone(), &req.port),
         Err(refused) => return Ok(refused),
     };
@@ -1132,6 +1134,16 @@ fn stop_memo_for(st: &AppState, port: &str) -> Arc<AtomicBool> {
         st.hw_stopped_virtual.clone()
     } else {
         st.hw_stopped_real.clone()
+    }
+}
+
+/// The app's memory of a jog or run latch on this kind of arm, as
+/// [`stop_memo_for`].
+fn latch_memo_for(st: &AppState, port: &str) -> crate::hw_link::LatchMemo {
+    if port == VIRTUAL {
+        st.hw_latch_virtual.clone()
+    } else {
+        st.hw_latch_real.clone()
     }
 }
 
@@ -2956,6 +2968,74 @@ mod tests {
         out.until("free", |s| !s.estopped);
         ask(&state, Some(sid), HwRequest::TorqueOff).unwrap();
         disconnect(&state).unwrap();
+    }
+
+    // A jog latch not cleared is kept across a reconnect, a Stop with it: the
+    // next session's jog starts latched, and Clear (after Clear stop) only
+    // unlatches. The virtual arm's memory is its own.
+    #[test]
+    fn a_jog_latch_is_kept_across_a_reconnect_until_cleared() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("a first state", |_| true);
+        let arm = state.hw_virtual.lock().unwrap().as_ref().unwrap().0.clone();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("jogging ready", |s| s.enabled && s.jog.is_some());
+        // a stop just past the joint: pressed on, as the UI does, until the
+        // joint cannot follow
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        let jog = HwRequest::Jog {
+            hold: 1,
+            joint: 0,
+            dir: 1,
+        };
+        let mut k = 0;
+        let e = loop {
+            match ask(&state, Some(sid), jog.clone()) {
+                Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => break e,
+            }
+            k += 1;
+            assert!(k < 60, "never latched");
+        };
+        assert!(e.ends_with("clear it first"), "{e}");
+        let latched = |s: &HwStateEvent| s.jog.as_ref().and_then(|j| j.latched.clone());
+        let why = latched(&out.until("latched", |s| latched(s).is_some())).unwrap();
+        ask(&state, Some(sid), HwRequest::Stop).unwrap();
+        disconnect(&state).unwrap();
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        let st = out.until("stopped, the jog latched", |s| {
+            s.estopped && latched(s).is_some()
+        });
+        assert_eq!(latched(&st).as_deref(), Some(why.as_str()));
+        let e = ask(&state, Some(sid), HwRequest::JogClear).unwrap_err();
+        assert!(e.contains("Stop is latched"), "{e}");
+        ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
+        let e = ask(&state, Some(sid), jog.clone()).unwrap_err();
+        assert!(e.ends_with("clear it first"), "{e}");
+        ask(&state, Some(sid), HwRequest::JogClear).unwrap();
+        let st = out.until("unlatched", |s| s.jog.is_some() && latched(s).is_none());
+        assert!(!st.enabled, "Clear turned nothing on");
+        disconnect(&state).unwrap();
+        let out = Collect::default();
+        connect_on(&state, virt(), out.clone()).unwrap();
+        let st = out.until("a jog", |s| s.jog.is_some());
+        assert_eq!(latched(&st), None, "cleared for good");
+        disconnect(&state).unwrap();
+        assert!(latch_memo_for(&state, "COM3").lock().unwrap().is_none());
+        assert!(!Arc::ptr_eq(
+            &latch_memo_for(&state, VIRTUAL),
+            &latch_memo_for(&state, "/dev/ttyACM0")
+        ));
     }
 
     // A Stop pressed as its session ends (its last drain past) is still kept:

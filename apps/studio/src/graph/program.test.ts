@@ -55,5 +55,10 @@ describe("the graph's program", () => {
     });
     expect(graphProgramFor(s({ robot: { name: "panda" } }))).toMatchObject({ short: "changed: run it again" });
     expect(graphProgramFor(s({ robot: null }))).toMatchObject({ short: "changed: run it again" });
+    // a run with two Views, one deleted since: run it again, not "needs one"
+    const twoViews = [...NODES, node("v2", "view", {})];
+    const ran = { traj: TRAJ, key: graphKey(twoViews, EDGES, "so101"), views: 2 };
+    expect(graphProgramFor(s({ graphProgram: ran }))).toMatchObject({ short: "changed: run it again" });
+    expect(graphProgramFor(s({ graphProgram: ran, graphNodes: twoViews }))).toMatchObject({ short: "needs one View" });
   });
 });

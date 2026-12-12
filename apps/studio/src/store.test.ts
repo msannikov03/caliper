@@ -1137,6 +1137,20 @@ describe("a graph run's program (what Motion runs on the arm)", () => {
     await useStore.getState().runGraph();
     expect(useStore.getState().graphProgram).toBeNull();
   });
+
+  it("an edit while the graph runs leaves the program it returns stale", async () => {
+    const { graphProgramFor } = await import("./graph/program");
+    const SC = { id: "s", type: "startConfig", position: { x: 0, y: 0 }, data: { kind: "startConfig", params: { q: [0, 0] }, status: "idle" } };
+    useStore.setState({ robot: MOCK_ROBOT, q: [0, 0], graphNodes: [SC, VIEW] as never, graphEdges: [], traj: null });
+    let reply: (r: GraphRunResult) => void = () => {};
+    mockInvoke.mockImplementationOnce(() => new Promise((r) => (reply = r as (r: GraphRunResult) => void)));
+    const running = useStore.getState().runGraph();
+    useStore.getState().updateNodeParams("s", { q: [0.3, 0] });
+    reply({ trajectory: mockTraj(), scopes: [], diagnostics: EMPTY_DIAG });
+    await running;
+    expect(useStore.getState().graphProgram).not.toBeNull();
+    expect(graphProgramFor(useStore.getState())).toMatchObject({ short: "changed: run it again" });
+  });
 });
 
 // ---- live sim session (store side of src/sim/live.ts) ----

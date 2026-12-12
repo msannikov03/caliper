@@ -731,11 +731,12 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     render();
     expect(runBtn().disabled).toBe(false);
     expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
-    // off only at the gripper (Go to leaves it): the session's words, no button
+    // off only at the gripper (a program driving it; Go to leaves it): no
+    // button, the gripper moved in Jog
     const grip = "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is";
     S.hw = arm(run({ t: 0, off: grip }));
     render();
-    expect(note()).toBe(grip);
+    expect(note()).toMatch(/joint 6 is 9.0° off it\): move the gripper to the program's start in Jog/);
     expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
     // a Motion plan (made from where the arm is): no button either
     S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "ready", why: null, seen: true, refusal: null };
@@ -744,6 +745,38 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     render();
     expect(note()).toBe(off);
     expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
+  });
+
+  it("a program's refusals in its own words: its start, the gripper, a start past a soft limit", () => {
+    const G = { ...T, kind: "graph", q: [[0, 0, 0, 0, 0, 0], [0.1, 0, 0, 0, 0, 0]] };
+    Object.assign(S, { traj: G, hwMovePress: vi.fn() });
+    // a press refused off its start (a race: Run is off while it is): not "plan"
+    const off = "the arm is not at the plan's start (joint 3 is 4.0° off it): plan from where it is";
+    S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: off };
+    render();
+    expect(note()).toBe("the arm is not at the plan's start (joint 3 is 4.0° off it): go to its start first");
+    // the session refused it at load: its start past a soft limit
+    const past = "joint 2 reads -106.0°, past its soft limit at -103.1°: jog it inward (or Go to a pose), then plan again";
+    S.hwRunPlan = { id: 3, traj: G, status: "refused", why: past, seen: false, refusal: null };
+    render();
+    expect(note()).toBe(
+      "the program starts joint 2 at -106.0°, past its soft limit at -103.1°: set its start inside it in Graph, then run the graph again",
+    );
+    // a Motion plan: the session's words as they are
+    S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "refused", why: past, seen: false, refusal: null };
+    S.traj = (S.hwRunPlan as { traj: unknown }).traj;
+    render();
+    expect(note()).toBe(past);
+  });
+
+  it("programWords: the gripper off its start is moved in Jog; other words pass", async () => {
+    const { programWords } = await import("./Deck");
+    expect(programWords("the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is")).toBe(
+      "the arm is not at the plan's start (joint 6 is 9.0° off it): move the gripper to the program's start in Jog, then Load it again",
+    );
+    for (const t of ["the arm left the plan's path (joint 1 is 3.4° off it): plan again", "Stop is latched: clear it first", ""]) {
+      expect(programWords(t)).toBe(t);
+    }
   });
 
   it("no tooltip over the note while Run can run, nor from its speed slider", () => {

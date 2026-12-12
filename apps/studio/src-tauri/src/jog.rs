@@ -1930,9 +1930,12 @@ mod tests {
         let mut rest = plan();
         rest[0][1] = -1.85;
         let e = load(&mut j, rest, DT, ARM.to_vec());
-        assert!(
-            e.contains("joint 2 reads -106.0°") && e.contains("jog it inward"),
-            "{e}"
+        // whole: the UI says it for a graph program in its own words
+        // (Deck.tsx programWords parses it)
+        assert_eq!(
+            e,
+            "joint 2 reads -106.0°, past its soft limit at -103.1°: \
+             jog it inward (or Go to a pose), then plan again"
         );
         let mut short = plan();
         short[2].pop();

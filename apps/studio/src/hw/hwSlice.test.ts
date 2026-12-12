@@ -692,6 +692,15 @@ describe("a plan run on the arm", () => {
     await useStore.getState().loadGraphProgram();
     expect(loads()[1].drive).toEqual([true, true, true, true, true, true]);
     expect(useStore.getState().hwRunPlan?.drive).toEqual([true, true, true, true, true, true]);
+    // a program not moving the gripper, set where the arm's is not: the
+    // gripper stays (no goal), so it loads at the arm's, the start not refused
+    const elsewhere = { ...G, q: G.q.map((q) => q.map((v, i) => (i === 5 ? 0 : v))) } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: elsewhere, key, views: 1 } });
+    await useStore.getState().loadGraphProgram();
+    expect(loads()[2].drive[5]).toBe(false);
+    expect(loads()[2].samples.map((q) => q[5])).toEqual(G.q.map(() => READ[5]));
+    expect(loads()[2].samples.map((q) => q.slice(0, 5))).toEqual(G.q.map((q) => q.slice(0, 5)));
+    expect(useStore.getState().traj?.q).toEqual(loads()[2].samples); // the preview is what loads
     // edited since it ran, two Views, or not Motion: nothing loaded
     useStore.setState({ graphProgram: { traj: G, key: key + " ", views: 1 } });
     await useStore.getState().loadGraphProgram();
@@ -699,9 +708,7 @@ describe("a plan run on the arm", () => {
     await useStore.getState().loadGraphProgram();
     useStore.setState({ graphProgram: { traj: G, key, views: 1 }, mode: "jog" });
     await useStore.getState().loadGraphProgram();
-    expect(loads()).toHaveLength(2);
-    s = useStore.getState();
-    expect(s.hwRunPlan?.traj).toBe(grip);
+    expect(loads()).toHaveLength(3);
   });
 
   it("a plan asked for before a program is loaded is not shown over it", async () => {

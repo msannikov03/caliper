@@ -1056,10 +1056,17 @@ export const useStore = create<StudioState>((set, get) => ({
     const p = graphProgramFor(s);
     if (!hwArmPlans(s) || !("traj" in p)) return;
     armPlanSeq += 1; // a plan asked for before this one is not shown over it
+    const drive = planDrive(p.traj);
+    // a gripper it does not drive stays where it is (the session gives it no
+    // goal): its value in the program is the arm's, or the start check would
+    // refuse a gripper the program never moves, and Go to leaves it
+    const g = s.q[GRIPPER];
+    const traj =
+      drive[GRIPPER] === false && p.traj.q.some((q) => q[GRIPPER] !== g) ? withJoint(p.traj, GRIPPER, g) : p.traj;
     stopClock();
-    set({ traj: p.traj, simTraj: null, playhead: 0, playing: false });
+    set({ traj, simTraj: null, playhead: 0, playing: false });
     get().play();
-    await get().hwRunLoad(p.traj, planDrive(p.traj));
+    await get().hwRunLoad(traj, drive);
   },
   async planMoveToPose(name) {
     const { q, robot } = get();
@@ -2777,6 +2784,11 @@ function stopClock() {
 // and loaded (an older one landing after it would take the screen, and the
 // arm, from the plan last asked for).
 let armPlanSeq = 0;
+
+/** `traj` with joint `j` at `v` in every sample (its frames as they were). */
+function withJoint(traj: TrajectoryDto, j: number, v: number): TrajectoryDto {
+  return { ...traj, q: traj.q.map((q) => q.map((x, i) => (i === j ? v : x))) };
+}
 
 async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>) => void, goal: number[]) {
   const s = get();

@@ -949,6 +949,25 @@ function RunChart({ report: r, joint }: { report: HwRunReport; joint: number }) 
  *  hint they end with (for a plan made from where the arm is). */
 const NOT_AT_START = "the arm is not at the plan's start";
 const PLAN_FROM_HERE = ": plan from where it is";
+const PAST_AT_START = /^joint (\d+) reads (\S+), past its soft limit at (\S+): jog it inward \(or Go to a pose\), then plan again$/;
+
+/** The session's words for a plan made from where the arm is, said for a
+ *  graph program (which starts where the graph says): its start is the
+ *  graph's, so the way out is the program's start, not a new plan. The words
+ *  are the session's (jog.rs `Run::off`, `Jog::load`; hw_link tests pin them). */
+export function programWords(text: string): string {
+  if (text.startsWith(NOT_AT_START) && text.endsWith(PLAN_FROM_HERE)) {
+    const way = text.includes(`(joint ${GRIPPER + 1} `)
+      ? ": move the gripper to the program's start in Jog, then Load it again"
+      : ": go to its start first";
+    return text.slice(0, -PLAN_FROM_HERE.length) + way;
+  }
+  const m = PAST_AT_START.exec(text);
+  if (m) {
+    return `the program starts joint ${m[1]} at ${m[2]}, past its soft limit at ${m[3]}: set its start inside it in Graph, then run the graph again`;
+  }
+  return text;
+}
 
 /** Run the plan on screen on the arm, hold-to-run: how far along it is and
  *  how long is left at the jog speed, or why it does not run. Nothing without
@@ -960,19 +979,21 @@ function RunBar() {
   const hwJogSpeed = useStore((s) => s.hwJogSpeed);
   const v = hwRunView({ hw, hwRunPlan, traj, hwJogSpeed });
   if (v.state === "none") return null;
+  // a graph program starts where the graph says, not where the arm is: the
+  // session's words for a plan made from the arm, said for it
+  const program = hwRunPlan?.traj.kind === "graph";
+  const words = (t: string) => (program ? programWords(t) : t);
   // a hold the session would refuse from where the arm is: said before a press
-  let blocked = hwMoveBlocked(hw) ?? (v.state === "ready" ? v.off : null);
-  // a graph program starts where the graph says, not where the arm is: off
-  // its start, the arm goes there (Go to leaves the gripper: one off only at
-  // the gripper keeps the session's words)
   const off = v.state === "ready" ? v.off : null;
-  const start = hwRunPlan?.traj.kind === "graph" && off !== null ? hwRunPlan.traj.q[0] : null;
+  const blocked = hwMoveBlocked(hw) ?? (off === null ? null : words(off));
+  // off its start, the arm goes there, held (Go to leaves the gripper: one
+  // off at the gripper is moved in Jog)
+  const start = program && off !== null ? hwRunPlan!.traj.q[0] : null;
   const toStart =
     start !== null &&
     hwMoveBlocked(hw) === null &&
     !!off?.startsWith(NOT_AT_START) &&
     !off.includes(`(joint ${GRIPPER + 1} `);
-  if (toStart && blocked) blocked = blocked.replace(PLAN_FROM_HERE, ": go to its start first");
   // run no faster than its own timing: a slow plan peaks below the speed
   const peak = Math.min(hwJogSpeed, ((hw?.jog?.run?.peak ?? Infinity) * 180) / Math.PI);
   let note: string;
@@ -983,7 +1004,7 @@ function RunBar() {
       note = "checking its path for collisions…";
       break;
     case "refused":
-      note = v.why;
+      note = words(v.why);
       bad = true;
       break;
     case "dropped":
@@ -996,7 +1017,7 @@ function RunBar() {
       if (v.state === "done") note = "done · plan again for another run";
       else if (v.state === "running") note = `${at}% · ${v.secs.toFixed(1)} s left`;
       else if (v.refusal) {
-        note = v.refusal;
+        note = words(v.refusal);
         bad = true;
       }
       // Run is off: why, not "hold Run"
@@ -1065,6 +1086,8 @@ function useGraphProgram() {
 
 function MotionDeck() {
   const robot = useStore((s) => s.robot);
+  // (a hook: before any return)
+  const program = useGraphProgram();
   const poses = useStore((s) => s.poses);
   const deletePose = useStore((s) => s.deletePose);
   const planMoveToPose = useStore((s) => s.planMoveToPose);
@@ -1089,7 +1112,6 @@ function MotionDeck() {
   const joint = picked ?? (run ? worstJoint(run) : 0);
   const charted = chart && view === "run" && run !== null;
   const go = (q: number[]) => (h: number) => useStore.getState().hwMovePress(h, q);
-  const program = useGraphProgram();
   const home = new Array(robot.ndof).fill(0);
   let hint: ReactNode = <>plan a jerk-limited move to any of them · {kbd("1")} to jog the joints</>;
   if (arm && target) {

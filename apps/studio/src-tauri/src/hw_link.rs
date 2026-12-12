@@ -2018,6 +2018,49 @@ mod tests {
         assert_eq!(r.t, r.duration);
     }
 
+    // A graph program that opens the gripper as the arm pans, driving it
+    // (Motion loads a program's gripper when it moves): loads, runs to its
+    // end on the virtual arm, the gripper where the program left it; the same
+    // samples with the gripper not driven are refused at load, joint 6 named.
+    #[test]
+    fn a_program_driving_the_gripper_runs_it() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        let mut samples = eased(&q0, [0.15, 0.0, 0.0, 0.0, 0.0], 12);
+        let n = samples.len();
+        for (k, q) in samples.iter_mut().enumerate() {
+            q[5] = q0[5] + 0.2 * k as f64 / (n - 1) as f64;
+        }
+        let load = |l: &mut LinkState, id: u64, drive: Vec<bool>| {
+            l.serve(
+                HwRequest::RunLoad {
+                    id,
+                    samples: samples.clone(),
+                    dt: 0.02,
+                    drive,
+                },
+                true,
+            )
+        };
+        let e = load(&mut l, 1, ARM_ONLY.to_vec()).unwrap_err();
+        assert!(e.contains("joint 6"), "{e}");
+        load(&mut l, 2, vec![true; 6]).unwrap();
+        run_plan_for(&mut l, 2, 2, 1.5).unwrap();
+        let r = l.jog().unwrap().run.unwrap();
+        assert_eq!(r.t, r.duration);
+        tick(&mut l, 50);
+        let q = q_now(&mut l);
+        let end = samples.last().unwrap();
+        assert!(
+            (q[5] - end[5]).abs() < 2f64.to_radians(),
+            "{q:?} vs {end:?}"
+        );
+        assert!(
+            (q[0] - end[0]).abs() < 2f64.to_radians(),
+            "{q:?} vs {end:?}"
+        );
+    }
+
     // Off the plan's start, a run is refused and its hold is over; a plan
     // past the soft limits is refused at load, the joint named.
     #[test]

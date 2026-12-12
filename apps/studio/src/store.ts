@@ -22,11 +22,12 @@ import { diagnosticsOk } from "./graph/types";
 import type { KindName } from "./graph/spec";
 import { defaultParams, outPortType, inPortTypes, PORT_COLORS, NODE_SPECS } from "./graph/spec";
 import { serializeGraph, parseGraph } from "./graph/serialize";
+import { graphKey, graphProgramFor, type GraphProgram } from "./graph/program";
 import { hasContactEngine, withProp } from "./sim/props";
 import type { PropKind, PropTrack, SimProp } from "./sim/props";
 import { taskInfoFromDto, taskLiveStartFields } from "./sim/task";
 import type { TaskInfo, TaskSpecDto } from "./sim/task";
-import { armMode, endHwNow, hwArmPlans, hwOwnsPose, hwSlice } from "./hw/hwSlice";
+import { armMode, endHwNow, hwArmPlans, hwOwnsPose, hwSlice, planDrive } from "./hw/hwSlice";
 import { GRIPPER } from "./hw/tipDrag";
 import type { HwSlice } from "./hw/hwSlice";
 import {
@@ -366,6 +367,9 @@ export interface StudioState extends HwSlice {
   planMoveJ: (qGoal: number[]) => Promise<void>;
   planMoveL: (targetColMajor: Mat4, frame?: string) => Promise<void>;
   planMoveToPose: (name: string) => Promise<void>;
+  /** Motion, the arm connected: the graph's program (graphProgramFor) shown
+   *  as the plan and loaded to run, driving the gripper only if it moves it. */
+  loadGraphProgram: () => Promise<void>;
   clearTraj: () => void;
   play: () => void;
   pause: () => void;
@@ -509,6 +513,9 @@ export interface StudioState extends HwSlice {
   graphEdges: CEdge[];
   graphScopes: GraphScope[]; // last run's extracted Scope series
   graphLive: boolean; // when true, Scope charts stream the last run in (live feel)
+  /** the clip the last run showed, with the graph it came from: Motion runs
+   *  it on the arm while the graph is still that one (graph/program.ts) */
+  graphProgram: GraphProgram | null;
   graphBanner: string | null; // red banner: cycles / type mismatch / run error
   graphSaved: string[]; // saved graph names (list_graphs)
   graphName: string;
@@ -695,6 +702,7 @@ export const useStore = create<StudioState>((set, get) => ({
   graphEdges: [],
   graphScopes: [],
   graphLive: false,
+  graphProgram: null,
   graphBanner: null,
   graphSaved: [],
   graphName: "",
@@ -1042,6 +1050,16 @@ export const useStore = create<StudioState>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     }
+  },
+  async loadGraphProgram() {
+    const s = get();
+    const p = graphProgramFor(s);
+    if (!hwArmPlans(s) || !("traj" in p)) return;
+    armPlanSeq += 1; // a plan asked for before this one is not shown over it
+    stopClock();
+    set({ traj: p.traj, simTraj: null, playhead: 0, playing: false });
+    get().play();
+    await get().hwRunLoad(p.traj, planDrive(p.traj));
   },
   async planMoveToPose(name) {
     const { q, robot } = get();
@@ -1744,6 +1762,9 @@ export const useStore = create<StudioState>((set, get) => ({
       })),
     });
     const graphJson = serializeGraph(get().graphNodes, get().graphEdges, get().graphName, robot.name);
+    // the graph as it ran: an edit while it runs leaves its program stale
+    const key = graphKey(get().graphNodes, get().graphEdges, robot.name);
+    const views = get().graphNodes.filter((n) => n.data.kind === "view").length;
     try {
       const res = await invoke<GraphRunResult>("graph_run", { graphJson });
       if (get()._graphRunId !== id) return; // a newer run superseded us
@@ -1763,6 +1784,7 @@ export const useStore = create<StudioState>((set, get) => ({
         })),
       });
       const traj = res.trajectory ?? null;
+      set({ graphProgram: traj ? { traj, key, views } : null });
       if (traj && !hwOwnsPose(get())) {
         // the View sink drives the persistent GL preview via the playback clock
         // (unless an arm connected meanwhile: it owns the pose)
@@ -1776,6 +1798,7 @@ export const useStore = create<StudioState>((set, get) => ({
       }
     } catch (e) {
       if (get()._graphRunId !== id) return;
+      set({ graphProgram: null });
       handleGraphError(e, get, set);
     }
   },
@@ -2105,6 +2128,7 @@ async function adoptRobot(
     graphEdges: [],
     graphScopes: [],
     graphLive: false,
+    graphProgram: null,
     graphBanner: null,
     graphName: "",
     ...extra,

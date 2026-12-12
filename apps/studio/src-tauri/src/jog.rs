@@ -127,6 +127,8 @@ pub struct RunLog {
     pub measured: Vec<f64>,
     /// Rows past the cap were not kept.
     pub truncated: bool,
+    /// The joints the run drove (the others held where they were).
+    pub drive: Vec<bool>,
 }
 
 impl RunLog {
@@ -503,13 +505,14 @@ impl Jog {
             id,
             samples,
             dt,
-            drive,
             peak,
             t: 0.0,
             log: RunLog {
                 n,
+                drive: drive.clone(),
                 ..RunLog::default()
             },
+            drive,
             logged: None,
         });
         Ok(())
@@ -1786,6 +1789,43 @@ mod tests {
         assert!(!r.running && r.t == t);
     }
 
+    // A program closing the gripper on something (it drives the gripper): the
+    // gripper stops, its goal goes on, and past the lag limit the run latches,
+    // joint 6 named; the arm joints, on their path, never did. (Decision 8: a
+    // grip ends the run; a grip step a program goes on from is decision 15.)
+    #[test]
+    fn a_driven_gripper_that_stops_on_something_latches_the_run() {
+        let mut j = jog();
+        let close: Vec<Vec<f64>> = (0..30)
+            .map(|k| vec![0.01 * k as f64, 0.0, 0.0, 0.0, 0.0, 0.2 - 0.02 * k as f64])
+            .collect();
+        j.load(9, close.clone(), DT, vec![true; 6], &[HARD; 6])
+            .unwrap();
+        j.press_run(1, 9, &close[0], &close[0]).unwrap();
+        let mut sent = close[0].clone();
+        for k in 0..2000 {
+            if k % 10 == 0 {
+                j.press_run(1, 9, &sent, &sent).unwrap();
+            }
+            // the arm follows; the gripper is stopped where it closed on it
+            let mut read = sent.clone();
+            read[5] = 0.18;
+            match j.tick(0.01, &sent, &read) {
+                JogStep::Latch(why) => {
+                    assert!(why.contains("joint 6"), "{why}");
+                    assert!(!j.run().unwrap().running);
+                    return;
+                }
+                step => {
+                    if let JogStep::Goal(g) = step {
+                        sent = g;
+                    }
+                }
+            }
+        }
+        panic!("a stopped gripper never latched the run");
+    }
+
     // A run logs, per tick held, the goal last sent and the reading (as the
     // latch judges them) against the time held. Holding again starts a new
     // stretch, the time let go left out; another plan's log is not this one;
@@ -1809,6 +1849,8 @@ mod tests {
         let log = j.run_log(9).unwrap().clone();
         assert_eq!((log.n, log.rows(), log.truncated), (6, 4, false));
         assert_eq!(log.starts, vec![0]);
+        // the joints it drove, as loaded (the report says the others held)
+        assert_eq!(log.drive, ARM.to_vec());
         assert_eq!((log.goal, log.measured), (goals, readings));
         for (k, h) in log.held.iter().enumerate() {
             assert!((h - 0.01 * k as f64).abs() < 1e-12, "{:?}", log.held);

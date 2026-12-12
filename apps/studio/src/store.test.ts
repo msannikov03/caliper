@@ -1115,6 +1115,30 @@ describe("runGraph success", () => {
   });
 });
 
+describe("a graph run's program (what Motion runs on the arm)", () => {
+  const VIEW = { id: "v", type: "view", position: { x: 0, y: 0 }, data: { kind: "view", params: {}, status: "idle" } };
+  it("is kept with the graph as it ran; a run with none, or failing, leaves none", async () => {
+    const { graphKey } = await import("./graph/program");
+    useStore.setState({ robot: MOCK_ROBOT, q: [0, 0], graphNodes: [VIEW] as never, graphEdges: [], traj: null });
+    const traj = mockTraj();
+    mockInvoke.mockResolvedValueOnce({ trajectory: traj, scopes: [], diagnostics: EMPTY_DIAG } satisfies GraphRunResult);
+    await useStore.getState().runGraph();
+    expect(useStore.getState().graphProgram).toEqual({
+      traj,
+      key: graphKey([VIEW] as never, [], MOCK_ROBOT.name),
+      views: 1,
+    });
+    mockInvoke.mockResolvedValueOnce({ scopes: [], diagnostics: EMPTY_DIAG } satisfies GraphRunResult);
+    await useStore.getState().runGraph();
+    expect(useStore.getState().graphProgram).toBeNull();
+    mockInvoke.mockResolvedValueOnce({ trajectory: traj, scopes: [], diagnostics: EMPTY_DIAG } satisfies GraphRunResult);
+    await useStore.getState().runGraph();
+    mockInvoke.mockRejectedValueOnce("node m: the second clip is empty");
+    await useStore.getState().runGraph();
+    expect(useStore.getState().graphProgram).toBeNull();
+  });
+});
+
 // ---- live sim session (store side of src/sim/live.ts) ----
 
 describe("live session — store wiring", () => {

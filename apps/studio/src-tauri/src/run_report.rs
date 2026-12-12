@@ -50,6 +50,8 @@ pub struct RunReportDto {
     pub held: f64,
     /// Rows past the log's cap were not kept: the report covers the first ones.
     pub truncated: bool,
+    /// The joints the run drove; the others were held where they were.
+    pub drive: Vec<bool>,
     /// Per joint, over every row.
     pub joints: Vec<JointError>,
     pub series: Series,
@@ -129,6 +131,7 @@ pub fn report(id: u64, log: &RunLog, points: usize) -> RunReportDto {
         rows: log.rows(),
         held: log.held.last().copied().unwrap_or(0.0),
         truncated: log.truncated,
+        drive: log.drive.clone(),
         joints,
         series,
     }
@@ -212,6 +215,7 @@ mod tests {
             goal: vec![0.0, 1.0, 0.5, 1.0, 0.6, 1.0, 0.7, 1.0],
             measured: vec![0.0, 1.0, 0.2, 1.0, 1.0, 1.0, 0.7, 1.0],
             truncated: false,
+            drive: vec![true, false],
         }
     }
 
@@ -246,6 +250,7 @@ mod tests {
             goal: vec![0.0; rows],
             measured: vec![0.0; rows],
             truncated: true,
+            drive: vec![true],
         };
         l.measured[7_777] = -0.2;
         let r = report(4, &l, 2_000);
@@ -273,6 +278,8 @@ mod tests {
         assert_eq!(r.series.held.len(), 4);
         assert_eq!(r.series.starts, vec![0, 2]);
         assert_eq!(r.series.goal[2], vec![0.6, 1.0]);
+        // which joints it drove, as logged (the UI says the others held)
+        assert_eq!(r.drive, vec![true, false]);
     }
 
     #[test]

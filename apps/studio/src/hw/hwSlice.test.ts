@@ -669,6 +669,57 @@ describe("a plan run on the arm", () => {
     answers();
   });
 
+  // a graph's program: previewed and loaded from its own start; the gripper
+  // driven only when the program moves it (the session refuses a plan moving
+  // a joint it does not drive)
+  it("a graph's program loads as it ran, the gripper driven only if it moves; a stale one does not", async () => {
+    const { graphKey } = await import("../graph/program");
+    const s0 = useStore.getState();
+    const key = graphKey(s0.graphNodes, s0.graphEdges, s0.robot?.name);
+    const G = { ...traj(), kind: "graph" } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: G, key, views: 1 } });
+    await useStore.getState().loadGraphProgram();
+    let s = useStore.getState();
+    expect(s.traj).toBe(G);
+    expect(s.playing).toBe(true);
+    expect(s.q).toEqual(READ); // the 3D arm stays the reading
+    expect(loads()).toHaveLength(1);
+    expect(loads()[0]).toMatchObject({ samples: G.q, drive: [true, true, true, true, true, false] });
+    expect(s.hwRunPlan).toMatchObject({ traj: G, status: "ready", drive: [true, true, true, true, true, false] });
+    // a program closing the gripper drives it
+    const grip = { ...G, q: G.q.map((q, k) => q.map((v, i) => (i === 5 ? v - 0.1 * k : v))) } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: grip, key, views: 1 } });
+    await useStore.getState().loadGraphProgram();
+    expect(loads()[1].drive).toEqual([true, true, true, true, true, true]);
+    expect(useStore.getState().hwRunPlan?.drive).toEqual([true, true, true, true, true, true]);
+    // edited since it ran, two Views, or not Motion: nothing loaded
+    useStore.setState({ graphProgram: { traj: G, key: key + " ", views: 1 } });
+    await useStore.getState().loadGraphProgram();
+    useStore.setState({ graphProgram: { traj: G, key, views: 2 } });
+    await useStore.getState().loadGraphProgram();
+    useStore.setState({ graphProgram: { traj: G, key, views: 1 }, mode: "jog" });
+    await useStore.getState().loadGraphProgram();
+    expect(loads()).toHaveLength(2);
+    s = useStore.getState();
+    expect(s.hwRunPlan?.traj).toBe(grip);
+  });
+
+  it("a plan asked for before a program is loaded is not shown over it", async () => {
+    const { graphKey } = await import("../graph/program");
+    const s0 = useStore.getState();
+    const G = { ...traj(), kind: "graph" } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: G, key: graphKey(s0.graphNodes, s0.graphEdges, s0.robot?.name), views: 1 } });
+    let reply: (t: TrajectoryDto) => void = () => {};
+    answers({ plan_move_j: () => new Promise<TrajectoryDto>((r) => (reply = r)) });
+    const planning = useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    await useStore.getState().loadGraphProgram();
+    reply(T);
+    await planning;
+    expect(useStore.getState().traj).toBe(G);
+    expect(loads()).toHaveLength(1);
+    expect(useStore.getState().hwRunPlan?.traj).toBe(G);
+  });
+
   it("starts at the reading with the gripper held, never moves the 3D arm, previews, loads, and runs", async () => {
     const frames = [[1, 0, 0, 0]]; // the reading's
     expect(useStore.getState().frames).toEqual(frames);
@@ -683,7 +734,7 @@ describe("a plan run on the arm", () => {
     expect(s.playing).toBe(true); // the preview plays
     const [load] = loads();
     expect(load).toEqual({ sessionId: 7, id: load.id, samples: T.q, dt: 0.02, drive: [true, true, true, true, true, false] });
-    expect(s.hwRunPlan).toEqual({ id: load.id, traj: T, status: "ready", why: null, seen: false, refusal: null });
+    expect(s.hwRunPlan).toEqual({ id: load.id, traj: T, status: "ready", why: null, seen: false, refusal: null, drive: load.drive });
     // loaded, but no state has carried it yet: still on its way, not "dropped"
     expect(view().state).toBe("checking");
     onArm({ id: load.id, t: 0, duration: 0.04, running: false, peak: 1 });
@@ -894,7 +945,7 @@ describe("a plan run on the arm", () => {
 
   // what the arm did while Run was held: fetched as each hold ends
   describe("its report", () => {
-    const REP = (id: number, rows = 3) => ({ id, rows, held: 0.03, truncated: false, joints: [], series: { held: [], t: [], goal: [], measured: [], starts: [] } });
+    const REP = (id: number, rows = 3) => ({ id, rows, held: 0.03, truncated: false, drive: [], joints: [], series: { held: [], t: [], goal: [], measured: [], starts: [] } });
     const reports = () => invoked("hw_run_report").map(([, a]) => a);
     const planned = async () => {
       await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);

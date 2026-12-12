@@ -118,6 +118,16 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   Named Config have **Use current pose**, which sets them from the robot's
   pose on screen: coming from Jog or Motion with the arm, where it was last
   read (Graph mode itself has no arm session).
+- Studio: a graph program runs on the arm. The clip a graph's View showed is
+  kept with the graph it came from; in Motion, with the arm connected, it is a
+  card among the poses: **Load** shows it as the plan and loads it to Run (hold
+  to run, as any plan), while the graph is still the one it ran from and has
+  exactly one View (otherwise the card says why: "needs one View", "changed:
+  run it again"). A program drives the gripper only if it moves it. Off its
+  start, the Run bar says so and holds **Go to its start**. A run's report
+  says which joints were held from the run itself (a program can drive the
+  gripper). **Tested against the virtual arm only**: a gripper that closes on
+  something stops the run, as any joint that cannot follow.
 
 ### Changed
 - Studio (backend; no UI yet): the hardware session calibrates and checks the

@@ -1055,14 +1055,24 @@ export const useStore = create<StudioState>((set, get) => ({
     const s = get();
     const p = graphProgramFor(s);
     if (!hwArmPlans(s) || !("traj" in p)) return;
-    armPlanSeq += 1; // a plan asked for before this one is not shown over it
+    const seq = ++armPlanSeq; // a plan asked for before this one is not shown over it
     const drive = planDrive(p.traj);
     // a gripper it does not drive stays where it is (the session gives it no
     // goal): its value in the program is the arm's, or the start check would
-    // refuse a gripper the program never moves, and Go to leaves it
+    // refuse a gripper the program never moves, and Go to leaves it; the
+    // preview's frames are made again for it, so the ghost's jaw is the arm's
     const g = s.q[GRIPPER];
-    const traj =
-      drive[GRIPPER] === false && p.traj.q.some((q) => q[GRIPPER] !== g) ? withJoint(p.traj, GRIPPER, g) : p.traj;
+    let traj = p.traj;
+    if (drive[GRIPPER] === false && p.traj.q.some((q) => q[GRIPPER] !== g)) {
+      traj = withJoint(p.traj, GRIPPER, g);
+      try {
+        traj = { ...traj, frames: await invoke<TrajectoryDto["frames"]>("trajectory_frames", { qs: traj.q }) };
+      } catch {
+        // kept: only the jaw's frames differ, and the samples loaded are right
+      }
+      // a plan or program asked for meanwhile, or the arm gone: not this one
+      if (seq !== armPlanSeq || !hwArmPlans(get())) return;
+    }
     stopClock();
     set({ traj, simTraj: null, playhead: 0, playing: false });
     get().play();
@@ -2129,7 +2139,9 @@ async function adoptRobot(
     liveTarget: [],
     liveJoint: 0,
     liveDriving: false,
-    // a new robot invalidates the (ndof-bound) graph
+    // a new robot invalidates the (ndof-bound) graph, and any run of it still
+    // out (its result is for the robot before)
+    _graphRunId: get()._graphRunId + 1,
     graphNodes: [],
     graphEdges: [],
     graphScopes: [],

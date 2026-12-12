@@ -1151,6 +1151,23 @@ describe("a graph run's program (what Motion runs on the arm)", () => {
     expect(useStore.getState().graphProgram).not.toBeNull();
     expect(graphProgramFor(useStore.getState())).toMatchObject({ short: "changed: run it again" });
   });
+
+  it("a graph run still out when another robot loads is not kept for it", async () => {
+    const SC = { id: "s", type: "startConfig", position: { x: 0, y: 0 }, data: { kind: "startConfig", params: { q: [0, 0] }, status: "idle" } };
+    useStore.setState({ robot: MOCK_ROBOT, q: [0, 0], graphNodes: [SC, VIEW] as never, graphEdges: [], traj: null });
+    let reply: (r: GraphRunResult) => void = () => {};
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "graph_run") return new Promise((r) => (reply = r as (r: GraphRunResult) => void));
+      return cmd === "robot_info" ? MOCK_ROBOT : undefined;
+    });
+    const running = useStore.getState().runGraph();
+    await useStore.getState().loadRobot("/fx/other.urdf");
+    reply({ trajectory: mockTraj(), scopes: [], diagnostics: EMPTY_DIAG });
+    await running;
+    const s = useStore.getState();
+    expect(s.graphProgram).toBeNull();
+    expect(s.traj).toBeNull();
+  });
 });
 
 // ---- live sim session (store side of src/sim/live.ts) ----

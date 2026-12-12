@@ -696,11 +696,28 @@ describe("a plan run on the arm", () => {
     // gripper stays (no goal), so it loads at the arm's, the start not refused
     const elsewhere = { ...G, q: G.q.map((q) => q.map((v, i) => (i === 5 ? 0 : v))) } as TrajectoryDto;
     useStore.setState({ graphProgram: { traj: elsewhere, key, views: 1 } });
+    // its preview's frames made again from the samples that load (the jaw)
+    const remade = [[[1, 0, 0, 0]], [[2, 0, 0, 0]], [[3, 0, 0, 0]]];
+    answers({ trajectory_frames: () => remade });
     await useStore.getState().loadGraphProgram();
     expect(loads()[2].drive[5]).toBe(false);
     expect(loads()[2].samples.map((q) => q[5])).toEqual(G.q.map(() => READ[5]));
     expect(loads()[2].samples.map((q) => q.slice(0, 5))).toEqual(G.q.map((q) => q.slice(0, 5)));
     expect(useStore.getState().traj?.q).toEqual(loads()[2].samples); // the preview is what loads
+    const asked = invoked("trajectory_frames");
+    expect(asked[asked.length - 1][1]).toEqual({ qs: loads()[2].samples });
+    expect(useStore.getState().traj?.frames).toEqual(remade);
+    // frames not made: the program's kept (only the jaw differs), still loaded
+    answers({
+      trajectory_frames: () => {
+        throw new Error("no robot loaded");
+      },
+    });
+    await useStore.getState().loadGraphProgram();
+    expect(loads()).toHaveLength(4);
+    expect(useStore.getState().traj?.frames).toEqual(G.frames);
+    expect(loads()[3].samples).toEqual(loads()[2].samples);
+    answers();
     // edited since it ran, two Views, or not Motion: nothing loaded
     useStore.setState({ graphProgram: { traj: G, key: key + " ", views: 1 } });
     await useStore.getState().loadGraphProgram();
@@ -708,7 +725,24 @@ describe("a plan run on the arm", () => {
     await useStore.getState().loadGraphProgram();
     useStore.setState({ graphProgram: { traj: G, key, views: 1 }, mode: "jog" });
     await useStore.getState().loadGraphProgram();
-    expect(loads()).toHaveLength(3);
+    expect(loads()).toHaveLength(4);
+  });
+
+  it("a program whose frames are still being made is not shown over a plan asked for meanwhile", async () => {
+    const { graphKey } = await import("../graph/program");
+    const s0 = useStore.getState();
+    const G = { ...traj(), kind: "graph" } as TrajectoryDto;
+    const elsewhere = { ...G, q: G.q.map((q) => q.map((v, i) => (i === 5 ? 0 : v))) } as TrajectoryDto;
+    useStore.setState({ graphProgram: { traj: elsewhere, key: graphKey(s0.graphNodes, s0.graphEdges, s0.robot?.name), views: 1 } });
+    let made: (f: unknown) => void = () => {};
+    answers({ trajectory_frames: () => new Promise((r) => (made = r)) });
+    const loading = useStore.getState().loadGraphProgram();
+    await Promise.resolve();
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    made([[[1]], [[2]], [[3]]]);
+    await loading;
+    expect(useStore.getState().traj).toBe(T);
+    expect(loads().map((l) => l.samples)).toEqual([T.q]);
   });
 
   it("a plan asked for before a program is loaded is not shown over it", async () => {

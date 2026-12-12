@@ -1118,7 +1118,7 @@ function MotionDeck() {
     hint = goToNote(target, robot.jointNames);
   } else if (arm && moves) {
     hint =
-      "hold Go to move the arm straight there, unchecked · Plan makes a move checked for collisions, to Run · the gripper stays";
+      "hold Go to move the arm straight there, unchecked · Plan makes a move checked for collisions, to Run · Go and Plan leave the gripper as it is";
   } else if (arm) {
     hint = blocked;
   }

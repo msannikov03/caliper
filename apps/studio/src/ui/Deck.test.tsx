@@ -182,7 +182,7 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
 
   it("held, Go to sends the pose with one hold; let go, that hold is released; Go home sends zeros", () => {
     render();
-    expect(hint()).toMatch(/hold Go.*unchecked.*Plan.*checked for collisions.*the gripper stays/);
+    expect(hint()).toMatch(/hold Go.*unchecked.*Plan.*checked for collisions.*Go and Plan leave the gripper as it is/);
     fire(btn("go to pick")!, "pointerdown");
     expect(move).toHaveBeenCalledTimes(1);
     const [hold, q] = move.mock.calls[0] as unknown as [number, number[]];

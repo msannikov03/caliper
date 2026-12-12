@@ -714,6 +714,38 @@ fn get_frames(q: Vec<f64>, state: tauri::State<'_, AppState>) -> Result<Vec<[f64
     Ok(frames_at(model, &q))
 }
 
+/// [`get_frames`] for each row of a trajectory: its preview's frames, made
+/// again where a row was changed (a program's gripper set to the arm's).
+#[tauri::command]
+fn trajectory_frames(
+    qs: Vec<Vec<f64>>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<Vec<[f64; 16]>>, String> {
+    let guard = state.model.lock().map_err(|_| "state lock poisoned")?;
+    let model = guard.as_ref().ok_or("no robot loaded")?;
+    rows_frames(model, qs)
+}
+
+fn rows_frames(model: &Model, qs: Vec<Vec<f64>>) -> Result<Vec<Vec<[f64; 16]>>, String> {
+    qs.into_iter()
+        .enumerate()
+        .map(|(k, mut q)| {
+            if q.len() != model.ndof {
+                return Err(format!(
+                    "row {k}: expected {} joint values, got {}",
+                    model.ndof,
+                    q.len()
+                ));
+            }
+            if let Some(v) = q.iter().find(|v| !v.is_finite()) {
+                return Err(format!("row {k}: a joint value is {v}"));
+            }
+            model.clamp(&mut q);
+            Ok(frames_at(model, &q))
+        })
+        .collect()
+}
+
 /// Solve IK for the (gizmo-supplied) target pose and return the configuration.
 ///
 /// `target` is a column-major 4×4 (THREE.Matrix4). `frame` selects the goal
@@ -4065,6 +4097,7 @@ pub fn run() {
             robot_info,
             read_mesh,
             get_frames,
+            trajectory_frames,
             solve_ik,
             analyze,
             solve_ik_governed,
@@ -5272,6 +5305,29 @@ mod tests {
         assert_eq!(
             graph_error_str(&e),
             r#"{"kind":"node","nodeId":"seq","message":"m"}"#
+        );
+    }
+
+    // A trajectory's frames made again row by row are each row's own (as a
+    // preview bakes them); a row of the wrong length or not a number is said.
+    #[test]
+    fn a_trajectorys_frames_are_made_row_by_row() {
+        let robot = robot_of("toy.urdf");
+        let m = &robot.model;
+        let rows = vec![vec![0.0, 0.0], vec![0.4, -0.3], vec![-0.2, 0.5]];
+        let f = rows_frames(m, rows.clone()).unwrap();
+        assert_eq!(f.len(), 3);
+        for (k, q) in rows.iter().enumerate() {
+            assert_eq!(f[k], frames_at(m, q));
+        }
+        assert_ne!(f[0], f[1]);
+        assert_eq!(
+            rows_frames(m, vec![vec![0.0, 0.0], vec![0.1]]).unwrap_err(),
+            "row 1: expected 2 joint values, got 1"
+        );
+        assert_eq!(
+            rows_frames(m, vec![vec![f64::NAN, 0.0]]).unwrap_err(),
+            "row 0: a joint value is NaN"
         );
     }
 

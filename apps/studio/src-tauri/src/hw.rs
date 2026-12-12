@@ -1305,7 +1305,30 @@ fn run_load_on(
         let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
         guard.clone().ok_or("no robot loaded")?
     };
+    // only the session connected now: a late call from one ended meanwhile
+    // (refused by `ask` below) does not reset the newest asked on this one
+    let current = st
+        .hw
+        .lock()
+        .map_err(|_| "state lock poisoned")?
+        .as_ref()
+        .map(|s| s.id);
+    if current == Some(session_id) {
+        let mut asked = st.hw_run_asked.lock().map_err(|_| "state lock poisoned")?;
+        *asked = if asked.0 == session_id {
+            (session_id, asked.1.max(id))
+        } else {
+            (session_id, id)
+        };
+    }
     crate::path_collision(&model, &samples)?;
+    // a newer plan was asked for while this one was checked (the session's
+    // own check sees only plans that reach it: a newer one refused here never
+    // does, and this one would replace the plan on the arm, and its report)
+    let (asked_on, newest) = *st.hw_run_asked.lock().map_err(|_| "state lock poisoned")?;
+    if asked_on == session_id && newest > id {
+        return Err(format!("plan {id} came after a newer one: not loaded"));
+    }
     ask(
         st,
         Some(session_id),
@@ -1885,6 +1908,54 @@ mod tests {
         assert!(e.contains("into itself"), "{e}");
         let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
         assert_eq!(load(vec![home, near]).unwrap_err(), not_connected());
+    }
+
+    // A plan whose check ends after a newer plan was asked for is not loaded,
+    // even when the newer one is refused (a collision): the plan on the arm,
+    // and its report, stay.
+    #[test]
+    fn a_plan_asked_before_a_newer_one_is_not_loaded_after_it() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let home = vec![0.0; 6];
+        let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
+        let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
+        let old = connect_on(&state, virt(), Collect::default())
+            .unwrap()
+            .session_id
+            .unwrap();
+        disconnect(&state).unwrap();
+        let sid = connect_on(&state, virt(), Collect::default())
+            .unwrap()
+            .session_id
+            .unwrap();
+        let load = |sid, id, samples| run_load_on(&state, sid, id, samples, 0.02, vec![true; 6]);
+        let e = load(sid, 9, vec![home.clone(), folded]).unwrap_err();
+        assert!(e.contains("into itself"), "{e}");
+        // a late call from the session before: refused, and it does not reset
+        // the newest asked on this one
+        let e = load(old, 100, vec![home.clone(), near.clone()]).unwrap_err();
+        assert!(e.contains("ended"), "{e}");
+        let r = load(sid, 8, vec![home.clone(), near.clone()]);
+        assert_eq!(r.unwrap_err(), "plan 8 came after a newer one: not loaded");
+        // a newer one goes on to the session
+        let r = load(sid, 10, vec![home.clone(), near.clone()]);
+        assert!(
+            r.as_ref().err().is_none_or(|e| !e.contains("came after")),
+            "{r:?}"
+        );
+        // another session counts its own (a reloaded UI starts from 1 again)
+        disconnect(&state).unwrap();
+        let next = connect_on(&state, virt(), Collect::default())
+            .unwrap()
+            .session_id
+            .unwrap();
+        let r = load(next, 1, vec![home, near]);
+        assert!(
+            r.as_ref().err().is_none_or(|e| !e.contains("came after")),
+            "{r:?}"
+        );
+        disconnect(&state).unwrap();
     }
 
     // A plan through the session thread as the commands run it: loaded (its

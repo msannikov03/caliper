@@ -5261,6 +5261,20 @@ mod tests {
     /// A program of two moves, as the UI saves it (the tags endConfig and
     /// sequence): one trajectory, from the first move's start to the second's
     /// goal, the second started from where the first ended.
+    // A node's error goes out as the Studio reads it (`nodeId`), so it is
+    // shown on its node, not only in the banner.
+    #[test]
+    fn a_graph_node_error_names_its_node_as_the_studio_reads_it() {
+        let e = caliper::graph::GraphError::Node {
+            node_id: "seq".into(),
+            message: "m".into(),
+        };
+        assert_eq!(
+            graph_error_str(&e),
+            r#"{"kind":"node","nodeId":"seq","message":"m"}"#
+        );
+    }
+
     #[test]
     fn graph_run_bakes_a_sequence_of_moves_to_one_trajectory() {
         let robot = robot_of("toy.urdf");
@@ -5296,20 +5310,20 @@ mod tests {
             (end[0] + 0.2).abs() < 1e-9 && (end[1] - 0.5).abs() < 1e-9,
             "{end:?}"
         );
-        // through b on the way, every pose once
-        assert!(traj
-            .q
-            .iter()
-            .any(|q| (q[0] - 0.4).abs() < 1e-9 && (q[1] + 0.3).abs() < 1e-9));
+        // through b on the way, once (the junction kept once)
+        let at_b: Vec<usize> = (0..traj.q.len())
+            .filter(|&k| (traj.q[k][0] - 0.4).abs() < 1e-9 && (traj.q[k][1] + 0.3).abs() < 1e-9)
+            .collect();
+        assert_eq!(at_b.len(), 1, "{at_b:?}");
+        let k = at_b[0];
+        assert!(k > 0 && k < traj.q.len() - 1);
         assert!(traj.times.windows(2).all(|w| w[1] > w[0]));
         assert_eq!(traj.frames.len(), traj.q.len());
         // its dt is its longest step: the grid's, though the first move's
         // shorter last step is inside it (a run takes the samples a dt apart)
         let steps: Vec<f64> = traj.times.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(
-            steps.iter().any(|s| *s < caliper::graph::CLIP_DT - 1e-9),
-            "{steps:?}"
-        );
+        // the short one is the first move's last, into b: inside the clip
+        assert!(steps[k - 1] < caliper::graph::CLIP_DT - 1e-9, "{steps:?}");
         assert!(
             (traj.dt - caliper::graph::CLIP_DT).abs() < 1e-12,
             "{}",

@@ -159,6 +159,13 @@ impl RunLog {
     }
 }
 
+/// How far off the plan's path (straight between its poses) the line from one
+/// goal to the next may run, rad: the arm goes straight from goal to goal, so
+/// where the plan bends between two goals more than this, the run stops its
+/// step at the bend. A tenth of a degree: well under the collision check's 1°
+/// steps, and over a move_j's own curve across a tick.
+const CHORD_TOL: f64 = 0.1 * std::f64::consts::PI / 180.0;
+
 impl Run {
     fn duration(&self) -> f64 {
         (self.samples.len() - 1) as f64 * self.dt
@@ -175,6 +182,28 @@ impl Run {
             .zip(&self.samples[k + 1])
             .map(|(a, b)| a + (b - a) * f)
             .collect()
+    }
+
+    /// How far the clock goes from `t` towards `to` in one step: to `to`, or
+    /// to the first of the plan's poses between them if the line from the
+    /// plan at `t` to the plan at `to` passes any of them more than
+    /// [`CHORD_TOL`] away (the arm, sent straight there, would cut the bend,
+    /// off the path that was checked for collisions). Always past `t`.
+    fn reach(&self, t: f64, to: f64) -> f64 {
+        let (a, b) = (self.at(t), self.at(to));
+        let first = (t / self.dt).floor().max(0.0) as usize;
+        let last = ((to / self.dt).ceil() as usize).min(self.samples.len() - 1);
+        let between: Vec<usize> = (first..=last)
+            .filter(|&k| k as f64 * self.dt > t && (k as f64 * self.dt) < to)
+            .collect();
+        if between
+            .iter()
+            .any(|&k| off_segment(&self.samples[k], &a, &b) > CHORD_TOL)
+        {
+            between[0] as f64 * self.dt
+        } else {
+            to
+        }
     }
 
     /// The driven joints' poses at `t`; `None` for the others.
@@ -353,6 +382,11 @@ impl Jog {
         let n = self.hard.len();
         if self.press.is_some() {
             return Err("let go first: a plan is not loaded while the arm moves".into());
+        }
+        // plans are checked for collisions side by side: one whose check took
+        // longer lands after a later one, and must not take its place
+        if self.run.as_ref().is_some_and(|r| r.id > id) {
+            return Err(format!("plan {id} came after a newer one: not loaded"));
         }
         if !(dt.is_finite() && dt > 0.0) {
             return Err(format!("a plan's time step of {dt} s is not one"));
@@ -712,7 +746,9 @@ impl Jog {
             // on the path: the clock goes at the rate that takes the fastest
             // joint at the speed (the plan's own timing at most)
             let rate = (self.speed / run.peak).min(1.0);
-            run.t = (run.t + step * rate).min(end);
+            // the arm goes straight from this goal to the next: across a bend
+            // of the plan, only to it
+            run.t = run.reach(run.t, (run.t + step * rate).min(end));
             for (g, a) in goal.iter_mut().zip(run.aim(run.t)) {
                 if let Some(a) = a {
                     *g = a;
@@ -787,6 +823,28 @@ impl Jog {
 
 /// How far the goals `last` are from the target, on the joint farthest off,
 /// rad.
+/// How far `s` is from the segment `a`–`b` in joint space, rad.
+fn off_segment(s: &[f64], a: &[f64], b: &[f64]) -> f64 {
+    let ab: f64 = a.iter().zip(b).map(|(a, b)| (b - a).powi(2)).sum();
+    let u = if ab > 0.0 {
+        let along: f64 = s
+            .iter()
+            .zip(a)
+            .zip(b)
+            .map(|((s, a), b)| (s - a) * (b - a))
+            .sum();
+        (along / ab).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    s.iter()
+        .zip(a)
+        .zip(b)
+        .map(|((s, a), b)| (s - (a + (b - a) * u)).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
 fn far(target: &[Option<f64>], last: &[f64]) -> f64 {
     target
         .iter()
@@ -1402,6 +1460,76 @@ mod tests {
         assert!((j.run().unwrap().t - 0.005).abs() < 1e-12);
         assert!((fastest(&p[0], &g) - 0.0125).abs() < 1e-12);
         assert!(on_path(&g));
+    }
+
+    // The arm goes straight from one goal to the next. A tick long enough to
+    // pass one of the plan's poses where it bends stops there: the line from
+    // goal to goal never cuts the bend, off the path checked for collisions.
+    // Every goal-to-goal line lies on the path, and every bend is a goal.
+    #[test]
+    fn a_run_never_cuts_a_bend_of_its_plan() {
+        let p = plan();
+        // a tick passing one pose, and one passing two (max_dt)
+        for tick in [0.03, 0.05] {
+            let mut j = loaded();
+            j.set_speed(100.0).unwrap(); // the plan's own timing
+            let sent = run_on(&mut j, 1, &p[0], tick);
+            let mut prev = p[0].clone();
+            for g in &sent {
+                for f in [0.25, 0.5, 0.75] {
+                    let q: Vec<f64> = prev.iter().zip(g).map(|(a, b)| a + (b - a) * f).collect();
+                    assert!(
+                        on_path(&q),
+                        "tick {tick}: {prev:?} -> {g:?} leaves the path"
+                    );
+                }
+                assert!(
+                    fastest(&prev, g) <= 5.0 * tick + 1e-12,
+                    "tick {tick}: faster than the plan: {prev:?} -> {g:?}"
+                );
+                prev = g.clone();
+            }
+            for (k, bend) in p.iter().enumerate().take(4).skip(1) {
+                assert!(
+                    sent.contains(bend),
+                    "tick {tick}: bend {k} not a goal: {sent:?}"
+                );
+            }
+            assert_eq!(sent.last().unwrap(), &p[4]);
+        }
+    }
+
+    // A plan that does not bend (a straight line, or a curve within a tenth of
+    // a degree of the line) is not slowed: a step goes past its poses.
+    #[test]
+    fn a_straight_plan_is_not_stopped_at_its_poses() {
+        let line = |k: f64, off: f64| vec![0.05 * k, -0.02 * k, 0.01 * k + off, 0.0, 0.0, 0.2];
+        for off in [0.0, 0.0005] {
+            let mut j = jog();
+            let poses: Vec<Vec<f64>> = (0..5)
+                .map(|k| line(k as f64, if k == 2 { off } else { 0.0 }))
+                .collect();
+            j.load(9, poses.clone(), DT, ARM.to_vec(), &[HARD; 6])
+                .unwrap();
+            j.set_speed(100.0).unwrap();
+            let sent = run_on(&mut j, 1, &poses[0], 0.05);
+            // 0.08 s of plan at its own timing in steps of 0.05 s: two
+            assert_eq!(sent.len(), 2, "off {off}: {sent:?}");
+            assert_eq!(sent.last().unwrap(), &poses[4]);
+        }
+        // a tenth of a degree is the line: 0.0005 rad (0.03°) is well within it
+    }
+
+    // Plans are checked for collisions side by side, so one can land after a
+    // later one: it never takes the later one's place.
+    #[test]
+    fn an_older_plan_never_replaces_a_newer_one() {
+        let mut j = loaded(); // plan 9
+        let e = j.load(8, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap_err();
+        assert!(e.contains("plan 8 came after a newer one"), "{e}");
+        assert_eq!(j.run().unwrap().id, 9);
+        j.load(10, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
+        assert_eq!(j.run().unwrap().id, 10);
     }
 
     // A speed change mid-run sets the next tick's pace.

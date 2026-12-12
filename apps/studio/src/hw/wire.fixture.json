@@ -521,6 +521,100 @@
     ],
     "sessionId": null
   },
+  "runExportReq": {
+    "id": 2,
+    "path": "/tmp/run-2.csv",
+    "sessionId": 7
+  },
+  "runLoadReq": {
+    "drive": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ],
+    "dt": 0.02,
+    "id": 2,
+    "samples": [
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.1
+      ],
+      [
+        0.1,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.1
+      ]
+    ],
+    "sessionId": 7
+  },
+  "runReport": {
+    "held": 0.01,
+    "id": 2,
+    "joints": [
+      {
+        "atHeld": 0.01,
+        "atT": 0.004,
+        "max": 0.25,
+        "rms": 0.1767766952966369
+      },
+      {
+        "atHeld": 0.0,
+        "atT": 0.0,
+        "max": 0.0,
+        "rms": 0.0
+      }
+    ],
+    "rows": 2,
+    "series": {
+      "goal": [
+        [
+          0.0,
+          1.0
+        ],
+        [
+          0.5,
+          1.0
+        ]
+      ],
+      "held": [
+        0.0,
+        0.01
+      ],
+      "measured": [
+        [
+          0.0,
+          1.0
+        ],
+        [
+          0.25,
+          1.0
+        ]
+      ],
+      "starts": [
+        0
+      ],
+      "t": [
+        0.0,
+        0.004
+      ]
+    },
+    "truncated": false
+  },
+  "runReq": {
+    "hold": 5,
+    "id": 2,
+    "sessionId": 7
+  },
   "running": {
     "calib": null,
     "check": null,
@@ -554,6 +648,8 @@
       "run": {
         "duration": 1.0,
         "id": 5,
+        "off": null,
+        "peak": 2.0,
         "running": true,
         "t": 0.25
       },

@@ -376,6 +376,8 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
+  /* the row fits the deck at its cap (38vh), so a column can shrink */
+  grid-template-rows: minmax(0, 1fr);
   gap: 16px;
 }
 .pose-grid {
@@ -414,6 +416,89 @@
   font-size: 12.5px;
   color: var(--muted);
 }
+.motion-side {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+.motion-side .run-bar {
+  flex: none;
+}
+/* full width under the run bar (alone it keeps to its content); with the
+   deck at its cap (a 1280x800 window: the run bar leaves it ~100 px) it
+   shrinks, its body scrolling, never runs off the window's foot */
+.motion-side .plan-report {
+  align-self: stretch;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+/* under the run bar, one height whatever it shows: a report landing (or a
+   tab) grew it, and moved Run up under a still pointer (driven 11 Dec) */
+.motion-side .run-bar + .plan-report {
+  flex-basis: 176px;
+}
+.motion-side .report-body {
+  min-height: 0;
+  overflow-y: auto;
+}
+.report-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.report-head .sp {
+  flex: 1;
+}
+.run-bar {
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.run-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.run-bar .deck-speed {
+  margin-top: 8px;
+}
+.run-bar .deck-speed input {
+  flex: 1;
+  width: auto;
+}
+.run-track {
+  margin-top: 8px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+.run-track span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.run-note {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 16px;
+  /* two lines kept, whatever it says: the deck sits on the window's foot,
+     so a note going from two lines to one as a run starts moved Run out from
+     under a still pointer, and the hold ended (driven 11 Dec) */
+  min-height: 32px;
+  color: var(--muted);
+}
+.run-note.bad {
+  color: var(--danger);
+}
 .plan-report {
   padding: 10px 14px;
   border-radius: var(--r-lg);
@@ -447,6 +532,116 @@
 }
 .plan-report dd.bad {
   color: var(--danger);
+}
+
+/* last plan | last run: the switch, when a run was reported */
+.report-tabs {
+  display: flex;
+  gap: 2px;
+}
+.report-tabs button {
+  padding: 1px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.report-tabs button[aria-selected="true"] {
+  background: var(--base);
+  color: var(--text);
+}
+.run-sum {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.run-sum.bad {
+  color: var(--danger);
+}
+/* the joint farthest behind, its name first and whole */
+.run-worst {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.run-worst .run-joint {
+  color: var(--accent);
+}
+.run-worst .run-joint:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+.run-worst .mono {
+  color: var(--text);
+}
+/* the pose column's place: every joint beside one charted */
+.run-detail {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: 250px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.run-errors {
+  width: 100%;
+  margin: 6px 0 8px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.run-errors th {
+  font-weight: normal;
+  color: var(--muted);
+  text-align: right;
+  padding: 0 0 2px 8px;
+}
+.run-errors th:first-child {
+  text-align: left;
+  padding-left: 0;
+}
+.run-errors td {
+  text-align: right;
+  padding: 1px 0 1px 8px;
+  color: var(--text);
+}
+.run-errors td:first-child {
+  text-align: left;
+  padding-left: 0;
+}
+.run-joint {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+}
+.run-errors tr.sel .run-joint {
+  color: var(--accent);
+}
+.run-chart {
+  min-width: 0;
+}
+.run-chart-key {
+  margin: 0 0 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.run-chart-key i {
+  display: inline-block;
+  width: 10px;
+  height: 2px;
+  margin: 0 4px 3px 8px;
+  vertical-align: middle;
+}
+.run-chart-key i:first-child {
+  margin-left: 0;
 }
 
 /* the real arm's jog speed */

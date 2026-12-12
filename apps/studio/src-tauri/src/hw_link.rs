@@ -100,6 +100,17 @@ struct ArmGate {
 }
 
 impl ArmGate {
+    /// Where a hold of a run judges a driven joint from: the gate's last goal
+    /// (left on the path by the run); not anchored yet, the pose read, which
+    /// the gate anchors at. A press and the state's word on it alike.
+    fn run_from(&self) -> &[f64] {
+        if self.armed {
+            self.monitor.last()
+        } else {
+            &self.measured
+        }
+    }
+
     fn new(
         b: &mut FeetechBackend,
         limits: &[Option<(f64, f64)>],
@@ -166,6 +177,11 @@ pub struct RunDto {
     pub(crate) duration: f64,
     /// Its button is held.
     pub(crate) running: bool,
+    /// Its fastest driven joint, rad/s of its own timing.
+    pub(crate) peak: f64,
+    /// Why a new hold would be refused from where the arm is, in the words a
+    /// press is refused with; null when it would run (or it is held, or done).
+    pub(crate) off: Option<String>,
 }
 
 /// A held "go to", as the UI shows it.
@@ -412,6 +428,9 @@ impl LinkState {
                 t: r.t,
                 duration: r.duration,
                 running: r.running,
+                peak: r.peak,
+                // judged as a press is (run_press), from the same place
+                off: g.jog.run_off(g.run_from(), &g.measured),
             }),
         })
     }
@@ -855,6 +874,12 @@ impl LinkState {
                 drive,
             } => self.run_load(id, samples, dt, drive),
             HwRequest::Run { hold, id } => self.run_press(hold, id, holding),
+            HwRequest::RunReport { id, out } => {
+                let log = self.gate.as_ref().and_then(|g| g.jog.run_log(id)).cloned();
+                // the asker may have given up: nothing to send to then
+                let _ = out.0.send(log);
+                Ok(Vec::new())
+            }
             HwRequest::JogRelease { hold } => {
                 self.end_hold(hold);
                 Ok(Vec::new())
@@ -968,13 +993,7 @@ impl LinkState {
         let Some(g) = self.gate.as_mut() else {
             unreachable!("refused without a gate");
         };
-        // a driven joint goes on from the gate's last goal; not anchored yet,
-        // from the pose read, which the gate anchors at
-        let start = if g.armed {
-            g.monitor.last().to_vec()
-        } else {
-            g.measured.clone()
-        };
+        let start = g.run_from().to_vec();
         let pressed = g.jog.press_run(hold, id, &start, &g.measured);
         self.pressed(hold, pressed)
     }
@@ -1867,6 +1886,43 @@ mod tests {
         Ok(lag)
     }
 
+    // A run's report, asked of the session: its largest error is the arm's
+    // lag behind the goal it was last sent, measured here on the way from
+    // the link's own state (no code shared with the report: the goal before
+    // each tick against the reading the tick took). Another plan's: none.
+    #[test]
+    fn a_runs_report_is_its_lag_on_the_way() {
+        let (_, mut l) = jog_link();
+        let q0 = q_now(&mut l);
+        load_plan(&mut l, 3, eased(&q0, [0.4, -0.2, 0.25, 0.2, 0.3], 25)).unwrap();
+        let mut lag = 0.0f64;
+        for k in 0..150 {
+            if k % 10 == 0 {
+                run(&mut l, 1, 3).unwrap();
+            }
+            let sent = l.gate.as_ref().unwrap().monitor.last().to_vec();
+            tick(&mut l, 1);
+            let read = l.gate.as_ref().unwrap().measured.clone();
+            let off = sent.iter().zip(&read).map(|(a, b)| (a - b).abs());
+            lag = lag.max(off.fold(0.0, f64::max));
+        }
+        let ask = |l: &mut LinkState, id: u64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let out = crate::hw::LogOut(tx);
+            l.serve(HwRequest::RunReport { id, out }, true).unwrap();
+            rx.try_recv().unwrap()
+        };
+        let log = ask(&mut l, 3).expect("the plan loaded has its log");
+        assert!(log.rows() > 100, "{}", log.rows());
+        let r = crate::run_report::report(3, &log, 2_000);
+        let max = r.joints.iter().map(|e| e.max).fold(0.0, f64::max);
+        assert!(
+            max > 0.0 && (max - lag).abs() < 1e-9,
+            "report {max} vs measured {lag}"
+        );
+        assert!(ask(&mut l, 4).is_none());
+    }
+
     // Held, a plan runs on the virtual arm to its end at the jog speed (30°/s
     // on its fastest joint): the arm follows within a few degrees, nothing
     // latches, the gripper stays, and the deck is told how far along it is.
@@ -1879,6 +1935,8 @@ mod tests {
         load_plan(&mut l, 3, plan).unwrap();
         let r = l.jog().unwrap().run.unwrap();
         assert!(r.id == 3 && r.t == 0.0 && !r.running && (r.duration - 0.48).abs() < 1e-12);
+        // at its start: nothing to say before a press
+        assert_eq!(r.off, None);
         let grip = arm.joint_deg(5);
         // 0.4 rad eased over 0.48 s peaks near 1.25 rad/s: at 30°/s, ~1 s
         let lag = run_plan_for(&mut l, 1, 3, 1.5).unwrap();
@@ -1969,7 +2027,10 @@ mod tests {
         let mut away = q0.clone();
         away[1] += 5f64.to_radians();
         load_plan(&mut l, 1, eased(&away, [0.2, 0.0, 0.0, 0.0, 0.0], 10)).unwrap();
+        // said before a press, in the words a press is then refused with
+        let said = l.jog().unwrap().run.unwrap().off.unwrap();
         let e = run(&mut l, 1, 1).unwrap_err();
+        assert_eq!(said, e);
         assert!(
             e.contains("not at the plan's start") && e.contains("joint 2"),
             "{e}"

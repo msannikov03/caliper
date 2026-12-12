@@ -247,6 +247,19 @@ impl HwEmitter for TauriEmitter {
     }
 }
 
+/// Where the session sends a copy of a run's log: `None` unless it is the
+/// plan loaded.
+#[derive(Clone, Debug)]
+pub(crate) struct LogOut(pub(crate) mpsc::Sender<Option<crate::jog::RunLog>>);
+
+impl PartialEq for LogOut {
+    // requests compare by what they ask (Stop is told apart so): where an
+    // answer goes is no part of that
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What a command asks of the session thread.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HwRequest {
@@ -314,6 +327,11 @@ pub(crate) enum HwRequest {
         samples: Vec<Vec<f64>>,
         dt: f64,
         drive: Vec<bool>,
+    },
+    /// A copy of what the run of plan `id` did while held, sent to `out`.
+    RunReport {
+        id: u64,
+        out: LogOut,
     },
     /// Hold-to-run along the plan loaded as `id`, while presses of `hold` keep
     /// coming. Released by [`JogRelease`](Self::JogRelease).
@@ -1280,6 +1298,83 @@ fn run_load_on(
     .map(|_| ())
 }
 
+/// Points a run's report draws its chart from: every row of a run held about
+/// 20 s at 100 Hz, thinned past that.
+const REPORT_POINTS: usize = 2_000;
+
+/// The tracking report of plan `id`'s run: per joint, how far the arm was
+/// from the goals it was sent (largest, RMS, when), and a series to chart.
+/// The log is the run's until a new plan is loaded or the arm's gate goes
+/// (a new calibration).
+#[tauri::command]
+pub async fn hw_run_report(
+    session_id: u64,
+    id: u64,
+    app: tauri::AppHandle,
+) -> Result<crate::run_report::RunReportDto, String> {
+    blocking(app, move |st| {
+        let log = run_log_of(st, session_id, id)?;
+        Ok(crate::run_report::report(id, &log, REPORT_POINTS))
+    })
+    .await
+}
+
+/// Every row of plan `id`'s run to `path`: CSV (degrees) for a `.csv`, else
+/// JSON (radians). Written beside it first, so a failed write leaves an
+/// earlier file whole.
+#[tauri::command]
+pub async fn hw_run_export(
+    session_id: u64,
+    id: u64,
+    path: String,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    blocking(app, move |st| {
+        crate::logged("hw_run_export", run_export(st, session_id, id, &path))
+    })
+    .await
+}
+
+fn run_export(st: &AppState, session_id: u64, id: u64, path: &str) -> Result<(), String> {
+    let log = run_log_of(st, session_id, id)?;
+    let names = {
+        let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
+        guard
+            .as_ref()
+            .map(|m| m.joint_names.clone())
+            .unwrap_or_default()
+    };
+    let path = std::path::PathBuf::from(path);
+    let csv = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    let text = if csv {
+        crate::run_report::to_csv(&log, &names)
+    } else {
+        crate::run_report::to_json(id, &log, &names)?
+    };
+    crate::write_replacing(&path, text.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// A copy of the log of plan `id`'s run, from the session.
+fn run_log_of(st: &AppState, session_id: u64, id: u64) -> Result<crate::jog::RunLog, String> {
+    let (tx, rx) = mpsc::channel();
+    ask(
+        st,
+        Some(session_id),
+        HwRequest::RunReport {
+            id,
+            out: LogOut(tx),
+        },
+    )?;
+    // sent before the reply: here by now, or never
+    rx.try_recv()
+        .ok()
+        .flatten()
+        .ok_or_else(|| "this plan is no longer on the arm: plan again".to_string())
+}
+
 /// A press of the run button of plan `id`; as [`hw_move_to`].
 #[tauri::command]
 pub async fn hw_run(
@@ -1747,6 +1842,99 @@ mod tests {
         assert_eq!(load(vec![home, near]).unwrap_err(), not_connected());
     }
 
+    // A plan through the session thread as the commands run it: loaded (its
+    // path checked), held to its end with a press every 0.1 s as the UI sends
+    // them, then its report and its export (every row) read back.
+    #[test]
+    fn a_run_is_reported_and_exported_through_the_session() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let req = HwConnectReq {
+            port: VIRTUAL.into(),
+            calibration: None,
+        };
+        let sid = connect_on(&state, req, out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        let q0 = out
+            .until("a jog ready", |s| s.enabled && s.jog.is_some())
+            .q
+            .unwrap();
+        // the pan 0.2 rad, eased, over 0.5 s of plan
+        let samples: Vec<Vec<f64>> = (0..26)
+            .map(|k| {
+                let f = k as f64 / 25.0;
+                let mut q = q0.clone();
+                q[0] += 0.2 * f * f * (3.0 - 2.0 * f);
+                q
+            })
+            .collect();
+        let drive = vec![true, true, true, true, true, false];
+        run_load_on(&state, sid, 7, samples, 0.02, drive).unwrap();
+        let at_end = |s: &HwStateEvent| {
+            let run = s.jog.as_ref().and_then(|j| j.run.as_ref());
+            run.is_some_and(|r| r.t >= r.duration)
+        };
+        for _ in 0..50 {
+            ask(&state, Some(sid), HwRequest::Run { hold: 1, id: 7 }).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            if out.states.lock().unwrap().last().is_some_and(at_end) {
+                break;
+            }
+        }
+        ask(&state, Some(sid), HwRequest::JogRelease { hold: 1 }).unwrap();
+        out.until("the run at its end", at_end);
+        let log = run_log_of(&state, sid, 7).unwrap();
+        let r = crate::run_report::report(7, &log, REPORT_POINTS);
+        // rows while held, one a read (100 Hz if the bus keeps up; a loaded CI
+        // runner read 18 in 0.6 s), not the read rate
+        assert!(
+            r.rows >= 10 && r.held > 0.2 && !r.truncated,
+            "{} rows, {} s",
+            r.rows,
+            r.held
+        );
+        // the pan lagged, never as far as the latch (10°)
+        assert!(
+            r.joints[0].max > 0.0 && r.joints[0].max < 10f64.to_radians(),
+            "{:?}",
+            r.joints[0]
+        );
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("caliper-run-export-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("run.CSV");
+        run_export(&state, sid, 7, csv.to_str().unwrap()).unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(
+            text.lines().count(),
+            log.rows() + 1,
+            "a header and every row"
+        );
+        assert!(
+            text.starts_with("held_s,t_s,hold_start,shoulder_pan_goal_deg"),
+            "{}",
+            &text[..80]
+        );
+        let json = dir.join("run.json");
+        run_export(&state, sid, 7, json.to_str().unwrap()).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        assert_eq!(doc["goal"].as_array().unwrap().len(), log.rows());
+        // another plan's: none to report
+        assert!(run_log_of(&state, sid, 8)
+            .unwrap_err()
+            .contains("no longer on the arm"));
+        let s = state.hw.lock().unwrap().take().unwrap();
+        s.end(false);
+    }
+
     // A port that will not open: refused, with what the doctor found.
     #[test]
     fn a_refused_connect_carries_the_doctors_findings() {
@@ -1913,6 +2101,8 @@ mod tests {
                     t: 0.25,
                     duration: 1.0,
                     running: true,
+                    peak: 2.0,
+                    off: None,
                 }),
             }),
             ..state.clone()
@@ -2034,6 +2224,28 @@ mod tests {
             "hold": 4,
             "target": [0.0, 0.5, -0.25, 0.0, 0.0, 0.0],
         });
+        // what the UI's hwRunLoad and hwRunPress send, as their tests check
+        let run_load_req = serde_json::json!({
+            "sessionId": 7,
+            "id": 2,
+            "samples": [[0.0, 0.0, 0.0, 0.0, 0.0, 0.1], [0.1, 0.0, 0.0, 0.0, 0.0, 0.1]],
+            "dt": 0.02,
+            "drive": [true, true, true, true, true, false],
+        });
+        let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2 });
+        // a run's report, from a log of two rows on two joints
+        let run_log = crate::jog::RunLog {
+            n: 2,
+            held: vec![0.0, 0.01],
+            t: vec![0.0, 0.004],
+            starts: vec![0],
+            goal: vec![0.0, 1.0, 0.5, 1.0],
+            measured: vec![0.0, 1.0, 0.25, 1.0],
+            truncated: false,
+        };
+        let run_report = crate::run_report::report(2, &run_log, REPORT_POINTS);
+        let run_export_req =
+            serde_json::json!({ "sessionId": 7, "id": 2, "path": "/tmp/run-2.csv" });
         let wire = serde_json::json!({
             "state": state,
             "moving": moving,
@@ -2051,6 +2263,10 @@ mod tests {
             "jogReq": jog_req,
             "jogSpeedReq": jog_speed_req,
             "moveReq": move_req,
+            "runLoadReq": run_load_req,
+            "runReq": run_req,
+            "runReport": run_report,
+            "runExportReq": run_export_req,
         });
         let text = serde_json::to_string_pretty(&wire).unwrap() + "\n";
         if std::env::var_os("CALIPER_UPDATE_FIXTURES").is_some() {

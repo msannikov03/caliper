@@ -144,13 +144,19 @@ async function fetchAndParse(path: string): Promise<LoadedMesh> {
 
 // ---- components ----
 
-/** URDF rgba when present, else the neutral machined tone; alpha<1 → transparent. */
-function VisualMaterial({ rgba }: { rgba: VisualInfo["color"] }) {
-  const paint = usePalette().paint;
+/** How see-through a ghost is: a preview, never taken for the arm itself. */
+export const GHOST_OPACITY = 0.3;
+
+/** URDF rgba when present, else the neutral machined tone; alpha<1 → transparent.
+ *  A ghost is the accent colour, see-through, and hides nothing behind it. */
+function VisualMaterial({ rgba, ghost = false }: { rgba: VisualInfo["color"]; ghost?: boolean }) {
+  const { paint, accent } = usePalette();
   const color = useMemo(
-    () => (rgba ? new THREE.Color(rgba[0], rgba[1], rgba[2]) : new THREE.Color(paint)),
-    [rgba, paint],
+    () => (ghost ? new THREE.Color(accent) : rgba ? new THREE.Color(rgba[0], rgba[1], rgba[2]) : new THREE.Color(paint)),
+    [rgba, paint, accent, ghost],
   );
+  if (ghost)
+    return <meshStandardMaterial color={color} transparent opacity={GHOST_OPACITY} depthWrite={false} roughness={0.8} />;
   const alpha = rgba ? rgba[3] : 1;
   return (
     <meshStandardMaterial
@@ -163,7 +169,7 @@ function VisualMaterial({ rgba }: { rgba: VisualInfo["color"] }) {
   );
 }
 
-function PrimitiveVisual({ spec, rgba }: { spec: PrimitiveSpec; rgba: VisualInfo["color"] }) {
+function PrimitiveVisual({ spec, rgba, ghost }: { spec: PrimitiveSpec; rgba: VisualInfo["color"]; ghost: boolean }) {
   return (
     <group rotation={spec.zAligned ? [Math.PI / 2, 0, 0] : [0, 0, 0]}>
       <mesh>
@@ -171,7 +177,7 @@ function PrimitiveVisual({ spec, rgba }: { spec: PrimitiveSpec; rgba: VisualInfo
         {spec.shape === "sphere" && <sphereGeometry args={spec.args} />}
         {spec.shape === "cylinder" && <cylinderGeometry args={spec.args} />}
         {spec.shape === "capsule" && <capsuleGeometry args={spec.args} />}
-        <VisualMaterial rgba={rgba} />
+        <VisualMaterial rgba={rgba} ghost={ghost} />
       </mesh>
     </group>
   );
@@ -179,7 +185,7 @@ function PrimitiveVisual({ spec, rgba }: { spec: PrimitiveSpec; rgba: VisualInfo
 
 /** One visual: a group whose LOCAL matrix is frameMatrix · origin (both from
  *  the engine, column-major), holding either a primitive or a loaded mesh. */
-function VisualNode({ v, frame }: { v: VisualInfo; frame: Mat4 | undefined }) {
+function VisualNode({ v, frame, ghost }: { v: VisualInfo; frame: Mat4 | undefined; ghost: boolean }) {
   const ref = useRef<THREE.Group>(null!);
   const [loaded, setLoaded] = useState<LoadedMesh | null>(null);
 
@@ -213,23 +219,44 @@ function VisualNode({ v, frame }: { v: VisualInfo; frame: Mat4 | undefined }) {
   }, [v]);
 
   // gltf/dae scenes can only have one parent — clone per mount (geometry and
-  // materials stay SHARED with the cache original, disposed centrally).
-  const instance = useMemo(
-    () => (loaded && !(loaded instanceof THREE.BufferGeometry) ? loaded.clone(true) : null),
-    [loaded],
+  // materials stay SHARED with the cache original, disposed centrally; a
+  // ghost's own material is its own, disposed with it).
+  const accent = usePalette().accent;
+  const ghostMat = useMemo(
+    () =>
+      ghost
+        ? new THREE.MeshStandardMaterial({
+            color: accent,
+            transparent: true,
+            opacity: GHOST_OPACITY,
+            depthWrite: false,
+            roughness: 0.8,
+          })
+        : null,
+    [ghost, accent],
   );
+  useEffect(() => () => ghostMat?.dispose(), [ghostMat]);
+  const instance = useMemo(() => {
+    if (!loaded || loaded instanceof THREE.BufferGeometry) return null;
+    const c = loaded.clone(true);
+    if (ghostMat)
+      c.traverse((o) => {
+        if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).material = ghostMat;
+      });
+    return c;
+  }, [loaded, ghostMat]);
 
   const spec = primitiveSpec(v);
   const scale = v.meshScale ?? ([1, 1, 1] as [number, number, number]);
   return (
     <group ref={ref} matrixAutoUpdate={false}>
-      {spec && <PrimitiveVisual spec={spec} rgba={v.color} />}
+      {spec && <PrimitiveVisual spec={spec} rgba={v.color} ghost={ghost} />}
       {v.kind === "mesh" && loaded instanceof THREE.BufferGeometry && (
         <group scale={scale}>
           {/* geometry passed by prop (not JSX-created) → r3f does NOT auto-
               dispose it on unmount; the module cache owns its lifetime. */}
           <mesh geometry={loaded}>
-            <VisualMaterial rgba={v.color} />
+            <VisualMaterial rgba={v.color} ghost={ghost} />
           </mesh>
         </group>
       )}
@@ -246,20 +273,28 @@ export interface VisualsProps {
   visuals: VisualInfo[];
   /** live per-frame world matrices — the SAME store array RobotView consumes. */
   frames: Mat4[];
-  /** identity of the loaded robot; changing it flushes the mesh cache. */
+  /** identity of the loaded robot (keys the nodes; the robot's own layer
+   *  flushes the mesh cache on it, see useMeshCacheOf). */
   robotKey: string;
+  /** a see-through preview (a plan's pose), not the robot itself */
+  ghost?: boolean;
 }
 
-/** The robot body: every URDF `<visual>` under its live frame pose. */
-export function Visuals({ visuals, frames, robotKey }: VisualsProps) {
-  // Flush (dispose) cached meshes whenever the robot changes or the layer
-  // unmounts. React runs this cleanup BEFORE the new robot's load effects,
-  // so a fresh robot never has its just-cached meshes disposed underneath it.
+/** Flush (dispose) the cached meshes whenever the robot changes or its layer
+ *  unmounts. Only the robot's own layer calls this: a ghost coming and going
+ *  must not dispose meshes the robot still draws. React runs this cleanup
+ *  BEFORE the new robot's load effects, so a fresh robot never has its
+ *  just-cached meshes disposed underneath it. */
+export function useMeshCacheOf(robotKey: string) {
   useEffect(() => () => disposeMeshCache(), [robotKey]);
+}
+
+/** The robot body: every URDF `<visual>` under its frame pose. */
+export function Visuals({ visuals, frames, robotKey, ghost = false }: VisualsProps) {
   return (
     <group>
       {visuals.map((v, i) => (
-        <VisualNode key={`${robotKey}:${i}`} v={v} frame={frames[v.frame]} />
+        <VisualNode key={`${robotKey}:${i}`} v={v} frame={frames[v.frame]} ghost={ghost} />
       ))}
     </group>
   );

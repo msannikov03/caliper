@@ -138,6 +138,55 @@ export interface HwRun {
   duration: number;
   /** its button is held */
   running: boolean;
+  /** its fastest driven joint, rad/s of its own timing: at a jog speed below
+   *  it, the run takes its time × peak ÷ speed */
+  peak: number;
+  /** why a new hold would be refused from where the arm is, in the words a
+   *  press is refused with (the session's own check); null when it would run,
+   *  or it is held, or done */
+  off?: string | null;
+}
+
+/** One joint's error over a run (goal against reading), rad. */
+export interface HwJointError {
+  /** the largest |goal − reading| */
+  max: number;
+  /** the root mean square over every row */
+  rms: number;
+  /** when the largest was: the time held, s */
+  atHeld: number;
+  /** when the largest was: the plan's clock, s */
+  atT: number;
+}
+
+/** A run's rows thinned for a chart (the peaks, the hold starts and the end
+ *  kept). */
+export interface HwRunSeries {
+  /** the time held at each, s */
+  held: number[];
+  /** the plan's clock at each, s */
+  t: number[];
+  /** per row, the goal of each joint, rad */
+  goal: number[][];
+  /** per row, the reading of each joint, rad */
+  measured: number[][];
+  /** the rows a hold began at */
+  starts: number[];
+}
+
+/** What the arm did while a plan's Run was held: `hw_run_report`. */
+export interface HwRunReport {
+  /** the plan's id */
+  id: number;
+  /** rows logged (all, not only the series') */
+  rows: number;
+  /** the time held in all, s */
+  held: number;
+  /** rows past the log's cap were not kept: it covers the first ones */
+  truncated: boolean;
+  /** per joint, over every row */
+  joints: HwJointError[];
+  series: HwRunSeries;
 }
 
 /** A held "go to" (hold-to-run, a straight line in joint space). */
@@ -346,6 +395,8 @@ export function hwControls(hw: HwInfo): HwControls {
       ? "No pose without a calibration: the model on screen is not the arm."
       : partly
       ? "Some motors let go on their own (a reset or a voltage dip): turn the torque off, then on."
+      : hw.holding && !hw.enabled && hw.link === "arm" && !hw.check
+      ? "Holding, but the torque was not turned on since a Stop or the connect: nothing moves it until Torque off, then on (support the arm first)."
       : null;
   // holding (or partly) → offer to let go; limp → offer to hold
   const letGo = hw.holding;

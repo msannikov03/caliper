@@ -12,7 +12,14 @@ vi.mock("../store", () => {
   return { useStore };
 });
 
-import { Deck, nudgeJoint } from "./Deck";
+// the chart draws with uPlot (no canvas here): what it is given is the test
+vi.mock("../data/EpisodeChart", () => ({
+  EpisodeChart: (p: { times: number[]; series: number[][]; labels: string[]; cursorT: number | null }) => (
+    <div className="chart-stub" data-props={JSON.stringify(p)} />
+  ),
+}));
+
+import { Deck, nudgeJoint, worstJoint } from "./Deck";
 
 function reset() {
   for (const k of Object.keys(S)) delete S[k];
@@ -139,7 +146,7 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
 
   it("held, Go to sends the pose with one hold; let go, that hold is released; Go home sends zeros", () => {
     render();
-    expect(hint()).toMatch(/hold Go.*not checked for collisions.*the gripper stays/);
+    expect(hint()).toMatch(/hold Go.*unchecked.*Plan.*checked for collisions.*the gripper stays/);
     fire(btn("go to pick")!, "pointerdown");
     expect(move).toHaveBeenCalledTimes(1);
     const [hold, q] = move.mock.calls[0] as unknown as [number, number[]];
@@ -153,6 +160,20 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
     expect([...host.querySelectorAll("button")].some((b) => /Move to|Plan to home/.test(b.textContent ?? ""))).toBe(false);
   });
 
+  it("with the arm read, Plan plans a checked move to the pose or home; until then it is off", () => {
+    render();
+    const planBtn = () => [...host.querySelectorAll<HTMLButtonElement>(".pose-card button")].find((b) => b.textContent === "Plan")!;
+    const planHome = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Plan home")!;
+    act(() => planBtn().click());
+    expect(plan).toHaveBeenCalledWith("pick");
+    act(() => planHome().click());
+    expect(plan).toHaveBeenLastCalledWith([0, 0, 0, 0, 0, 0]);
+    // connected but not read as an arm yet (no jog): nothing to plan from
+    S.hw = { ...arm, jog: null };
+    render();
+    expect(planBtn().disabled && planHome().disabled).toBe(true);
+  });
+
   it("a pose saved again under its name: Go sends the new joints", () => {
     render();
     S.poses = [{ name: "pick", q: [1, 1, 1, 1, 1, 1] }];
@@ -164,8 +185,9 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
 
   it("an arm that cannot move now: Go is there but off, and the deck says why", () => {
     const cases: [Record<string, unknown>, RegExp][] = [
-      [{ enabled: false }, /turn the torque on/],
-      [{ holding: false }, /turn the torque on/],
+      // holding, but not turned on since a Stop or the connect: off, then on
+      [{ enabled: false }, /not turned on since a Stop.*Torque off, then on/],
+      [{ holding: false, enabled: false }, /^turn the torque on/],
       [{ estopped: true, enabled: false }, /Stop is latched/],
       [{ check: { final: false }, enabled: false }, /calibration check/],
       [{ link: "uncalibrated", jog: null }, /calibrate the arm/],
@@ -428,6 +450,51 @@ describe("jogging a real arm (hold-to-run)", () => {
     expect(setSpeed).toHaveBeenCalledWith(10);
   });
 
+  // its own request makes the app busy: a disabled slider would lose the
+  // focus, and the arrow keys with it
+  it("the slider stays on (and focused) while its own speed goes out; a step made meanwhile is sent after", async () => {
+    let done: () => void = () => {};
+    setSpeed.mockImplementation(() => new Promise<void>((ok) => (done = ok)));
+    render();
+    const slider = drag("45");
+    slider.focus();
+    expect(document.activeElement).toBe(slider);
+    act(() => void slider.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true })));
+    expect(setSpeed).toHaveBeenCalledWith(45);
+    S.hwBusy = true;
+    render();
+    expect(slider.disabled).toBe(false);
+    expect(document.activeElement).toBe(slider);
+    drag("50");
+    act(() => void slider.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true })));
+    expect(setSpeed).toHaveBeenCalledTimes(1);
+    S.hwBusy = false;
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(2);
+    expect(setSpeed).toHaveBeenLastCalledWith(50);
+    setSpeed.mockImplementation(async () => {});
+  });
+
+  // a value passed over on the way was sent (Codex 11 Dec): dragged on
+  // while one went out, the next goes when let go, as it is then
+  it("dragged on while its speed goes out, nothing more is sent until let go", async () => {
+    let done: () => void = () => {};
+    setSpeed.mockImplementation(() => new Promise<void>((ok) => (done = ok)));
+    render();
+    const slider = drag("45");
+    fire(slider, "pointerup");
+    expect(setSpeed).toHaveBeenCalledWith(45);
+    drag("85");
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(1);
+    drag("30");
+    act(() => void window.dispatchEvent(new MouseEvent("pointerup")));
+    await act(async () => done());
+    expect(setSpeed).toHaveBeenCalledTimes(2);
+    expect(setSpeed).toHaveBeenLastCalledWith(30);
+    setSpeed.mockImplementation(async () => {});
+  });
+
   it("a drag the slider was disabled in is dropped: the session's speed shows, nothing is sent", () => {
     render();
     drag("80");
@@ -451,5 +518,470 @@ describe("jogging a real arm (hold-to-run)", () => {
       end();
       expect(release, `way ${k}`).toHaveBeenCalledTimes(k + 1);
     }
+  });
+});
+
+describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
+  const press = vi.fn(async () => true);
+  const release = vi.fn();
+  const T = { duration: 0.4, dt: 0.02, ok: true };
+  const run = (p: Record<string, unknown> = {}) => ({ id: 3, t: 0, duration: 2, running: false, peak: 1, ...p });
+  const arm = (r: unknown) => ({
+    sessionId: 1,
+    seen: true,
+    link: "arm",
+    holding: true,
+    enabled: true,
+    estopped: false,
+    check: null,
+    motors: [],
+    notice: null,
+    jog: { speedDeg: 30, latched: null, joint: null, target: null, run: r },
+  });
+  beforeEach(() => {
+    press.mockClear();
+    release.mockClear();
+    Object.assign(S, {
+      mode: "motion",
+      poses: [],
+      traj: T,
+      hwJogSpeed: 30,
+      hw: arm(run()),
+      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null },
+      hwRunPress: press,
+      hwJogRelease: release,
+      planMoveJ: vi.fn(),
+      planMoveToPose: vi.fn(),
+      deletePose: vi.fn(),
+    });
+  });
+  const bar = () => host.querySelector(".run-bar");
+  const note = () => host.querySelector(".run-note")?.textContent ?? "";
+  const runBtn = () => host.querySelector<HTMLButtonElement>('button[aria-label="run the plan"]')!;
+  const progress = () => Number(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow"));
+  const fire = (el: Element, type: string) =>
+    act(() => {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }));
+    });
+
+  it("ready: how long it takes at the jog speed; held, Run presses for the plan; let go, released", () => {
+    render();
+    // 2 s of plan, its fastest joint 1 rad/s, run at 30°/s: 2 / 0.5236 = 3.8 s
+    expect(note()).toBe("about 3.8 s, its fastest joint peaking at 30°/s · hold Run, let go to stop");
+    expect(runBtn().disabled).toBe(false);
+    fire(runBtn(), "pointerdown");
+    expect(press).toHaveBeenCalledTimes(1);
+    const hold = (press.mock.calls[0] as unknown as [number])[0];
+    fire(runBtn(), "pointerup");
+    expect(release).toHaveBeenCalledWith(hold);
+  });
+
+  it("the run's speed is set here (going to Jog for it would drop the plan)", () => {
+    S.hwBusy = false;
+    render();
+    const slider = host.querySelector<HTMLInputElement>('.run-bar input[aria-label="jog speed, degrees per second"]');
+    expect(slider?.value).toBe("30");
+  });
+
+  it("running, stopped part way, done: progress from the arm's own clock", () => {
+    S.hw = arm(run({ t: 1, running: true }));
+    render();
+    expect(note()).toBe("50% · 1.9 s left");
+    expect(progress()).toBe(50);
+    S.hw = arm(run({ t: 1 }));
+    render();
+    expect(note()).toBe("stopped at 50% · hold Run to go on");
+    S.hw = arm(run({ t: 2 }));
+    render();
+    expect(note()).toMatch(/^done/);
+    expect(progress()).toBe(100);
+    expect(runBtn().disabled).toBe(true);
+  });
+
+  it("a plan no faster than its own timing: a slow plan runs in its time", () => {
+    // fastest joint 0.1 rad/s, under the 30°/s jog speed: the plan's 2 s
+    S.hw = arm(run({ peak: 0.1 }));
+    render();
+    // and its fastest joint peaks at its own 0.1 rad/s, not the 30°/s
+    expect(note()).toBe("about 2.0 s, its fastest joint peaking at 5.7°/s · hold Run, let go to stop");
+  });
+
+  it("checking, refused (why), or dropped by the arm: Run is off", () => {
+    S.hwRunPlan = { id: 3, traj: T, status: "checking", why: null, seen: false, refusal: null };
+    render();
+    expect(note()).toMatch(/checking its path/);
+    expect(runBtn().disabled).toBe(true);
+    const why = "the arm reads as touching itself where the plan starts (a and b): jog it clear, then plan again";
+    S.hwRunPlan = { id: 3, traj: T, status: "refused", why, seen: false, refusal: null };
+    render();
+    expect(note()).toBe(why);
+    expect(host.querySelector(".run-note.bad")).not.toBeNull();
+    expect(runBtn().disabled).toBe(true);
+    // ready here, but the arm holds another plan (or none): not this one to run
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hw = arm(run({ id: 4 }));
+    render();
+    expect(note()).toMatch(/no longer on the arm/);
+    expect(runBtn().disabled).toBe(true);
+  });
+
+  it("a press refused says why in the bar, Run still there to try again", () => {
+    const why = "the arm left the plan's path (joint 1 is 3.0° off): plan again";
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: why };
+    render();
+    expect(note()).toBe(why);
+    expect(host.querySelector(".run-note.bad")).not.toBeNull();
+    expect(runBtn().disabled).toBe(false);
+  });
+
+  it("an arm that cannot move now: Run is off and says why, not \"hold Run\"", () => {
+    S.hw = { ...arm(run()), enabled: false };
+    render();
+    expect(runBtn().disabled).toBe(true);
+    // off means off: WebKitGTK delivers pointerdown to a disabled button
+    fire(runBtn(), "pointerdown");
+    act(() => {
+      runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    expect(press).not.toHaveBeenCalled();
+    expect(runBtn().title).toMatch(/Torque off, then on/);
+    expect(note()).toMatch(/^the torque was not turned on/);
+    S.hw = { ...arm(run({ t: 1 })), estopped: true, enabled: false };
+    render();
+    expect(note()).toBe("stopped at 50% · Stop is latched: clear it first");
+  });
+
+  // moved away (Go home) after a part run: said before a press, Run off
+  // (pressed, it was refused with the same words, driven 11 Dec)
+  it("a hold the session would refuse from where the arm is: Run is off, and the note says why", () => {
+    const why = "the arm left the plan's path (joint 1 is 22.9° off it): plan again";
+    S.hw = arm(run({ t: 1, off: why }));
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(note()).toBe(`stopped at 50% · ${why}`);
+    // at the start, said alone
+    const start = "the arm is not at the plan's start (joint 2 is 3.0° off it): plan from where it is";
+    S.hw = arm(run({ t: 0, off: start }));
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(note()).toBe(start);
+    // back on it: on again
+    S.hw = arm(run({ t: 1, off: null }));
+    render();
+    expect(runBtn().disabled).toBe(false);
+    expect(note()).toBe("stopped at 50% · hold Run to go on");
+  });
+
+  it("no tooltip over the note while Run can run, nor from its speed slider", () => {
+    render();
+    expect(runBtn().title).toBe("");
+    expect(host.querySelector(".run-bar .deck-speed")!.getAttribute("title")).toBe("");
+  });
+
+  it("a key held on Run: its release and repeats are caught wherever the focus went (Stop clicked mid-hold)", () => {
+    render();
+    act(() => {
+      runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    expect(press).toHaveBeenCalledTimes(1);
+    const hold = (press.mock.calls[0] as unknown as [number])[0];
+    // the focus is on another button now (the Arm card's Stop, turned Clear stop)
+    const other = document.createElement("button");
+    const clicked = vi.fn();
+    other.addEventListener("keyup", clicked);
+    other.addEventListener("keydown", clicked);
+    document.body.appendChild(other);
+    const repeat = new KeyboardEvent("keydown", { key: " ", repeat: true, bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      other.dispatchEvent(repeat);
+      other.dispatchEvent(up);
+    });
+    expect(repeat.defaultPrevented && up.defaultPrevented).toBe(true);
+    expect(clicked).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledWith(hold);
+    // caught once: the next Space is the other button's
+    const next = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      other.dispatchEvent(next);
+    });
+    expect(next.defaultPrevented).toBe(false);
+    other.remove();
+  });
+
+  // a release that never reaches the window must not leave the catch armed:
+  // the next Space let go (a keyboard Stop) would be swallowed
+  it("a missed release does not leave the catch armed: the window's blur, a fresh press, or the button going ends it", () => {
+    const down = () =>
+      act(() => {
+        runBtn().dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      });
+    const upOnBody = () => {
+      const e = new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true });
+      act(() => {
+        document.body.dispatchEvent(e);
+      });
+      return e.defaultPrevented;
+    };
+    render();
+    // the window loses the focus mid-hold
+    down();
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(upOnBody()).toBe(false);
+    // a fresh press of the key proves the release was missed: let through, and
+    // the catch it arms is its own
+    down();
+    const fresh = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    act(() => {
+      document.body.dispatchEvent(fresh);
+    });
+    expect(fresh.defaultPrevented).toBe(false);
+    expect(upOnBody()).toBe(false);
+    // the button goes mid-hold
+    down();
+    S.hwRunPlan = null;
+    render();
+    expect(runBtn()).toBeNull();
+    expect(upOnBody()).toBe(false);
+  });
+
+  it("no plan for this arm, or another on screen: no Run bar", () => {
+    S.hwRunPlan = null;
+    render();
+    expect(bar()).toBeNull();
+    S.hwRunPlan = { id: 3, traj: { ...T }, status: "ready", why: null, seen: true, refusal: null };
+    render();
+    expect(bar()).toBeNull();
+  });
+});
+
+describe("the last run's report (what the arm did while Run was held)", () => {
+  const save = vi.fn(async () => {});
+  const T = {
+    duration: 0.4,
+    dt: 0.02,
+    ok: true,
+    report: { cycleTime: 0.4, minSigmaMin: 0.01, velUtil: 0.5, velUtilJoint: 1, accUtil: 0.2, accUtilJoint: 1, limitMargin: null, limitMarginJoint: -1 },
+  };
+  const R = (p: Record<string, unknown> = {}) => ({
+    id: 3,
+    rows: 120,
+    held: 1.2,
+    truncated: false,
+    // joint 3 lagged most
+    joints: [0.01, 0.02, 0.05, 0.01, 0.0, 0.001].map((max, i) => ({ max, rms: max / 2, atHeld: 0.1 * (i + 1), atT: 0.05 * (i + 1) })),
+    series: {
+      held: [0, 0.5, 1.2],
+      t: [0, 0.2, 0.4],
+      goal: [[0, 0, 0, 0, 0, 0], [0, 0, Math.PI / 2, 0, 0, 0], [0, 0, Math.PI, 0, 0, 0]],
+      measured: [[0, 0, 0, 0, 0, 0], [0, 0, Math.PI / 4, 0, 0, 0], [0, 0, Math.PI, 0, 0, 0]],
+      starts: [0],
+    },
+    ...p,
+  });
+  const arm = (runId: number) => ({
+    sessionId: 1,
+    seen: true,
+    link: "arm",
+    holding: true,
+    enabled: true,
+    estopped: false,
+    check: null,
+    motors: [],
+    notice: null,
+    jog: { speedDeg: 30, latched: null, joint: null, target: null, run: { id: runId, t: 0.4, duration: 0.4, running: false, peak: 1 } },
+  });
+  beforeEach(() => {
+    save.mockClear();
+    Object.assign(S, {
+      mode: "motion",
+      poses: [{ name: "pick", q: [0, 0, 0, 0, 0, 0] }],
+      traj: T,
+      hwJogSpeed: 30,
+      hwBusy: false,
+      hw: arm(3),
+      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null },
+      hwRunReport: R(),
+      hwRunExport: save,
+      hwRunPress: vi.fn(async () => true),
+      hwJogRelease: vi.fn(),
+      planMoveJ: vi.fn(),
+      planMoveToPose: vi.fn(),
+      deletePose: vi.fn(),
+    });
+  });
+  const tab = (name: string) =>
+    [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === name)!;
+  const rows = () => [...host.querySelectorAll(".run-errors tbody tr")].map((r) => r.textContent);
+  const button = (name: string) =>
+    [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === name)!;
+  const chart = () => {
+    const el = host.querySelector(".chart-stub");
+    return el ? JSON.parse(el.getAttribute("data-props")!) : null;
+  };
+
+  const worst = () => host.querySelector(".run-worst")?.textContent ?? null;
+  const tableJoints = () => [...host.querySelectorAll<HTMLButtonElement>(".run-errors .run-joint")];
+
+  // a 1280x800 window leaves the card about two lines (driven 11 Dec)
+  it("a report landing is shown in two lines: the joint that fell farthest behind, then how long Run was held", () => {
+    render();
+    expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    expect(worst()).toBe(`${SO101_JOINTS[2]} lagged most: 2.86°`);
+    expect(host.querySelector(".run-worst .run-joint")?.textContent).toBe(SO101_JOINTS[2]);
+    expect(host.querySelector(".run-sum")?.textContent).toBe("rms 1.43° · held 1.2 s · 120 reads");
+    expect(host.querySelector(".run-sum.bad")).toBeNull();
+    // every joint is in Details, not here
+    expect(host.querySelector(".run-errors")).toBeNull();
+  });
+
+  it("the plan's numbers are a switch away; the next report brings the run back; without a run, no switch", () => {
+    render();
+    act(() => tab("Last plan").click());
+    expect(host.textContent).toContain("cycle time");
+    expect(worst()).toBeNull();
+    S.hwRunReport = R({ rows: 140 });
+    render();
+    expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    S.hwRunReport = null;
+    render();
+    expect(host.querySelector('[role="tab"]')).toBeNull();
+    expect(host.textContent).toContain("Last plan");
+  });
+
+  it("a log that filled up says the report covers its first reads, in the held line's place", () => {
+    S.hwRunReport = R({ truncated: true, rows: 60000 });
+    render();
+    // the time held kept (Codex 11 Dec: it went with the full log)
+    expect(host.querySelector(".run-sum.bad")?.textContent).toBe("rms 1.43° · held 1.2 s · the log is full: its first 60000 reads");
+    expect(worst()).not.toBeNull();
+  });
+
+  it("Details puts every joint (largest gap, RMS, when, in degrees; the gripper said held) and one charted where the poses were", () => {
+    render();
+    expect(chart()).toBeNull();
+    act(() => button("Details").click());
+    expect(host.querySelector(".pose-grid")).toBeNull();
+    expect(rows()).toHaveLength(6);
+    expect(rows()[2]).toBe(`${SO101_JOINTS[2]}2.86°1.43°0.30 s`);
+    expect(rows()[5]).toBe(`${SO101_JOINTS[5]} · held0.06°0.03°0.60 s`);
+    // the joint that lagged most is the one charted
+    expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[2]);
+    const c = chart();
+    expect(c.times).toEqual([0, 0.5, 1.2]);
+    expect(c.series[0].map(Math.round)).toEqual([0, 90, 180]);
+    expect(c.series[1].map(Math.round)).toEqual([0, 45, 180]);
+    expect(c.labels).toEqual([`${SO101_JOINTS[2]} sent °`, `${SO101_JOINTS[2]} read °`]);
+    expect(c.cursorT).toBeCloseTo(0.3);
+    // a joint picked in the table is charted
+    act(() => tableJoints()[0].click());
+    expect(chart().labels[0]).toBe(`${SO101_JOINTS[0]} sent °`);
+    expect(chart().cursorT).toBeCloseTo(0.1);
+    expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[0]);
+    act(() => button("Poses").click());
+    expect(chart()).toBeNull();
+    expect(host.querySelector(".run-errors")).toBeNull();
+    expect(host.querySelector(".pose-grid")).not.toBeNull();
+  });
+
+  it("the worst joint in the card opens Details on it; the plan's view closes it; a new run starts on its own worst joint", () => {
+    render();
+    act(() => host.querySelector<HTMLButtonElement>(".run-worst .run-joint")!.click());
+    expect(chart().labels[0]).toBe(`${SO101_JOINTS[2]} sent °`);
+    act(() => tableJoints()[1].click());
+    expect(chart().labels[0]).toBe(`${SO101_JOINTS[1]} sent °`);
+    act(() => tab("Last plan").click());
+    expect(chart()).toBeNull();
+    // back on the run, Details stays closed: opened again by hand
+    act(() => tab("Last run").click());
+    expect(chart()).toBeNull();
+    // another plan's run: its worst joint, not the one picked before
+    S.hwRunReport = R({ id: 5 });
+    render();
+    act(() => button("Details").click());
+    expect(host.querySelector(".run-errors tr.sel")?.textContent).toContain(SO101_JOINTS[2]);
+  });
+
+  // Details open, then the plan's view: the next report brought its tab back
+  // and Details with it, over the poses (a held Go there let go; Codex 11 Dec)
+  it("a report landing on the plan's view never reopens Details over the poses", () => {
+    render();
+    act(() => button("Details").click());
+    expect(chart()).not.toBeNull();
+    act(() => tab("Last plan").click());
+    S.hwRunReport = R({ rows: 140 });
+    render();
+    expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    expect(chart()).toBeNull();
+    expect(host.querySelector(".pose-grid")).not.toBeNull();
+  });
+
+  it("a report landing never opens Details over the poses by itself", () => {
+    S.hwRunReport = null;
+    render();
+    S.hwRunReport = R();
+    render();
+    expect(tab("Last run").getAttribute("aria-selected")).toBe("true");
+    expect(chart()).toBeNull();
+    expect(host.querySelector(".pose-grid")).not.toBeNull();
+  });
+
+  it("Export saves while its plan is on the arm; another plan loaded, the report stays and says why not", () => {
+    render();
+    expect(button("Export…").disabled).toBe(false);
+    act(() => button("Export…").click());
+    expect(save).toHaveBeenCalledTimes(1);
+    S.hwRunPlan = { id: 4, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hw = arm(4);
+    render();
+    expect(worst()).not.toBeNull();
+    expect(button("Export…").disabled).toBe(true);
+    expect(button("Export…").title).toMatch(/no longer on the arm/);
+    // busy: off too
+    S.hwBusy = true;
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hw = arm(3);
+    render();
+    expect(button("Export…").disabled).toBe(true);
+  });
+
+  // a short window cut the buttons off below the table (driven 11 Dec)
+  it("Details and Export… sit in the card's head, above what scrolls; the plan's view has neither", () => {
+    render();
+    const head = host.querySelector(".report-head")!;
+    expect([...head.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Last plan", "Last run", "Details", "Export…"]);
+    expect(host.querySelector(".report-body .run-worst")).not.toBeNull();
+    expect(host.querySelector(".report-body button.btn")).toBeNull();
+    act(() => tab("Last plan").click());
+    expect([...host.querySelector(".report-head")!.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Last plan", "Last run"]);
+  });
+
+  // it kept its place, and hid the held line of the next (driven 11 Dec)
+  it("a new report, or the other tab, is read from the card's top", () => {
+    render();
+    const body = host.querySelector<HTMLDivElement>(".report-body")!;
+    body.scrollTop = 40;
+    expect(body.scrollTop).toBe(40);
+    S.hwRunReport = R({ rows: 160 });
+    render();
+    expect(body.scrollTop).toBe(0);
+    body.scrollTop = 40;
+    act(() => tab("Last plan").click());
+    expect(body.scrollTop).toBe(0);
+  });
+
+  it("the chart says which line is which", () => {
+    render();
+    act(() => button("Details").click());
+    expect(host.querySelector(".run-chart-key")?.textContent).toBe(
+      `sentread · ${SO101_JOINTS[2]}, ° over the time held, s · dashed: its largest gap`,
+    );
+  });
+
+  it("the worst joint is the one with the largest max", () => {
+    expect(worstJoint(R() as never)).toBe(2);
+    expect(worstJoint(R({ joints: [{ max: 0.3, rms: 0, atHeld: 0, atT: 0 }, { max: 0.1, rms: 0, atHeld: 0, atT: 0 }] }) as never)).toBe(0);
   });
 });

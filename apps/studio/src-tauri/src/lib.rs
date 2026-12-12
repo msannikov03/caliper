@@ -44,6 +44,7 @@ mod hw_link;
 mod jog;
 mod live;
 mod policy;
+mod run_report;
 
 /// Loaded robot, shared across commands. `None` until `robot_info` succeeds.
 #[derive(Default)]
@@ -2308,7 +2309,20 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
             None => Ok(()),
         }
     };
-    check(first, "at its start")?;
+    // where it starts is where the arm is: that pose touching is the arm's
+    // reading (a parked arm can read so), not something the plan does
+    if let Some(&(a, b)) = cm
+        .query(first)
+        .map_err(|e| e.to_string())?
+        .self_pairs
+        .first()
+    {
+        return Err(format!(
+            "the arm reads as touching itself where the plan starts ({} and {}): jog it clear, then plan again",
+            name(a),
+            name(b)
+        ));
+    }
     // travel since the pose last checked: each joint moves at most that much
     // between two checks
     let mut since = 0.0;
@@ -2914,7 +2928,7 @@ fn graphs_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// Replace `path` with `bytes` without ever truncating the old file first: the
 /// bytes go to `<name>.partial` in the same folder, then a rename swaps it in.
 /// A failed write (disk full, permissions) leaves the previous file intact.
-fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".partial");
     let tmp = path.with_file_name(name);
@@ -4107,6 +4121,8 @@ pub fn run() {
             hw::hw_move_to,
             hw::hw_run_load,
             hw::hw_run,
+            hw::hw_run_report,
+            hw::hw_run_export,
             hw::hw_jog_release,
             hw::hw_jog_speed,
             hw::hw_jog_clear,
@@ -5143,9 +5159,15 @@ mod tests {
         let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
         assert_eq!(path_collision(&m, &[home.clone(), near]), Ok(()));
         let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
-        assert!(path_collision(&m, &[home.clone(), folded])
+        assert!(path_collision(&m, &[home.clone(), folded.clone()])
             .unwrap_err()
             .contains("into itself"));
+        // a plan from a folded pose: the arm is there already, not taken there
+        let e = path_collision(&m, &[folded.clone(), home.clone()]).unwrap_err();
+        assert!(
+            e.contains("where the plan starts") && e.contains("jog it clear"),
+            "{e}"
+        );
         assert!(path_collision(&m, &[home.clone(), vec![0.0; 5]])
             .unwrap_err()
             .contains("pose 1"));

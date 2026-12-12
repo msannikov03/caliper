@@ -645,7 +645,7 @@ describe("dragging the tip of a real arm", () => {
         enabled: true,
         estopped: false,
         check: null,
-        jog: { speedDeg: 30, latched: null, joint: null, target: null },
+        jog: { speedDeg: 30, latched: null, joint: null, target: null, run: null },
       },
     }));
   });
@@ -1157,7 +1157,7 @@ describe("hwCanJog", () => {
     const e = state({
       holding: true,
       enabled: true,
-      jog: { speedDeg: 30, latched: null, joint: null, target: null },
+      jog: { speedDeg: 30, latched: null, joint: null, target: null, run: null },
       ...p,
     });
     return { ...e, port: VIRTUAL_PORT, seen: true } as unknown as HwInfo;

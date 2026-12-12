@@ -125,6 +125,19 @@ export interface HwJog {
   joint: number | null;
   /** the pose a held "go to" heads for, if one is held */
   target: HwTarget | null;
+  /** the plan loaded to run on the arm, if one is */
+  run: HwRun | null;
+}
+
+/** A plan loaded to run on the arm (hold-to-run along its path). */
+export interface HwRun {
+  id: number;
+  /** how far along, s of the plan's own timing */
+  t: number;
+  /** s of the plan's own timing */
+  duration: number;
+  /** its button is held */
+  running: boolean;
 }
 
 /** A held "go to" (hold-to-run, a straight line in joint space). */

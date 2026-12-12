@@ -306,6 +306,21 @@ pub(crate) enum HwRequest {
         hold: u64,
         target: Vec<f64>,
     },
+    /// A plan to run on the arm; nothing moves. `samples`: one pose per `dt`
+    /// s (rad, one per joint); `drive`: the joints it moves, the others kept.
+    /// Replaces the plan loaded. Refused while anything is held.
+    RunLoad {
+        id: u64,
+        samples: Vec<Vec<f64>>,
+        dt: f64,
+        drive: Vec<bool>,
+    },
+    /// Hold-to-run along the plan loaded as `id`, while presses of `hold` keep
+    /// coming. Released by [`JogRelease`](Self::JogRelease).
+    Run {
+        hold: u64,
+        id: u64,
+    },
     /// Hold `hold` let go of: never refused.
     JogRelease {
         hold: u64,
@@ -1215,6 +1230,75 @@ pub async fn hw_move_to(
     .await
 }
 
+/// A plan loaded to run on the arm, once its path is clear of collisions
+/// (the arm with itself; see [`crate::path_collision`]). Nothing moves.
+#[tauri::command]
+pub async fn hw_run_load(
+    session_id: u64,
+    id: u64,
+    samples: Vec<Vec<f64>>,
+    dt: f64,
+    drive: Vec<bool>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    blocking(app, move |st| {
+        crate::logged(
+            "hw_run_load",
+            run_load_on(st, session_id, id, samples, dt, drive),
+        )
+    })
+    .await
+}
+
+/// [`hw_run_load`]'s work: the path checked, then (only if clear) the plan
+/// sent to the session.
+fn run_load_on(
+    st: &AppState,
+    session_id: u64,
+    id: u64,
+    samples: Vec<Vec<f64>>,
+    dt: f64,
+    drive: Vec<bool>,
+) -> Result<(), String> {
+    // the check takes a while (a pose ~13 ms in a debug build): on a copy,
+    // the model's lock let go
+    let model = {
+        let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
+        guard.clone().ok_or("no robot loaded")?
+    };
+    crate::path_collision(&model, &samples)?;
+    ask(
+        st,
+        Some(session_id),
+        HwRequest::RunLoad {
+            id,
+            samples,
+            dt,
+            drive,
+        },
+    )
+    .map(|_| ())
+}
+
+/// A press of the run button of plan `id`; as [`hw_move_to`].
+#[tauri::command]
+pub async fn hw_run(
+    session_id: u64,
+    hold: u64,
+    id: u64,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
+    blocking(app, move |st| {
+        let r = ask(st, Some(session_id), HwRequest::Run { hold, id });
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if e == crate::hw_link::HOLD_OVER => Ok(false),
+            Err(e) => crate::logged("hw_run", Err(e)),
+        }
+    })
+    .await
+}
+
 /// A hold let go of.
 #[tauri::command]
 pub async fn hw_jog_release(
@@ -1648,6 +1732,21 @@ mod tests {
         assert!(e.contains("not the SO-101"), "{e}");
     }
 
+    // A plan's path into the arm itself is refused before it reaches the
+    // session (here none: a clear one goes on to be told so).
+    #[test]
+    fn a_plan_into_the_arm_itself_is_refused_before_the_session() {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let home = vec![0.0; 6];
+        let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
+        let load = |samples| run_load_on(&state, 1, 1, samples, 0.02, vec![true; 6]);
+        let e = load(vec![home.clone(), folded]).unwrap_err();
+        assert!(e.contains("into itself"), "{e}");
+        let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
+        assert_eq!(load(vec![home, near]).unwrap_err(), not_connected());
+    }
+
     // A port that will not open: refused, with what the doctor found.
     #[test]
     fn a_refused_connect_carries_the_doctors_findings() {
@@ -1784,6 +1883,7 @@ mod tests {
                 latched: None,
                 joint: Some(2),
                 target: None,
+                run: None,
             }),
         };
         // going to a pose the shoulder lift cannot reach: it stops short
@@ -1796,6 +1896,23 @@ mod tests {
                 target: Some(TargetDto {
                     arrived: false,
                     short: vec![1],
+                }),
+                run: None,
+            }),
+            ..state.clone()
+        };
+        // a plan run on the arm, a quarter of the way along
+        let running = HwStateEvent {
+            jog: Some(JogDto {
+                speed_deg: 30.0,
+                latched: None,
+                joint: None,
+                target: None,
+                run: Some(crate::hw_link::RunDto {
+                    id: 5,
+                    t: 0.25,
+                    duration: 1.0,
+                    running: true,
                 }),
             }),
             ..state.clone()
@@ -1861,6 +1978,7 @@ mod tests {
                 latched: Some("joint 2 is 12.0° from where it was sent".into()),
                 joint: None,
                 target: None,
+                run: None,
             }),
             ..state.clone()
         };
@@ -1919,6 +2037,7 @@ mod tests {
         let wire = serde_json::json!({
             "state": state,
             "moving": moving,
+            "running": running,
             "calibrating": calibrating,
             "checking": checking,
             "uncalibrated": uncalibrated,

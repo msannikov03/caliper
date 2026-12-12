@@ -112,7 +112,7 @@ describe("going to a pose on a real arm (hold-to-run)", () => {
     estopped: false,
     check: null,
     motors: [] as { torqueOn: boolean | null }[],
-    jog: { speedDeg: 30, latched: null, joint: null, target: null } as Record<string, unknown>,
+    jog: { speedDeg: 30, latched: null, joint: null, target: null, run: null } as Record<string, unknown>,
   };
   beforeEach(() => {
     move.mockClear();

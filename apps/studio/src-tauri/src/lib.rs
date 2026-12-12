@@ -2258,6 +2258,81 @@ fn se3_from_12(t: &[f64; 12]) -> Result<Se3, String> {
     )))
 }
 
+/// The most poses a plan's path is checked at (one per degree of travel on
+/// the joint moving farthest): past it the plan is refused. A pose costs ~13
+/// ms in a debug build, so the most is about a minute (well under in a
+/// release build).
+const PATH_CHECKS_MAX: f64 = 5_000.0;
+
+/// Whether the arm stays clear of itself along `samples`, straight between
+/// them: checked at the first and the last, and between at every degree of
+/// travel (on the joint moving farthest), however the plan's poses are spaced.
+/// Names the first pose in collision.
+pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), String> {
+    let n = model.ndof;
+    for (k, q) in samples.iter().enumerate() {
+        if q.len() != n || !q.iter().all(|x| x.is_finite()) {
+            return Err(format!("the plan's pose {k} is not {n} joint values"));
+        }
+    }
+    let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+        return Ok(());
+    };
+    let step = 1f64.to_radians();
+    let far = |a: &[f64], b: &[f64]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (y - x).abs())
+            .fold(0.0, f64::max)
+    };
+    let travel: f64 = samples.windows(2).map(|w| far(&w[0], &w[1])).sum();
+    let checks = (travel / step).floor() + 2.0;
+    if checks > PATH_CHECKS_MAX {
+        return Err(format!(
+            "the plan is too long to check for collisions ({checks:.0} poses, {PATH_CHECKS_MAX:.0} at most)"
+        ));
+    }
+    let cm = CollisionModel::new(Arc::new(model.clone()), WorldScene::new(), 0.0);
+    if cm.num_colliders() == 0 {
+        return Err("the robot has no collision shapes, so a plan's path cannot be checked".into());
+    }
+    let name = |f: usize| model.frame_name(f).to_string();
+    let check = |q: &[f64], at: &str| -> Result<(), String> {
+        let rep = cm.query(q).map_err(|e| e.to_string())?;
+        match rep.self_pairs.first() {
+            Some(&(a, b)) => Err(format!(
+                "the plan takes the arm into itself ({} and {}, {at})",
+                name(a),
+                name(b)
+            )),
+            None => Ok(()),
+        }
+    };
+    check(first, "at its start")?;
+    // travel since the pose last checked: each joint moves at most that much
+    // between two checks
+    let mut since = 0.0;
+    for (k, w) in samples.windows(2).enumerate() {
+        let d = far(&w[0], &w[1]);
+        if d <= 0.0 {
+            continue;
+        }
+        let mut f = 0.0;
+        while since + (1.0 - f) * d >= step {
+            f += (step - since) / d;
+            since = 0.0;
+            let q: Vec<f64> = w[0]
+                .iter()
+                .zip(&w[1])
+                .map(|(a, b)| a + (b - a) * f)
+                .collect();
+            check(&q, &format!("between its poses {k} and {}", k + 1))?;
+        }
+        since += (1.0 - f) * d;
+    }
+    check(last, "at its end")
+}
+
 fn scene_from(ground: Option<f64>, boxes: Option<Vec<([f64; 3], [f64; 3])>>) -> WorldScene {
     let mut s = WorldScene::new();
     if let Some(z) = ground {
@@ -4022,6 +4097,8 @@ pub fn run() {
             hw::hw_ports,
             hw::hw_jog,
             hw::hw_move_to,
+            hw::hw_run_load,
+            hw::hw_run,
             hw::hw_jog_release,
             hw::hw_jog_speed,
             hw::hw_jog_clear,
@@ -5010,6 +5087,71 @@ mod tests {
                 .any(|p| p.contains(&"l1".to_string()) && p.contains(&"l3".to_string())),
             "expected an l1<->l3 self-collision pair, got {names:?}"
         );
+    }
+
+    // A plan's path is checked for the arm hitting itself on the way, not
+    // only at its poses: two clear poses with the fold between them are
+    // refused, the pair named. The SO-101 sample (the app's): a plain path
+    // passes, one folding the elbow and wrist in is refused. What is not a
+    // plan, too long a path, or a robot with nothing to check, is refused.
+    #[test]
+    fn a_plans_path_is_checked_for_collisions_on_the_way() {
+        let arm = load("collide_arm.urdf");
+        let pi = std::f64::consts::PI;
+        let (a, b) = (vec![0.0, pi - 0.5, pi + 0.5], vec![0.0, pi + 0.5, pi - 0.5]);
+        let cm = CollisionModel::new(std::sync::Arc::new(arm.clone()), WorldScene::new(), 0.0);
+        assert!(!cm.query(&a).unwrap().has_collision() && !cm.query(&b).unwrap().has_collision());
+        let e = path_collision(&arm, &[a.clone(), b]).unwrap_err();
+        assert!(
+            e.contains("into itself")
+                && e.contains("l1")
+                && e.contains("between its poses 0 and 1"),
+            "{e}"
+        );
+        // the fold entered within the plan's last degree: only the check at
+        // its end sees it
+        let mid = [0.0, pi, pi];
+        let at =
+            |f: f64| -> Vec<f64> { a.iter().zip(&mid).map(|(x, y)| x + (y - x) * f).collect() };
+        let (mut clear, mut hit) = (0.0, 1.0);
+        for _ in 0..40 {
+            let f = (clear + hit) / 2.0;
+            if cm.query(&at(f)).unwrap().has_collision() {
+                hit = f;
+            } else {
+                clear = f;
+            }
+        }
+        // 0.4° each side of the edge (the line turns two joints 0.5 rad per unit)
+        let d = 0.4f64.to_radians() / 0.5;
+        let (from, into) = (at(clear - d), at(hit + d));
+        assert!(
+            !cm.query(&from).unwrap().has_collision() && cm.query(&into).unwrap().has_collision()
+        );
+        let e = path_collision(&arm, &[from, into]).unwrap_err();
+        assert!(e.contains("at its end"), "{e}");
+        let m = Model::from_urdf(&fixture("so101.urdf")).unwrap();
+        let home = vec![0.0; 6];
+        let near = vec![0.2, -0.2, 0.2, 0.2, 0.2, 0.0];
+        assert_eq!(path_collision(&m, &[home.clone(), near]), Ok(()));
+        let folded = vec![0.0, 0.0, 1.5, 1.5, 0.0, 0.0];
+        assert!(path_collision(&m, &[home.clone(), folded])
+            .unwrap_err()
+            .contains("into itself"));
+        assert!(path_collision(&m, &[home.clone(), vec![0.0; 5]])
+            .unwrap_err()
+            .contains("pose 1"));
+        // the SO-101 without its meshes (the zoo's): nothing to check with
+        let bare = so101();
+        assert!(path_collision(&bare, &[home.clone(), home.clone()])
+            .unwrap_err()
+            .contains("no collision shapes"));
+        // too long a path is refused before anything is checked (on the bare
+        // model, so a missing cap fails here at once, not after minutes)
+        let far = vec![1e4, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(path_collision(&bare, &[home, far])
+            .unwrap_err()
+            .contains("too long"));
     }
 
     #[test]

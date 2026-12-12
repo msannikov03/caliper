@@ -219,6 +219,7 @@
     "jog": {
       "joint": null,
       "latched": "joint 2 is 12.0° from where it was sent",
+      "run": null,
       "speedDeg": 45.0,
       "target": null
     },
@@ -399,6 +400,7 @@
     "jog": {
       "joint": null,
       "latched": null,
+      "run": null,
       "speedDeg": 30.0,
       "target": {
         "arrived": false,
@@ -519,6 +521,134 @@
     ],
     "sessionId": null
   },
+  "running": {
+    "calib": null,
+    "check": null,
+    "enabled": true,
+    "estopped": false,
+    "file": "/c/arm.json",
+    "frames": [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "holding": true,
+    "jog": {
+      "joint": null,
+      "latched": null,
+      "run": {
+        "duration": 1.0,
+        "id": 5,
+        "running": true,
+        "t": 0.25
+      },
+      "speedDeg": 30.0,
+      "target": null
+    },
+    "link": "arm",
+    "motors": [
+      {
+        "alarms": [],
+        "id": 1,
+        "load": -120,
+        "name": "shoulder_pan",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 2,
+        "load": -120,
+        "name": "shoulder_lift",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [
+          "overload"
+        ],
+        "id": 3,
+        "load": -120,
+        "name": "elbow_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 4,
+        "load": -120,
+        "name": "wrist_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 5,
+        "load": -120,
+        "name": "wrist_roll",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 6,
+        "load": -120,
+        "name": "gripper",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": null,
+        "voltage": 7.4
+      }
+    ],
+    "notice": null,
+    "q": [
+      0.1,
+      -0.2,
+      0.3,
+      -0.4,
+      0.5,
+      0.6
+    ],
+    "qd": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "readErrors": 1,
+    "readHz": 99.5,
+    "sessionId": 7,
+    "t": 0.03,
+    "tick": 3,
+    "unsaved": false
+  },
   "state": {
     "calib": null,
     "check": null,
@@ -549,6 +679,7 @@
     "jog": {
       "joint": 2,
       "latched": null,
+      "run": null,
       "speedDeg": 30.0,
       "target": null
     },

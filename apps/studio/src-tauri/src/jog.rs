@@ -23,6 +23,13 @@
 //!   go, Stop, a latch, a lost heartbeat), its hold is over: a press of it that
 //!   arrives late (requests can overtake each other on the way) is ignored, and
 //!   answered `false` so the UI stops sending it.
+//! - A plan [loaded](Jog::load) runs while its button is held: the arm follows
+//!   the plan's path, retimed so its fastest joint goes no faster than `speed`.
+//!   The plan's clock moves only while the gate's last goal is on the path, so
+//!   nothing runs ahead of a goal the gate cut short. Let go, the arm stops on
+//!   the path; held again, it goes on from there. A hold starts (or goes on) only
+//!   within [`RUN_TOL`] of the plan, on every joint: anything that moved the arm
+//!   off it in between (a jog, a hand while limp, a latch) means planning again.
 
 /// The tuning of a [`Jog`].
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +58,12 @@ pub enum JogStep {
 /// Within this of its target a joint has arrived, rad.
 const ARRIVED: f64 = 1e-9;
 
+/// Within this of the plan, on every joint, a run may start or go on, rad (2°).
+pub const RUN_TOL: f64 = 2.0 * std::f64::consts::PI / 180.0;
+
+/// A joint a plan moves less than this is still, rad.
+const STILL: f64 = 1e-6;
+
 /// A target that a renewed press moves (a drag, a Cartesian jog) is paced to
 /// arrive after the next renewal is due: over this many times the time
 /// between the last two changes, so a renewal up to half again as late as the
@@ -65,6 +78,93 @@ enum Motion {
     Joint { joint: usize, dir: i8 },
     /// Toward a pose: each joint's target, or `None` to keep its last goal.
     Target(Vec<Option<f64>>),
+    /// Along the plan loaded with this id.
+    Run(u64),
+}
+
+/// A plan loaded to run on the arm.
+#[derive(Clone, Debug, PartialEq)]
+struct Run {
+    id: u64,
+    /// One pose per `dt`, rad: at least two.
+    samples: Vec<Vec<f64>>,
+    /// s
+    dt: f64,
+    /// The joints it moves; the others keep their last goals.
+    drive: Vec<bool>,
+    /// Its fastest driven joint between two samples, rad/s of its own timing.
+    peak: f64,
+    /// How far along the arm has gone, s of its own timing.
+    t: f64,
+}
+
+/// How far off the plan's path (straight between its poses) the line from one
+/// goal to the next may run, rad: the arm goes straight from goal to goal, so
+/// where the plan bends between two goals more than this, the run stops its
+/// step at the bend. A tenth of a degree: well under the collision check's 1°
+/// steps, and over a move_j's own curve across a tick.
+const CHORD_TOL: f64 = 0.1 * std::f64::consts::PI / 180.0;
+
+impl Run {
+    fn duration(&self) -> f64 {
+        (self.samples.len() - 1) as f64 * self.dt
+    }
+
+    /// The plan at `t`, straight between samples.
+    fn at(&self, t: f64) -> Vec<f64> {
+        let last = self.samples.len() - 1;
+        let x = (t / self.dt).clamp(0.0, last as f64);
+        let k = (x.floor() as usize).min(last - 1);
+        let f = x - k as f64;
+        self.samples[k]
+            .iter()
+            .zip(&self.samples[k + 1])
+            .map(|(a, b)| a + (b - a) * f)
+            .collect()
+    }
+
+    /// How far the clock goes from `t` towards `to` in one step: to `to`, or
+    /// to the first of the plan's poses between them if the line from the
+    /// plan at `t` to the plan at `to` passes any of them more than
+    /// [`CHORD_TOL`] away (the arm, sent straight there, would cut the bend,
+    /// off the path that was checked for collisions). Always past `t`.
+    fn reach(&self, t: f64, to: f64) -> f64 {
+        let (a, b) = (self.at(t), self.at(to));
+        let first = (t / self.dt).floor().max(0.0) as usize;
+        let last = ((to / self.dt).ceil() as usize).min(self.samples.len() - 1);
+        let between: Vec<usize> = (first..=last)
+            .filter(|&k| k as f64 * self.dt > t && (k as f64 * self.dt) < to)
+            .collect();
+        if between
+            .iter()
+            .any(|&k| off_segment(&self.samples[k], &a, &b) > CHORD_TOL)
+        {
+            between[0] as f64 * self.dt
+        } else {
+            to
+        }
+    }
+
+    /// The driven joints' poses at `t`; `None` for the others.
+    fn aim(&self, t: f64) -> Vec<Option<f64>> {
+        self.at(t)
+            .into_iter()
+            .zip(&self.drive)
+            .map(|(q, &d)| d.then_some(q))
+            .collect()
+    }
+}
+
+/// A loaded plan, as the UI shows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunState {
+    pub id: u64,
+    /// How far along, s of the plan's own timing.
+    pub t: f64,
+    /// s of the plan's own timing.
+    pub duration: f64,
+    /// Its button is held.
+    pub running: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +193,7 @@ pub struct Jog {
     /// Every hold up to this one is over.
     over: u64,
     latched: Option<String>,
+    run: Option<Run>,
 }
 
 impl Jog {
@@ -126,6 +227,7 @@ impl Jog {
             press: None,
             over: 0,
             latched: None,
+            run: None,
         };
         jog.set_speed(speed)?;
         Ok(jog)
@@ -186,7 +288,7 @@ impl Jog {
                     let w = p.since.min(self.params.heartbeat) * PACE_SLACK;
                     (0.0, Some(w), None)
                 }
-                Motion::Joint { .. } => (0.0, None, None),
+                Motion::Joint { .. } | Motion::Run(_) => (0.0, None, None),
             },
             _ => (0.0, None, None),
         };
@@ -195,6 +297,188 @@ impl Jog {
             (p.since, p.pace, p.seg) = (since, pace, seg);
         }
         Ok(true)
+    }
+
+    /// Load a plan to run, `id` naming it: `samples`, one pose per `dt` s;
+    /// `drive`, the joints it moves. Every driven joint of every sample must lie
+    /// within `limits` (straight between two samples, so does the path between).
+    /// It replaces the plan loaded, and starts at its beginning. Refused while
+    /// anything is held.
+    pub fn load(
+        &mut self,
+        id: u64,
+        samples: Vec<Vec<f64>>,
+        dt: f64,
+        drive: Vec<bool>,
+        limits: &[(f64, f64)],
+    ) -> Result<(), String> {
+        let n = self.hard.len();
+        if self.press.is_some() {
+            return Err("let go first: a plan is not loaded while the arm moves".into());
+        }
+        // plans are checked for collisions side by side: one whose check took
+        // longer lands after a later one, and must not take its place
+        if self.run.as_ref().is_some_and(|r| r.id > id) {
+            return Err(format!("plan {id} came after a newer one: not loaded"));
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(format!("a plan's time step of {dt} s is not one"));
+        }
+        if samples.len() < 2 {
+            return Err("a plan needs two poses at least".into());
+        }
+        if drive.len() != n || limits.len() != n {
+            return Err(format!(
+                "{} joints driven and {} limits for {n} joints",
+                drive.len(),
+                limits.len()
+            ));
+        }
+        if !drive.contains(&true) {
+            return Err("a plan with no joint to move".into());
+        }
+        for (k, q) in samples.iter().enumerate() {
+            if q.len() != n {
+                return Err(format!(
+                    "{} joints in the plan's pose {k}, for {n}",
+                    q.len()
+                ));
+            }
+            if !q.iter().all(|x| x.is_finite()) {
+                return Err(format!("not a pose: the plan's pose {k}, {q:?}"));
+            }
+            for (j, (&x, &(lo, hi))) in q.iter().zip(limits).enumerate() {
+                if drive[j] && !(lo..=hi).contains(&x) {
+                    let edge = if x < lo { lo } else { hi };
+                    return Err(format!(
+                        "the plan takes joint {} to {:.1}°, past its limit at {:.1}° \
+                         ({:.2} s into the plan)",
+                        j + 1,
+                        x.to_degrees(),
+                        edge.to_degrees(),
+                        k as f64 * dt
+                    ));
+                }
+            }
+        }
+        // a joint not driven keeps its goal: the plan must keep it too (its
+        // path, checked for collisions, is the plan's)
+        if let Some(j) = (0..n)
+            .find(|&j| !drive[j] && samples.iter().any(|q| (q[j] - samples[0][j]).abs() > STILL))
+        {
+            return Err(format!(
+                "the plan moves joint {}, which it is not to drive",
+                j + 1
+            ));
+        }
+        let peak = samples
+            .windows(2)
+            .flat_map(|w| {
+                w[0].iter()
+                    .zip(&w[1])
+                    .zip(&drive)
+                    .filter(|(_, &d)| d)
+                    .map(|((a, b), _)| (b - a).abs() / dt)
+            })
+            .fold(0.0, f64::max);
+        if !(peak.is_finite() && peak > 0.0) {
+            return Err("the plan does not move the arm".into());
+        }
+        self.run = Some(Run {
+            id,
+            samples,
+            dt,
+            drive,
+            peak,
+            t: 0.0,
+        });
+        Ok(())
+    }
+
+    /// Press (or keep pressing) the run button of the plan `id` as part of
+    /// hold `hold`. A new hold goes only if every joint is within [`RUN_TOL`]
+    /// of the plan where it stopped: at its start, by `measured`, the pose
+    /// read (the plan was made from it; a servo resting short of its goal is
+    /// no reason to refuse); going on from where it stopped, a driven joint by
+    /// `start`, the gate's goal it goes on from (left on the path by the run: a
+    /// reading lagging at speed is no reason to refuse either), the others by
+    /// `measured`. As [`press`](Jog::press) otherwise.
+    pub fn press_run(
+        &mut self,
+        hold: u64,
+        id: u64,
+        start: &[f64],
+        measured: &[f64],
+    ) -> Result<bool, String> {
+        if !self.admit(hold)? {
+            return Ok(false);
+        }
+        let Some(run) = self.run.as_ref().filter(|r| r.id == id) else {
+            return Err("that plan is not loaded: plan again".into());
+        };
+        if self
+            .press
+            .as_ref()
+            .is_some_and(|p| p.hold == hold && p.motion == Motion::Run(id))
+        {
+            // the same hold, renewed
+            self.hold(hold, Motion::Run(id));
+            return Ok(true);
+        }
+        let n = self.hard.len();
+        if start.len() != n || measured.len() != n {
+            return Err(format!(
+                "{} goals and {} readings for {n} joints",
+                start.len(),
+                measured.len()
+            ));
+        }
+        if run.t >= run.duration() {
+            return Err("the plan has run to its end: plan again".into());
+        }
+        let at = run.at(run.t);
+        let resume = run.t > 0.0;
+        for j in 0..n {
+            let from = if resume && run.drive[j] {
+                start[j]
+            } else {
+                measured[j]
+            };
+            let off = (at[j] - from).abs();
+            // a NaN reading is refused, not passed
+            if off.is_nan() || off > RUN_TOL {
+                return Err(if run.t > 0.0 {
+                    format!(
+                        "the arm left the plan's path (joint {} is {:.1}° off it): plan again",
+                        j + 1,
+                        off.to_degrees()
+                    )
+                } else {
+                    format!(
+                        "the arm is not at the plan's start (joint {} is {:.1}° off it): \
+                         plan from where it is",
+                        j + 1,
+                        off.to_degrees()
+                    )
+                });
+            }
+        }
+        self.hold(hold, Motion::Run(id));
+        Ok(true)
+    }
+
+    /// The plan loaded, if one is.
+    pub fn run(&self) -> Option<RunState> {
+        let r = self.run.as_ref()?;
+        Some(RunState {
+            id: r.id,
+            t: r.t,
+            duration: r.duration(),
+            running: self
+                .press
+                .as_ref()
+                .is_some_and(|p| p.motion == Motion::Run(r.id)),
+        })
     }
 
     /// Whether a press of `hold` may go on: `Ok(false)` for a hold that is
@@ -252,7 +536,7 @@ impl Jog {
     pub fn jogging(&self) -> Option<(usize, i8)> {
         match self.press.as_ref()?.motion {
             Motion::Joint { joint, dir } => Some((joint, dir)),
-            Motion::Target(_) => None,
+            Motion::Target(_) | Motion::Run(_) => None,
         }
     }
 
@@ -260,7 +544,7 @@ impl Jog {
     pub fn target(&self) -> Option<&[Option<f64>]> {
         match &self.press.as_ref()?.motion {
             Motion::Target(t) => Some(t),
-            Motion::Joint { .. } => None,
+            Motion::Joint { .. } | Motion::Run(_) => None,
         }
     }
 
@@ -322,6 +606,47 @@ impl Jog {
             return JogStep::Idle;
         }
         let mut goal = last.to_vec();
+        if let Motion::Run(id) = p.motion {
+            let Some(run) = self.run.as_mut().filter(|r| r.id == id) else {
+                // (a plan loaded is never replaced while held: defensive)
+                self.end_press();
+                return JogStep::Idle;
+            };
+            let aim = run.aim(run.t);
+            let off = far(&aim, last);
+            if off > ARRIVED {
+                // onto the path where the plan's clock stands (a start or a
+                // resume up to RUN_TOL off, a goal the gate cut short): one
+                // straight line at the speed, the clock waiting
+                let reach = self.speed * step;
+                for (g, a) in goal.iter_mut().zip(&aim) {
+                    if let Some(a) = *a {
+                        *g = if off <= reach {
+                            a
+                        } else {
+                            *g + (a - *g) * (reach / off)
+                        };
+                    }
+                }
+                return JogStep::Goal(goal);
+            }
+            let end = run.duration();
+            if run.t >= end {
+                return JogStep::Idle;
+            }
+            // on the path: the clock goes at the rate that takes the fastest
+            // joint at the speed (the plan's own timing at most)
+            let rate = (self.speed / run.peak).min(1.0);
+            // the arm goes straight from this goal to the next: across a bend
+            // of the plan, only to it
+            run.t = run.reach(run.t, (run.t + step * rate).min(end));
+            for (g, a) in goal.iter_mut().zip(run.aim(run.t)) {
+                if let Some(a) = a {
+                    *g = a;
+                }
+            }
+            return JogStep::Goal(goal);
+        }
         match &p.motion {
             Motion::Joint { joint, dir } => goal[*joint] += f64::from(*dir) * self.speed * step,
             Motion::Target(t) => {
@@ -353,6 +678,7 @@ impl Jog {
                     }
                 }
             }
+            Motion::Run(_) => unreachable!("a run is ticked above"),
         }
         JogStep::Goal(goal)
     }
@@ -388,6 +714,28 @@ impl Jog {
 
 /// How far the goals `last` are from the target, on the joint farthest off,
 /// rad.
+/// How far `s` is from the segment `a`–`b` in joint space, rad.
+fn off_segment(s: &[f64], a: &[f64], b: &[f64]) -> f64 {
+    let ab: f64 = a.iter().zip(b).map(|(a, b)| (b - a).powi(2)).sum();
+    let u = if ab > 0.0 {
+        let along: f64 = s
+            .iter()
+            .zip(a)
+            .zip(b)
+            .map(|((s, a), b)| (s - a) * (b - a))
+            .sum();
+        (along / ab).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    s.iter()
+        .zip(a)
+        .zip(b)
+        .map(|((s, a), b)| (s - (a + (b - a) * u)).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
 fn far(target: &[Option<f64>], last: &[f64]) -> f64 {
     target
         .iter()
@@ -881,5 +1229,401 @@ mod tests {
         assert!(Jog::new(p(0.25, 0.05, 0.1), vec![HARD; 5], 0.5).is_err());
         assert!(Jog::new(p(0.25, 0.05, 0.1), vec![(1.0, -1.0); 6], 0.5).is_err());
         assert!(Jog::new(p(0.25, 0.05, 0.1), vec![HARD; 6], 0.0).is_err());
+    }
+
+    // ===== runs =====
+
+    const DT: f64 = 0.02;
+
+    /// Five poses 20 ms apart: the first three joints along a bent path (the
+    /// fastest step 0.1 rad, so 5 rad/s at its own timing), the rest still,
+    /// the gripper at 0.2.
+    fn plan() -> Vec<Vec<f64>> {
+        vec![
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.2],
+            vec![0.05, -0.02, 0.0, 0.0, 0.0, 0.2],
+            vec![0.15, -0.06, 0.01, 0.0, 0.0, 0.2],
+            vec![0.25, -0.06, 0.05, 0.0, 0.0, 0.2],
+            vec![0.30, -0.03, 0.05, 0.0, 0.0, 0.2],
+        ]
+    }
+
+    const ARM: [bool; 6] = [true, true, true, true, true, false];
+
+    fn loaded() -> Jog {
+        let mut j = jog();
+        j.load(9, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
+        j
+    }
+
+    /// Whether `q` lies on the plan's path (straight between its poses), on
+    /// every joint.
+    fn on_path(q: &[f64]) -> bool {
+        plan().windows(2).any(|w| {
+            let (a, b) = (&w[0], &w[1]);
+            let (k, d) = (0..6)
+                .map(|i| (i, b[i] - a[i]))
+                .fold(
+                    (0, 0.0f64),
+                    |m, (i, d)| if d.abs() > m.1.abs() { (i, d) } else { m },
+                );
+            let f = (q[k] - a[k]) / d;
+            (-1e-12..=1.0 + 1e-12).contains(&f)
+                && (0..6).all(|i| (a[i] + (b[i] - a[i]) * f - q[i]).abs() < 1e-9)
+        })
+    }
+
+    /// Hold run `id` from `last` (the gate passing every goal) until it sends
+    /// nothing more; every goal sent, in order.
+    fn run_on(j: &mut Jog, hold: u64, last: &[f64], dt: f64) -> Vec<Vec<f64>> {
+        let mut last = last.to_vec();
+        let mut sent = Vec::new();
+        for _ in 0..100_000 {
+            assert_eq!(j.press_run(hold, 9, &last, &last), Ok(true));
+            match j.tick(dt, &last, &last) {
+                JogStep::Goal(g) => {
+                    last = g.clone();
+                    sent.push(g);
+                }
+                JogStep::Idle => return sent,
+                JogStep::Latch(why) => panic!("latched: {why}"),
+            }
+        }
+        panic!("never ended");
+    }
+
+    fn fastest(a: &[f64], b: &[f64]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (y - x).abs())
+            .fold(0.0, f64::max)
+    }
+
+    // Every goal is on the plan's path; the fastest joint goes at the jog
+    // speed, never faster, so the run takes the plan's time × 5 rad/s ÷ the
+    // speed; it ends at the plan's last pose, and then sends nothing.
+    #[test]
+    fn a_run_keeps_to_the_plans_path_at_the_speed() {
+        let mut j = loaded(); // 0.5 rad/s
+        let p = plan();
+        let sent = run_on(&mut j, 1, &p[0], 0.01);
+        let mut prev = p[0].clone();
+        for g in &sent {
+            assert!(on_path(g), "off the path: {g:?}");
+            assert!(
+                fastest(&prev, g) <= 0.5 * 0.01 + 1e-12,
+                "too fast: {prev:?} -> {g:?}"
+            );
+            prev = g.clone();
+        }
+        assert_eq!(sent.last().unwrap(), &p[4]);
+        // 0.08 s at 5 rad/s, at 0.5 rad/s: 0.8 s, 80 ticks of 10 ms
+        assert!((79..=81).contains(&sent.len()), "{} ticks", sent.len());
+        let r = j.run().unwrap();
+        assert!((r.t - r.duration).abs() < 1e-12 && (r.duration - 0.08).abs() < 1e-12);
+        assert_eq!(j.tick(0.01, &p[4], &p[4]), JogStep::Idle);
+    }
+
+    // Never faster than the plan's own timing, however high the speed.
+    #[test]
+    fn a_run_is_never_faster_than_its_plan() {
+        let mut j = loaded();
+        j.set_speed(100.0).unwrap();
+        let sent = run_on(&mut j, 1, &plan()[0], 0.01);
+        assert!(
+            (8..=9).contains(&sent.len()),
+            "{} ticks for 0.08 s",
+            sent.len()
+        );
+    }
+
+    // A long tick (a stalled loop, inside the heartbeat) moves the plan's
+    // clock by max_dt at most: no jump.
+    #[test]
+    fn a_long_tick_runs_no_further_than_max_dt() {
+        let mut j = loaded();
+        let p = plan();
+        j.press_run(1, 9, &p[0], &p[0]).unwrap();
+        let g = goal(j.tick(0.2, &p[0], &p[0]));
+        // max_dt 0.05 s at rate 0.1: 0.005 s along, a quarter of the first
+        // step (joint 1, 0.05 rad)
+        assert!((j.run().unwrap().t - 0.005).abs() < 1e-12);
+        assert!((fastest(&p[0], &g) - 0.0125).abs() < 1e-12);
+        assert!(on_path(&g));
+    }
+
+    // The arm goes straight from one goal to the next. A tick long enough to
+    // pass one of the plan's poses where it bends stops there: the line from
+    // goal to goal never cuts the bend, off the path checked for collisions.
+    // Every goal-to-goal line lies on the path, and every bend is a goal.
+    #[test]
+    fn a_run_never_cuts_a_bend_of_its_plan() {
+        let p = plan();
+        // a tick passing one pose, and one passing two (max_dt)
+        for tick in [0.03, 0.05] {
+            let mut j = loaded();
+            j.set_speed(100.0).unwrap(); // the plan's own timing
+            let sent = run_on(&mut j, 1, &p[0], tick);
+            let mut prev = p[0].clone();
+            for g in &sent {
+                for f in [0.25, 0.5, 0.75] {
+                    let q: Vec<f64> = prev.iter().zip(g).map(|(a, b)| a + (b - a) * f).collect();
+                    assert!(
+                        on_path(&q),
+                        "tick {tick}: {prev:?} -> {g:?} leaves the path"
+                    );
+                }
+                assert!(
+                    fastest(&prev, g) <= 5.0 * tick + 1e-12,
+                    "tick {tick}: faster than the plan: {prev:?} -> {g:?}"
+                );
+                prev = g.clone();
+            }
+            for (k, bend) in p.iter().enumerate().take(4).skip(1) {
+                assert!(
+                    sent.contains(bend),
+                    "tick {tick}: bend {k} not a goal: {sent:?}"
+                );
+            }
+            assert_eq!(sent.last().unwrap(), &p[4]);
+        }
+    }
+
+    // A plan that does not bend (a straight line, or a curve within a tenth of
+    // a degree of the line) is not slowed: a step goes past its poses.
+    #[test]
+    fn a_straight_plan_is_not_stopped_at_its_poses() {
+        let line = |k: f64, off: f64| vec![0.05 * k, -0.02 * k, 0.01 * k + off, 0.0, 0.0, 0.2];
+        for off in [0.0, 0.0005] {
+            let mut j = jog();
+            let poses: Vec<Vec<f64>> = (0..5)
+                .map(|k| line(k as f64, if k == 2 { off } else { 0.0 }))
+                .collect();
+            j.load(9, poses.clone(), DT, ARM.to_vec(), &[HARD; 6])
+                .unwrap();
+            j.set_speed(100.0).unwrap();
+            let sent = run_on(&mut j, 1, &poses[0], 0.05);
+            // 0.08 s of plan at its own timing in steps of 0.05 s: two
+            assert_eq!(sent.len(), 2, "off {off}: {sent:?}");
+            assert_eq!(sent.last().unwrap(), &poses[4]);
+        }
+        // a tenth of a degree is the line: 0.0005 rad (0.03°) is well within it
+    }
+
+    // Plans are checked for collisions side by side, so one can land after a
+    // later one: it never takes the later one's place.
+    #[test]
+    fn an_older_plan_never_replaces_a_newer_one() {
+        let mut j = loaded(); // plan 9
+        let e = j.load(8, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap_err();
+        assert!(e.contains("plan 8 came after a newer one"), "{e}");
+        assert_eq!(j.run().unwrap().id, 9);
+        j.load(10, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
+        assert_eq!(j.run().unwrap().id, 10);
+    }
+
+    // A speed change mid-run sets the next tick's pace.
+    #[test]
+    fn a_speed_change_takes_hold_mid_run() {
+        let mut j = loaded();
+        let p = plan();
+        j.press_run(1, 9, &p[0], &p[0]).unwrap();
+        let g = goal(j.tick(0.01, &p[0], &p[0]));
+        let t1 = j.run().unwrap().t;
+        j.set_speed(0.25).unwrap();
+        j.press_run(1, 9, &g, &g).unwrap();
+        goal(j.tick(0.01, &g, &g));
+        let t2 = j.run().unwrap().t;
+        assert!((t1 - 0.001).abs() < 1e-12 && (t2 - t1 - 0.0005).abs() < 1e-12);
+    }
+
+    // Started up to 2° off the plan's start, the arm first goes onto it on a
+    // straight line at the speed, the plan's clock standing; then on along.
+    #[test]
+    fn a_run_goes_onto_the_path_before_along_it() {
+        let mut j = loaded();
+        let p = plan();
+        let mut off = p[0].clone();
+        off[1] += 1.5f64.to_radians();
+        j.press_run(1, 9, &off, &off).unwrap();
+        let g = goal(j.tick(0.01, &off, &off));
+        assert_eq!(j.run().unwrap().t, 0.0);
+        assert!((g[1] - (off[1] - 0.005)).abs() < 1e-12 && g[0] == p[0][0]);
+        let sent = run_on(&mut j, 1, &g, 0.01);
+        let first = sent.iter().position(|g| j_on_start(g)).unwrap();
+        assert!(sent[first + 1..].iter().all(|g| on_path(g)));
+        assert_eq!(sent.last().unwrap(), &p[4]);
+    }
+
+    fn j_on_start(g: &[f64]) -> bool {
+        fastest(g, &plan()[0]) < 1e-12
+    }
+
+    // A goal the gate cut short: the clock waits while the arm goes back
+    // onto the path where it stands, so nothing runs ahead.
+    #[test]
+    fn the_clock_waits_for_a_goal_cut_short() {
+        let mut j = loaded();
+        let p = plan();
+        j.press_run(1, 9, &p[0], &p[0]).unwrap();
+        let mut g = goal(j.tick(0.01, &p[0], &p[0]));
+        let t = j.run().unwrap().t;
+        let want = g.clone();
+        g[0] -= 0.002; // the gate held joint 1 back
+        j.press_run(1, 9, &g, &g).unwrap();
+        let back = goal(j.tick(0.01, &g, &g));
+        assert_eq!(j.run().unwrap().t, t);
+        assert!(fastest(&back, &want) < 1e-12, "{back:?} != {want:?}");
+    }
+
+    // Let go, the arm stops on the path; held again (a new hold) it goes on
+    // from there, if the arm is still within 2° of it; else it is refused
+    // (the session then ends the hold).
+    #[test]
+    fn let_go_and_hold_again_goes_on_from_there() {
+        let mut j = loaded();
+        let p = plan();
+        j.press_run(1, 9, &p[0], &p[0]).unwrap();
+        let mut last = p[0].clone();
+        for _ in 0..30 {
+            j.press_run(1, 9, &last, &last).unwrap();
+            last = goal(j.tick(0.01, &last, &last));
+        }
+        j.release(1);
+        assert!(!j.run().unwrap().running);
+        assert_eq!(j.tick(0.01, &last, &last), JogStep::Idle);
+        let t = j.run().unwrap().t;
+        assert!(t > 0.0);
+        // moved 3° off it (a jog, a hand): refused
+        let mut moved = last.clone();
+        moved[2] += 3f64.to_radians();
+        let e = j.press_run(2, 9, &moved, &moved).unwrap_err();
+        assert!(
+            e.contains("left the plan's path") && e.contains("joint 3"),
+            "{e}"
+        );
+        // going on, the gripper (not driven) is checked by its reading
+        let mut grip = last.clone();
+        grip[5] += 3f64.to_radians();
+        let e = j.press_run(3, 9, &last, &grip).unwrap_err();
+        assert!(e.contains("joint 6"), "{e}");
+        // and a driven joint by its goal, where the run left it: a reading
+        // 3° behind (the arm lagging at speed), the gripper's goal 3° off,
+        // and it goes on from there
+        let mut goals = last.clone();
+        goals[5] = grip[5];
+        assert_eq!(j.press_run(4, 9, &goals, &moved), Ok(true));
+        let g = goal(j.tick(0.01, &last, &last));
+        assert!(j.run().unwrap().t > t && on_path(&g));
+    }
+
+    // A run starts only within 2° of the plan's start, every joint by its
+    // reading (the plan was made from it): goals the servos rest short of do
+    // not refuse it. A renewed hold is not checked again.
+    #[test]
+    fn a_run_starts_only_at_the_plans_start() {
+        let mut j = loaded();
+        let p = plan();
+        let mut off = p[0].clone();
+        off[0] += 2.5f64.to_radians();
+        let e = j.press_run(1, 9, &p[0], &off).unwrap_err();
+        assert!(
+            e.contains("not at the plan's start") && e.contains("joint 1"),
+            "{e}"
+        );
+        let mut grip = p[0].clone();
+        grip[5] += 3f64.to_radians();
+        assert!(j
+            .press_run(2, 9, &p[0], &grip)
+            .unwrap_err()
+            .contains("joint 6"));
+        // the goals 2.5° and 3° off, the reading on the plan: it goes
+        let mut goals = off.clone();
+        goals[5] = grip[5];
+        assert_eq!(j.press_run(3, 9, &goals, &p[0]), Ok(true));
+        // renewed: not checked again
+        assert_eq!(j.press_run(3, 9, &off, &off), Ok(true));
+        // a joint whose reading is not a number is not within anything
+        let mut nan = p[0].clone();
+        nan[5] = f64::NAN;
+        j.release(3);
+        assert!(j.press_run(4, 9, &p[0], &nan).is_err());
+    }
+
+    // Run to its end, a plan takes no new hold; loading it again starts over.
+    #[test]
+    fn a_run_at_its_end_is_over_until_loaded_again() {
+        let mut j = loaded();
+        let p = plan();
+        run_on(&mut j, 1, &p[0], 0.01);
+        j.release(1);
+        assert!(j
+            .press_run(2, 9, &p[4], &p[4])
+            .unwrap_err()
+            .contains("run to its end"));
+        j.load(9, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
+        assert_eq!(j.run().unwrap().t, 0.0);
+        assert_eq!(j.press_run(3, 9, &p[0], &p[0]), Ok(true));
+    }
+
+    // A latch ends the run's press and keeps its place; another plan's id,
+    // or none loaded, is refused.
+    #[test]
+    fn a_latch_ends_the_run_and_a_wrong_plan_is_refused() {
+        let mut j = jog();
+        let p = plan();
+        assert!(j
+            .press_run(1, 9, &p[0], &p[0])
+            .unwrap_err()
+            .contains("not loaded"));
+        j.load(9, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
+        assert!(j
+            .press_run(2, 8, &p[0], &p[0])
+            .unwrap_err()
+            .contains("not loaded"));
+        j.press_run(3, 9, &p[0], &p[0]).unwrap();
+        let g = goal(j.tick(0.01, &p[0], &p[0]));
+        let t = j.run().unwrap().t;
+        let mut sagged = g.clone();
+        sagged[0] -= 0.2;
+        assert!(matches!(j.tick(0.01, &g, &sagged), JogStep::Latch(_)));
+        let r = j.run().unwrap();
+        assert!(!r.running && r.t == t);
+    }
+
+    // What a plan must be to load: refused while anything is held, and for
+    // each way it is not one.
+    #[test]
+    fn what_is_not_a_plan_is_refused() {
+        let mut j = jog();
+        let lim = [HARD; 6];
+        let load = |j: &mut Jog, s: Vec<Vec<f64>>, dt: f64, d: Vec<bool>| {
+            j.load(1, s, dt, d, &lim).unwrap_err()
+        };
+        assert!(load(&mut j, plan(), 0.0, ARM.to_vec()).contains("time step"));
+        assert!(load(&mut j, plan(), f64::NAN, ARM.to_vec()).contains("time step"));
+        assert!(load(&mut j, plan()[..1].to_vec(), DT, ARM.to_vec()).contains("two poses"));
+        assert!(load(&mut j, plan(), DT, vec![true; 5]).contains("for 6 joints"));
+        assert!(load(&mut j, plan(), DT, vec![false; 6]).contains("no joint"));
+        let mut short = plan();
+        short[2].pop();
+        assert!(load(&mut j, short, DT, ARM.to_vec()).contains("pose 2"));
+        let mut nan = plan();
+        nan[3][1] = f64::NAN;
+        assert!(load(&mut j, nan, DT, ARM.to_vec()).contains("not a pose"));
+        let mut past = plan();
+        past[3][2] = 1.9;
+        let e = load(&mut j, past, DT, ARM.to_vec());
+        assert!(e.contains("joint 3") && e.contains("0.06 s"), "{e}");
+        let still = vec![plan()[0].clone(); 3];
+        assert!(load(&mut j, still, DT, ARM.to_vec()).contains("does not move"));
+        let mut grip = plan();
+        grip[4][5] = 0.3;
+        assert!(load(&mut j, grip.clone(), DT, ARM.to_vec()).contains("joint 6"));
+        // the same plan driving the gripper: loads
+        assert!(j.load(1, grip, DT, vec![true; 6], &lim).is_ok());
+        // a press held: refused
+        j.press(5, 0, 1).unwrap();
+        assert!(load(&mut j, plan(), DT, ARM.to_vec()).contains("let go first"));
     }
 }

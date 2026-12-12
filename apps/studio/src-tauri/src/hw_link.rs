@@ -3481,6 +3481,46 @@ mod tests {
         assert_eq!(l.jog().unwrap().latched, None);
     }
 
+    // A kept latch's hold at a connect to an arm another program holds, a
+    // turn kept in one servo pushing it into its stop (#67's take-over
+    // refuses this arm): goal = present moves nothing, and stops the push.
+    #[test]
+    fn a_kept_latch_holds_an_arm_held_by_another_program_without_moving_it() {
+        let memo: LatchMemo = Default::default();
+        let (arm, cal, l) = arm_link(None);
+        drop(l);
+        *memo.lock().unwrap() = Some("joint 1 is 12.0° from where it was sent".into());
+        let at = arm.snapshot(1);
+        let mut p = caliper::hal::FeetechBus::virtual_so101(&arm);
+        p.set_torque(false).unwrap();
+        let off = p.read_register(2, "homing_offset").unwrap();
+        p.write_register(2, "homing_offset", 0).unwrap();
+        arm.hand_to(1, 0.0, 60.0);
+        arm.step(1.0);
+        p.write_register(2, "homing_offset", off).unwrap();
+        arm.hand_to(1, at.joint_deg, 60.0);
+        arm.step(1.0);
+        arm.let_go(1);
+        p.set_torque(true).unwrap();
+        arm.step(1.0);
+        let before = arm.snapshot(1);
+        assert!(before.goal - before.present > 500, "pushing: {before:?}");
+        let b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let mut l = LinkState::new(Link::Arm(b), Some(arm.clone()), None, None)
+            .remembering_latch(memo.clone());
+        l.set_model_limits(so101_limits());
+        tick(&mut l, 1);
+        arm.step(2.0);
+        let after = arm.snapshot(1);
+        assert!(
+            (after.joint_deg - before.joint_deg).abs() < 0.5,
+            "moved: {before:?} {after:?}"
+        );
+        assert_eq!(after.goal, after.present, "no longer pushing");
+        assert!(after.torque_on, "nothing turned off");
+        assert!(l.jog().unwrap().latched.is_some());
+    }
+
     // A torque change while a latch's hold is tried again ends the retry, and
     // its "trying again" with it: the latch says (and keeps) its own words.
     #[test]

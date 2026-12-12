@@ -1260,7 +1260,7 @@ fn keep_inside(model: &Model, j: usize) -> Option<(f64, f64)> {
 }
 
 /// Seeds tried in turn for a way around (each plan is the same every time).
-const ARM_PLAN_SEEDS: [u64; 3] = [0xCA11, 0x5EED, 0xB0B];
+const ARM_PLAN_SEEDS: [u64; 2] = [0xCA11, 0x5EED];
 
 /// A plan for the connected arm (Motion's Plan and Plan home): the straight
 /// joint move when it keeps the arm's rules (see [`path_collision`]), else a
@@ -1322,6 +1322,9 @@ fn plan_for_arm_on(model: &Model, req: &PlanForArmReq) -> Result<TrajectoryDto, 
             seed,
             // as fine as the check: no joint moves more than 1° between two
             edge_resolution: 1f64.to_radians(),
+            // a way around found takes up to ~2,600 (some 4 s in a release
+            // build); one that is not there stops by about 7 s a seed
+            max_iters: 5_000,
             ..PlannerConfig::default()
         };
         let (r, c) = (rules.clone(), close.clone());
@@ -5937,7 +5940,10 @@ mod tests {
             match res {
                 Ok(d) => {
                     around += 1;
-                    eprintln!("AROUND k={k} {el:.2}s {:.1}s long [{e0}]", d.duration);
+                    eprintln!(
+                        "AROUND k={k} {el:.2}s {:.1}s long [{e0}] a={a:?} b={b:?}",
+                        d.duration
+                    );
                 }
                 Err(e) => {
                     refused += 1;

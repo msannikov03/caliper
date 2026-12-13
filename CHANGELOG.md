@@ -11,6 +11,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-12
+
 ### Added
 - `caliper-hal` feature `feetech`: a serial bus for Feetech STS3215 servos, the
   SO-101's, built on `rustypot` (the bus layer LeRobot uses), and a virtual
@@ -202,7 +204,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   worked out once per run of the app): the SO-101's wrist and
   moving jaw, within 10 mm for about half the wrist roll's range but never within
   2 mm (on a 1° grid). Without this, a plan from a wrist rolled below -5.6° to one above it
-  (Plan home from -17°, say) was refused.
+  (Plan home from -17°, say) was refused. It holds only where those joints
+  are within the limits it was worked out over (a joint a plan does not drive
+  is taken where the arm reads it).
   A plan starting with a link below the surface is refused ("jog it up"), as
   is a robot whose collision shapes did not all load. Each pose where a joint
   turns back is checked too, besides one every degree. On the SO-101, the
@@ -1040,7 +1044,8 @@ from one Rust engine.
 - Full-system multi-agent audit + first-principles math re-derivation; all
   face-reachable findings fixed (see `docs/VERIFICATION_REPORT.md`).
 
-[Unreleased]: https://github.com/msannikov03/caliper/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/msannikov03/caliper/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/msannikov03/caliper/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/msannikov03/caliper/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/msannikov03/caliper/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/msannikov03/caliper/compare/v0.3.0...v0.3.1

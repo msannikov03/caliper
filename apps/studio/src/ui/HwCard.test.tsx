@@ -269,6 +269,25 @@ describe("a connected arm", () => {
     expect(S.hwTorque).not.toHaveBeenCalled();
   });
 
+  it("a key let go after the question lapsed clicks nothing, and holds back no click after it", () => {
+    // Codex 12 Dec: its release refused, its press was left to refuse the
+    // next click by assistive tech as well
+    vi.useFakeTimers();
+    const fireOn = (el: HTMLElement, ev: Event) => act(() => void el.dispatchEvent(ev));
+    S.hw = connected();
+    render(<HwCard />);
+    act(() => button("Torque off").click());
+    fireOn(button("Let go? Click again"), new KeyboardEvent("keydown", { bubbles: true, key: " " }));
+    act(() => vi.advanceTimersByTime(3100));
+    const lapsedUp = new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key: " " });
+    fireOn(button("Torque off"), lapsedUp);
+    expect(lapsedUp.defaultPrevented).toBe(true);
+    // assistive tech's click (no count): it asks, as any first click does
+    act(() => button("Torque off").click());
+    expect(button("Let go? Click again")).toBeDefined();
+    expect(S.hwTorque).not.toHaveBeenCalled();
+  });
+
   it("a key held over another key's click does not answer the question that click asked", () => {
     const fireOn = (el: HTMLElement, ev: Event) => act(() => void el.dispatchEvent(ev));
     // Gemini 12 Dec: Space held on "Torque off", Enter clicks (it asks): the

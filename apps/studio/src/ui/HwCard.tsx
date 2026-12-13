@@ -288,7 +288,12 @@ function Connected() {
             // key's click: the first click asked, so its release would answer)
             const began = keysDown.current.get(e.key);
             keysDown.current.delete(e.key);
-            if (began === undefined || began !== torqueMeans) e.preventDefault();
+            if (began === undefined || began !== torqueMeans) {
+              e.preventDefault();
+              // its press is over, with no click to end it: not left to hold
+              // back the next click, which may be assistive tech's (no count)
+              if (began !== undefined) keyAs.current = null;
+            }
           }}
           // a key press ends with the focus; a pointer's does not (it clicks
           // where it is let go)

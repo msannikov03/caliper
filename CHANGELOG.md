@@ -12,6 +12,28 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ## [Unreleased]
 
 ### Added
+- New crate `caliper-record`: records demonstrations into LeRobotDataset v3.0.
+  - One clock for the arm, its goals and every camera. A row shows what there
+    was at its time: the newest reading and pictures, and the first goal *sent*
+    after that reading. `caliper.timing` keeps how old each was.
+  - `action` is what the servos were given, after every limit and their own
+    rounding; `caliper.requested` keeps what was asked for (LeRobot issue #4679:
+    the goal was recorded before the limits). Policies read only the first.
+  - A camera or arm that goes silent makes the take bad, by its name and with
+    the time, instead of repeating its last picture (#5712). A bad take is kept
+    only by saying so.
+  - Nothing is lost: a take goes to a folder of its own beside the dataset while
+    it is recorded, and becomes an episode once its videos are on disk. Killed at
+    any moment, every saved episode opens, and the unfinished take is there on
+    the next opening, marked as cut off.
+  - `meta/caliper_sessions.json` says what each sitting was recorded with
+    (calibration, cameras, servo settings: #5329). Going on with another
+    calibration or camera setting is refused, saying what differs.
+  - Video is AV1, LeRobot's own default, encoded in Rust: no ffmpeg to install.
+    Building it on x86 needs `nasm`, or `--no-default-features`.
+- New crate `caliper-camera`: cameras by one small interface, their pictures as
+  JPEG with the time they were taken; and virtual ones, whose pictures show their
+  own number and which fail on request, to test recorders with.
 - `caliper-dataset`: `DatasetWriter::append` goes on with a dataset recorded
   earlier, by Caliper or by LeRobot, without rewriting a recorded file. A
   different fps, robot type, feature, size, joint order, codec or pixel format

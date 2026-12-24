@@ -17,6 +17,11 @@ thiserror.workspace = true
 # the virtual camera's pictures.
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std", "simd"] }
 
+# V4L2 is four structs and a dozen ioctls. The `v4l` crate would hide the timestamp's clock and
+# needs libclang to build.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Decodes in tests what the crate hands out; the crate itself never decodes.
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }

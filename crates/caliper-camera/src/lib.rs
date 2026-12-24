@@ -25,8 +25,38 @@
 
 mod error;
 mod jpeg;
+// The V4L2 structs in `linux::sys` are written for these.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod nodes;
 mod number;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "linux/mod.rs"]
+mod system;
 mod virtual_camera;
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+mod system {
+    //! No cameras on this system.
+
+    use crate::{Camera, CameraError, CameraInfo, Format};
+
+    pub(crate) fn list() -> Result<Vec<CameraInfo>, CameraError> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn open(id: &str, _: Format) -> Result<Box<dyn Camera>, CameraError> {
+        Err(CameraError::Gone {
+            camera: id.to_owned(),
+        })
+    }
+}
 
 use std::fmt;
 use std::str::FromStr;
@@ -175,7 +205,7 @@ pub trait Camera: Send {
 /// One entry per camera that gives colour pictures: metadata, depth and infrared nodes are left
 /// out. A camera in use by another program is listed too.
 pub fn list() -> Result<Vec<CameraInfo>, CameraError> {
-    Ok(Vec::new())
+    system::list()
 }
 
 /// Opens a camera by the id from [`list`] or [`list_virtual`] and starts it.
@@ -183,7 +213,5 @@ pub fn open(id: &str, format: Format) -> Result<Box<dyn Camera>, CameraError> {
     if virtual_camera::is_virtual(id) {
         return Ok(Box::new(VirtualCamera::open(id, format, &[])?));
     }
-    Err(CameraError::Gone {
-        camera: id.to_owned(),
-    })
+    system::open(id, format)
 }

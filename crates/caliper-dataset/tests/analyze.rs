@@ -893,7 +893,7 @@ struct Wrong {
     offset_eps: usize,
     /// The gripper stops this far short of its command.
     grip: f64,
-    /// Command deltas instead of positions.
+    /// Command deltas instead of positions, and joint 2 always well above 0.
     deltas: bool,
     /// This episode shakes.
     shaky: Option<usize>,
@@ -925,24 +925,25 @@ fn reach_dataset(dir: &Path, unit: f64, wrong: Wrong) -> PathBuf {
     );
     let mut w = DatasetWriter::create(dir, spec).unwrap();
     let mut seed = 5;
-    for ep in 0..12usize {
+    for ep in 0..18usize {
         let n = 120 + 2 * ep;
+        let low = if wrong.deltas { 20.0 } else { -40.0 };
         let (pan, lift) = (60.0 + 6.0 * noise(&mut seed), 80.0 + 6.0 * noise(&mut seed));
-        // out, a rest there, back, a rest
+        // half way, a rest, all the way, a rest, back, a rest
         let u = |k: usize| -> f64 {
             let t = k as f64 / n as f64;
             let ease = |x: f64| {
                 let x = x.clamp(0.0, 1.0);
                 x * x * (3.0 - 2.0 * x)
             };
-            ease((t - 0.05) / 0.3) - ease((t - 0.55) / 0.3)
+            0.5 * ease((t - 0.05) / 0.2) + 0.5 * ease((t - 0.38) / 0.2) - ease((t - 0.7) / 0.2)
         };
         for k in 0..n {
             let shake = match wrong.shaky {
                 Some(e) if e == ep && k % 2 == 0 => 1.5,
                 _ => 0.0,
             };
-            let at = |k: usize| [pan * u(k) + shake, lift * u(k) - 40.0, 30.0 * u(k)];
+            let at = |k: usize| [pan * u(k) + shake, lift * u(k) + low, 30.0 * u(k)];
             let mut state = at(k.saturating_sub(3));
             if wrong.dead == Some(ep) {
                 state = at(0);
@@ -950,7 +951,7 @@ fn reach_dataset(dir: &Path, unit: f64, wrong: Wrong) -> PathBuf {
             if ep < wrong.offset_eps {
                 state[1] += wrong.offset;
             }
-            state[2] -= wrong.grip * u(k.saturating_sub(3));
+            state[2] -= wrong.grip;
             let mut action = at(k);
             if wrong.dead == Some(ep) {
                 action = at(0);
@@ -988,7 +989,7 @@ fn codes(r: &DataReport, code: &str) -> Vec<(Option<usize>, String)> {
 fn d017_flags_a_joint_that_rests_beside_its_command() {
     let wrong = Wrong {
         offset: -6.2,
-        offset_eps: 12,
+        offset_eps: 18,
         ..Wrong::default()
     };
     let r = run(&reach_dataset(&tmpdir("d017"), 1.0, wrong));
@@ -998,7 +999,7 @@ fn d017_flags_a_joint_that_rests_beside_its_command() {
     for part in [
         "'shoulder_lift.pos'",
         "reads 6.2 below its command, in every pose",
-        "in 12 of 12 episodes",
+        "in 18 of 18 episodes",
         "about 32 mm at 30 cm",
     ] {
         assert!(d[0].1.contains(part), "{part}: {}", d[0].1);
@@ -1031,7 +1032,7 @@ fn d017_says_nothing_of_a_lag_a_grip_a_small_or_an_inconsistent_offset() {
     // an ordinary arm's degree, in either unit
     let small = Wrong {
         offset: 1.5,
-        offset_eps: 12,
+        offset_eps: 18,
         ..Wrong::default()
     };
     none("d017_small", 1.0, small);
@@ -1039,7 +1040,7 @@ fn d017_says_nothing_of_a_lag_a_grip_a_small_or_an_inconsistent_offset() {
     // some episodes only: not a property of the arm
     let some = Wrong {
         offset: 8.0,
-        offset_eps: 8,
+        offset_eps: 12,
         ..Wrong::default()
     };
     none("d017_some", 1.0, some);
@@ -1047,7 +1048,7 @@ fn d017_says_nothing_of_a_lag_a_grip_a_small_or_an_inconsistent_offset() {
     let deltas = Wrong {
         deltas: true,
         offset: 8.0,
-        offset_eps: 12,
+        offset_eps: 18,
         ..Wrong::default()
     };
     none("d017_deltas", 1.0, deltas);
@@ -1060,21 +1061,21 @@ fn d019_an_arm_folded_past_its_stop_is_not_a_calibration_fault() {
         past_eps,
         ..Wrong::default()
     };
-    let r = run(&reach_dataset(&tmpdir("d019"), 1.0, wrong(12)));
+    let r = run(&reach_dataset(&tmpdir("d019"), 1.0, wrong(18)));
     assert_eq!(codes(&r, "D017"), vec![]);
     let d = codes(&r, "D019");
     assert_eq!(d.len(), 1, "{d:?}");
     assert_eq!(d[0].0, Some(1));
     assert!(
         d[0].1
-            .contains("the command goes 6.4 further, in 12 of 12 episodes"),
+            .contains("the command goes 6.4 further, in 18 of 18 episodes"),
         "{}",
         d[0].1
     );
     // it rests in its working pose too, where it is not off
     assert!(!d[0].1.contains("nowhere else"), "{}", d[0].1);
-    // never, and in 2 of 12: no habit
-    for (tag, eps) in [("d019_clean", 0), ("d019_some", 2)] {
+    // never, and in 3 of 18: no habit
+    for (tag, eps) in [("d019_clean", 0), ("d019_some", 3)] {
         let r = run(&reach_dataset(&tmpdir(tag), 1.0, wrong(eps)));
         assert_eq!(codes(&r, "D019"), vec![], "{tag}");
     }

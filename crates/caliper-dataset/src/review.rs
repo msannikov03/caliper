@@ -36,6 +36,9 @@ pub(crate) struct Motion {
     pub seconds: f64,
     /// RMS change of the per-frame step, as a fraction of each joint's range.
     pub rough: f64,
+    /// `rough` over the RMS step itself: near 0 for a smooth motion, towards 2
+    /// for one that shakes. A fast take is rougher too, but it does not shake.
+    pub shake: f64,
     /// Fraction of the frames in which no joint moved.
     pub still: f64,
     /// The furthest any joint got from where it started, as a fraction of its
@@ -94,12 +97,13 @@ pub(crate) fn motion(
         return None;
     }
     let at = |k: usize, j: usize| f64::from(rows[k][j]) / range[j];
-    let (mut sq, mut still) = (0.0, 0usize);
+    let (mut sq, mut steps, mut still) = (0.0, 0.0, 0usize);
     for k in 1..rows.len() {
         let mut moved = false;
         for &j in &live {
             let step = at(k, j) - at(k - 1, j);
             moved |= step.abs() > STILL_STEP;
+            steps += step * step;
             if k >= 2 {
                 let change = step - (at(k - 1, j) - at(k - 2, j));
                 sq += change * change;
@@ -107,11 +111,14 @@ pub(crate) fn motion(
         }
         still += usize::from(!moved);
     }
+    let rms = |sum: f64, n: usize| (sum / (n * live.len()) as f64).sqrt();
+    let (rough, step) = (rms(sq, rows.len() - 2), rms(steps, rows.len() - 1));
     Some(Motion {
         episode,
         task,
         seconds: rows.len() as f64 / fps,
-        rough: (sq / ((rows.len() - 2) * live.len()) as f64).sqrt(),
+        rough,
+        shake: if step > 0.0 { rough / step } else { 0.0 },
         still: still as f64 / (rows.len() - 1) as f64,
         travel: live
             .iter()
@@ -141,7 +148,11 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
     for group in tasks.values_mut() {
         group.retain(|m| m.travel >= NO_TRAVEL);
     }
-    for group in tasks.values().filter(|g| g.len() >= limits.min_episodes) {
+    // (a spread needs three at the very least, whatever was asked for)
+    for group in tasks
+        .values()
+        .filter(|g| g.len() >= limits.min_episodes.max(3))
+    {
         let column =
             |f: &dyn Fn(&Motion) -> f64| -> Vec<f64> { group.iter().map(|m| f(m)).collect() };
         let dim = group[0].end.len();
@@ -161,6 +172,7 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
         // that are all alike would flag each other over nothing
         let seconds = Spread::of(column(&|m| m.seconds), 0.05, 0.5);
         let rough = Spread::of(column(&|m| m.rough), 0.15, 0.0);
+        let shake = Spread::of(column(&|m| m.shake), 0.15, 0.02);
         let still = Spread::of(column(&|m| m.still), 0.0, 0.03);
         let ends = Spread::of(column(&end_off), 0.0, 0.03);
         for m in group {
@@ -174,7 +186,7 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
                 ),
             ));
             why.push((
-                rough.z(m.rough) / limits.z,
+                rough.z(m.rough).min(shake.z(m.shake)) / limits.z,
                 format!(
                     "jerky: {:.1}× the usual change of speed from frame to frame",
                     m.rough / rough.median.max(f64::MIN_POSITIVE)
@@ -300,6 +312,20 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_take_is_not_a_jerky_one() {
+        // the same reach in a third of the time
+        let mut all = usual();
+        all.push(of(42, &reach(30, 0.95)));
+        let r = review(&all, LIMITS);
+        assert!(
+            !r.iter()
+                .flat_map(|r| &r.reasons)
+                .any(|w| w.starts_with("jerky")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
     fn a_take_with_a_long_pause_stands_out_as_still() {
         let mut rows = reach(60, 0.95);
         let stop = rows[30].clone();
@@ -322,6 +348,17 @@ mod tests {
         let r = only(&all);
         assert!(
             r.reasons.iter().any(|w| w.starts_with("ends away")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_take_cut_short_stands_out_by_its_length() {
+        let mut all = usual();
+        all.push(of(42, &reach(12, 0.95)));
+        let r = only(&all);
+        assert!(
+            r.reasons.contains(&"runs 0.4 s, the usual is 3.4 s".into()),
             "{r:?}"
         );
     }
@@ -352,8 +389,18 @@ mod tests {
         assert_eq!((r[0].episode, r[0].motionless), (43, true));
         assert_eq!((r[1].episode, r[1].motionless), (42, false));
         assert_eq!(r.len(), 2);
-        // alone in its set too, and the others are not judged by it
-        assert!(review(&[flat(1)], LIMITS)[0].motionless);
+        // alone in its set too (whatever the least group), and the others are
+        // not judged by it
+        for min_episodes in [0, 8] {
+            let r = review(
+                &[flat(1)],
+                Limits {
+                    min_episodes,
+                    ..LIMITS
+                },
+            );
+            assert!(r.len() == 1 && r[0].motionless);
+        }
         let mut most: Vec<Motion> = (20..60).map(flat).collect();
         most.extend(usual());
         assert!(review(&most, LIMITS).iter().all(|r| r.motionless));

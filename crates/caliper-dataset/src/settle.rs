@@ -119,10 +119,9 @@ pub(crate) fn judge(rests: &[Rest], j: usize, lo: f64, hi: f64, limit: f64, shar
         return Joint::default();
     }
     // on an end, and the command beyond it
-    let past = |r: &Rest| {
-        (r.reading[j] - lo <= AT_END * travel && r.offset[j] > 0.0)
-            || (hi - r.reading[j] <= AT_END * travel && r.offset[j] < 0.0)
-    };
+    let below = |r: &Rest| r.reading[j] - lo <= AT_END * travel && r.offset[j] > 0.0;
+    let above = |r: &Rest| hi - r.reading[j] <= AT_END * travel && r.offset[j] < 0.0;
+    let past = |r: &Rest| below(r) || above(r);
     // one value per episode, so an episode of many rests does not outvote one
     // of few
     let per_episode = |keep: &dyn Fn(&Rest) -> bool| -> Vec<f64> {
@@ -133,11 +132,18 @@ pub(crate) fn judge(rests: &[Rest], j: usize, lo: f64, hi: f64, limit: f64, shar
         by.into_values().map(median).collect()
     };
 
-    let beyond = per_episode(&|r| past(r) && r.offset[j].abs() >= limit);
-    let past_stop = (beyond.len() >= BAND_EPISODES).then(|| Shown {
-        episodes: beyond.len(),
-        by: median(beyond.iter().map(|o| o.abs()).collect()),
-    });
+    // each end by itself: the two offsets have opposite signs
+    let beyond = |end: &dyn Fn(&Rest) -> bool| {
+        let v = per_episode(&|r| end(r) && r.offset[j].abs() >= limit);
+        Shown {
+            episodes: v.len(),
+            by: median(v).abs(),
+        }
+    };
+    let past_stop = [beyond(&below), beyond(&above)]
+        .into_iter()
+        .filter(|s| s.episodes >= BAND_EPISODES)
+        .max_by_key(|s| s.episodes);
 
     let band = |r: &Rest| (((r.reading[j] - lo) / travel * BANDS as f64) as usize).min(BANDS - 1);
     let bands: Vec<Vec<f64>> = (0..BANDS)
@@ -309,6 +315,16 @@ mod tests {
         assert_eq!(j.offset, None);
         assert_eq!(j.past_stop.unwrap().by, 11.0);
         assert!(j.elsewhere);
+        // both ends in every episode: they do not cancel out
+        let j = of(&at(10, &[(-100.0, 8.0), (10.0, 0.0), (100.0, -8.0)]));
+        assert_eq!(j.offset, None);
+        assert_eq!(
+            j.past_stop,
+            Some(Shown {
+                by: 8.0,
+                episodes: 10
+            })
+        );
         // on the end but short of it: not past it
         let j = of(&at(10, &[(-100.0, -6.0), (10.0, 0.0)]));
         assert_eq!((j.offset, j.past_stop), (None, None));

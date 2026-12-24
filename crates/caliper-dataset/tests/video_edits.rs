@@ -129,7 +129,8 @@ fn contents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let p = e.unwrap().path();
             if p.is_dir() {
                 walk(&p, out);
-            } else {
+            } else if !p.file_name().unwrap().to_str().unwrap().starts_with("._") {
+                // (those are macOS's own, on filesystems without attributes)
                 out.insert(p.clone(), fs::read(&p).unwrap());
             }
         }
@@ -172,7 +173,9 @@ fn delete_keeps_the_spans_and_shared_files_of_the_others() {
         format!("{RIGHT} 3")
     );
     #[cfg(unix)]
-    assert_eq!(inode(&mp4(&root, LEFT, 0)), before, "copied, not linked");
+    if fs::hard_link(root.join("meta/info.json"), root.join("link")).is_ok() {
+        assert_eq!(inode(&mp4(&root, LEFT, 0)), before, "copied, not linked");
+    }
     assert_eq!(read_tags(&root).unwrap()[&1], ["good"]);
     // Pixel stats stay as they were, frame stats are of what is left.
     let after = json_of(root.join("meta/stats.json"));

@@ -63,14 +63,22 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// flush. Recording there must still work, so that is not a failure; a real
 /// I/O error is.
 fn unless_unsupported(result: io::Result<()>) -> io::Result<()> {
+    // What the system says for "not on this filesystem", where std has no
+    // `ErrorKind` for it: ENOTTY, and EOPNOTSUPP under its various numbers.
+    let codes: &[i32] = if cfg!(target_vendor = "apple") {
+        &[25, 45, 102]
+    } else if cfg!(target_os = "linux") {
+        &[25, 95]
+    } else {
+        &[]
+    };
     match result {
         Err(e)
             if matches!(
                 e.kind(),
                 io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) || (cfg!(unix) && e.raw_os_error() == Some(25)) =>
+            ) || e.raw_os_error().is_some_and(|c| codes.contains(&c)) =>
         {
-            // 25 = ENOTTY, what a filesystem without F_FULLFSYNC may answer
             Ok(())
         }
         other => other,
@@ -234,5 +242,27 @@ pub(crate) mod hook {
                 f(event);
             }
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_that_cannot_flush_is_fine_and_one_that_fails_is_not() {
+        let unsupported = if cfg!(target_vendor = "apple") {
+            45
+        } else {
+            95
+        };
+        let einval = 22;
+        for code in [unsupported, einval] {
+            unless_unsupported(Err(io::Error::from_raw_os_error(code))).unwrap();
+        }
+        let (eio, enospc) = (5, 28);
+        for code in [eio, enospc] {
+            unless_unsupported(Err(io::Error::from_raw_os_error(code))).unwrap_err();
+        }
     }
 }

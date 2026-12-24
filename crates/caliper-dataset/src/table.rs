@@ -30,7 +30,8 @@ pub(crate) fn episode_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
 }
 
 /// Sorted `dir/*/*.parquet`: what LeRobot loads from `data/` and
-/// `meta/episodes/`. Empty when `dir` does not exist.
+/// `meta/episodes/`. Empty when `dir` does not exist. The `._name` files macOS
+/// adds beside each file on a USB stick are not among them.
 pub(crate) fn parquet_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut files = Vec::new();
     if dir.is_dir() {
@@ -39,7 +40,11 @@ pub(crate) fn parquet_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
                 files.extend(
                     sorted_dir(&chunk)?
                         .into_iter()
-                        .filter(|f| f.extension().is_some_and(|e| e == "parquet")),
+                        .filter(|f| f.extension().is_some_and(|e| e == "parquet"))
+                        .filter(|f| {
+                            f.file_name()
+                                .is_some_and(|n| !n.to_string_lossy().starts_with("._"))
+                        }),
                 );
             }
         }

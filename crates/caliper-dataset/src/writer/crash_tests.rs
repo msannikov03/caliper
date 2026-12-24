@@ -204,7 +204,8 @@ fn check_reads(dir: &Path, expected: RangeInclusive<usize>, what: &str) -> usize
 
 /// Everything there is to ask of a folder a dead recorder left: the kept
 /// episodes read, a recording can go on in it, and nothing of it is lost.
-fn check_survives(dir: &Path, expected: RangeInclusive<usize>, what: &str) {
+fn check_survives(dir: &Path, cut: &Cut) {
+    let (what, expected) = (cut.what.as_str(), cut.expected.clone());
     if !dir.join("meta/info.json").exists() {
         assert_eq!(*expected.start(), 0, "{what}: the dataset is gone");
         if dir.exists() {
@@ -219,6 +220,11 @@ fn check_survives(dir: &Path, expected: RangeInclusive<usize>, what: &str) {
         return;
     }
     let n = check_reads(dir, expected, what);
+    let counted = DatasetReader::open(dir).unwrap().info().total_episodes as usize;
+    assert!(
+        counted >= cut.counted,
+        "{what}: LeRobot, which goes by info.json, would see only {counted} episodes"
+    );
     let before = contents(dir);
     let w = DatasetWriter::append(dir, spec()).unwrap_or_else(|e| panic!("{what}: append: {e}"));
     assert_eq!(w.total_episodes(), n, "{what}");
@@ -398,6 +404,9 @@ struct Cut {
     dir: PathBuf,
     /// Episodes that were saved for certain, and how many there may be.
     expected: RangeInclusive<usize>,
+    /// The least info.json may count: what is saved, or, before the first
+    /// save, what it counted at the start (one less after a cut-off commit).
+    counted: usize,
 }
 
 /// Run `work` on the dataset at `root` and keep the folder as every kill and
@@ -409,11 +418,13 @@ fn cuts(
     start: usize,
     work: impl FnOnce(&Cell<(usize, usize)>),
 ) -> Vec<Cut> {
+    let found = DatasetReader::open(root).map_or(0, |r| r.info().total_episodes as usize);
+    let counted = move |saved: usize| if saved > start { saved } else { found };
     let state = Rc::new(Cell::new((start, 1)));
     let cuts = Rc::new(RefCell::new(Vec::new()));
     let disk = Rc::new(RefCell::new(Disk::new(root)));
     {
-        let (state, cuts, disk) = (state.clone(), cuts.clone(), disk);
+        let (state, cuts, disk) = (state.clone(), cuts.clone(), disk.clone());
         let (root, out) = (root.to_path_buf(), out.to_path_buf());
         hook::seen(move |event| {
             let mut disk = disk.borrow_mut();
@@ -432,12 +443,23 @@ fn cuts(
                     what: format!("{kind} after {event:?} ({})", dir.display()),
                     dir,
                     expected: saved..=saved + saving,
+                    counted: counted(saved),
                 });
             }
         });
     }
     work(&state);
     hook::clear();
+    // and once everything has returned, with nothing after it
+    let (saved, _) = state.get();
+    let dir = out.join("last-power");
+    disk.borrow().restore(&dir);
+    cuts.borrow_mut().push(Cut {
+        what: format!("power cut after all was saved ({})", dir.display()),
+        dir,
+        expected: saved..=saved,
+        counted: counted(saved),
+    });
     Rc::try_unwrap(cuts)
         .ok()
         .expect("hook cleared")
@@ -450,7 +472,7 @@ fn check_all(cuts: &[Cut], work: &Path) {
     for (i, cut) in cuts.iter().enumerate() {
         let dir = work.join(format!("{i:03}"));
         copy_tree(&cut.dir, &dir);
-        check_survives(&dir, cut.expected.clone(), &cut.what);
+        check_survives(&dir, cut);
     }
 }
 
@@ -558,7 +580,7 @@ fn a_packed_append_survives_a_kill_while_it_is_closed() {
         let dir = base.join(format!("checked/{i:03}"));
         copy_tree(&cut.dir, &dir);
         seen.insert(DatasetReader::open(&dir).unwrap().total_episodes());
-        check_survives(&dir, cut.expected.clone(), &cut.what);
+        check_survives(&dir, cut);
     }
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [1, 2, 3, 4]);
 }

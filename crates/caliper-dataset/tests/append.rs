@@ -44,7 +44,8 @@ fn contents(root: &Path) -> BTreeMap<String, Vec<u8>> {
             let p = e.unwrap().path();
             if p.is_dir() {
                 walk(root, &p, out);
-            } else {
+            } else if !p.file_name().unwrap().to_str().unwrap().starts_with("._") {
+                // (those are macOS's own, on filesystems without attributes)
                 let name = p.strip_prefix(root).unwrap().to_str().unwrap().to_string();
                 out.insert(name, fs::read(&p).unwrap());
             }
@@ -556,6 +557,40 @@ fn a_dataset_that_cannot_be_numbered_on_is_refused() {
     assert!(err.contains("gaps"), "{err}");
 
     assert!(DatasetWriter::append(tmpdir("nothing_there"), converter_spec()).is_err());
+}
+
+/// A dataset that is not all there (a download in progress, a lost file) says
+/// so; only what a commit cut short left is passed over.
+#[test]
+fn a_missing_data_file_is_an_error_not_a_shorter_dataset() {
+    let dir = video_dataset("lostdata", 1);
+    let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
+    record_video(&mut w, &dir, None);
+    w.finalize().unwrap();
+    let data = dir.join("data/chunk-000/file-001.parquet");
+    fs::rename(&data, dir.join("elsewhere")).unwrap();
+    let r = DatasetReader::open(&dir).unwrap();
+    assert_eq!(r.total_episodes(), 2);
+    let err = r.read_episode(1).unwrap_err().to_string();
+    assert!(err.contains("file-001.parquet"), "{err}");
+}
+
+/// Copied to a USB stick on a Mac, every file gets a `._` companion.
+#[test]
+fn files_macos_adds_on_a_usb_stick_are_not_data() {
+    let dir = fixture("ref_v30", "appledouble");
+    for table in ["data", "meta/episodes"] {
+        let path = dir.join(table).join("chunk-000/._file-000.parquet");
+        fs::write(path, "Mac OS X").unwrap();
+    }
+    let mut w = DatasetWriter::append(&dir, converter_spec()).unwrap();
+    assert!(w.set_aside_orphans().unwrap().is_empty());
+    let v = [0.0; 6];
+    w.add_frame(&[("observation.state", &v), ("action", &v)])
+        .unwrap();
+    w.save_episode("x").unwrap();
+    w.finalize().unwrap();
+    assert_eq!(DatasetReader::open(&dir).unwrap().total_episodes(), 4);
 }
 
 // ===== files =====

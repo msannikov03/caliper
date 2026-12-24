@@ -17,6 +17,7 @@
 
 use crate::Error;
 use crate::align::{Events, Fault, Goal, Picture, Reading, Stamp};
+use crate::session::Session;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -39,12 +40,16 @@ pub enum Stage {
 pub struct TakeInfo {
     pub task: String,
     pub stage: Stage,
-    /// Which session of the dataset it belongs to (`meta/caliper_sessions.json`).
-    pub session: usize,
+    /// What it was recorded with.
+    pub session: Session,
     pub cameras: Vec<String>,
     pub start: Stamp,
     /// Set when it is complete.
     pub stop: Option<Stamp>,
+    /// The episode it is to be, once it is being saved: found on opening, it
+    /// tells whether that was done.
+    #[serde(default)]
+    pub episode: Option<usize>,
     /// What went wrong while it was being written (a full disk, a full queue):
     /// the events cannot tell.
     #[serde(default)]
@@ -311,10 +316,11 @@ mod tests {
         TakeInfo {
             task: "pick".into(),
             stage: Stage::Recording,
-            session: 0,
+            session: Session::begin(&serde_json::json!({}), &serde_json::json!({})),
             cameras: vec!["front".into(), "wrist cam".into()],
             start: 5,
             stop: None,
+            episode: None,
             faults: vec![],
         }
     }

@@ -35,27 +35,43 @@ pub fn read(root: &Path) -> Result<Vec<Session>, Error> {
     }
 }
 
-/// Write session number `index`, unless it is there already.
-pub(crate) fn add(root: &Path, index: usize, same: &Value, notes: &Value) -> Result<(), Error> {
+impl Session {
+    /// A sitting that begins now.
+    pub(crate) fn begin(same: &Value, notes: &Value) -> Self {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Self {
+            started,
+            caliper: env!("CARGO_PKG_VERSION").into(),
+            same: same.clone(),
+            notes: notes.clone(),
+        }
+    }
+}
+
+/// The number of `session` in the dataset at `root`, which it is given if it
+/// has none yet. Refused if it differs from the last one in what must be the
+/// same.
+pub(crate) fn number(root: &Path, session: &Session) -> Result<usize, Error> {
     let mut all = read(root)?;
-    if all.len() > index {
-        return Ok(());
+    if let Some(i) = all.iter().position(|s| s == session) {
+        return Ok(i);
     }
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    all.push(Session {
-        started,
-        caliper: env!("CARGO_PKG_VERSION").into(),
-        same: same.clone(),
-        notes: notes.clone(),
-    });
-    let path = root.join(SESSIONS_FILE);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    refuse_other(&all, &session.same)?;
+    all.push(session.clone());
+    write_whole(&root.join(SESSIONS_FILE), &serde_json::to_vec_pretty(&all)?)?;
+    Ok(all.len() - 1)
+}
+
+/// Refuse to go on with a dataset that was recorded with something else.
+pub(crate) fn refuse_other(all: &[Session], same: &Value) -> Result<(), Error> {
+    let differs = all.last().map_or(Vec::new(), |s| differences(&s.same, same));
+    if differs.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Different(differs))
     }
-    write_whole(&path, &serde_json::to_vec_pretty(&all)?)?;
-    Ok(())
 }
 
 /// Every place where two descriptions differ, as `path: was … , now …`.
@@ -100,15 +116,19 @@ mod tests {
     }
 
     #[test]
-    fn a_session_is_written_once() {
+    fn a_session_is_written_once_and_another_arm_is_refused() {
         let root = folder("sessions");
+        fs::create_dir(root.join("meta")).unwrap();
         assert_eq!(read(&root).unwrap(), []);
-        for _ in 0..2 {
-            add(&root, 0, &json!(1), &json!("a")).unwrap();
+        let one = Session::begin(&json!({"id": 1}), &json!("a"));
+        let two = Session::begin(&json!({"id": 1}), &json!("b"));
+        for (session, number_) in [(&one, 0), (&one, 0), (&two, 1), (&one, 0)] {
+            assert_eq!(number(&root, session).unwrap(), number_);
         }
-        add(&root, 1, &json!(2), &json!("b")).unwrap();
-        let all = read(&root).unwrap();
-        assert_eq!(all.iter().map(|s| s.same.clone()).collect::<Vec<_>>(), [json!(1), json!(2)]);
+        assert_eq!(read(&root).unwrap(), [one, two]);
+        let other = Session::begin(&json!({"id": 2}), &json!("a"));
+        let e = number(&root, &other).unwrap_err().to_string();
+        assert!(e.contains("id: was 1, now 2"), "{e}");
         fs::write(root.join(SESSIONS_FILE), "{").unwrap();
         assert!(read(&root).is_err(), "a broken file is not no file");
     }

@@ -10,8 +10,9 @@ use crate::align::{Aligned, Events, Fault, Goal, Limits, SECOND, Source, Stamp, 
 use crate::encode::{self, encode};
 use crate::live::{ArmTap, CameraTap, Health, Line, Message, Rates};
 use crate::take::{self, Pictures, Stage, TakeInfo, TakeWriter};
-use crate::{Error, session};
-use caliper_dataset::{DatasetSpec, DatasetWriter, FeatureSpec};
+use crate::session::{self, Session};
+use caliper_dataset::{DatasetReader, DatasetSpec, DatasetWriter, FeatureSpec};
+use crate::Error;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -96,7 +97,6 @@ pub struct Take {
 #[doc(hidden)]
 pub enum Order {
     Start {
-        id: u64,
         writer: Box<TakeWriter>,
         reply: SyncSender<()>,
     },
@@ -120,7 +120,7 @@ pub struct Recorder {
     config: Config,
     /// `<dataset>.takes`.
     takes_dir: PathBuf,
-    session: usize,
+    session: Session,
     line: Arc<Line<Order>>,
     shared: Arc<Mutex<Shared>>,
     /// Takes to save; dropped to end the saving thread.
@@ -247,39 +247,37 @@ impl Recorder {
             return Err(Error::Busy(config.root.clone()));
         }
 
-        let spec = config.spec();
-        let old = config.root.join("meta/info.json").is_file();
-        let sessions = session::read(&config.root)?;
-        if let Some(last) = sessions.last() {
-            let differs = session::differences(&last.same, &config.same);
-            if !differs.is_empty() {
-                return Err(Error::Different(differs));
-            }
-        }
-        let mut writer = if old {
-            let mut writer = DatasetWriter::append(&config.root, spec)?;
-            // (what a kill left half done would shift LeRobot's frames)
-            writer.set_aside_orphans()?;
-            writer
-        } else {
-            DatasetWriter::create(&config.root, spec)?
-        };
-        writer.set_commit_every_episode(true);
-        let session = sessions.len();
-
-        let mut takes = BTreeMap::new();
+        session::refuse_other(&session::read(&config.root)?, &config.same)?;
+        let mut found = Vec::new();
         for entry in fs::read_dir(&takes_dir)? {
             let dir = entry?.path();
             let name = dir.file_name().unwrap_or_default().to_string_lossy();
-            let Some(id) = name.strip_prefix("take-").and_then(|n| n.parse().ok()) else {
+            if let Some(id) = name.strip_prefix("take-").and_then(|n| n.parse().ok()) {
+                found.push((id, take::read_info(&dir), dir));
+            }
+        }
+        let saving = |(_, info, _): &(u64, Result<TakeInfo, Error>, PathBuf)| {
+            info.as_ref().is_ok_and(|i| i.stage == Stage::Saving)
+        };
+        let writer = open_dataset(&config, &takes_dir, found.iter().any(saving))?;
+        let episodes = writer.as_ref().map_or(0, DatasetWriter::total_episodes);
+
+        let mut takes = BTreeMap::new();
+        for (id, info, dir) in found {
+            if let Ok(info) = &info
+                && let Some(episode) = info.episode.filter(|e| *e < episodes)
+                && is_episode(&config, &dir, info, episode)
+            {
+                // killed after it was saved, before its folder was cleared
+                fs::remove_dir_all(&dir)?;
                 continue;
-            };
-            takes.insert(id, leftover(&config, &dir, id));
+            }
+            takes.insert(id, leftover(&config, &dir, info, id));
         }
         let shared = Arc::new(Mutex::new(Shared {
             takes,
             health: Health::default(),
-            episodes: writer.total_episodes(),
+            episodes,
             recording: None,
         }));
 
@@ -292,7 +290,7 @@ impl Recorder {
         };
         let (save, orders) = channel();
         let saver = {
-            let mut saver = Saver {
+            let saver = Saver {
                 writer,
                 config: config.clone(),
                 takes_dir: takes_dir.clone(),
@@ -303,9 +301,9 @@ impl Recorder {
                 .spawn(move || saver.run(&orders))?
         };
         Ok(Self {
+            session: Session::begin(&config.same, &config.notes),
             config,
             takes_dir,
-            session,
             line,
             shared,
             save: Some(save),
@@ -355,56 +353,57 @@ impl Recorder {
         if task.is_empty() {
             return Err(Error::Refused("say what the task is first".into()));
         }
-        let mut shared = lock(&self.shared);
-        if shared.recording.is_some() {
-            return Err(Error::Refused("a take is being recorded already".into()));
-        }
-        let silent: Vec<&str> = shared.health.silent().collect();
-        if shared.health.sources.is_empty() || !silent.is_empty() {
-            let who = if silent.is_empty() { "everything".into() } else { silent.join(", ") };
-            return Err(Error::Refused(format!("nothing is coming from: {who}")));
-        }
-        session::add(
-            &self.config.root,
-            self.session,
-            &self.config.same,
-            &self.config.notes,
-        )?;
-        let id = shared.takes.keys().next_back().map_or(1, |id| id + 1);
         let start = self.line.now();
+        let id = {
+            let mut shared = lock(&self.shared);
+            if shared.recording.is_some() {
+                return Err(Error::Refused("a take is being recorded already".into()));
+            }
+            let silent: Vec<&str> = shared.health.silent().collect();
+            if shared.health.sources.is_empty() || !silent.is_empty() {
+                let who = if silent.is_empty() {
+                    "anything yet".into()
+                } else {
+                    silent.join(", ")
+                };
+                return Err(Error::Refused(format!("nothing is coming from {who}")));
+            }
+            if !shared.health.commanded {
+                let what = "the arm holds no goal, so there is no action to record: enable it first";
+                return Err(Error::Refused(what.into()));
+            }
+            let id = shared.takes.keys().next_back().map_or(1, |id| id + 1);
+            shared.recording = Some((id, start));
+            shared.takes.insert(id, blank(id, task, State::Recording));
+            id
+        };
+        self.begin(id, task, start).inspect_err(|_| {
+            let mut shared = lock(&self.shared);
+            shared.recording = None;
+            shared.takes.remove(&id);
+        })?;
+        Ok(id)
+    }
+
+    fn begin(&self, id: u64, task: &str, start: Stamp) -> Result<(), Error> {
         let info = TakeInfo {
             task: task.into(),
             stage: Stage::Recording,
-            session: self.session,
+            session: self.session.clone(),
             cameras: self.config.cameras.iter().map(|c| c.name.clone()).collect(),
             start,
             stop: None,
+            episode: None,
             faults: vec![],
         };
         let writer = Box::new(TakeWriter::create(take_dir(&self.takes_dir, id), info)?);
         let (reply, started) = sync_channel(1);
-        if !self.line.order(Order::Start { id, writer, reply }) {
+        if !self.line.order(Order::Start { writer, reply }) {
             return Err(Error::Stuck);
         }
-        shared.recording = Some((id, start));
-        shared.takes.insert(
-            id,
-            Take {
-                id,
-                task: task.into(),
-                state: State::Recording,
-                rows: 0,
-                seconds: 0.0,
-                faults: vec![],
-                repeated: vec![],
-                missing: vec![],
-            },
-        );
-        drop(shared);
         started
             .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| Error::Stuck)?;
-        Ok(id)
+            .map_err(|_| Error::Stuck)
     }
 
     /// End the take, and say what it is worth. Nothing is saved yet:
@@ -558,50 +557,97 @@ fn rows_of(config: &Config, dir: &Path, info: &TakeInfo) -> Result<(Events, Alig
 
 /// A finished take as the person sees it.
 fn judge(config: &Config, dir: &Path, info: &TakeInfo, id: u64) -> Take {
-    let mut take = Take {
-        id,
-        task: info.task.clone(),
-        state: State::Waiting,
-        rows: 0,
-        seconds: 0.0,
-        faults: vec![],
-        repeated: vec![],
-        missing: vec![],
-    };
+    let mut take = blank(id, &info.task, State::Waiting);
     match rows_of(config, dir, info) {
         Ok((_, a)) => {
             take.rows = a.rows.len();
             take.seconds = a.rows.len() as f64 / f64::from(config.fps);
             (take.faults, take.repeated, take.missing) = (a.faults, a.repeated, a.missing);
         }
-        Err(e) => take.faults.push(Fault {
-            source: "disk".into(),
-            at: 0.0,
-            what: format!("it cannot be read back: {e}"),
-        }),
+        Err(e) => take.faults.push(unreadable(&e)),
     }
     take
 }
 
+fn blank(id: u64, task: &str, state: State) -> Take {
+    Take {
+        id,
+        task: task.into(),
+        state,
+        rows: 0,
+        seconds: 0.0,
+        faults: vec![],
+        repeated: vec![],
+        missing: vec![],
+    }
+}
+
+fn unreadable(e: &Error) -> Fault {
+    Fault {
+        source: "disk".into(),
+        at: 0.0,
+        what: format!("it cannot be read back: {e}"),
+    }
+}
+
 /// A take found in the folder on opening.
-fn leftover(config: &Config, dir: &Path, id: u64) -> Take {
-    match take::read_info(dir) {
+fn leftover(config: &Config, dir: &Path, info: Result<TakeInfo, Error>, id: u64) -> Take {
+    match info {
         Ok(info) => judge(config, dir, &info, id),
         Err(e) => Take {
-            id,
-            task: String::new(),
-            state: State::Waiting,
-            rows: 0,
-            seconds: 0.0,
-            faults: vec![Fault {
-                source: "disk".into(),
-                at: 0.0,
-                what: format!("it cannot be read back: {e}"),
-            }],
-            repeated: vec![],
-            missing: vec![],
+            faults: vec![unreadable(&e)],
+            ..blank(id, "", State::Waiting)
         },
     }
+}
+
+/// Whether `episode` of the dataset is this very take.
+fn is_episode(config: &Config, dir: &Path, info: &TakeInfo, episode: usize) -> bool {
+    let same = || -> Result<bool, Error> {
+        let (events, aligned) = rows_of(config, dir, info)?;
+        let data = DatasetReader::open(&config.root)?.read_episode(episode)?;
+        let mine = |r: &crate::align::Row| events.readings[r.reading].state.clone();
+        let mine: Vec<Vec<f32>> = aligned.rows.iter().map(mine).collect();
+        Ok(!mine.is_empty() && data.features.get(STATE) == Some(&mine))
+    };
+    same().unwrap_or(false)
+}
+
+/// The dataset to go on with, or `None`: a new one is made with its first
+/// episode, so that opening a recorder and changing one's mind leaves nothing.
+fn open_dataset(
+    config: &Config,
+    takes_dir: &Path,
+    was_saving: bool,
+) -> Result<Option<DatasetWriter>, Error> {
+    let root = &config.root;
+    if root.join("meta/info.json").is_file() {
+        let mut writer = DatasetWriter::append(root, config.spec())?;
+        // (what a kill left half done would shift LeRobot's frames)
+        writer.set_aside_orphans()?;
+        writer.set_commit_every_episode(true);
+        return Ok(Some(writer));
+    }
+    let empty = match fs::read_dir(root) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.into()),
+    };
+    if !empty && was_saving {
+        // killed while the very first episode was saved: its take is whole, so
+        // what there is of the dataset is set aside and made again
+        let aside = (1..)
+            .map(|n| takes_dir.join(format!("unfinished-{n}")))
+            .find(|p| !p.exists())
+            .unwrap_or_default();
+        fs::rename(root, aside)?;
+    } else if !empty {
+        return Err(Error::Config(format!(
+            "{} has something in it that is no dataset",
+            root.display()
+        )));
+    }
+    Ok(None)
 }
 
 /// The logging thread: the queue to the disk.
@@ -638,6 +684,17 @@ fn log(
                 }
                 held = Some(g);
             }
+            Ok(Message::Released) => {
+                held = None;
+                if let Some(w) = &mut take {
+                    let at = now.saturating_sub(w.info().start) as f64 / SECOND as f64;
+                    w.fault(Fault {
+                        source: "arm".into(),
+                        at,
+                        what: "it was switched off".into(),
+                    });
+                }
+            }
             Ok(Message::Picture {
                 cam,
                 taken,
@@ -648,7 +705,7 @@ fn log(
                     wrote = w.picture(cam, taken, seq, &jpeg);
                 }
             }
-            Ok(Message::Order(Order::Start { writer, reply, .. })) => {
+            Ok(Message::Order(Order::Start { writer, reply })) => {
                 let mut w = writer;
                 if let Some(g) = &held {
                     wrote = w.goal(g);
@@ -684,7 +741,8 @@ fn log(
         }
         if now.saturating_sub(looked) >= SECOND / 20 {
             looked = now;
-            let health = rates.health(line, &cameras, &config.limits);
+            let mut health = rates.health(line, &cameras, &config.limits);
+            health.commanded = held.is_some();
             if let Some(w) = &mut take {
                 spoil(w, line, &mut lost, &cameras, now);
                 let at = now.saturating_sub(w.info().start);
@@ -754,32 +812,39 @@ fn spoil(
 
 /// The saving thread.
 struct Saver {
-    writer: DatasetWriter,
+    /// `None` until the first episode of a new dataset.
+    writer: Option<DatasetWriter>,
     config: Config,
     takes_dir: PathBuf,
     shared: Arc<Mutex<Shared>>,
 }
 
 impl Saver {
-    fn run(&mut self, orders: &Receiver<u64>) -> Result<(), Error> {
-        let mut last = Ok(());
+    fn run(mut self, orders: &Receiver<u64>) -> Result<(), Error> {
         while let Ok(id) = orders.recv() {
             let state = match self.save(id) {
                 Ok(episode) => State::Saved { episode },
                 Err(e) => {
-                    self.writer.discard_buffered();
-                    let why = e.to_string();
-                    last = Err(e);
-                    State::Failed { why }
+                    if let Some(w) = &mut self.writer {
+                        w.discard_buffered();
+                    }
+                    State::Failed { why: e.to_string() }
                 }
             };
             let mut shared = lock(&self.shared);
-            shared.episodes = self.writer.total_episodes();
+            shared.episodes = self.episodes();
             if let Some(t) = shared.takes.get_mut(&id) {
                 t.state = state;
             }
         }
-        last
+        if let Some(w) = self.writer {
+            w.finalize()?;
+        }
+        Ok(())
+    }
+
+    fn episodes(&self) -> usize {
+        self.writer.as_ref().map_or(0, DatasetWriter::total_episodes)
     }
 
     /// One take into the dataset. Whatever is killed on the way, the take is
@@ -788,16 +853,30 @@ impl Saver {
         let dir = take_dir(&self.takes_dir, id);
         let mut info = take::read_info(&dir)?;
         let (events, aligned) = rows_of(&self.config, &dir, &info)?;
+        let episode = self.episodes();
         info.stage = Stage::Saving;
+        info.episode = Some(episode);
         take::save_info(&dir, &info)?;
 
+        let root = &self.config.root;
+        let writer = match &mut self.writer {
+            Some(w) => w,
+            none => {
+                if root.is_dir() {
+                    // (only an empty one goes)
+                    fs::remove_dir(root)?;
+                }
+                let mut w = DatasetWriter::create(root, self.config.spec())?;
+                w.set_commit_every_episode(true);
+                none.insert(w)
+            }
+        };
+        let session = session::number(root, &info.session)?;
         let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 6));
         for (c, camera) in self.config.cameras.iter().enumerate() {
             let key = Config::key(&camera.name);
-            let (chunk, file) = self.writer.next_video_file(&key)?;
-            let path = self
-                .config
-                .root
+            let (chunk, file) = writer.next_video_file(&key)?;
+            let path = root
                 .join(caliper_dataset::format_video_path(
                     caliper_dataset::DEFAULT_VIDEO_PATH,
                     &key,
@@ -811,29 +890,29 @@ impl Saver {
                 .map(|row| pictures.read(&events.pictures[c][row.pictures[c]]));
             let size = (camera.width as usize, camera.height as usize);
             let stats = encode(jpegs, size, self.config.fps, &path, threads)?;
-            self.writer.set_episode_video_stats(&key, stats)?;
+            writer.set_episode_video_stats(&key, stats)?;
             let seconds = aligned.rows.len() as f64 / f64::from(self.config.fps);
-            self.writer
+            writer
                 .register_episode_video(&key, chunk, file, 0.0, seconds)?;
         }
         let ms = |later: Stamp, sooner: Stamp| (later as f64 - sooner as f64) / 1e6;
         let wide = |v: &[f32]| v.iter().map(|x| f64::from(*x)).collect::<Vec<f64>>();
         for row in &aligned.rows {
             let (r, g) = (&events.readings[row.reading], &events.goals[row.goal]);
-            let mut timing = vec![info.session as f64, ms(row.at, r.got), ms(g.sent, r.got)];
+            let mut timing = vec![session as f64, ms(row.at, r.got), ms(g.sent, r.got)];
             for (c, p) in row.pictures.iter().enumerate() {
                 timing.push(ms(row.at, events.pictures[c][*p].taken));
             }
-            self.writer.add_frame(&[
+            writer.add_frame(&[
                 (STATE, &wide(&r.state)),
                 (ACTION, &wide(&g.action)),
                 (REQUESTED, &wide(&g.requested)),
                 (TIMING, &timing),
             ])?;
         }
-        self.writer.save_episode(&info.task)?;
+        writer.save_episode(&info.task)?;
         // it is an episode now, and on disk: its folder has done its work
         fs::remove_dir_all(&dir)?;
-        Ok(self.writer.total_episodes() - 1)
+        Ok(episode)
     }
 }

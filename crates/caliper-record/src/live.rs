@@ -20,6 +20,8 @@ const QUEUE: usize = 1024;
 pub(crate) enum Message<Order> {
     Reading(Reading),
     Goal(Goal),
+    /// The arm was switched off: it holds no goal any more.
+    Released,
     Picture {
         cam: usize,
         taken: Stamp,
@@ -128,6 +130,8 @@ pub struct SourceHealth {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Health {
     pub sources: Vec<SourceHealth>,
+    /// The arm holds a goal. Without one there is no action to record.
+    pub commanded: bool,
 }
 
 impl Health {
@@ -190,7 +194,10 @@ impl Rates {
                 }
             })
             .collect();
-        Health { sources }
+        Health {
+            sources,
+            commanded: false,
+        }
     }
 }
 
@@ -224,6 +231,11 @@ impl<Order> ArmTap<Order> {
             requested: requested.to_vec(),
         };
         self.0.push(0, Message::Goal(goal));
+    }
+
+    /// The arm was switched off (or gave up): it holds no goal any more.
+    pub fn released(&self) {
+        self.0.push(0, Message::Released);
     }
 }
 

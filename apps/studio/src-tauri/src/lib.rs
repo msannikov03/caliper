@@ -3683,6 +3683,9 @@ fn read_verdict_file(path: String) -> Result<String, String> {
 #[serde(rename_all = "camelCase")]
 struct DatasetEpisodeRow {
     index: usize,
+    /// The episode's number in the dataset: `index`, unless the dataset was
+    /// filtered and has gaps.
+    number: i64,
     length: u64,
     tasks: Vec<String>,
     /// Free-form tags from the caliper sidecar (`meta/caliper_tags.json`).
@@ -3811,6 +3814,7 @@ fn dataset_summary_impl(root: &Path) -> Result<DatasetSummary, String> {
         .enumerate()
         .map(|(i, m)| DatasetEpisodeRow {
             index: i,
+            number: m.episode_index,
             length: m.length,
             tasks: m.tasks.clone(),
             tags: tags.get(&(i as u64)).cloned().unwrap_or_default(),

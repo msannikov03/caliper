@@ -17,6 +17,19 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+/// Where one episode's frames of one camera live: a stretch of one mp4, the
+/// four `videos/{key}/*` columns of its `meta/episodes` row. LeRobot decodes
+/// frame `t` of the episode at `from_timestamp + t` inside that file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoSpan {
+    pub chunk_index: u64,
+    pub file_index: u64,
+    /// Seconds into the mp4 at which the episode starts.
+    pub from_timestamp: f64,
+    /// Seconds into the mp4 one frame past the episode's last frame.
+    pub to_timestamp: f64,
+}
+
 /// One row of `meta/episodes` (the offset columns; per-episode stats columns
 /// are present on disk but not surfaced here).
 #[derive(Clone, Debug)]
@@ -30,6 +43,10 @@ pub struct EpisodeMeta {
     pub dataset_from_index: i64,
     /// Global frame index one past this episode's last frame.
     pub dataset_to_index: i64,
+    /// Per `dtype: "video"` feature, the stretch of mp4 holding this episode.
+    /// A video feature whose columns are missing from the episode table has no
+    /// entry (the frame data still reads); empty for datasets without videos.
+    pub videos: BTreeMap<String, VideoSpan>,
 }
 
 /// All frames of one episode, column-major.
@@ -101,7 +118,13 @@ impl DatasetReader {
                 info.codebase_version
             )));
         }
-        let mut episodes = load_episodes(&root)?;
+        let video_keys: Vec<&str> = info
+            .features
+            .iter()
+            .filter(|(_, f)| f.dtype == "video")
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let mut episodes = load_episodes(&root, &video_keys)?;
         episodes.sort_by_key(|e| e.episode_index);
         let tasks = load_tasks(&root)?;
         Ok(Self {
@@ -239,7 +262,11 @@ impl DatasetReader {
         image_features: &[&String],
         out: &mut EpisodeData,
     ) -> Result<(), Error> {
-        extract_f64_scalars(column(batch, "timestamp")?, &mut out.timestamps)?;
+        extract_f64_scalars(
+            column(batch, "timestamp")?,
+            "timestamp",
+            &mut out.timestamps,
+        )?;
         for (name, dst) in [
             ("frame_index", &mut out.frame_indices),
             ("index", &mut out.global_indices),
@@ -374,15 +401,15 @@ fn extract_image_rows(arr: &dyn Array, name: &str, out: &mut Vec<Vec<u8>>) -> Re
     Ok(())
 }
 
-fn extract_f64_scalars(arr: &dyn Array, out: &mut Vec<f64>) -> Result<(), Error> {
-    refuse_nulls(arr, "timestamp")?;
+fn extract_f64_scalars(arr: &dyn Array, name: &str, out: &mut Vec<f64>) -> Result<(), Error> {
+    refuse_nulls(arr, name)?;
     if let Some(a) = arr.as_any().downcast_ref::<Float32Array>() {
         out.extend((0..a.len()).map(|i| f64::from(a.value(i))));
     } else if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
         out.extend((0..a.len()).map(|i| a.value(i)));
     } else {
         return Err(Error::Format(format!(
-            "column 'timestamp': expected float, got {:?}",
+            "column '{name}': expected float, got {:?}",
             arr.data_type()
         )));
     }
@@ -433,7 +460,7 @@ fn extract_strings(arr: &dyn Array, i: usize) -> Result<Vec<String>, Error> {
 
 /// Read every `meta/episodes/*/*.parquet` (sorted, like lerobot's
 /// `load_nested_dataset`) and pull the offset columns.
-fn load_episodes(root: &Path) -> Result<Vec<EpisodeMeta>, Error> {
+fn load_episodes(root: &Path, video_keys: &[&str]) -> Result<Vec<EpisodeMeta>, Error> {
     let dir = root.join("meta/episodes");
     if !dir.exists() {
         return Ok(Vec::new());
@@ -473,8 +500,18 @@ fn load_episodes(root: &Path) -> Result<Vec<EpisodeMeta>, Error> {
                 .schema()
                 .index_of("tasks")
                 .map_err(|_| Error::Format("meta/episodes missing column 'tasks'".into()))?;
+            let mut spans: Vec<(&str, Vec<VideoSpan>)> = Vec::new();
+            for key in video_keys {
+                if let Some(v) = video_spans(&batch, key)? {
+                    spans.push((key, v));
+                }
+            }
             for i in 0..batch.num_rows() {
                 episodes.push(EpisodeMeta {
+                    videos: spans
+                        .iter()
+                        .map(|(key, v)| (key.to_string(), v[i]))
+                        .collect(),
                     episode_index: episode_index[i],
                     tasks: extract_strings(batch.column(tasks_idx).as_ref(), i)?,
                     length: u64::try_from(length[i])
@@ -490,6 +527,47 @@ fn load_episodes(root: &Path) -> Result<Vec<EpisodeMeta>, Error> {
         }
     }
     Ok(episodes)
+}
+
+/// The four `videos/{key}/*` columns of an episode table as one span per row;
+/// `None` when the table does not have them all.
+fn video_spans(batch: &RecordBatch, key: &str) -> Result<Option<Vec<VideoSpan>>, Error> {
+    let col = |suffix: &str| batch.column_by_name(&format!("videos/{key}/{suffix}"));
+    let (Some(chunk), Some(file), Some(from), Some(to)) = (
+        col("chunk_index"),
+        col("file_index"),
+        col("from_timestamp"),
+        col("to_timestamp"),
+    ) else {
+        return Ok(None);
+    };
+    let index = |arr: &dyn Array, suffix: &str| -> Result<Vec<u64>, Error> {
+        let name = format!("videos/{key}/{suffix}");
+        let mut v = Vec::new();
+        extract_i64_scalars(arr, &name, &mut v)?;
+        v.into_iter()
+            .map(|x| u64::try_from(x).map_err(|_| Error::Format(format!("negative {name}"))))
+            .collect()
+    };
+    let chunk = index(chunk.as_ref(), "chunk_index")?;
+    let file = index(file.as_ref(), "file_index")?;
+    let seconds = |arr: &dyn Array, suffix: &str| -> Result<Vec<f64>, Error> {
+        let mut v = Vec::new();
+        extract_f64_scalars(arr, &format!("videos/{key}/{suffix}"), &mut v)?;
+        Ok(v)
+    };
+    let from = seconds(from.as_ref(), "from_timestamp")?;
+    let to = seconds(to.as_ref(), "to_timestamp")?;
+    Ok(Some(
+        (0..batch.num_rows())
+            .map(|i| VideoSpan {
+                chunk_index: chunk[i],
+                file_index: file[i],
+                from_timestamp: from[i],
+                to_timestamp: to[i],
+            })
+            .collect(),
+    ))
 }
 
 /// Read `meta/tasks.parquet` → task strings ordered by `task_index`. The task

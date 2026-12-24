@@ -98,8 +98,7 @@ pub struct Take {
 }
 
 /// What the logging thread is told.
-#[doc(hidden)]
-pub enum Order {
+pub(crate) enum Order {
     Start {
         writer: Box<TakeWriter>,
         reply: SyncSender<()>,
@@ -125,7 +124,7 @@ pub struct Recorder {
     /// `<dataset>.takes`.
     takes_dir: PathBuf,
     session: Session,
-    line: Arc<Line<Order>>,
+    line: Arc<Line>,
     shared: Arc<Mutex<Shared>>,
     /// Takes to save; dropped to end the saving thread.
     save: Option<Sender<u64>>,
@@ -658,12 +657,7 @@ fn open_dataset(
 }
 
 /// The logging thread: the queue to the disk.
-fn log(
-    line: &Line<Order>,
-    events: &Receiver<Message<Order>>,
-    shared: &Mutex<Shared>,
-    config: &Config,
-) {
+fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: &Config) {
     let cameras: Vec<(String, u32)> = config
         .cameras
         .iter()
@@ -795,7 +789,7 @@ fn disk(at: Stamp, e: &std::io::Error) -> Fault {
 /// Events were dropped since the last look: the take is not whole.
 fn spoil(
     w: &mut TakeWriter,
-    line: &Line<Order>,
+    line: &Line,
     lost: &mut Vec<u64>,
     cameras: &[(String, u32)],
     now: Stamp,

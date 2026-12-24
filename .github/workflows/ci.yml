@@ -5,6 +5,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A new push to a pull request makes the run for the one before it pointless;
+# everything else runs to its end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     runs-on: macos-15

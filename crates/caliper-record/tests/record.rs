@@ -44,6 +44,9 @@ fn config(root: &Path, cameras: &[&str]) -> Config {
     }
 }
 
+/// What one source said, and when.
+type Happened = Vec<(f64, Instant)>;
+
 /// Threads that act as the arm and the cameras until dropped.
 struct Rig {
     stop: Arc<AtomicBool>,
@@ -51,7 +54,7 @@ struct Rig {
     arm_on: Arc<AtomicBool>,
     /// What really happened: each reading's first joint, each picture's number
     /// (one list per camera), and when.
-    truth: Arc<Mutex<Vec<Vec<(f64, Instant)>>>>,
+    truth: Arc<Mutex<Vec<Happened>>>,
     threads: Vec<JoinHandle<()>>,
 }
 

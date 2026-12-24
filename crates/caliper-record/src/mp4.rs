@@ -162,7 +162,10 @@ mod tests {
             let short = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
             let name = String::from_utf8(b[4..8].to_vec()).unwrap();
             let (head, size) = if short == 1 {
-                (16, u64::from_be_bytes(b[8..16].try_into().unwrap()) as usize)
+                (
+                    16,
+                    u64::from_be_bytes(b[8..16].try_into().unwrap()) as usize,
+                )
             } else {
                 (8, short)
             };
@@ -189,7 +192,10 @@ mod tests {
         let top = boxes(&file);
         let names: Vec<&str> = top.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["ftyp", "mdat", "moov"]);
-        assert_eq!(top[1].1, [0xAA, 0xAB, 0xAC, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xCC, 0xCC]);
+        assert_eq!(
+            top[1].1,
+            [0xAA, 0xAB, 0xAC, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xCC, 0xCC]
+        );
         let dig = |path: &[&str]| {
             let mut at = top[2].1;
             for p in path {
@@ -200,12 +206,18 @@ mod tests {
         let stbl = ["trak", "mdia", "minf", "stbl"];
         let table = |name| {
             let b = dig(&[&stbl[..], &[name]].concat());
-            b.chunks(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect::<Vec<_>>()
+            b.chunks(4)
+                .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+                .collect::<Vec<_>>()
         };
         assert_eq!(table("stsz"), [0, 0, 3, 3, 5, 2]);
         assert_eq!(table("stss"), [0, 2, 1, 3]);
         assert_eq!(table("stts"), [0, 1, 3, 1]);
-        let offset = u64::from_be_bytes(dig(&[&stbl[..], &["co64"]].concat())[8..].try_into().unwrap());
+        let offset = u64::from_be_bytes(
+            dig(&[&stbl[..], &["co64"]].concat())[8..]
+                .try_into()
+                .unwrap(),
+        );
         assert_eq!(file[offset as usize], 0xAA);
     }
 }

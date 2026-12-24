@@ -77,7 +77,10 @@ impl Rig {
         }));
         for (i, c) in recorder.config().cameras.iter().enumerate() {
             let tap = recorder.camera(&c.name).unwrap();
-            let faults = faults.iter().find(|f| f.0 == c.name).map_or(&[][..], |f| f.1);
+            let faults = faults
+                .iter()
+                .find(|f| f.0 == c.name)
+                .map_or(&[][..], |f| f.1);
             let format = Format {
                 width: c.width,
                 height: c.height,
@@ -118,7 +121,10 @@ impl Drop for Rig {
 fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(60), "waited for {what}");
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "waited for {what}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -142,7 +148,13 @@ fn takes_on_disk(root: &Path) -> usize {
     let dir = root.with_file_name(format!("{}.takes", root.file_name().unwrap().display()));
     std::fs::read_dir(dir)
         .unwrap()
-        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("take-"))
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("take-")
+        })
         .count()
 }
 
@@ -196,8 +208,14 @@ fn two_sittings_make_one_good_dataset() {
             // session, state's age, goal's delay, one age per camera
             let t = &timing[k];
             assert_eq!((t[0], t.len()), (session, 5));
-            assert!((0.0..50.0).contains(&t[1]) && (0.0..10.0).contains(&t[2]), "{t:?}");
-            assert!((0.0..80.0).contains(&t[3]) && (0.0..80.0).contains(&t[4]), "{t:?}");
+            assert!(
+                (0.0..50.0).contains(&t[1]) && (0.0..10.0).contains(&t[2]),
+                "{t:?}"
+            );
+            assert!(
+                (0.0..80.0).contains(&t[3]) && (0.0..80.0).contains(&t[4]),
+                "{t:?}"
+            );
         }
     }
     let sessions = caliper_record::session::read(&root).unwrap();
@@ -211,7 +229,11 @@ fn two_sittings_make_one_good_dataset() {
     }
     // the doctor has nothing to say against it
     let report = analyze(&root, AnalyzeOptions::default()).unwrap();
-    let bad: Vec<_> = report.findings.iter().filter(|f| f.severity != Severity::Info).collect();
+    let bad: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity != Severity::Info)
+        .collect();
     assert!(bad.is_empty(), "{bad:?}");
 }
 
@@ -251,14 +273,20 @@ fn an_arm_that_goes_silent_or_limp_spoils_the_take() {
     let take = r.stop().unwrap();
     assert_eq!((take.id, take.faults.len()), (id, 1), "{take:?}");
     assert_eq!(take.faults[0].source, "arm");
-    assert!(take.faults[0].what.starts_with("no reading for"), "{take:?}");
+    assert!(
+        take.faults[0].what.starts_with("no reading for"),
+        "{take:?}"
+    );
 
     r.start("pick").unwrap();
     rig.arm_on.store(false, Relaxed);
     std::thread::sleep(Duration::from_millis(30));
     r.arm().released();
     let take = r.stop().unwrap();
-    assert!(take.faults.iter().any(|f| f.what == "it was switched off"), "{take:?}");
+    assert!(
+        take.faults.iter().any(|f| f.what == "it was switched off"),
+        "{take:?}"
+    );
     // limp, it has no action to record
     let now = Instant::now();
     r.arm().reading(now, now, &[0.0, 0.0]);
@@ -266,7 +294,10 @@ fn an_arm_that_goes_silent_or_limp_spoils_the_take() {
     let now = Instant::now();
     r.arm().reading(now, now, &[0.0, 0.0]);
     let e = r.start("pick").unwrap_err().to_string();
-    assert!(e.contains("holds no goal") || e.contains("nothing is coming from arm"), "{e}");
+    assert!(
+        e.contains("holds no goal") || e.contains("nothing is coming from arm"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -286,13 +317,19 @@ fn another_arm_or_another_program_is_refused() {
     let mut other = config(&root, &[]);
     other.same["calibration"]["shoulder_pan"] = json!(2100);
     let e = Recorder::open(other).err().unwrap().to_string();
-    assert!(e.contains("calibration.shoulder_pan: was 2048, now 2100"), "{e}");
+    assert!(
+        e.contains("calibration.shoulder_pan: was 2048, now 2100"),
+        "{e}"
+    );
     // another camera is another dataset, too
     assert!(Recorder::open(config(&root, &["front"])).is_err());
     // and a folder of something else is left alone
     let photos = folder("photos");
     std::fs::write(photos.join("cat.png"), "miaow").unwrap();
-    assert!(matches!(Recorder::open(config(&photos, &[])).err(), Some(Error::Config(_))));
+    assert!(matches!(
+        Recorder::open(config(&photos, &[])).err(),
+        Some(Error::Config(_))
+    ));
     assert!(photos.join("cat.png").is_file());
 }
 
@@ -314,7 +351,10 @@ fn takes_left_behind_are_there_again() {
     assert_eq!((&takes[0].faults, takes[0].rows), (&good.faults, good.rows));
     assert_eq!(takes[1].task, "place");
     assert!(takes[1].rows > 5, "{takes:?}");
-    assert!(takes[1].faults[0].what.starts_with("it was cut off"), "{takes:?}");
+    assert!(
+        takes[1].faults[0].what.starts_with("it was cut off"),
+        "{takes:?}"
+    );
     assert!(r.keep(takes[1].id, false).is_err());
     r.keep(takes[1].id, true).unwrap();
     r.keep(takes[0].id, false).unwrap();

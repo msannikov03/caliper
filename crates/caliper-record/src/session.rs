@@ -66,7 +66,9 @@ pub(crate) fn number(root: &Path, session: &Session) -> Result<usize, Error> {
 
 /// Refuse to go on with a dataset that was recorded with something else.
 pub(crate) fn refuse_other(all: &[Session], same: &Value) -> Result<(), Error> {
-    let differs = all.last().map_or(Vec::new(), |s| differences(&s.same, same));
+    let differs = all
+        .last()
+        .map_or(Vec::new(), |s| differences(&s.same, same));
     if differs.is_empty() {
         Ok(())
     } else {
@@ -80,12 +82,23 @@ pub(crate) fn differences(was: &Value, now: &Value) -> Vec<String> {
         if let (Value::Object(a), Value::Object(b)) = (was, now) {
             let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
             for k in keys {
-                let path = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
-                let or_null = |m: &serde_json::Map<String, Value>| m.get(k).cloned().unwrap_or(Value::Null);
+                let path = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                let or_null =
+                    |m: &serde_json::Map<String, Value>| m.get(k).cloned().unwrap_or(Value::Null);
                 walk(&path, &or_null(a), &or_null(b), out);
             }
         } else if was != now {
-            let say = |v: &Value| if v.is_null() { "nothing".into() } else { v.to_string() };
+            let say = |v: &Value| {
+                if v.is_null() {
+                    "nothing".into()
+                } else {
+                    v.to_string()
+                }
+            };
             out.push(format!("{path}: was {}, now {}", say(was), say(now)));
         }
     }

@@ -63,9 +63,23 @@ const EVENTS: &str = "events.jsonl";
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum Line {
-    Reading { asked: Stamp, got: Stamp, state: Vec<f32> },
-    Goal { sent: Stamp, action: Vec<f32>, requested: Vec<f32> },
-    Picture { cam: usize, taken: Stamp, seq: u64, at: u64, len: u64 },
+    Reading {
+        asked: Stamp,
+        got: Stamp,
+        state: Vec<f32>,
+    },
+    Goal {
+        sent: Stamp,
+        action: Vec<f32>,
+        requested: Vec<f32>,
+    },
+    Picture {
+        cam: usize,
+        taken: Stamp,
+        seq: u64,
+        at: u64,
+        len: u64,
+    },
 }
 
 /// Write a small file whole or not at all: under another name, synced, then
@@ -91,7 +105,13 @@ pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
 fn pictures_name(camera: &str) -> String {
     let safe: String = camera
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     format!("{safe}.mjpeg")
 }
@@ -343,8 +363,13 @@ mod tests {
                 requested: vec![k as f32 + 0.5],
             })
             .unwrap();
-            w.picture((k % 2) as usize, k * 10, k, &vec![k as u8; 100 + k as usize])
-                .unwrap();
+            w.picture(
+                (k % 2) as usize,
+                k * 10,
+                k,
+                &vec![k as u8; 100 + k as usize],
+            )
+            .unwrap();
         }
     }
 
@@ -383,7 +408,12 @@ mod tests {
         for cut in (0..=whole.len()).rev().step_by(7) {
             fs::write(dir.join(EVENTS), &whole[..cut]).unwrap();
             let e = read_events(&dir, &info()).unwrap();
-            assert_eq!(e.readings[..], (0..e.readings.len() as u64).map(reading).collect::<Vec<_>>()[..]);
+            assert_eq!(
+                e.readings[..],
+                (0..e.readings.len() as u64)
+                    .map(reading)
+                    .collect::<Vec<_>>()[..]
+            );
             seen = seen.max(e.readings.len());
         }
         assert_eq!(seen, 6);
@@ -391,7 +421,12 @@ mod tests {
         fs::write(dir.join(EVENTS), &whole).unwrap();
         let front = dir.join("front.mjpeg");
         let half = fs::metadata(&front).unwrap().len() - 50;
-        File::options().write(true).open(&front).unwrap().set_len(half).unwrap();
+        File::options()
+            .write(true)
+            .open(&front)
+            .unwrap()
+            .set_len(half)
+            .unwrap();
         let e = read_events(&dir, &info()).unwrap();
         assert_eq!((e.pictures[0].len(), e.pictures[1].len()), (2, 3));
     }

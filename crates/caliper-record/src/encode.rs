@@ -166,7 +166,9 @@ pub fn encode(
             match encoder.receive_packet() {
                 Ok(p) => {
                     if p.input_frameno != written {
-                        return Err(Error::Video("the pictures left the encoder out of order".into()));
+                        return Err(Error::Video(
+                            "the pictures left the encoder out of order".into(),
+                        ));
                     }
                     written += 1;
                     mp4.push(&p.data, p.frame_type == FrameType::KEY)?;

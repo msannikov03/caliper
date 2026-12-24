@@ -69,10 +69,11 @@ impl<Order> Line<Order> {
         self.stamp(Instant::now())
     }
 
-    fn tell(&self, source: usize, at: Stamp, message: Message<Order>) {
+    fn tell(&self, source: usize, message: Message<Order>) {
         let pulse = &self.pulses[source];
-        // (0 means never)
-        pulse.last.fetch_max(at.max(1), Relaxed);
+        // when it arrived, not when it was taken: a camera that is always late
+        // is not silent (0 means never)
+        pulse.last.fetch_max(self.now().max(1), Relaxed);
         pulse.count.fetch_add(1, Relaxed);
         self.push(source, message);
     }
@@ -218,7 +219,7 @@ impl<Order> ArmTap<Order> {
         let (asked, got) = (self.0.stamp(asked), self.0.stamp(got));
         let state = state.to_vec();
         self.0
-            .tell(0, got, Message::Reading(Reading { asked, got, state }));
+            .tell(0, Message::Reading(Reading { asked, got, state }));
     }
 
     /// The arm was sent `action` at `sent`: what the servos were given, after
@@ -262,7 +263,6 @@ impl<Order> CameraTap<Order> {
         let cam = self.cam;
         self.line.tell(
             cam + 1,
-            taken,
             Message::Picture {
                 cam,
                 taken,
@@ -281,7 +281,13 @@ mod tests {
     #[test]
     fn a_full_queue_drops_and_counts_and_never_waits() {
         let (line, out) = Line::<()>::new(1);
-        let (arm, cam) = (ArmTap(line.clone()), CameraTap { line: line.clone(), cam: 0 });
+        let (arm, cam) = (
+            ArmTap(line.clone()),
+            CameraTap {
+                line: line.clone(),
+                cam: 0,
+            },
+        );
         let t = Instant::now();
         for k in 0..QUEUE as u64 + 50 {
             arm.reading(t, t, &[0.0]);
@@ -302,7 +308,13 @@ mod tests {
     #[test]
     fn health_names_the_silent_source_and_gives_the_rates() {
         let (line, _out) = Line::<()>::new(2);
-        let (arm, front) = (ArmTap(line.clone()), CameraTap { line: line.clone(), cam: 0 });
+        let (arm, front) = (
+            ArmTap(line.clone()),
+            CameraTap {
+                line: line.clone(),
+                cam: 0,
+            },
+        );
         let cameras = [("front".to_string(), 30), ("wrist".to_string(), 30)];
         let mut rates = Rates::new();
         let limits = Limits::default();
@@ -320,7 +332,10 @@ mod tests {
         assert_eq!(health.sources[2].age_ms, None);
         // a sleeping thread oversleeps: only the ratio is sure
         let (a, f) = (health.sources[0].rate, health.sources[1].rate);
-        assert!(a > 50.0 && a <= 205.0 && (a / f - 3.0).abs() < 0.5, "{a} {f}");
+        assert!(
+            a > 50.0 && a <= 205.0 && (a / f - 3.0).abs() < 0.5,
+            "{a} {f}"
+        );
         std::thread::sleep(Duration::from_millis(100));
         let health = rates.health(&line, &cameras, &limits);
         assert_eq!(health.silent().count(), 3);

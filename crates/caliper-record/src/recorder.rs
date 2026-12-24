@@ -6,13 +6,13 @@
 //! one thread writes the queue to the take's folder ([`crate::take`]); another
 //! encodes the kept takes and commits them, while the next one is recorded.
 
+use crate::Error;
 use crate::align::{Aligned, Events, Fault, Goal, Limits, SECOND, Source, Stamp, align};
 use crate::encode::{self, encode};
 use crate::live::{ArmTap, CameraTap, Health, Line, Message, Rates};
-use crate::take::{self, Pictures, Stage, TakeInfo, TakeWriter};
 use crate::session::{self, Session};
+use crate::take::{self, Pictures, Stage, TakeInfo, TakeWriter};
 use caliper_dataset::{DatasetReader, DatasetSpec, DatasetWriter, FeatureSpec};
-use crate::Error;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -71,9 +71,13 @@ pub enum State {
     /// Being encoded, or in line for it.
     Saving,
     /// Saved, as this episode.
-    Saved { episode: usize },
+    Saved {
+        episode: usize,
+    },
     /// Saving went wrong; it is still there and can be kept again.
-    Failed { why: String },
+    Failed {
+        why: String,
+    },
 }
 
 /// One take, as the person recording sees it.
@@ -369,7 +373,8 @@ impl Recorder {
                 return Err(Error::Refused(format!("nothing is coming from {who}")));
             }
             if !shared.health.commanded {
-                let what = "the arm holds no goal, so there is no action to record: enable it first";
+                let what =
+                    "the arm holds no goal, so there is no action to record: enable it first";
                 return Err(Error::Refused(what.into()));
             }
             let id = shared.takes.keys().next_back().map_or(1, |id| id + 1);
@@ -434,7 +439,9 @@ impl Recorder {
         let mut shared = lock(&self.shared);
         let take = decided(&mut shared, id)?;
         if take.rows == 0 {
-            return Err(Error::Refused(format!("take {id} has nothing in it to keep")));
+            return Err(Error::Refused(format!(
+                "take {id} has nothing in it to keep"
+            )));
         }
         if let (Some(f), false) = (take.faults.first(), even_if_bad) {
             return Err(Error::Refused(format!(
@@ -844,7 +851,9 @@ impl Saver {
     }
 
     fn episodes(&self) -> usize {
-        self.writer.as_ref().map_or(0, DatasetWriter::total_episodes)
+        self.writer
+            .as_ref()
+            .map_or(0, DatasetWriter::total_episodes)
     }
 
     /// One take into the dataset. Whatever is killed on the way, the take is
@@ -876,13 +885,12 @@ impl Saver {
         for (c, camera) in self.config.cameras.iter().enumerate() {
             let key = Config::key(&camera.name);
             let (chunk, file) = writer.next_video_file(&key)?;
-            let path = root
-                .join(caliper_dataset::format_video_path(
-                    caliper_dataset::DEFAULT_VIDEO_PATH,
-                    &key,
-                    chunk,
-                    file,
-                )?);
+            let path = root.join(caliper_dataset::format_video_path(
+                caliper_dataset::DEFAULT_VIDEO_PATH,
+                &key,
+                chunk,
+                file,
+            )?);
             let mut pictures = Pictures::open(&dir, &camera.name)?;
             let jpegs = aligned
                 .rows
@@ -892,8 +900,7 @@ impl Saver {
             let stats = encode(jpegs, size, self.config.fps, &path, threads)?;
             writer.set_episode_video_stats(&key, stats)?;
             let seconds = aligned.rows.len() as f64 / f64::from(self.config.fps);
-            writer
-                .register_episode_video(&key, chunk, file, 0.0, seconds)?;
+            writer.register_episode_video(&key, chunk, file, 0.0, seconds)?;
         }
         let ms = |later: Stamp, sooner: Stamp| (later as f64 - sooner as f64) / 1e6;
         let wide = |v: &[f32]| v.iter().map(|x| f64::from(*x)).collect::<Vec<f64>>();

@@ -63,13 +63,14 @@ pub struct Events {
     pub pictures: Vec<Vec<Picture>>,
 }
 
-/// How old a source may be when a row is made from it.
+/// How long a source may be silent. No row is ever made from anything older.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     /// The arm's reading, nanoseconds.
     pub reading: Stamp,
-    /// A camera's picture, in pictures of its own rate: 2.3 lets one picture
-    /// go missing now and then (it is counted), not two in a row.
+    /// How long a camera may show nothing new, in pictures of its own rate:
+    /// 2.5 lets one picture go missing now and then (it is counted), not two in
+    /// a row.
     pub picture_periods: f64,
 }
 
@@ -77,7 +78,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             reading: 50_000_000,
-            picture_periods: 2.3,
+            picture_periods: 2.5,
         }
     }
 }
@@ -123,8 +124,9 @@ pub struct Source {
 
 /// The rows of a take that ran from `start` to `stop` at `fps` rows a second.
 ///
-/// The first row is where every source has something to show; if that takes
-/// longer than a second, the late source is at fault. The last row leaves one
+/// The first row is where every source has something to show (and up to a row's
+/// time later, to fall between the pictures); if that takes longer than a
+/// second, the late source is at fault. The last row leaves one
 /// row's time before `stop`, for the goal that answers it.
 pub fn align(
     events: &Events,
@@ -154,10 +156,12 @@ pub fn align(
     // where every source has begun
     let mut from = start;
     let firsts = std::iter::once(("arm", events.readings.first().map(|r| r.got))).chain(
-        cameras
-            .iter()
-            .zip(&events.pictures)
-            .map(|(c, p)| (c.name.as_str(), p.iter().map(|p| p.taken).find(|t| *t >= start))),
+        cameras.iter().zip(&events.pictures).map(|(c, p)| {
+            (
+                c.name.as_str(),
+                p.iter().map(|p| p.taken).find(|t| *t >= start),
+            )
+        }),
     );
     for (source, first) in firsts {
         match first {
@@ -186,7 +190,15 @@ pub fn align(
         return out;
     }
 
+    // From one event of a source to its next (or to the end of the take): too
+    // long? Whether a row fell into the end of the gap does not matter, so the
+    // same loss is always judged the same.
+    let silence = |this: Stamp, next: Option<Stamp>, limit: Stamp| {
+        let gap = next.unwrap_or(stop).saturating_sub(this);
+        (gap > limit).then_some((this + limit, gap))
+    };
     let period = SECOND / Stamp::from(fps);
+    from += between_pictures(events, from, period);
     let (mut r, mut g) = (0, 0);
     let mut p = vec![0; cameras.len()];
     for k in 0.. {
@@ -199,16 +211,24 @@ pub fn align(
             r += 1;
         }
         let reading = &events.readings[r];
-        let age = t.saturating_sub(reading.got);
-        if age > limits.reading {
-            let what = format!("no reading for {:.0} ms", ms(age));
-            fault(&mut out.faults, "arm", t, what);
+        let next = events.readings.get(r + 1).map(|x| x.got);
+        if let Some((at, gap)) = silence(reading.got, next, limits.reading) {
+            let what = format!("no reading for {:.0} ms", ms(gap));
+            fault(&mut out.faults, "arm", at, what);
         }
         // the first goal after the reading, if it came in time to answer it
-        while events.goals.get(g + 1).is_some_and(|x| x.sent <= reading.got) {
+        while events
+            .goals
+            .get(g + 1)
+            .is_some_and(|x| x.sent <= reading.got)
+        {
             g += 1;
         }
-        let next = if events.goals[g].sent > reading.got { g } else { g + 1 };
+        let next = if events.goals[g].sent > reading.got {
+            g
+        } else {
+            g + 1
+        };
         let answer = events.goals.get(next).filter(|x| x.sent <= t + period);
         let goal = if answer.is_some() { next } else { g };
         if events.goals[goal].sent > t + period {
@@ -223,11 +243,11 @@ pub fn align(
             while list.get(p[c] + 1).is_some_and(|x| x.taken <= t) {
                 p[c] += 1;
             }
-            let age = t.saturating_sub(list[p[c]].taken);
+            let next = list.get(p[c] + 1).map(|x| x.taken);
             let limit = limits.picture_periods * SECOND as f64 / f64::from(camera.fps.max(1));
-            if age as f64 > limit {
-                let what = format!("no picture for {:.0} ms", ms(age));
-                fault(&mut out.faults, &camera.name, t, what);
+            if let Some((at, gap)) = silence(list[p[c]].taken, next, limit as Stamp) {
+                let what = format!("no picture for {:.0} ms", ms(gap));
+                fault(&mut out.faults, &camera.name, at, what);
             }
             if out.rows.last().is_some() && p[c] == before {
                 out.repeated[c] += 1;
@@ -248,9 +268,34 @@ pub fn align(
             .sum();
     }
     if out.rows.is_empty() && out.faults.is_empty() {
-        fault(&mut out.faults, "arm", stop, "the take is shorter than one row".into());
+        fault(
+            &mut out.faults,
+            "arm",
+            stop,
+            "the take is shorter than one row".into(),
+        );
     }
     out
+}
+
+/// How much later than `from` the rows should begin so that they fall well
+/// between the pictures. On top of them, a camera's jitter of a microsecond
+/// would decide row by row whether a picture is shown twice or not at all.
+fn between_pictures(events: &Events, from: Stamp, period: Stamp) -> Stamp {
+    let (from, period) = (from as i64, period as i64);
+    let near = period / 4;
+    let too_near = |offset: i64| -> i64 {
+        let pictures = events.pictures.iter().flatten();
+        pictures
+            .map(|p| {
+                let after = (from + offset - p.taken as i64).rem_euclid(period);
+                (near - after.min(period - after)).max(0)
+            })
+            .sum()
+    };
+    // (the first of the best: no later than it has to be)
+    let offsets = (0..16).map(|k| k * period / 16);
+    offsets.min_by_key(|o| too_near(*o)).unwrap_or(0) as Stamp
 }
 
 #[cfg(test)]
@@ -315,7 +360,10 @@ mod tests {
         assert_eq!(a.rows.len(), 59);
         assert_eq!((a.repeated, a.missing), (vec![0, 0], vec![0, 0]));
         for (k, row) in a.rows.iter().enumerate() {
-            assert_eq!(row.at, 5 * MS + k as u64 * SECOND / 30);
+            // well after the later camera's picture, well before the next
+            let first = a.rows[0].at;
+            assert!((13 * MS..29 * MS).contains(&first), "{first}");
+            assert_eq!(row.at, first + k as u64 * SECOND / 30);
             let r = &e.readings[row.reading];
             // the newest reading there was, not the next one
             assert!(r.got <= row.at && row.at - r.got < 10 * MS, "row {k}");
@@ -340,8 +388,9 @@ mod tests {
         });
         let a = run(&e, &[], hour);
         let last = a.rows.last().unwrap();
-        assert_eq!(a.rows.len(), 3600 * 30);
-        assert_eq!(last.at - a.rows[0].at, (3600 * 30 - 1) * SECOND / 30);
+        // (the first reading comes 2 ms in)
+        assert_eq!(a.rows.len(), 3600 * 30 - 1);
+        assert_eq!(last.at - a.rows[0].at, (3600 * 30 - 2) * SECOND / 30);
     }
 
     #[test]
@@ -380,7 +429,8 @@ mod tests {
         let a = run(&e, &two(), 2 * SECOND);
         assert_eq!(a.faults.len(), 1, "{:?}", a.faults);
         assert_eq!(a.faults[0].source, "arm");
-        assert!((0.83..0.9).contains(&a.faults[0].at), "{:?}", a.faults);
+        // (the last one came at 0.792 s)
+        assert!((0.84..0.85).contains(&a.faults[0].at), "{:?}", a.faults);
         assert!(a.faults[0].what.starts_with("no reading for"));
 
         // the wrist camera dies at 1 s
@@ -389,19 +439,65 @@ mod tests {
         let a = run(&e, &two(), 2 * SECOND);
         assert_eq!(a.faults.len(), 1, "{:?}", a.faults);
         assert_eq!(a.faults[0].source, "wrist");
-        assert!(a.faults[0].at > 1.0 && a.faults[0].at < 1.15, "{:?}", a.faults);
+        assert!(
+            a.faults[0].at > 1.0 && a.faults[0].at < 1.15,
+            "{:?}",
+            a.faults
+        );
+
+        // one that has just died when the take ends, after the last row
+        for (source, dies) in [("arm", 1940), ("wrist", 1910)] {
+            let mut e = healthy(2, 2);
+            if source == "arm" {
+                e.readings.retain(|r| r.got < dies * MS);
+            } else {
+                e.pictures[1].retain(|p| p.taken < dies * MS);
+            }
+            let a = run(&e, &two(), 2 * SECOND);
+            assert_eq!(a.faults.len(), 1, "{:?}", a.faults);
+            assert_eq!(a.faults[0].source, source);
+        }
     }
 
     #[test]
     fn one_missing_picture_is_counted_two_in_a_row_are_a_fault() {
-        let mut e = healthy(2, 1);
-        e.pictures[0].remove(20);
-        let cam = &two()[..1];
-        let a = run(&e, cam, 2 * SECOND);
-        assert_eq!((a.faults.len(), a.repeated[0], a.missing[0]), (0, 1, 1));
-        e.pictures[0].remove(20);
-        let a = run(&e, cam, 2 * SECOND);
-        assert_eq!((a.faults.len(), a.repeated[0], a.missing[0]), (1, 2, 2));
+        // wherever the rows fall between the pictures
+        for phase in [0, 5, 15, 25, 32] {
+            let mut e = healthy(2, 1);
+            let cam = &two()[..1];
+            let run = |e: &Events| {
+                let start = 100 * MS + phase * MS;
+                align(e, cam, 30, &Limits::default(), start, 2 * SECOND)
+            };
+            e.pictures[0].remove(20);
+            let a = run(&e);
+            assert_eq!(
+                (a.faults.len(), a.repeated[0], a.missing[0]),
+                (0, 1, 1),
+                "{phase}"
+            );
+            e.pictures[0].remove(20);
+            let a = run(&e);
+            assert_eq!(
+                (a.faults.len(), a.repeated[0], a.missing[0]),
+                (1, 2, 2),
+                "{phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jittering_camera_repeats_no_picture() {
+        for phase in 0..33 {
+            let mut e = healthy(3, 1);
+            for (k, p) in e.pictures[0].iter_mut().enumerate() {
+                // up to 6 ms late, differently every time
+                p.taken += (k as u64 * 7919 % 61) * MS / 10;
+            }
+            let start = 200 * MS + phase * MS;
+            let a = align(&e, &two()[..1], 30, &Limits::default(), start, 3 * SECOND);
+            assert_eq!((a.faults.len(), a.repeated[0]), (0, 0), "{phase}");
+        }
     }
 
     #[test]
@@ -414,7 +510,10 @@ mod tests {
         e.pictures[0].clear();
         let a = run(&e, &two(), 3 * SECOND);
         assert_eq!((a.rows.len(), a.faults.len()), (0, 1));
-        assert_eq!((&*a.faults[0].source, &*a.faults[0].what), ("front", "nothing came from it"));
+        assert_eq!(
+            (&*a.faults[0].source, &*a.faults[0].what),
+            ("front", "nothing came from it")
+        );
 
         let a = run(&Events::default(), &[], SECOND);
         assert_eq!(a.faults[0].source, "arm");

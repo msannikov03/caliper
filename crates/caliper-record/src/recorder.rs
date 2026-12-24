@@ -35,6 +35,9 @@ pub const TIMING: &str = "caliper.timing";
 /// How long after a take's end its last pictures may still arrive.
 const LAST_WORDS: Stamp = SECOND / 2;
 
+/// What is wrong with a source that did not speak again after the end.
+const NOTHING_MORE: &str = "nothing more came from it";
+
 /// One camera of the recording.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraSpec {
@@ -595,14 +598,6 @@ fn rows_of(config: &Config, dir: &Path, info: &TakeInfo) -> Result<(Events, Alig
             "the arm reported {wrong} joints, the dataset has {n}"
         )));
     }
-    // first those that were seen to happen: they say why. (Noted when the queue
-    // got to them, which may be a moment after the end.)
-    let end = stop.saturating_sub(info.start) as f64 / SECOND as f64;
-    let told = info.faults.iter().map(|f| Fault {
-        at: f.at.min(end),
-        ..f.clone()
-    });
-    aligned.faults.splice(0..0, told);
     if info.stop.is_none() {
         aligned.faults.push(Fault {
             source: "disk".into(),
@@ -610,10 +605,20 @@ fn rows_of(config: &Config, dir: &Path, info: &TakeInfo) -> Result<(Events, Alig
             what: "it was cut off: the program ended while it was being recorded".into(),
         });
     }
-    // the first of each source
-    aligned.faults.sort_by(|a, b| a.at.total_cmp(&b.at));
+    // one for each source: before all what was seen to happen, for that says why
+    // (switched off, a full disk), and what the times show before a mere silence
+    // at the end
+    let (last, mut faults): (Vec<Fault>, Vec<Fault>) = info
+        .faults
+        .iter()
+        .cloned()
+        .partition(|f| f.what == NOTHING_MORE);
+    faults.append(&mut aligned.faults);
+    faults.extend(last);
     let mut seen = std::collections::BTreeSet::new();
-    aligned.faults.retain(|f| seen.insert(f.source.clone()));
+    faults.retain(|f| seen.insert(f.source.clone()));
+    faults.sort_by(|a, b| a.at.total_cmp(&b.at));
+    aligned.faults = faults;
     Ok((events, aligned))
 }
 
@@ -811,7 +816,7 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
                 w.fault(Fault {
                     source: name(&cameras, i).into(),
                     at: at.saturating_sub(start) as f64 / SECOND as f64,
-                    what: "nothing more came from it".into(),
+                    what: NOTHING_MORE.into(),
                 });
             }
             let (dir, mut info, saved) = w.finish(at);

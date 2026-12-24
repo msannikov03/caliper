@@ -167,9 +167,8 @@ pub fn align(
     let mut from = start;
     for (source, thing, limit, times) in sources {
         if times.is_empty() {
-            // (known at the end; if it said why before, that is what counts)
             let what = "nothing came from it".into();
-            fault(&mut out.faults, source, stop, what);
+            fault(&mut out.faults, source, start, what);
         } else if let Some((since, gap)) = silence(&times, limit, start, stop) {
             let what = format!("no {thing} for {:.0} ms", gap as f64 / 1e6);
             fault(&mut out.faults, source, since + limit, what);

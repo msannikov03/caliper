@@ -1,0 +1,219 @@
+//! The file operations a commit is made of: write under a temporary name,
+//! push to the disk, rename into place.
+//!
+//! Every one of them goes through [`step`], which adds nothing in a normal
+//! build. The crash tests listen there: they copy the dataset folder
+//! after each single operation, which is every state a kill can leave, and
+//! check the order of syncs, which is every state a power cut can leave.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// One completed file operation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Event {
+    /// The file exists; its contents are still being written.
+    Created(PathBuf),
+    /// The file has its full contents.
+    Wrote(PathBuf),
+    MadeDir(PathBuf),
+    SyncedFile(PathBuf),
+    /// The names in this directory are on the disk.
+    SyncedDir(PathBuf),
+    Renamed(PathBuf, PathBuf),
+}
+
+#[cfg(test)]
+pub(crate) mod hook {
+    use super::Event;
+    use std::cell::RefCell;
+
+    type Refuse = Box<dyn FnMut(&Event) -> bool>;
+    type Seen = Box<dyn FnMut(&Event)>;
+    thread_local! {
+        static REFUSE: RefCell<Option<Refuse>> = const { RefCell::new(None) };
+        static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+    }
+
+    /// Fail every operation of this thread that `f` picks, before it happens.
+    pub(crate) fn refuse(f: impl FnMut(&Event) -> bool + 'static) {
+        REFUSE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    /// Call `f` after every operation of this thread.
+    pub(crate) fn seen(f: impl FnMut(&Event) + 'static) {
+        SEEN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(crate) fn clear() {
+        REFUSE.with(|h| *h.borrow_mut() = None);
+        SEEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(super) fn is_refused(event: &Event) -> bool {
+        REFUSE.with(|h| h.borrow_mut().as_mut().is_some_and(|f| f(event)))
+    }
+
+    pub(super) fn report(event: &Event) {
+        SEEN.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(event);
+            }
+        });
+    }
+}
+
+/// Do `op`, letting the tests refuse it before and look at the disk after.
+fn step(event: impl FnOnce() -> Event, op: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let event = event();
+        if hook::is_refused(&event) {
+            return Err(io::Error::other(format!("refused by the test: {event:?}")));
+        }
+        op()?;
+        hook::report(&event);
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let _ = event;
+        op()
+    }
+}
+
+/// `<path>.partial`: where a file is written before it is renamed into place.
+pub(crate) fn partial_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".partial")
+}
+
+/// `path` with `suffix` added after its whole file name.
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Some filesystems (network shares, some removable drives) cannot be told to
+/// flush. Recording there must still work, so that is not a failure; a real
+/// I/O error is.
+fn unless_unsupported(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) || (cfg!(unix) && e.raw_os_error() == Some(25)) =>
+        {
+            // 25 = ENOTTY, what a filesystem without F_FULLFSYNC may answer
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// Push the file's contents to the disk.
+pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
+    let sync = || {
+        // Windows flushes only through a handle that may write.
+        #[cfg(windows)]
+        let file = File::options().write(true).open(path)?;
+        #[cfg(not(windows))]
+        let file = File::open(path)?;
+        unless_unsupported(file.sync_all())
+    };
+    step(|| Event::SyncedFile(path.to_path_buf()), sync)
+}
+
+/// Push the names in `dir` (files created, renamed) to the disk. Only unix
+/// has this; elsewhere the filesystem's own journal has to do.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    let sync = || {
+        #[cfg(unix)]
+        unless_unsupported(File::open(dir)?.sync_all())?;
+        Ok(())
+    };
+    step(|| Event::SyncedDir(dir.to_path_buf()), sync)
+}
+
+/// The directory `path` lies in.
+pub(crate) fn parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Create `dir` and what is missing above it. With `durable`, each new
+/// directory's own name is on the disk before this returns.
+pub(crate) fn create_dirs(dir: &Path, durable: bool) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if parent(dir) != dir {
+        create_dirs(parent(dir), durable)?;
+    }
+    step(
+        || Event::MadeDir(dir.to_path_buf()),
+        || match fs::create_dir(dir) {
+            Err(_) if dir.is_dir() => Ok(()), // made by someone else just now
+            other => other,
+        },
+    )?;
+    if durable {
+        sync_dir(parent(dir))?;
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `<path>.partial`; [`publish`] renames it onto `path`.
+pub(crate) fn write_partial(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
+    let partial = partial_path(path);
+    fs::write(&partial, bytes)?;
+    wrote(&partial, durable)
+}
+
+/// `path` was created and is still being written.
+pub(crate) fn created(path: &Path) -> io::Result<()> {
+    step(|| Event::Created(path.to_path_buf()), || Ok(()))
+}
+
+/// `path` has been written in full: with `durable`, push its contents to the
+/// disk.
+pub(crate) fn wrote(path: &Path, durable: bool) -> io::Result<()> {
+    step(|| Event::Wrote(path.to_path_buf()), || Ok(()))?;
+    if durable {
+        sync_file(path)?;
+    }
+    Ok(())
+}
+
+/// Rename `<path>.partial` onto `path` (atomic on one filesystem: a reader
+/// sees the old or the new file, never half). With `durable`, the new name is
+/// on the disk before this returns, so whatever is renamed next can only be
+/// there if this is too.
+pub(crate) fn publish(path: &Path, durable: bool) -> io::Result<()> {
+    rename(&partial_path(path), path)?;
+    if durable {
+        sync_dir(parent(path))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    step(
+        || Event::Renamed(from.to_path_buf(), to.to_path_buf()),
+        || fs::rename(from, to),
+    )
+}
+
+/// Give `src` the second name `dst` without reading it (a hard link), or copy
+/// it where the filesystem has no hard links. Returns true if it was copied.
+pub(crate) fn link_or_copy(src: &Path, dst: &Path) -> io::Result<bool> {
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(false);
+    }
+    fs::copy(src, dst)?;
+    Ok(true)
+}

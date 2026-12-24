@@ -488,6 +488,80 @@ impl DatasetWriter {
         })
     }
 
+    /// Open the dataset at `root` and go on writing episodes after its last
+    /// one. It must already hold what `spec` describes: a different fps, robot
+    /// type, feature set, feature kind, size, element names, video codec or
+    /// pixel format is refused, with every difference named and both values
+    /// given. (`chunks_size` and `data_files_size_in_mb` are not compared: the
+    /// dataset's own are used.)
+    ///
+    /// Works on datasets written by this crate and by LeRobot. Nothing already
+    /// recorded is rewritten: new frames go to a new data file, new episode
+    /// rows to a new `meta/episodes` file (as LeRobot does when it resumes),
+    /// and the caller puts new videos where
+    /// [`next_video_file`](Self::next_video_file) says. Until the first
+    /// episode is saved the folder is left exactly as it was found.
+    ///
+    /// Leftovers of a killed run stay where they are and their file numbers
+    /// are not used again; see [`set_aside_orphans`](Self::set_aside_orphans)
+    /// for the one kind LeRobot trips over.
+    pub fn append(root: impl AsRef<Path>, spec: DatasetSpec) -> Result<Self, Error> {
+        let _ = (root, spec);
+        Err(Error::State("append: under construction".into()))
+    }
+
+    /// The first free `(chunk_index, file_index)` for a new mp4 of the video
+    /// feature `key`: after every file an episode points at, and skipping any
+    /// number a file on disk already carries (finished, `.partial`, or left by
+    /// a killed run). Write the mp4 there, then
+    /// [`register_episode_video`](Self::register_episode_video) it.
+    pub fn next_video_file(&self, key: &str) -> Result<(u64, u64), Error> {
+        let _ = key;
+        Err(Error::State("next_video_file: under construction".into()))
+    }
+
+    /// The pixel statistics `meta/stats.json` holds, or will hold at the next
+    /// commit, for the video feature `key`; `None` when there are none yet.
+    /// After [`append`](Self::append) this is what the dataset came with, and
+    /// `count` says how many frames the numbers were made from (older LeRobot
+    /// versions count only the frames they sampled, so it can be lower than
+    /// the number of frames recorded).
+    ///
+    /// A caller that hands over whole-dataset numbers
+    /// ([`set_video_stats`](Self::set_video_stats)) folds its new pixels into
+    /// these with [`aggregate_stats`]. One that uses
+    /// [`set_episode_video_stats`](Self::set_episode_video_stats) need not:
+    /// the writer folds.
+    pub fn video_stats(&self, key: &str) -> Option<FeatureStats> {
+        self.video_stats.get(key).cloned()
+    }
+
+    /// Pixel statistics of the episode being recorded for the video feature
+    /// `key`, same scale and shape as [`set_video_stats`](Self::set_video_stats)
+    /// but over this episode's frames only (`count = [frames]`). Call before
+    /// [`save_episode`](Self::save_episode). The writer stores them with the
+    /// episode, as LeRobot does, and folds them into the dataset's numbers,
+    /// so every commit leaves a complete `meta/stats.json`.
+    pub fn set_episode_video_stats(&mut self, key: &str, stats: FeatureStats) -> Result<(), Error> {
+        let _ = (key, stats);
+        Err(Error::State(
+            "set_episode_video_stats: under construction".into(),
+        ))
+    }
+
+    /// Rename every parquet file under `data/` that no episode points at to
+    /// `<name>.orphan`, and return the new paths. Nothing is deleted.
+    ///
+    /// Such a file is what a recorder killed between writing its frames and
+    /// its episode table leaves behind. This crate ignores it, but LeRobot
+    /// loads every `data/*/*.parquet` and takes frames by position, so once
+    /// episodes are recorded after an orphan it hands out wrong frames without
+    /// an error. A recorder that resumes should call this right after
+    /// [`append`](Self::append).
+    pub fn set_aside_orphans(&mut self) -> Result<Vec<PathBuf>, Error> {
+        Err(Error::State("set_aside_orphans: under construction".into()))
+    }
+
     /// Crash safety for live recording. When on, every
     /// [`save_episode`](Self::save_episode) seals that episode's data file
     /// (footer written, renamed into place) and rewrites `meta/` (each file

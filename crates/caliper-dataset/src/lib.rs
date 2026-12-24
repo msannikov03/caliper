@@ -53,7 +53,7 @@ mod writer;
 pub use analyze::{AnalyzeOptions, DataReport, FeatureSummary, Finding, Severity, analyze};
 pub use error::Error;
 pub use meta::{DEFAULT_VIDEO_PATH, FeatureInfo, Info, format_chunk_file_path, format_video_path};
-pub use reader::{DatasetReader, EpisodeData, EpisodeMeta};
+pub use reader::{DatasetReader, EpisodeData, EpisodeMeta, VideoSpan};
 pub use review::EpisodeReview;
 pub use stats::{FeatureStats, aggregate_stats};
 pub use writer::{DatasetSpec, DatasetWriter, FeatureKind, FeatureSpec};

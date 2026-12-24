@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use sys::{Mapping, Ready, call};
 
 use crate::nodes::{self, Node};
-use crate::{Camera, CameraError, CameraInfo, Format, Image, jpeg};
+use crate::{Camera, CameraError, CameraInfo, Format, Image, jpeg, whole_rate};
 
 /// Frame buffers asked for: 133 ms at 30 frames per second for a caller that is late.
 const BUFFERS: u32 = 4;
@@ -131,19 +131,19 @@ fn formats(fd: &OwnedFd) -> io::Result<Vec<(u32, Format)>> {
             }
             let (width, height) = (size.width, size.height);
             for index in 0.. {
-                let mut rate = sys::FrameInterval {
+                let mut step = sys::FrameInterval {
                     index,
                     pixel_format,
                     width,
                     height,
                     ..Default::default()
                 };
-                if !listed(call(fd, sys::ENUM_FRAMEINTERVALS, &mut rate))?
-                    || rate.kind != sys::DISCRETE
+                if !listed(call(fd, sys::ENUM_FRAMEINTERVALS, &mut step))?
+                    || step.kind != sys::DISCRETE
                 {
                     break;
                 }
-                if let Some(fps) = whole_rate(rate.interval) {
+                if let Some(fps) = whole_rate(rate(step.interval)) {
                     found.push((pixel_format, Format { width, height, fps }));
                 }
             }
@@ -161,13 +161,9 @@ fn listed(answer: io::Result<()>) -> io::Result<bool> {
     }
 }
 
-/// Frames per second when that is a whole number. 30000/1001 (NTSC's 29.97) counts as 30: over a
-/// minute that is two frames.
-fn whole_rate(interval: sys::Fraction) -> Option<u32> {
-    let rate = f64::from(interval.denominator) / f64::from(interval.numerator);
-    let whole = rate.round();
-    ((1.0..10_000.0).contains(&whole) && (rate - whole).abs() / whole < 0.002)
-        .then_some(whole as u32)
+/// Frames per second, from the seconds per frame that V4L2 speaks of.
+fn rate(interval: sys::Fraction) -> f64 {
+    f64::from(interval.denominator) / f64::from(interval.numerator)
 }
 
 fn formats_of(found: &[(u32, Format)]) -> Vec<Format> {
@@ -276,7 +272,7 @@ impl V4l2Camera {
             rest: [0; 38],
         };
         call(&fd, sys::S_FMT, &mut picture).map_err(|e| fail(&info, e))?;
-        let mut rate = sys::StreamParm {
+        let mut parameters = sys::StreamParm {
             kind: sys::CAPTURE,
             capability: 0,
             capturemode: 0,
@@ -288,17 +284,16 @@ impl V4l2Camera {
             readbuffers: 0,
             rest: [0; 44],
         };
-        call(&fd, sys::S_PARM, &mut rate).map_err(|e| fail(&info, e))?;
-        call(&fd, sys::G_PARM, &mut rate).map_err(|e| fail(&info, e))?;
+        call(&fd, sys::S_PARM, &mut parameters).map_err(|e| fail(&info, e))?;
+        call(&fd, sys::G_PARM, &mut parameters).map_err(|e| fail(&info, e))?;
+        let fps = rate(parameters.timeperframe);
         let got = (
             picture.width,
             picture.height,
             picture.pixelformat,
-            whole_rate(rate.timeperframe),
+            whole_rate(fps),
         );
         if got != (format.width, format.height, encoding, Some(format.fps)) {
-            let interval = rate.timeperframe;
-            let fps = f64::from(interval.denominator) / f64::from(interval.numerator);
             return Err(CameraError::Format {
                 camera: info.name,
                 asked: format,
@@ -524,18 +519,18 @@ mod tests {
 
     #[test]
     fn only_whole_rates_are_listed() {
-        let rate = |numerator, denominator| {
-            whole_rate(sys::Fraction {
+        let fps = |numerator, denominator| {
+            whole_rate(rate(sys::Fraction {
                 numerator,
                 denominator,
-            })
+            }))
         };
-        assert_eq!(rate(1, 30), Some(30));
-        assert_eq!(rate(333_333, 10_000_000), Some(30));
-        assert_eq!(rate(1001, 30_000), Some(30));
-        assert_eq!(rate(2, 15), None);
-        assert_eq!(rate(1, 0), None);
-        assert_eq!(rate(0, 1), None);
-        assert_eq!(rate(0, 0), None);
+        assert_eq!(fps(1, 30), Some(30));
+        assert_eq!(fps(333_333, 10_000_000), Some(30));
+        assert_eq!(fps(1001, 30_000), Some(30));
+        assert_eq!(fps(2, 15), None);
+        assert_eq!(fps(1, 0), None);
+        assert_eq!(fps(0, 1), None);
+        assert_eq!(fps(0, 0), None);
     }
 }

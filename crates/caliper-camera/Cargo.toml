@@ -22,6 +22,29 @@ jpeg-encoder = { version = "0.7", default-features = false, features = ["std", "
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+# AVFoundation: Apple's own camera interface, through the bindings that Tauri uses as well.
+[target.'cfg(target_os = "macos")'.dependencies]
+# `exception`: what AVFoundation raises becomes an error instead of the end of the program.
+objc2 = { version = "0.6", default-features = false, features = ["std", "exception"] }
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSString", "NSValue",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "objc2"] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+  "std", "objc2", "objc2-core-video",
+  "CMBase", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+  "std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn",
+] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+  "std", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-media", "objc2-core-video",
+  "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession",
+  "AVCaptureVideoDataOutput", "AVError", "AVMediaFormat",
+] }
+
 [dev-dependencies]
 # Decodes in tests what the crate hands out; the crate itself never decodes.
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }

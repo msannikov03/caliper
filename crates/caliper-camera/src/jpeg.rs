@@ -148,6 +148,33 @@ fn packed(data: &[u8], width: u32, height: u32, color: ColorType) -> Result<Vec<
     Ok(jpeg)
 }
 
+/// From 8-bit BGRA, `stride` bytes per row. The alpha is ignored.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn from_bgra(
+    data: &[u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let (w, h) = (width as usize * 4, height as usize);
+    if stride < w || h == 0 || data.len() < stride * (h - 1) + w {
+        return Err(format!(
+            "{} bytes are not enough for {width}x{height}",
+            data.len()
+        ));
+    }
+    if stride == w {
+        return packed(&data[..w * h], width, height, ColorType::Bgra);
+    }
+    let rows: Vec<u8> = data
+        .chunks(stride)
+        .take(h)
+        .flat_map(|row| &row[..w])
+        .copied()
+        .collect();
+    packed(&rows, width, height, ColorType::Bgra)
+}
+
 fn encoder(to: &mut Vec<u8>) -> Encoder<&mut Vec<u8>> {
     let mut encoder = Encoder::new(to, QUALITY);
     // 4:2:2, as the cameras send it.
@@ -453,6 +480,41 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bgra_rows_may_have_a_gap_between_them() {
+        let bgra = |gap: usize| {
+            let row = |y: usize| {
+                let pixel = if y < 8 {
+                    [200, 30, 60, 9]
+                } else {
+                    [20, 180, 90, 9]
+                };
+                [pixel.repeat(16), vec![7; gap]].concat()
+            };
+            (0..16).flat_map(row).collect::<Vec<u8>>()
+        };
+        let packed = from_bgra(&bgra(0), 64, 16, 16).unwrap();
+        assert_eq!(from_bgra(&bgra(10), 74, 16, 16).unwrap(), packed);
+        // The last row may end without its gap.
+        assert_eq!(
+            from_bgra(&bgra(10)[..74 * 15 + 64], 74, 16, 16).unwrap(),
+            packed
+        );
+        assert!(from_bgra(&bgra(10)[..74 * 15 + 63], 74, 16, 16).is_err());
+        let rgb = decode(&packed);
+        for (got, want) in [
+            (&rgb[..3], [60, 30, 200]),
+            (&rgb[rgb.len() - 3..], [90, 180, 20]),
+        ] {
+            assert!(
+                got.iter()
+                    .zip(want)
+                    .all(|(&g, w)| (i32::from(g) - w).abs() <= 3),
+                "{got:?}"
+            );
         }
     }
 

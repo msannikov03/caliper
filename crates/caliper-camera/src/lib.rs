@@ -25,38 +25,32 @@
 
 mod error;
 mod jpeg;
-// The V4L2 structs in `linux::sys` are written for these.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nodes;
 mod number;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[path = "linux/mod.rs"]
-mod system;
 mod virtual_camera;
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
-mod system {
-    //! No cameras on this system.
-
-    use crate::{Camera, CameraError, CameraInfo, Format};
-
-    pub(crate) fn list() -> Result<Vec<CameraInfo>, CameraError> {
-        Ok(Vec::new())
-    }
-
-    pub(crate) fn open(id: &str, _: Format) -> Result<Box<dyn Camera>, CameraError> {
-        Err(CameraError::Gone {
-            camera: id.to_owned(),
-        })
-    }
-}
+// One backend for this system. The V4L2 structs in `linux/sys.rs` are written for these processors.
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    path = "linux/mod.rs"
+)]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )),
+    path = "elsewhere.rs"
+)]
+mod system;
 
 use std::fmt;
 use std::str::FromStr;
@@ -125,6 +119,15 @@ impl CameraInfo {
             gives,
         })
     }
+}
+
+/// Frames per second when `rate` is a whole number. 30000/1001 (NTSC's 29.97) counts as 30: over a
+/// minute that is two frames.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn whole_rate(rate: f64) -> Option<u32> {
+    let whole = rate.round();
+    ((1.0..10_000.0).contains(&whole) && (rate - whole).abs() / whole < 0.002)
+        .then_some(whole as u32)
 }
 
 /// Picture size and rate. Written and parsed as `640x480@30`.

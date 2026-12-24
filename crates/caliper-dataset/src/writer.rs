@@ -1087,7 +1087,6 @@ impl DatasetWriter {
             quantiles,
             episode_schema: schema,
             source_rows: Some(table.rows()?),
-            data_schema: append::data_schema(reader)?,
             ..Prior::default()
         };
         let mut writer = Self::start(root.to_path_buf(), spec, prior);
@@ -1740,14 +1739,20 @@ impl DatasetWriter {
                     let FeatureKind::Vector { dim, .. } = &feat.kind else {
                         unreachable!("buffer kind matches spec kind by construction");
                     };
-                    let mut b = FixedSizeListBuilder::new(Float32Builder::new(), *dim as i32);
-                    for row in buf.chunks_exact(*dim) {
-                        for &x in row {
-                            b.values().append_value(x);
+                    // LeRobot declares a shape-[1] feature as a plain number
+                    // and cannot load a list of one in its place.
+                    if *dim == 1 {
+                        Arc::new(Float32Array::from(buf.clone()))
+                    } else {
+                        let mut b = FixedSizeListBuilder::new(Float32Builder::new(), *dim as i32);
+                        for row in buf.chunks_exact(*dim) {
+                            for &x in row {
+                                b.values().append_value(x);
+                            }
+                            b.append(true);
                         }
-                        b.append(true);
+                        Arc::new(b.finish())
                     }
-                    Arc::new(b.finish())
                 }
                 // lerobot's `dtype: "image"` storage — the HF `datasets.Image`
                 // arrow layout: `struct<bytes: binary, path: string>` (field

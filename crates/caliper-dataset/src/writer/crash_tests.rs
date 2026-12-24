@@ -7,9 +7,10 @@
 //! disk only once they were synced ([`Disk`] keeps track), and the folder that
 //! is left when everything else is gone is checked after each operation too.
 //!
-//! Set `CALIPER_CRASH_KEEP=<dir>` to keep the folders for a look with LeRobot,
-//! and `CALIPER_CRASH_MP4=<dir>` to use its `ep0.mp4`, `ep1.mp4`, … as the
-//! episodes' videos.
+//! `CALIPER_CRASH_KEEP=<dir>` puts the folders there, and
+//! `CALIPER_CRASH_MP4=<dir>` takes the episodes' videos from its `ep0.mp4`,
+//! `ep1.mp4`, …: with both, `tests/lerobot/check.py cuts <dir>` has LeRobot
+//! read every one of them.
 
 use super::{DatasetSpec, DatasetWriter, FeatureSpec};
 use crate::fsops::{Event, hook};

@@ -595,8 +595,13 @@ fn rows_of(config: &Config, dir: &Path, info: &TakeInfo) -> Result<(Events, Alig
             "the arm reported {wrong} joints, the dataset has {n}"
         )));
     }
-    // (first those that were seen to happen: they say why)
-    let told = info.faults.iter().cloned();
+    // first those that were seen to happen: they say why. (Noted when the queue
+    // got to them, which may be a moment after the end.)
+    let end = stop.saturating_sub(info.start) as f64 / SECOND as f64;
+    let told = info.faults.iter().map(|f| Fault {
+        at: f.at.min(end),
+        ..f.clone()
+    });
     aligned.faults.splice(0..0, told);
     if info.stop.is_none() {
         aligned.faults.push(Fault {

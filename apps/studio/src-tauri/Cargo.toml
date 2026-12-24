@@ -52,8 +52,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 caliper = { workspace = true, features = ["feetech"] }
 caliper-collision = { workspace = true }
+caliper-camera = { workspace = true }
 caliper-dataset = { workspace = true }
 caliper-doctor = { workspace = true }
+caliper-record = { workspace = true }
 caliper-sim-mujoco = { workspace = true }
 nalgebra = { workspace = true }
 

@@ -1,5 +1,6 @@
 //! The SO-101 as a [`RobotBackend`].
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use super::watch::Watched;
@@ -14,6 +15,20 @@ pub const SO101_BAUD: u32 = 1_000_000;
 
 /// The acceleration LeRobot sets on every motor (in units of 100 steps/s²).
 const ACCELERATION: i64 = 254;
+
+/// The registers that change how a servo follows its goals.
+const SETTINGS: [&str; 10] = [
+    "p_coefficient",
+    "d_coefficient",
+    "i_coefficient",
+    "minimum_startup_force",
+    "cw_dead_zone",
+    "ccw_dead_zone",
+    "max_torque_limit",
+    "torque_limit",
+    "acceleration",
+    "goal_speed",
+];
 
 /// The largest goal speed the register holds (sign and magnitude, 15 bits).
 const MAX_GOAL_SPEED: i64 = 32_767;
@@ -195,6 +210,15 @@ impl FeetechBackend {
         self.bus.write_goals(&raw)?;
         self.watched.goal(raw, requested);
         Ok(())
+    }
+
+    /// What each servo is set to: the registers that change how it follows a
+    /// goal, each in joint order. Only reads; the arm goes on holding.
+    pub fn read_settings(&mut self) -> Result<BTreeMap<&'static str, Vec<i64>>, Error> {
+        SETTINGS
+            .iter()
+            .map(|&name| Ok((name, self.bus.sync_read_register(name)?)))
+            .collect()
     }
 
     /// Each motor's torque flag, read from the motors: true where it holds. Unlike
@@ -771,6 +795,19 @@ mod tests {
         assert!(arm.stats().instructions > stats.instructions);
         assert!(!b.is_enabled() && !b.is_estopped() && !b.real_time());
         assert_eq!(b.joint_names(), SO101_MOTORS);
+    }
+
+    #[test]
+    fn the_settings_are_read_without_letting_go() {
+        let (_arm, mut b) = arm();
+        b.set_speed_cap(Some(0.5)).unwrap();
+        b.enable().unwrap();
+        let s = b.read_settings().unwrap();
+        assert_eq!(s.len(), SETTINGS.len());
+        assert!(s.values().all(|v| v.len() == 6), "{s:?}");
+        assert_eq!(s["acceleration"], [254; 6]);
+        assert!(s["goal_speed"].iter().all(|v| *v > 0), "{s:?}");
+        assert!(b.is_enabled() && b.keeps_hold());
     }
 
     #[test]

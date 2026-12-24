@@ -287,9 +287,47 @@ impl PartialEq for LimitsOut {
     }
 }
 
+/// Where the session sends what a dataset has to know of its arm.
+#[derive(Clone, Debug)]
+pub(crate) struct FactsOut(pub(crate) mpsc::Sender<crate::rec::ArmFacts>);
+
+impl PartialEq for FactsOut {
+    // as [`PoseOut`]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The recorder's end of the arm.
+#[derive(Clone)]
+pub(crate) struct Tap(pub(crate) caliper_record::ArmTap);
+
+impl PartialEq for Tap {
+    // as [`PoseOut`]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Tap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tap")
+    }
+}
+
 /// What a command asks of the session thread.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HwRequest {
+    /// The arm's calibration and its servos' settings, sent to `out`. Only
+    /// reads.
+    ArmFacts {
+        out: FactsOut,
+    },
+    /// Report every reading and every goal to a recorder (`None`: no more).
+    /// While one listens, the calibration cannot change.
+    Record {
+        tap: Option<Tap>,
+    },
     /// Hold where the arm is.
     TorqueOn,
     /// Take over the hold this app keeps (the torque kept on): refused, with
@@ -653,6 +691,7 @@ fn run<E: HwEmitter>(
                     // a motor known to have let go (an overload trip): no goal
                     // drives it on again
                     link.jog_tick(now.duration_since(jog_at).as_secs_f64(), q, all_hold(&off));
+                    link.spoil_on_latch();
                     jog_at = now;
                 }
                 let hz = rate.tick(Instant::now());
@@ -1054,7 +1093,7 @@ fn called_off() -> String {
 /// Send `req` to the session `session_id`: a command sent for a session that
 /// has ended since is not carried out on the one after it. `None` (Stop only):
 /// whichever session there is, so a Stop is never lost.
-fn ask(state: &AppState, session_id: Option<u64>, req: HwRequest) -> Reply {
+pub(crate) fn ask(state: &AppState, session_id: Option<u64>, req: HwRequest) -> Reply {
     // the request is sent with no lock held: the thread may take a while
     let requester = {
         let slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
@@ -1090,7 +1129,7 @@ pub(crate) fn disconnect(state: &AppState) -> Result<(), String> {
 // blocking thread: an `async` command's body would otherwise hold one of the
 // runtime's few workers for as long as it waits.
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     app: tauri::AppHandle,
     f: impl FnOnce(&AppState) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -1464,6 +1503,18 @@ fn measured_of(st: &AppState, session_id: u64) -> Option<Vec<f64>> {
     .ok()?;
     // sent before the reply: here by now, or never
     rx.try_recv().ok().flatten()
+}
+
+/// What a dataset has to know of the arm of session `session_id`.
+pub(crate) fn arm_facts_of(st: &AppState, session_id: u64) -> Result<crate::rec::ArmFacts, String> {
+    let (tx, rx) = mpsc::channel();
+    ask(
+        st,
+        Some(session_id),
+        HwRequest::ArmFacts { out: FactsOut(tx) },
+    )?;
+    // sent before the reply: here by now, or never
+    rx.try_recv().map_err(|_| "the arm gave no answer".into())
 }
 
 /// The soft limits of session `session_id` (where its plans' driven joints

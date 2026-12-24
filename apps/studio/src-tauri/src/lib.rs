@@ -44,6 +44,7 @@ mod hw_link;
 mod jog;
 mod live;
 mod policy;
+mod rec;
 mod run_report;
 
 /// Loaded robot, shared across commands. `None` until `robot_info` succeeds.
@@ -94,6 +95,8 @@ struct AppState {
     /// plan whose collision check ends after a newer one's was asked for, even
     /// one that check refused, is not loaded over the plan on the arm.
     hw_run_asked: Mutex<(u64, u64)>,
+    /// The cameras being read and the dataset being recorded. See [`rec`].
+    rec: rec::Rec,
     /// A Stop not yet cleared, whatever session latched it: the next connect
     /// starts stopped (decision 19.3). The virtual arm's apart: clearing a Stop
     /// there does not clear one latched on a real arm.
@@ -4806,7 +4809,18 @@ pub fn run() {
             hw::hw_check_done,
             hw::hw_check_end,
             hw::hw_hand,
-            hw::hw_let_go
+            hw::hw_let_go,
+            rec::rec_cameras,
+            rec::rec_camera_start,
+            rec::rec_camera_stop,
+            rec::rec_picture,
+            rec::rec_status,
+            rec::rec_open,
+            rec::rec_close,
+            rec::rec_start,
+            rec::rec_stop,
+            rec::rec_keep,
+            rec::rec_discard
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -4820,6 +4834,8 @@ pub fn run() {
                 if let Err(e) = live::live_stop_impl(&state) {
                     log::error!(target: "studio::live", "stopping the session on exit: {e}");
                 }
+                // the dataset next, while its arm is still there to be told
+                rec::shut_down(app);
                 // the port closes, and a connect under way is called off; the arm
                 // is left as it is (holding if the torque is on)
                 if let Err(e) = hw::disconnect(&state) {

@@ -463,6 +463,9 @@ pub(crate) struct LinkState {
     /// No motor's torque is known to be off (as last read): one that went off
     /// by itself (an overload) is not driven on again by a jog's goals.
     all_hold: bool,
+    /// The recorder listening to the arm, if one is, and whether it was told of
+    /// the latch there is now.
+    recording: Option<(caliper_record::ArmTap, bool)>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -501,6 +504,7 @@ impl LinkState {
             jog_speed_deg: JOG_SPEED_DEG,
             hold_over: 0,
             all_hold: true,
+            recording: None,
         }
     }
 
@@ -1009,6 +1013,49 @@ impl LinkState {
         let refuse_latched = || -> Reply { Err("Stop is latched: clear it first".to_string()) };
         match req {
             HwRequest::Stop => self.stop(),
+            HwRequest::ArmFacts { out } => {
+                if self.moving() {
+                    return Err("let go of the arm's buttons first".into());
+                }
+                match self.link() {
+                    Link::Arm(b) => {
+                        let facts = crate::rec::arm_facts(b)?;
+                        // the asker may have given up: nothing to send to then
+                        let _ = out.0.send(facts);
+                        Ok(Vec::new())
+                    }
+                    _ => Err("calibrate the arm first".into()),
+                }
+            }
+            HwRequest::Record { tap } => {
+                let told = self
+                    .gate
+                    .as_ref()
+                    .is_some_and(|g| g.jog.latched().is_some());
+                let Link::Arm(b) = self.link() else {
+                    self.recording = None;
+                    return Err("calibrate the arm first".into());
+                };
+                match tap {
+                    Some(tap) => {
+                        crate::rec::watch_arm(b, tap.0.clone());
+                        self.recording = Some((tap.0, told));
+                    }
+                    None => {
+                        b.watch(None);
+                        self.recording = None;
+                    }
+                }
+                Ok(Vec::new())
+            }
+            // the calibration is part of what is being recorded
+            HwRequest::CalibrateStart
+            | HwRequest::CalibrationWrite { .. }
+            | HwRequest::CheckStart
+                if self.recording.is_some() =>
+            {
+                Err("close the dataset first: it is tied to this calibration".into())
+            }
             HwRequest::ClearStop => {
                 self.latched = false;
                 if let Link::Arm(b) = self.link() {
@@ -1474,7 +1521,22 @@ impl LinkState {
         Ok(Vec::new())
     }
 
+    /// Tell the recorder, once, that the jog has latched: a demonstration with a
+    /// joint that hit something, or a servo's alarm, is no good one.
+    pub(crate) fn spoil_on_latch(&mut self) {
+        let why = self.gate.as_ref().and_then(|g| g.jog.latched());
+        if let Some((tap, told)) = &mut self.recording {
+            if let (Some(why), false) = (why, *told) {
+                tap.spoil(&format!("the arm was held where it was: {why}"));
+            }
+            *told = why.is_some();
+        }
+    }
+
     fn stop(&mut self) -> Reply {
+        if let Some((tap, _)) = &self.recording {
+            tap.spoil("Stop was pressed");
+        }
         // latch first: whatever fails below, nothing is accepted after a Stop
         // (and the next connect starts stopped, until it is cleared)
         self.latched = true;

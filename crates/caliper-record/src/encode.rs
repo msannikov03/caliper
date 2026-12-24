@@ -69,8 +69,7 @@ impl Sums {
         self.pictures += 1;
         self.pixels += rgb.len() as u64 / 3;
         for p in rgb.chunks_exact(3) {
-            for c in 0..3 {
-                let v = p[c];
+            for (c, &v) in p.iter().enumerate() {
                 self.min[c] = self.min[c].min(v);
                 self.max[c] = self.max[c].max(v);
                 self.sum[c] += u64::from(v);

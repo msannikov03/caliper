@@ -143,7 +143,7 @@ pub fn align(
     };
     let seconds = |t: Stamp| t.saturating_sub(start) as f64 / SECOND as f64;
     let ms = |d: Stamp| d as f64 / 1e6;
-    let mut fault = |faults: &mut Vec<Fault>, source: &str, at: Stamp, what: String| {
+    let fault = |faults: &mut Vec<Fault>, source: &str, at: Stamp, what: String| {
         if !faults.iter().any(|f| f.source == source) {
             faults.push(Fault {
                 source: source.into(),

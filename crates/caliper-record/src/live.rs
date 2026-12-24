@@ -7,6 +7,7 @@
 //! made from, so a slow disk cannot make a good camera look dead.
 
 use crate::align::{Goal, Limits, Reading, SECOND, Stamp};
+use crate::recorder::Order;
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -17,7 +18,7 @@ use std::time::Instant;
 const QUEUE: usize = 1024;
 
 /// One of the recorder's inputs, or an order to it, in the order they came.
-pub(crate) enum Message<Order> {
+pub(crate) enum Message {
     Reading(Reading),
     Goal(Goal),
     /// The arm was switched off: it holds no goal any more.
@@ -43,15 +44,15 @@ struct Pulse {
 }
 
 /// The queue's sending end, shared by all taps.
-pub(crate) struct Line<Order> {
+pub(crate) struct Line {
     epoch: Instant,
-    queue: SyncSender<Message<Order>>,
+    queue: SyncSender<Message>,
     /// The arm, then the cameras.
     pulses: Vec<Pulse>,
 }
 
-impl<Order> Line<Order> {
-    pub(crate) fn new(cameras: usize) -> (Arc<Self>, Receiver<Message<Order>>) {
+impl Line {
+    pub(crate) fn new(cameras: usize) -> (Arc<Self>, Receiver<Message>) {
         let (queue, out) = sync_channel(QUEUE);
         let line = Self {
             epoch: Instant::now(),
@@ -69,7 +70,7 @@ impl<Order> Line<Order> {
         self.stamp(Instant::now())
     }
 
-    fn tell(&self, source: usize, message: Message<Order>) {
+    fn tell(&self, source: usize, message: Message) {
         let pulse = &self.pulses[source];
         // when it arrived, not when it was taken: a camera that is always late
         // is not silent (0 means never)
@@ -78,7 +79,7 @@ impl<Order> Line<Order> {
         self.push(source, message);
     }
 
-    fn push(&self, source: usize, message: Message<Order>) {
+    fn push(&self, source: usize, message: Message) {
         if self.queue.try_send(message).is_err() {
             self.pulses[source].lost.fetch_add(1, Relaxed);
         }
@@ -153,9 +154,9 @@ impl Rates {
     }
 
     /// Take stock; call it several times a second.
-    pub(crate) fn health<Order>(
+    pub(crate) fn health(
         &mut self,
-        line: &Line<Order>,
+        line: &Line,
         cameras: &[(String, u32)],
         limits: &Limits,
     ) -> Health {
@@ -204,15 +205,10 @@ impl Rates {
 
 /// Where the arm's own thread reports. Every call returns at once, whatever
 /// the disk is doing.
-pub struct ArmTap<Order = crate::recorder::Order>(pub(crate) Arc<Line<Order>>);
+#[derive(Clone)]
+pub struct ArmTap(pub(crate) Arc<Line>);
 
-impl<Order> Clone for ArmTap<Order> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl<Order> ArmTap<Order> {
+impl ArmTap {
     /// The bus was asked at `asked` and had answered at `got`. `state` is in
     /// the dataset's units and joint order.
     pub fn reading(&self, asked: Instant, got: Instant, state: &[f32]) {
@@ -241,21 +237,13 @@ impl<Order> ArmTap<Order> {
 }
 
 /// Where one camera's thread reports.
-pub struct CameraTap<Order = crate::recorder::Order> {
-    pub(crate) line: Arc<Line<Order>>,
+#[derive(Clone)]
+pub struct CameraTap {
+    pub(crate) line: Arc<Line>,
     pub(crate) cam: usize,
 }
 
-impl<Order> Clone for CameraTap<Order> {
-    fn clone(&self) -> Self {
-        Self {
-            line: self.line.clone(),
-            cam: self.cam,
-        }
-    }
-}
-
-impl<Order> CameraTap<Order> {
+impl CameraTap {
     /// A picture taken at `taken` (when the driver had it, not when it was
     /// read), as a whole JPEG; `seq` is the camera's own counter.
     pub fn picture(&self, taken: Instant, seq: u64, jpeg: Arc<[u8]>) {
@@ -280,7 +268,7 @@ mod tests {
 
     #[test]
     fn a_full_queue_drops_and_counts_and_never_waits() {
-        let (line, out) = Line::<()>::new(1);
+        let (line, out) = Line::new(1);
         let (arm, cam) = (
             ArmTap(line.clone()),
             CameraTap {
@@ -300,14 +288,14 @@ mod tests {
         // it spoke all the same: its health is its own, not the disk's
         assert_eq!(line.pulse()[0].1, QUEUE as u64 + 50);
         assert_eq!(out.try_iter().count(), QUEUE);
-        assert!(line.order(()));
+        assert!(line.order(Order::End));
         drop(out);
-        assert!(!line.order(()));
+        assert!(!line.order(Order::End));
     }
 
     #[test]
     fn health_names_the_silent_source_and_gives_the_rates() {
-        let (line, _out) = Line::<()>::new(2);
+        let (line, _out) = Line::new(2);
         let (arm, front) = (
             ArmTap(line.clone()),
             CameraTap {

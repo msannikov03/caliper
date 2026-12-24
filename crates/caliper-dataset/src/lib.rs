@@ -43,11 +43,13 @@
 pub mod analyze;
 pub mod edit;
 mod error;
+mod fsops;
 mod meta;
 mod reader;
 mod review;
 mod settle;
 mod stats;
+mod table;
 mod writer;
 
 pub use analyze::{AnalyzeOptions, DataReport, FeatureSummary, Finding, Severity, analyze};

@@ -128,6 +128,12 @@ pub fn encode(
     path: &Path,
     threads: usize,
 ) -> Result<FeatureStats, Error> {
+    if width < 16 || height < 16 || width % 2 + height % 2 != 0 {
+        // (four pixels share one colour)
+        return Err(Error::Video(format!(
+            "{width}x{height} pictures: both have to be even, and at least 16"
+        )));
+    }
     let video = |e: &dyn std::fmt::Display| Error::Video(format!("the encoder refused: {e}"));
     let mut config = EncoderConfig::with_speed_preset(SPEED);
     config.width = width;
@@ -254,5 +260,7 @@ mod tests {
     fn what_is_no_picture_is_refused() {
         assert!(decode(b"not a jpeg", 640, 480).is_err());
         assert!(decode(&[], 640, 480).is_err());
+        let e = encode(std::iter::empty(), (321, 240), 30, Path::new("x"), 1);
+        assert!(e.unwrap_err().to_string().contains("even"));
     }
 }

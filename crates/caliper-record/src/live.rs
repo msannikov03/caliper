@@ -9,19 +9,19 @@
 use crate::align::{Goal, Limits, Reading, SECOND, Stamp};
 use crate::recorder::Order;
 use serde::Serialize;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// Events that can wait for the disk: a few seconds of an arm and its cameras.
-const QUEUE: usize = 1024;
+pub(crate) const QUEUE: usize = 1024;
 
 /// One of the recorder's inputs, or an order to it, in the order they came.
 pub(crate) enum Message {
     Reading(Reading),
     Goal(Goal),
-    /// The arm was switched off: it holds no goal any more.
+    /// The arm was switched off.
     Released,
     /// Something happened to the arm that no demonstration should have in it.
     Spoiled(String),
@@ -51,6 +51,11 @@ pub(crate) struct Line {
     queue: SyncSender<Message>,
     /// The arm, then the cameras.
     pulses: Vec<Pulse>,
+    /// The goal the arm holds now. Apart from the queue, which may drop one:
+    /// a take must never begin with a goal the arm no longer has.
+    held: Mutex<Option<Goal>>,
+    /// The recorder is closing. Not an order: those can fail to get through.
+    ending: AtomicBool,
 }
 
 impl Line {
@@ -60,6 +65,8 @@ impl Line {
             epoch: Instant::now(),
             queue,
             pulses: (0..=cameras).map(|_| Pulse::default()).collect(),
+            held: Mutex::new(None),
+            ending: AtomicBool::new(false),
         };
         (Arc::new(line), out)
     }
@@ -87,20 +94,54 @@ impl Line {
         }
     }
 
-    /// Give an order. It waits its turn in the queue, but not for ever.
-    pub(crate) fn order(&self, order: Order) -> bool {
-        let mut message = Message::Order(order);
+    fn holding(&self) -> MutexGuard<'_, Option<Goal>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The arm holds a goal.
+    pub(crate) fn commanded(&self) -> bool {
+        self.holding().is_some()
+    }
+
+    /// The arm has a new goal, or none.
+    fn hold(&self, goal: Option<Goal>) {
+        // together, so that every goal is either the one a take begins with or
+        // in the queue behind its beginning
+        let mut held = self.holding();
+        held.clone_from(&goal);
+        self.push(0, goal.map_or(Message::Released, Message::Goal));
+    }
+
+    /// Give an order. It waits its turn in the queue, but not for ever. A
+    /// take begins at the moment its order goes in: see [`Beginning`].
+    pub(crate) fn order(&self, mut order: Order) -> bool {
         for _ in 0..200 {
-            match self.queue.try_send(message) {
-                Ok(()) => return true,
-                Err(TrySendError::Disconnected(_)) => return false,
-                Err(TrySendError::Full(back)) => {
-                    message = back;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+            let held = self.holding();
+            if let Order::Start(_, beginning) = &mut order {
+                *beginning = Beginning {
+                    at: self.now(),
+                    held: held.clone(),
+                    lost: self.lost(),
+                };
             }
+            match self.queue.try_send(Message::Order(order)) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(Message::Order(back))) => order = back,
+                Err(_) => return false,
+            }
+            drop(held);
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         false
+    }
+
+    /// Tell the logger to finish, however full the queue is.
+    pub(crate) fn end(&self) {
+        self.ending.store(true, Relaxed);
+    }
+
+    pub(crate) fn is_ending(&self) -> bool {
+        self.ending.load(Relaxed)
     }
 
     /// Events lost so far, per source.
@@ -115,6 +156,16 @@ impl Line {
             .map(|p| (p.last.load(Relaxed), p.count.load(Relaxed)))
             .collect()
     }
+}
+
+/// How things were when a take began.
+#[derive(Default)]
+pub(crate) struct Beginning {
+    pub(crate) at: Stamp,
+    /// The goal the arm held.
+    pub(crate) held: Option<Goal>,
+    /// Events lost before, per source: no loss of this take's.
+    pub(crate) lost: Vec<u64>,
 }
 
 /// How one source is doing right now.
@@ -200,7 +251,7 @@ impl Rates {
             .collect();
         Health {
             sources,
-            commanded: false,
+            commanded: line.commanded(),
         }
     }
 }
@@ -229,12 +280,12 @@ impl ArmTap {
             action: action.to_vec(),
             requested: requested.to_vec(),
         };
-        self.0.push(0, Message::Goal(goal));
+        self.0.hold(Some(goal));
     }
 
     /// The arm was switched off (or gave up): it holds no goal any more.
     pub fn released(&self) {
-        self.0.push(0, Message::Released);
+        self.0.hold(None);
     }
 
     /// Something happened to the arm that no demonstration should have in it (a
@@ -272,6 +323,7 @@ impl CameraTap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::take::TakeWriter;
     use std::time::Duration;
 
     #[test]
@@ -296,9 +348,45 @@ mod tests {
         // it spoke all the same: its health is its own, not the disk's
         assert_eq!(line.pulse()[0].1, QUEUE as u64 + 50);
         assert_eq!(out.try_iter().count(), QUEUE);
-        assert!(line.order(Order::End));
+        assert!(line.order(Order::Stop { at: 0 }));
         drop(out);
-        assert!(!line.order(Order::End));
+        assert!(!line.order(Order::Stop { at: 0 }));
+    }
+
+    #[test]
+    fn a_take_begins_with_the_goal_the_arm_has_though_the_queue_lost_it() {
+        let (line, out) = Line::new(0);
+        let arm = ArmTap(line.clone());
+        let t = Instant::now();
+        let writer = |name: &str| {
+            let dir = crate::tests::folder(name).join("take-0001");
+            Box::new(TakeWriter::create(dir, crate::take::tests::info()).unwrap())
+        };
+        let begin = |w| {
+            assert!(line.order(Order::Start(w, Beginning::default())));
+            let last = out.try_iter().last();
+            let Some(Message::Order(Order::Start(_, b))) = last else {
+                panic!("no beginning");
+            };
+            b
+        };
+        arm.goal(t, &[1.0], &[1.0]);
+        for _ in 0..QUEUE {
+            arm.reading(t, t, &[0.0]);
+        }
+        arm.goal(t, &[2.0], &[2.0]);
+        assert_eq!(line.lost(), [2], "the last reading, and the goal");
+        out.try_iter().for_each(drop);
+        let b = begin(writer("begin-goal"));
+        assert_eq!(b.held.unwrap().action, [2.0]);
+        assert_eq!(b.lost, [2], "what was lost before is not the take's loss");
+        for _ in 0..QUEUE {
+            arm.reading(t, t, &[0.0]);
+        }
+        arm.released();
+        assert!(!line.commanded());
+        out.try_iter().for_each(drop);
+        assert_eq!(begin(writer("begin-limp")).held, None);
     }
 
     #[test]

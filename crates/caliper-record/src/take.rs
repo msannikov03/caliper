@@ -16,7 +16,8 @@
 //! ```
 
 use crate::Error;
-use crate::align::{Events, Fault, Goal, Picture, Reading, Stamp};
+use crate::align::{Events, Fault, Goal, Limits, Picture, Reading, Stamp};
+use crate::live::Beginning;
 use crate::session::Session;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -27,7 +28,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
-    /// Being recorded; found on opening, it was cut off.
+    /// Being recorded.
     Recording,
     /// Complete, waiting for a word.
     Recorded,
@@ -42,9 +43,12 @@ pub struct TakeInfo {
     pub stage: Stage,
     /// What it was recorded with.
     pub session: Session,
-    pub cameras: Vec<String>,
+    pub fps: u32,
+    pub joints: Vec<String>,
+    /// What it is judged by, whatever the limits are when it is kept.
+    pub limits: Limits,
     pub start: Stamp,
-    /// Set when it is complete.
+    /// Set when it is complete: one found without was cut off.
     pub stop: Option<Stamp>,
     /// The episode it is to be, once it is being saved: found on opening, it
     /// tells whether that was done.
@@ -130,17 +134,19 @@ pub(crate) struct TakeWriter {
 
 impl TakeWriter {
     pub(crate) fn create(dir: PathBuf, info: TakeInfo) -> Result<Self, Error> {
-        fs::create_dir_all(&dir)?;
+        fs::create_dir(&dir)?;
         write_whole(&dir.join(INFO), &serde_json::to_vec_pretty(&info)?)?;
-        let events = BufWriter::new(File::create(dir.join(EVENTS))?);
+        let events = BufWriter::new(File::create_new(dir.join(EVENTS))?);
         let pictures = info
+            .session
             .cameras
             .iter()
             .map(|c| {
-                let f = File::create(dir.join(pictures_name(c)))?;
+                let f = File::create_new(dir.join(pictures_name(&c.name)))?;
                 Ok((BufWriter::with_capacity(1 << 20, f), 0))
             })
             .collect::<std::io::Result<Vec<_>>>()?;
+        sync_dir(dir.parent().unwrap_or(Path::new(".")))?;
         Ok(Self {
             dir,
             info,
@@ -153,6 +159,12 @@ impl TakeWriter {
 
     pub(crate) fn info(&self) -> &TakeInfo {
         &self.info
+    }
+
+    /// It begins now, with the goal the arm holds.
+    pub(crate) fn begin(&mut self, b: &Beginning) -> std::io::Result<()> {
+        self.info.start = b.at;
+        b.held.as_ref().map_or(Ok(()), |g| self.goal(g))
     }
 
     pub(crate) fn fault(&mut self, f: Fault) {
@@ -260,13 +272,14 @@ pub(crate) fn read_info(dir: &Path) -> Result<TakeInfo, Error> {
 /// out.
 pub(crate) fn read_events(dir: &Path, info: &TakeInfo) -> Result<Events, Error> {
     let mut out = Events {
-        pictures: vec![Vec::new(); info.cameras.len()],
+        pictures: vec![Vec::new(); info.session.cameras.len()],
         ..Events::default()
     };
     let sizes = info
+        .session
         .cameras
         .iter()
-        .map(|c| Ok(fs::metadata(dir.join(pictures_name(c)))?.len()))
+        .map(|c| Ok(fs::metadata(dir.join(pictures_name(&c.name)))?.len()))
         .collect::<std::io::Result<Vec<u64>>>()?;
     let mut lines = BufReader::new(File::open(dir.join(EVENTS))?);
     let mut text = Vec::new();
@@ -328,16 +341,26 @@ impl Pictures {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::recorder::CameraSpec;
     use crate::tests::folder;
+    use serde_json::json;
 
-    fn info() -> TakeInfo {
+    pub(crate) fn info() -> TakeInfo {
+        let cameras = ["front", "wrist cam"].map(|name| CameraSpec {
+            name: name.into(),
+            width: 16,
+            height: 16,
+            fps: 30,
+        });
         TakeInfo {
             task: "pick".into(),
             stage: Stage::Recording,
-            session: Session::begin(&serde_json::json!({}), &serde_json::json!({})),
-            cameras: vec!["front".into(), "wrist cam".into()],
+            session: Session::begin(&cameras, &json!({}), &json!({})),
+            fps: 30,
+            joints: vec!["a".into(), "b".into()],
+            limits: Limits::default(),
             start: 5,
             stop: None,
             episode: None,

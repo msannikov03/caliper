@@ -7,7 +7,7 @@
 //!
 //! - **state**: the newest reading the bus had delivered by `t`;
 //! - **action**: the first goal the arm was *sent* after that reading, or, when
-//!   none was sent within a row's time, the goal it was still holding;
+//!   none was sent within a row's time of it, the goal it was still holding;
 //! - **picture**: the newest one each camera had taken by `t`.
 //!
 //! Nothing here looks into the future of the state or the pictures, so a policy
@@ -125,9 +125,8 @@ pub struct Source {
 /// The rows of a take that ran from `start` to `stop` at `fps` rows a second.
 ///
 /// The first row is where every source has something to show (and up to a row's
-/// time later, to fall between the pictures); if that takes longer than a
-/// second, the late source is at fault. The last row leaves one
-/// row's time before `stop`, for the goal that answers it.
+/// time later, to fall between the pictures). The last one leaves a row's time
+/// before `stop`, for the goal that answers it.
 pub fn align(
     events: &Events,
     cameras: &[Source],
@@ -142,7 +141,6 @@ pub fn align(
         ..Aligned::default()
     };
     let seconds = |t: Stamp| t.saturating_sub(start) as f64 / SECOND as f64;
-    let ms = |d: Stamp| d as f64 / 1e6;
     let fault = |faults: &mut Vec<Fault>, source: &str, at: Stamp, what: String| {
         if !faults.iter().any(|f| f.source == source) {
             faults.push(Fault {
@@ -153,30 +151,30 @@ pub fn align(
         }
     };
 
-    // where every source has begun
+    // each source, all through the take, whatever rows there are
+    let arm = std::iter::once((
+        "arm",
+        "reading",
+        limits.reading,
+        events.readings.iter().map(|r| r.got).collect::<Vec<_>>(),
+    ));
+    let sources = arm.chain(cameras.iter().zip(&events.pictures).map(|(c, p)| {
+        let limit = limits.picture_periods * SECOND as f64 / f64::from(c.fps.max(1));
+        let taken = p.iter().map(|p| p.taken).collect();
+        (c.name.as_str(), "picture", limit as Stamp, taken)
+    }));
+    // where all of them have begun
     let mut from = start;
-    let firsts = std::iter::once(("arm", events.readings.first().map(|r| r.got))).chain(
-        cameras.iter().zip(&events.pictures).map(|(c, p)| {
-            (
-                c.name.as_str(),
-                p.iter().map(|p| p.taken).find(|t| *t >= start),
-            )
-        }),
-    );
-    for (source, first) in firsts {
-        match first {
-            Some(t) => {
-                if t.saturating_sub(start) > SECOND {
-                    let what = format!("silent for the first {:.1} s", seconds(t));
-                    fault(&mut out.faults, source, start, what);
-                }
-                from = from.max(t);
-            }
-            None => {
-                let what = "nothing came from it".into();
-                fault(&mut out.faults, source, start, what);
-            }
+    for (source, thing, limit, times) in sources {
+        if times.is_empty() {
+            // (known at the end; if it said why before, that is what counts)
+            let what = "nothing came from it".into();
+            fault(&mut out.faults, source, stop, what);
+        } else if let Some((since, gap)) = silence(&times, limit, start, stop) {
+            let what = format!("no {thing} for {:.0} ms", gap as f64 / 1e6);
+            fault(&mut out.faults, source, since + limit, what);
         }
+        from = from.max(times.into_iter().find(|t| *t >= start).unwrap_or(start));
     }
     if events.goals.is_empty() && !events.readings.is_empty() {
         let what = "it was never given a goal, so there is no action to record".into();
@@ -190,13 +188,6 @@ pub fn align(
         return out;
     }
 
-    // From one event of a source to its next (or to the end of the take): too
-    // long? Whether a row fell into the end of the gap does not matter, so the
-    // same loss is always judged the same.
-    let silence = |this: Stamp, next: Option<Stamp>, limit: Stamp| {
-        let gap = next.unwrap_or(stop).saturating_sub(this);
-        (gap > limit).then_some((this + limit, gap))
-    };
     let period = SECOND / Stamp::from(fps);
     from += between_pictures(events, from, period);
     let (mut r, mut g) = (0, 0);
@@ -211,11 +202,6 @@ pub fn align(
             r += 1;
         }
         let reading = &events.readings[r];
-        let next = events.readings.get(r + 1).map(|x| x.got);
-        if let Some((at, gap)) = silence(reading.got, next, limits.reading) {
-            let what = format!("no reading for {:.0} ms", ms(gap));
-            fault(&mut out.faults, "arm", at, what);
-        }
         // the first goal after the reading, if it came in time to answer it
         while events
             .goals
@@ -229,25 +215,19 @@ pub fn align(
         } else {
             g + 1
         };
-        let answer = events.goals.get(next).filter(|x| x.sent <= t + period);
+        let in_time = reading.got + period;
+        let answer = events.goals.get(next).filter(|x| x.sent <= in_time);
         let goal = if answer.is_some() { next } else { g };
-        if events.goals[goal].sent > t + period {
+        if events.goals[goal].sent > in_time {
             // only before the very first goal
             let what = "it had no goal yet, so there is no action to record".into();
             fault(&mut out.faults, "arm", t, what);
         }
         let mut pictures = Vec::with_capacity(cameras.len());
-        for (c, camera) in cameras.iter().enumerate() {
-            let list = &events.pictures[c];
+        for (c, list) in events.pictures.iter().enumerate() {
             let before = p[c];
             while list.get(p[c] + 1).is_some_and(|x| x.taken <= t) {
                 p[c] += 1;
-            }
-            let next = list.get(p[c] + 1).map(|x| x.taken);
-            let limit = limits.picture_periods * SECOND as f64 / f64::from(camera.fps.max(1));
-            if let Some((at, gap)) = silence(list[p[c]].taken, next, limit as Stamp) {
-                let what = format!("no picture for {:.0} ms", ms(gap));
-                fault(&mut out.faults, &camera.name, at, what);
             }
             if out.rows.last().is_some() && p[c] == before {
                 out.repeated[c] += 1;
@@ -276,6 +256,22 @@ pub fn align(
         );
     }
     out
+}
+
+/// The first time between `start` and `stop` that a source said nothing for
+/// longer than `limit`: since when, and for how long. Where the rows fall does
+/// not matter, so the same loss is always judged the same.
+fn silence(times: &[Stamp], limit: Stamp, start: Stamp, stop: Stamp) -> Option<(Stamp, Stamp)> {
+    let mut last = start;
+    for t in times.iter().copied().chain([stop]) {
+        // (what came before or after the take is no part of it)
+        let t = t.min(stop);
+        if t.saturating_sub(last) > limit {
+            return Some((last, t - last));
+        }
+        last = last.max(t);
+    }
+    None
 }
 
 /// How much later than `from` the rows should begin so that they fall well
@@ -409,7 +405,12 @@ mod tests {
         });
         let a = run(&e, &[], 2 * SECOND);
         let first = a.rows.iter().find(|r| r.goal == 50).unwrap();
-        assert!(first.at + SECOND / 30 >= 1500 * MS && first.at < 1500 * MS + 10 * MS);
+        let got = e.readings[first.reading].got;
+        assert!(got + SECOND / 30 >= 1500 * MS && first.at < 1500 * MS + 10 * MS);
+        for row in &a.rows {
+            let (r, g) = (&e.readings[row.reading], &e.goals[row.goal]);
+            assert!(g.sent <= r.got + SECOND / 30, "too late to answer it");
+        }
     }
 
     #[test]
@@ -418,7 +419,8 @@ mod tests {
         e.goals.truncate(1);
         let a = align(&e, &[], 30, &Limits::default(), SECOND, 2 * SECOND);
         assert_eq!(a.faults, vec![]);
-        assert!(a.rows.iter().all(|r| r.goal == 0) && a.rows[0].at == SECOND);
+        assert!(a.rows.iter().all(|r| r.goal == 0));
+        assert_eq!(a.rows[0].at, SECOND + 2 * MS, "the first reading");
     }
 
     #[test]
@@ -444,6 +446,15 @@ mod tests {
             "{:?}",
             a.faults
         );
+
+        // wherever the rows are: the last reading is after the last row, and
+        // then nothing until the end
+        let mut e = healthy(2, 0);
+        e.readings.retain(|r| r.got <= 1932 * MS);
+        for (stop, faults) in [(1982, 0), (1983, 1)] {
+            let a = run(&e, &[], stop * MS);
+            assert_eq!(a.faults.len(), faults, "{stop}: {:?}", a.faults);
+        }
 
         // one that has just died when the take ends, after the last row
         for (source, dies) in [("arm", 1940), ("wrist", 1910)] {
@@ -506,7 +517,11 @@ mod tests {
         e.pictures[0].retain(|p| p.taken > 1200 * MS);
         let a = run(&e, &two(), 3 * SECOND);
         assert_eq!(a.faults.len(), 1);
-        assert!(a.faults[0].what.starts_with("silent for the first 1.2 s"));
+        assert_eq!(
+            (&*a.faults[0].source, a.faults[0].at),
+            ("front", 0.083333333)
+        );
+        assert_eq!(a.faults[0].what, "no picture for 1204 ms");
         e.pictures[0].clear();
         let a = run(&e, &two(), 3 * SECOND);
         assert_eq!((a.rows.len(), a.faults.len()), (0, 1));

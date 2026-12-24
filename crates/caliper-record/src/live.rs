@@ -23,6 +23,8 @@ pub(crate) enum Message {
     Goal(Goal),
     /// The arm was switched off: it holds no goal any more.
     Released,
+    /// Something happened to the arm that no demonstration should have in it.
+    Spoiled(String),
     Picture {
         cam: usize,
         taken: Stamp,
@@ -233,6 +235,12 @@ impl ArmTap {
     /// The arm was switched off (or gave up): it holds no goal any more.
     pub fn released(&self) {
         self.0.push(0, Message::Released);
+    }
+
+    /// Something happened to the arm that no demonstration should have in it (a
+    /// Stop, a joint that hit something): the take is bad, for this reason.
+    pub fn spoil(&self, what: &str) {
+        self.0.push(0, Message::Spoiled(what.into()));
     }
 }
 

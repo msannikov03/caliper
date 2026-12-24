@@ -688,12 +688,12 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
             Ok(Message::Released) => {
                 held = None;
                 if let Some(w) = &mut take {
-                    let at = now.saturating_sub(w.info().start) as f64 / SECOND as f64;
-                    w.fault(Fault {
-                        source: "arm".into(),
-                        at,
-                        what: "it was switched off".into(),
-                    });
+                    w.fault(arm(w.info().start, now, "it was switched off".into()));
+                }
+            }
+            Ok(Message::Spoiled(what)) => {
+                if let Some(w) = &mut take {
+                    w.fault(arm(w.info().start, now, what));
                 }
             }
             Ok(Message::Picture {
@@ -775,6 +775,14 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
             }
             shared.health = health;
         }
+    }
+}
+
+fn arm(start: Stamp, now: Stamp, what: String) -> Fault {
+    Fault {
+        source: "arm".into(),
+        at: now.saturating_sub(start) as f64 / SECOND as f64,
+        what,
     }
 }
 

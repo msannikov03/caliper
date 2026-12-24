@@ -304,6 +304,20 @@ fn an_arm_that_goes_silent_or_limp_spoils_the_take() {
         take.faults.iter().any(|f| f.what == "it was switched off"),
         "{take:?}"
     );
+    // a Stop is no part of a demonstration, though the arm answers all along
+    rig.arm_on.store(true, Relaxed);
+    wait("the arm to be back", || {
+        r.health().silent().next().is_none()
+    });
+    r.start("pick").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    r.arm().spoil("Stop was pressed");
+    let take = r.stop().unwrap();
+    assert_eq!(take.faults.len(), 1, "{take:?}");
+    assert_eq!(take.faults[0].what, "Stop was pressed");
+    rig.arm_on.store(false, Relaxed);
+    std::thread::sleep(Duration::from_millis(30));
+    r.arm().released();
     // limp, it has no action to record
     let now = Instant::now();
     r.arm().reading(now, now, &[0.0, 0.0]);

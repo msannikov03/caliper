@@ -63,6 +63,18 @@ fn ffmpeg_reads_every_picture_where_it_belongs() {
     let file = dir.join("chunk-000/file-000.mp4");
     let stats = encode(jpegs.iter().map(|j| Ok(j.clone())), SIZE, 30, &file, 4).unwrap();
     assert_eq!(stats.count, [PICTURES as u64]);
+    // of every picture, to the last
+    let all: Vec<u8> = jpegs
+        .iter()
+        .flat_map(|j| decode(j, SIZE.0, SIZE.1).unwrap())
+        .collect();
+    for c in 0..3 {
+        let of = || all.iter().skip(c).step_by(3).map(|v| f64::from(*v) / 255.0);
+        let mean = of().sum::<f64>() / (all.len() / 3) as f64;
+        assert!((stats.mean[c] - mean).abs() < 1e-9, "{c}: {mean} {stats:?}");
+        let max = of().fold(0.0, f64::max);
+        assert!((stats.max[c] - max).abs() < 1e-9, "{c}: {max} {stats:?}");
+    }
     assert!(!dir.join("chunk-000/file-000.mp4.partial").exists());
 
     // all of them, and from the middle: a training run jumps about

@@ -6,6 +6,7 @@
 //! edit of the dataset; the file itself is only ever added to.
 
 use crate::Error;
+use crate::recorder::CameraSpec;
 use crate::take::write_whole;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,9 +19,12 @@ pub const SESSIONS_FILE: &str = "meta/caliper_sessions.json";
 /// One sitting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Session {
-    /// Seconds since 1970, when its first take began.
+    /// Milliseconds since 1970, when the recorder was opened. With a take's
+    /// number it names that take for good.
     pub started: u64,
     pub caliper: String,
+    /// How the cameras were set. The same in every session.
+    pub cameras: Vec<CameraSpec>,
     /// What has to be the same in every session.
     pub same: Value,
     pub notes: Value,
@@ -37,13 +41,14 @@ pub fn read(root: &Path) -> Result<Vec<Session>, Error> {
 
 impl Session {
     /// A sitting that begins now.
-    pub(crate) fn begin(same: &Value, notes: &Value) -> Self {
+    pub(crate) fn begin(cameras: &[CameraSpec], same: &Value, notes: &Value) -> Self {
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+            .map_or(0, |d| d.as_millis() as u64);
         Self {
             started,
             caliper: env!("CARGO_PKG_VERSION").into(),
+            cameras: cameras.to_vec(),
             same: same.clone(),
             notes: notes.clone(),
         }
@@ -58,17 +63,24 @@ pub(crate) fn number(root: &Path, session: &Session) -> Result<usize, Error> {
     if let Some(i) = all.iter().position(|s| s == session) {
         return Ok(i);
     }
-    refuse_other(&all, &session.same)?;
+    refuse_other(&all, session)?;
     all.push(session.clone());
     write_whole(&root.join(SESSIONS_FILE), &serde_json::to_vec_pretty(&all)?)?;
     Ok(all.len() - 1)
 }
 
 /// Refuse to go on with a dataset that was recorded with something else.
-pub(crate) fn refuse_other(all: &[Session], same: &Value) -> Result<(), Error> {
-    let differs = all
-        .last()
-        .map_or(Vec::new(), |s| differences(&s.same, same));
+pub(crate) fn refuse_other(all: &[Session], now: &Session) -> Result<(), Error> {
+    let cameras = |s: &Session| -> Value {
+        let set = |c: &CameraSpec| format!("{}x{} at {}", c.width, c.height, c.fps);
+        let all = s.cameras.iter().map(|c| (c.name.clone(), set(c).into()));
+        Value::Object(all.collect())
+    };
+    let differs = all.last().map_or(Vec::new(), |was| {
+        let mut out = differences(&cameras(was), &cameras(now));
+        out.extend(differences(&was.same, &now.same));
+        out
+    });
     if differs.is_empty() {
         Ok(())
     } else {
@@ -133,13 +145,13 @@ mod tests {
         let root = folder("sessions");
         fs::create_dir(root.join("meta")).unwrap();
         assert_eq!(read(&root).unwrap(), []);
-        let one = Session::begin(&json!({"id": 1}), &json!("a"));
-        let two = Session::begin(&json!({"id": 1}), &json!("b"));
+        let one = Session::begin(&[], &json!({"id": 1}), &json!("a"));
+        let two = Session::begin(&[], &json!({"id": 1}), &json!("b"));
         for (session, number_) in [(&one, 0), (&one, 0), (&two, 1), (&one, 0)] {
             assert_eq!(number(&root, session).unwrap(), number_);
         }
         assert_eq!(read(&root).unwrap(), [one, two]);
-        let other = Session::begin(&json!({"id": 2}), &json!("a"));
+        let other = Session::begin(&[], &json!({"id": 2}), &json!("a"));
         let e = number(&root, &other).unwrap_err().to_string();
         assert!(e.contains("id: was 1, now 2"), "{e}");
         fs::write(root.join(SESSIONS_FILE), "{").unwrap();

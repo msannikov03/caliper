@@ -22,46 +22,8 @@ pub(crate) enum Event {
     /// The names in this directory are on the disk.
     SyncedDir(PathBuf),
     Renamed(PathBuf, PathBuf),
-}
-
-#[cfg(test)]
-pub(crate) mod hook {
-    use super::Event;
-    use std::cell::RefCell;
-
-    type Refuse = Box<dyn FnMut(&Event) -> bool>;
-    type Seen = Box<dyn FnMut(&Event)>;
-    thread_local! {
-        static REFUSE: RefCell<Option<Refuse>> = const { RefCell::new(None) };
-        static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
-    }
-
-    /// Fail every operation of this thread that `f` picks, before it happens.
-    pub(crate) fn refuse(f: impl FnMut(&Event) -> bool + 'static) {
-        REFUSE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-    }
-
-    /// Call `f` after every operation of this thread.
-    pub(crate) fn seen(f: impl FnMut(&Event) + 'static) {
-        SEEN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-    }
-
-    pub(crate) fn clear() {
-        REFUSE.with(|h| *h.borrow_mut() = None);
-        SEEN.with(|h| *h.borrow_mut() = None);
-    }
-
-    pub(super) fn is_refused(event: &Event) -> bool {
-        REFUSE.with(|h| h.borrow_mut().as_mut().is_some_and(|f| f(event)))
-    }
-
-    pub(super) fn report(event: &Event) {
-        SEEN.with(|h| {
-            if let Some(f) = h.borrow_mut().as_mut() {
-                f(event);
-            }
-        });
-    }
+    /// The second path is another name of the first.
+    Linked(PathBuf, PathBuf),
 }
 
 /// Do `op`, letting the tests refuse it before and look at the disk after.
@@ -72,7 +34,9 @@ fn step(event: impl FnOnce() -> Event, op: impl FnOnce() -> io::Result<()>) -> i
         if hook::is_refused(&event) {
             return Err(io::Error::other(format!("refused by the test: {event:?}")));
         }
-        op()?;
+        if !hook::is_flush_off(&event) {
+            op()?;
+        }
         hook::report(&event);
         Ok(())
     }
@@ -99,14 +63,22 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// flush. Recording there must still work, so that is not a failure; a real
 /// I/O error is.
 fn unless_unsupported(result: io::Result<()>) -> io::Result<()> {
+    // What the system says for "not on this filesystem", where std has no
+    // `ErrorKind` for it: ENOTTY, and EOPNOTSUPP under its various numbers.
+    let codes: &[i32] = if cfg!(target_vendor = "apple") {
+        &[25, 45, 102]
+    } else if cfg!(target_os = "linux") {
+        &[25, 95]
+    } else {
+        &[]
+    };
     match result {
         Err(e)
             if matches!(
                 e.kind(),
                 io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) || (cfg!(unix) && e.raw_os_error() == Some(25)) =>
+            ) || e.raw_os_error().is_some_and(|c| codes.contains(&c)) =>
         {
-            // 25 = ENOTTY, what a filesystem without F_FULLFSYNC may answer
             Ok(())
         }
         other => other,
@@ -211,9 +183,86 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// Give `src` the second name `dst` without reading it (a hard link), or copy
 /// it where the filesystem has no hard links. Returns true if it was copied.
 pub(crate) fn link_or_copy(src: &Path, dst: &Path) -> io::Result<bool> {
-    if fs::hard_link(src, dst).is_ok() {
+    let linked = step(
+        || Event::Linked(src.to_path_buf(), dst.to_path_buf()),
+        || fs::hard_link(src, dst),
+    );
+    if linked.is_ok() {
         return Ok(false);
     }
     fs::copy(src, dst)?;
     Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) mod hook {
+    use super::Event;
+    use std::cell::{Cell, RefCell};
+
+    type Refuse = Box<dyn FnMut(&Event) -> bool>;
+    type Seen = Box<dyn FnMut(&Event)>;
+    thread_local! {
+        static REFUSE: RefCell<Option<Refuse>> = const { RefCell::new(None) };
+        static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+        static NO_FLUSH: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Report the syncs of this thread without flushing the disk: thousands of
+    /// commits are checked, and none of the checks can see a flush.
+    pub(crate) fn no_flush() {
+        NO_FLUSH.set(true);
+    }
+
+    pub(super) fn is_flush_off(event: &Event) -> bool {
+        NO_FLUSH.get() && matches!(event, Event::SyncedFile(_) | Event::SyncedDir(_))
+    }
+
+    /// Fail every operation of this thread that `f` picks, before it happens.
+    pub(crate) fn refuse(f: impl FnMut(&Event) -> bool + 'static) {
+        REFUSE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    /// Call `f` after every operation of this thread.
+    pub(crate) fn seen(f: impl FnMut(&Event) + 'static) {
+        SEEN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(crate) fn clear() {
+        REFUSE.with(|h| *h.borrow_mut() = None);
+        SEEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(super) fn is_refused(event: &Event) -> bool {
+        REFUSE.with(|h| h.borrow_mut().as_mut().is_some_and(|f| f(event)))
+    }
+
+    pub(super) fn report(event: &Event) {
+        SEEN.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(event);
+            }
+        });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_that_cannot_flush_is_fine_and_one_that_fails_is_not() {
+        let unsupported = if cfg!(target_vendor = "apple") {
+            45
+        } else {
+            95
+        };
+        let einval = 22;
+        for code in [unsupported, einval] {
+            unless_unsupported(Err(io::Error::from_raw_os_error(code))).unwrap();
+        }
+        let (eio, enospc) = (5, 28);
+        for code in [eio, enospc] {
+            unless_unsupported(Err(io::Error::from_raw_os_error(code))).unwrap_err();
+        }
+    }
 }

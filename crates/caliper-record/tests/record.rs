@@ -52,6 +52,8 @@ struct Rig {
     stop: Arc<AtomicBool>,
     /// The arm answers while this is set.
     arm_on: Arc<AtomicBool>,
+    /// It is given new goals while this is set.
+    goals_on: Arc<AtomicBool>,
     /// What really happened: each reading's first joint, each picture's number
     /// (one list per camera), and when.
     truth: Arc<Mutex<Vec<Happened>>>,
@@ -60,14 +62,21 @@ struct Rig {
 
 impl Rig {
     fn new(recorder: &Recorder, faults: &[(&str, &[VirtualFault])]) -> Self {
+        Self::late(recorder, faults, Duration::ZERO)
+    }
+
+    /// Every picture arrives `late` after it was taken.
+    fn late(recorder: &Recorder, faults: &[(&str, &[VirtualFault])], late: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let arm_on = Arc::new(AtomicBool::new(true));
+        let goals_on = Arc::new(AtomicBool::new(true));
         let mut threads = Vec::new();
         let truth = Arc::new(Mutex::new(vec![
             Vec::new();
             1 + recorder.config().cameras.len()
         ]));
         let (arm, off, on) = (recorder.arm(), stop.clone(), arm_on.clone());
+        let goals = goals_on.clone();
         let log = truth.clone();
         threads.push(std::thread::spawn(move || {
             let begin = Instant::now();
@@ -84,7 +93,9 @@ impl Rig {
                     arm.reading(asked, got, &q);
                     log.lock().unwrap()[0].push((f64::from(q[0]), got));
                     let goal = q.map(|v| v + 1.0);
-                    arm.goal(Instant::now(), &goal, &goal.map(|v| v + 0.25));
+                    if goals.load(Relaxed) {
+                        arm.goal(Instant::now(), &goal, &goal.map(|v| v + 0.25));
+                    }
                 }
                 let next = begin + Duration::from_millis(10 * k);
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -103,11 +114,19 @@ impl Rig {
             };
             let mut camera = VirtualCamera::open(&format!("virtual:{i}"), format, faults).unwrap();
             let (off, log) = (stop.clone(), truth.clone());
+            let (out, on_their_way) = std::sync::mpsc::channel::<caliper_camera::Image>();
+            threads.push(std::thread::spawn(move || {
+                for p in on_their_way {
+                    let wait = (p.taken + late).saturating_duration_since(Instant::now());
+                    std::thread::sleep(wait);
+                    tap.picture(p.taken, p.seq, p.jpeg);
+                }
+            }));
             threads.push(std::thread::spawn(move || {
                 while !off.load(Relaxed) {
                     if let Ok(p) = camera.next(Duration::from_millis(100)) {
                         log.lock().unwrap()[i + 1].push((p.seq as f64, p.taken));
-                        tap.picture(p.taken, p.seq, p.jpeg);
+                        out.send(p).unwrap();
                     }
                 }
             }));
@@ -115,6 +134,7 @@ impl Rig {
         let rig = Self {
             stop,
             arm_on,
+            goals_on,
             truth,
             threads,
         };
@@ -197,9 +217,13 @@ fn two_sittings_make_one_good_dataset() {
     r.close().unwrap();
     assert_eq!(takes_on_disk(&root), 0);
 
-    // another day
+    // another day. A recorder that worked otherwise was killed here: its
+    // frames would shift LeRobot's if they stayed where they are
+    let stray = root.join("data/chunk-000/file-009.parquet");
+    std::fs::copy(root.join("data/chunk-000/file-000.parquet"), &stray).unwrap();
     let r = Recorder::open(config(&root, &["front", "wrist"])).unwrap();
     assert_eq!(r.episodes(), 2);
+    assert!(!stray.exists() && stray.with_extension("parquet.orphan").is_file());
     {
         let _rig = Rig::new(&r, &[]);
         let take = record(&r, "place the cube", 1.0);
@@ -211,7 +235,7 @@ fn two_sittings_make_one_good_dataset() {
     let d = DatasetReader::open(&root).unwrap();
     assert_eq!(d.total_episodes(), 3);
     assert_eq!(d.tasks(), ["pick the cube", "place the cube"]);
-    for (e, session) in [(0, 0.0), (1, 0.0), (2, 1.0)] {
+    for (e, session, take) in [(0, 0.0, 1.0), (1, 0.0, 2.0), (2, 1.0, 1.0)] {
         let ep = d.read_episode(e).unwrap();
         let col = |name: &str| ep.features[name].clone();
         let (state, action) = (col("observation.state"), col("action"));
@@ -222,15 +246,15 @@ fn two_sittings_make_one_good_dataset() {
                 assert!((action[k][j] - state[k][j] - 1.0).abs() < 1e-4, "{e} {k}");
                 assert!((requested[k][j] - action[k][j] - 0.25).abs() < 1e-4);
             }
-            // session, state's age, goal's delay, one age per camera
+            // session, take, state's age, goal's delay, one age per camera
             let t = &timing[k];
-            assert_eq!((t[0], t.len()), (session, 5));
+            assert_eq!((t[0], t[1], t.len()), (session, take, 6));
             assert!(
-                (0.0..50.0).contains(&t[1]) && (0.0..10.0).contains(&t[2]),
+                (0.0..50.0).contains(&t[2]) && (0.0..10.0).contains(&t[3]),
                 "{t:?}"
             );
             assert!(
-                (0.0..80.0).contains(&t[3]) && (0.0..80.0).contains(&t[4]),
+                (0.0..80.0).contains(&t[4]) && (0.0..80.0).contains(&t[5]),
                 "{t:?}"
             );
         }
@@ -329,6 +353,92 @@ fn an_arm_that_goes_silent_or_limp_spoils_the_take() {
         e.contains("holds no goal") || e.contains("nothing is coming from arm"),
         "{e}"
     );
+}
+
+#[test]
+fn an_arm_that_only_holds_records_the_goal_it_had_before_the_take() {
+    let root = folder("holds").join("set");
+    let r = Recorder::open(config(&root, &[])).unwrap();
+    let rig = Rig::new(&r, &[]);
+    rig.goals_on.store(false, Relaxed);
+    std::thread::sleep(Duration::from_millis(50));
+    let t = Instant::now();
+    r.arm().goal(t, &[7.0, 8.0], &[7.5, 8.5]);
+    let take = record(&r, "hold still", 0.3);
+    assert_eq!(take.faults, vec![]);
+    r.keep(take.id, false).unwrap();
+    saved(&r, take.id);
+    let ep = DatasetReader::open(&root).unwrap().read_episode(0).unwrap();
+    assert!(ep.len() > 5);
+    assert!(ep.features["action"].iter().all(|a| *a == [7.0, 8.0]));
+}
+
+#[test]
+fn pictures_that_arrive_late_are_waited_for() {
+    let root = folder("late").join("set");
+    let r = Recorder::open(config(&root, &["front"])).unwrap();
+    // still on their way when the take ends
+    let _rig = Rig::late(&r, &[], Duration::from_millis(70));
+    for _ in 0..3 {
+        let take = record(&r, "pick", 0.4);
+        assert_eq!(take.faults, vec![]);
+        r.keep(take.id, false).unwrap();
+        let e = saved(&r, take.id);
+        let ep = DatasetReader::open(&root).unwrap().read_episode(e).unwrap();
+        for t in &ep.features["caliper.timing"] {
+            // the newest there was: never older than a picture lasts
+            assert!(t[4] < 34.5, "{t:?}");
+        }
+    }
+}
+
+#[test]
+fn a_take_is_not_kept_under_other_settings() {
+    let root = folder("settings").join("set");
+    let r = Recorder::open(config(&root, &[])).unwrap();
+    let rig = Rig::new(&r, &[]);
+    let good = record(&r, "pick", 0.3);
+    drop((r, rig));
+    let mut swapped = config(&root, &[]);
+    swapped.joints.reverse();
+    let mut faster = config(&root, &[]);
+    faster.fps = 60;
+    for other in [swapped, faster] {
+        let r = Recorder::open(other).unwrap();
+        let take = r.takes().remove(0);
+        assert!(take.faults[0].what.contains("other settings"), "{take:?}");
+        assert!(r.keep(take.id, true).is_err());
+    }
+    // tighter limits do not make a good take bad, nor looser a bad one good
+    let mut tight = config(&root, &[]);
+    tight.limits.reading = 1;
+    let r = Recorder::open(tight).unwrap();
+    assert_eq!(r.takes()[0].rows, good.rows);
+    assert_eq!(r.takes()[0].faults, vec![]);
+}
+
+#[test]
+fn a_dataset_that_does_not_say_what_it_was_recorded_with_is_refused() {
+    let root = folder("unsaid").join("set");
+    let r = Recorder::open(config(&root, &["front"])).unwrap();
+    {
+        let _rig = Rig::new(&r, &[]);
+        let take = record(&r, "pick", 0.3);
+        r.keep(take.id, false).unwrap();
+    }
+    r.close().unwrap();
+    // the camera set to another rate
+    let mut other = config(&root, &["front"]);
+    other.cameras[0].fps = 60;
+    let e = Recorder::open(other).err().unwrap().to_string();
+    assert!(
+        e.contains("front: was \"160x120 at 30\", now \"160x120 at 60\""),
+        "{e}"
+    );
+    let sessions = root.join("meta/caliper_sessions.json");
+    std::fs::rename(&sessions, sessions.with_extension("away")).unwrap();
+    let e = Recorder::open(config(&root, &["front"]));
+    assert!(e.err().unwrap().to_string().contains("is missing"));
 }
 
 #[test]
@@ -457,7 +567,9 @@ fn every_row_shows_what_there_was_at_its_time() {
         );
     }
     let begin = truth[0][0].1;
-    for (source, column) in [(0, 1), (1, 3), (2, 4)] {
+    // the arm's first row: every source has to be on this same grid
+    let mut origin = None;
+    for (source, column) in [(0, 2), (1, 4), (2, 5)] {
         assert_eq!(shown[source].len(), ep.len());
         // when what the row shows happened, plus the age it says that had, is
         // the row's own time: 1/30 s apart, all through the take
@@ -480,8 +592,9 @@ fn every_row_shows_what_there_was_at_its_time() {
             );
             row
         };
-        for k in 1..ep.len() {
-            let gap = at(k) - at(0) - k as f64 / 30.0;
+        let origin = *origin.get_or_insert_with(|| at(0));
+        for k in 0..ep.len() {
+            let gap = at(k) - origin - k as f64 / 30.0;
             assert!(gap.abs() < 2e-5, "source {source} row {k}: {gap}");
         }
     }
@@ -496,9 +609,13 @@ fn child() {
     };
     let r = Recorder::open(config(Path::new(&root), &["front"])).unwrap();
     let _rig = Rig::new(&r, &[]);
+    let life = std::env::var("CALIPER_CHILD_LIFE").unwrap();
     println!("ready");
     for k in 0.. {
-        let take = record(&r, &format!("task {k}"), 0.2);
+        let task = format!("life {life} take {k}");
+        let take = record(&r, &task, 0.2);
+        // it is on disk: from here on it may not be lost
+        println!("done {task}");
         r.keep(take.id, true).unwrap();
         if k % 2 == 0 {
             saved(&r, take.id);
@@ -512,10 +629,12 @@ fn killed_at_any_moment() {
     let one = |n: u64| {
         let root = dir.join(format!("set-{n}"));
         // three lives, each ended without warning
+        let mut done = Vec::new();
         for life in 0..3 {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "child", "--ignored", "--nocapture"])
                 .env("CALIPER_CHILD_ROOT", &root)
+                .env("CALIPER_CHILD_LIFE", life.to_string())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -531,6 +650,8 @@ fn killed_at_any_moment() {
             std::thread::sleep(Duration::from_millis(250 + n * 61 + life * 97));
             child.kill().unwrap();
             child.wait().unwrap();
+            let said = said.lines().map_while(Result::ok);
+            done.extend(said.filter_map(|l| Some(l.split_once("done ")?.1.to_string())));
             // whatever there is of the dataset opens, and is whole
             if root.join("meta/info.json").is_file() {
                 check_whole(&root);
@@ -540,7 +661,6 @@ fn killed_at_any_moment() {
         let before = r.episodes();
         // what was left is there to keep, each once
         let left: Vec<Take> = r.takes().into_iter().filter(|t| t.rows > 0).collect();
-        assert!(before + left.len() >= 3, "{before} {left:?}");
         for t in &left {
             r.keep(t.id, true).unwrap();
         }
@@ -551,20 +671,15 @@ fn killed_at_any_moment() {
         check_whole(&root);
         let d = DatasetReader::open(&root).unwrap();
         assert_eq!(d.total_episodes(), before + left.len());
-        // no demonstration twice
-        let mut firsts: Vec<Vec<u32>> = (0..d.total_episodes())
-            .map(|e| {
-                let ep = d.read_episode(e).unwrap();
-                ep.features["observation.state"]
-                    .concat()
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect()
-            })
-            .collect();
-        firsts.sort();
-        firsts.dedup();
-        assert_eq!(firsts.len(), d.total_episodes());
+        // every take that was ended is an episode now, and none is so twice
+        // (the one each life was cut off in is here as well)
+        let mut tasks: Vec<String> = d.episodes().iter().flat_map(|e| e.tasks.clone()).collect();
+        tasks.sort();
+        for t in &done {
+            assert!(tasks.binary_search(t).is_ok(), "{t} is lost: {tasks:?}");
+        }
+        assert!(tasks.windows(2).all(|w| w[0] != w[1]), "twice: {tasks:?}");
+        assert!(tasks.len() <= done.len() + 3, "{done:?} {tasks:?}");
     };
     std::thread::scope(|s| {
         for n in 0..6 {
@@ -583,11 +698,20 @@ fn check_whole(root: &Path) {
                 "videos/{key}/chunk-{:03}/file-{:03}.mp4",
                 span.chunk_index, span.file_index
             ));
+            // its boxes fill it to the last byte, the index among them
             let bytes = std::fs::read(&mp4).unwrap();
-            assert!(
-                bytes.windows(4).any(|w| w == b"moov"),
-                "{mp4:?} is not whole"
-            );
+            let (mut at, mut names) = (0, Vec::new());
+            while at < bytes.len() {
+                let number = |from: usize, n: usize| {
+                    let part = &bytes[from..from + n];
+                    part.iter().fold(0, |a, b| a << 8 | usize::from(*b))
+                };
+                names.push(String::from_utf8_lossy(&bytes[at + 4..at + 8]).to_string());
+                let size = number(at, 4);
+                at += if size == 1 { number(at + 8, 8) } else { size };
+            }
+            assert_eq!(at, bytes.len(), "{mp4:?} is not whole");
+            assert_eq!(names.last().unwrap(), "moov", "{mp4:?}: {names:?}");
         }
     }
     let report = analyze(root, AnalyzeOptions::default()).unwrap();

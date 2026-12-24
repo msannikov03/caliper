@@ -22,7 +22,9 @@
 //! crate encodes no video), and hand the writer each episode's slot in the
 //! `videos/{key}/chunk-XXX/file-XXX.mp4` layout via
 //! [`register_episode_video`](DatasetWriter::register_episode_video) plus the
-//! pixel stats via [`set_video_stats`](DatasetWriter::set_video_stats). The
+//! pixel stats, per episode
+//! ([`set_episode_video_stats`](DatasetWriter::set_episode_video_stats)) or for
+//! the whole dataset ([`set_video_stats`](DatasetWriter::set_video_stats)). The
 //! writer then owns everything `meta/` needs: the four `videos/{key}/*`
 //! episode columns, the `dtype: "video"` `info.json` entry with its container
 //! `info` sub-dict, and `video_path` — and it verifies at
@@ -1087,7 +1089,6 @@ impl DatasetWriter {
             quantiles,
             episode_schema: schema,
             source_rows: Some(table.rows()?),
-            data_schema: append::data_schema(reader)?,
             ..Prior::default()
         };
         let mut writer = Self::start(root.to_path_buf(), spec, prior);
@@ -1315,9 +1316,9 @@ impl DatasetWriter {
         info.splits.clear();
         let path = self.root.join("meta/info.json");
         fsops::write_partial(&path, &json_bytes(&info)?, true)?;
-        publish(&path, true)?;
+        publish(&path, false)?;
         self.published = Some(0);
-        Ok(())
+        Ok(fsops::sync_dir(fsops::parent(&path))?)
     }
 
     /// Number of episodes in the dataset: those saved so far plus, after
@@ -1487,8 +1488,13 @@ impl DatasetWriter {
             }
         }
         publish(&staged.stats, false)?;
-        publish(&staged.info, durable)?;
+        publish(&staged.info, false)?;
+        // Noted before the sync: whether or not that works, this is what
+        // `check_unchanged` will find.
         self.published = Some(self.total_episodes() as u64);
+        if durable {
+            fsops::sync_dir(fsops::parent(&staged.info))?;
+        }
         self.dirty = false;
         lost.map_or(Ok(()), Err)
     }
@@ -1735,14 +1741,20 @@ impl DatasetWriter {
                     let FeatureKind::Vector { dim, .. } = &feat.kind else {
                         unreachable!("buffer kind matches spec kind by construction");
                     };
-                    let mut b = FixedSizeListBuilder::new(Float32Builder::new(), *dim as i32);
-                    for row in buf.chunks_exact(*dim) {
-                        for &x in row {
-                            b.values().append_value(x);
+                    // LeRobot declares a shape-[1] feature as a plain number
+                    // and cannot load a list of one in its place.
+                    if *dim == 1 {
+                        Arc::new(Float32Array::from(buf.clone()))
+                    } else {
+                        let mut b = FixedSizeListBuilder::new(Float32Builder::new(), *dim as i32);
+                        for row in buf.chunks_exact(*dim) {
+                            for &x in row {
+                                b.values().append_value(x);
+                            }
+                            b.append(true);
                         }
-                        b.append(true);
+                        Arc::new(b.finish())
                     }
-                    Arc::new(b.finish())
                 }
                 // lerobot's `dtype: "image"` storage — the HF `datasets.Image`
                 // arrow layout: `struct<bytes: binary, path: string>` (field

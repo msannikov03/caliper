@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// min/max/mean/std per element of one feature, plus the sample count.
 /// Serializes to the `{"min": [...], ..., "count": [n]}` shape lerobot writes.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FeatureStats {
     pub min: Vec<f64>,
     pub max: Vec<f64>,

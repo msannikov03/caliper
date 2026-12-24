@@ -7,21 +7,21 @@
 //! encodes the kept takes and commits them, while the next one is recorded.
 
 use crate::Error;
-use crate::align::{Aligned, Events, Fault, Goal, Limits, SECOND, Source, Stamp, align};
+use crate::align::{Aligned, Events, Fault, Limits, SECOND, Source, Stamp, align};
 use crate::encode::{self, encode};
-use crate::live::{ArmTap, CameraTap, Health, Line, Message, Rates};
+use crate::live::{ArmTap, Beginning, CameraTap, Health, Line, Message, QUEUE, Rates};
 use crate::session::{self, Session};
 use crate::take::{self, Pictures, Stage, TakeInfo, TakeWriter};
 use caliper_dataset::{DatasetReader, DatasetSpec, DatasetWriter, FeatureSpec};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The state's feature, the action's, and Caliper's own two.
 const STATE: &str = "observation.state";
@@ -29,11 +29,17 @@ const ACTION: &str = "action";
 /// The goal asked for, before the safety gate and the servo's rounding. Not
 /// named `action.…`: LeRobot takes every such feature for one to predict.
 pub const REQUESTED: &str = "caliper.requested";
-/// Per row: which session it is from, and how old each source was.
+/// Per row: which session and take it is from, and how old each source was.
 pub const TIMING: &str = "caliper.timing";
 
+/// How long after a take's end its last pictures may still arrive.
+const LAST_WORDS: Stamp = SECOND / 2;
+
+/// What is wrong with a source that did not speak again after the end.
+const NOTHING_MORE: &str = "nothing more came from it";
+
 /// One camera of the recording.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraSpec {
     /// Its name in the dataset: `observation.images.<name>`.
     pub name: String,
@@ -99,23 +105,24 @@ pub struct Take {
 
 /// What the logging thread is told.
 pub(crate) enum Order {
-    Start {
-        writer: Box<TakeWriter>,
-        reply: SyncSender<()>,
-    },
+    Start(Box<TakeWriter>, Beginning),
+    /// The take ends at this moment. The logger still waits for what happened
+    /// before it, and then puts it in [`Shared::finished`].
     Stop {
         at: Stamp,
-        reply: SyncSender<Option<(PathBuf, TakeInfo)>>,
     },
-    End,
 }
 
 struct Shared {
     takes: BTreeMap<u64, Take>,
+    /// The next take's number: never one used before in this session.
+    next: u64,
     health: Health,
     episodes: usize,
-    /// The take being recorded, and since when.
-    recording: Option<(u64, Stamp)>,
+    /// The take being recorded, until it has been judged.
+    recording: Option<u64>,
+    /// It is all on disk, and waits to be judged.
+    finished: Option<(PathBuf, TakeInfo)>,
 }
 
 /// See the [module docs](self).
@@ -173,7 +180,9 @@ impl Config {
             if c.name == "arm" || c.name == "disk" {
                 return bad(format!("a camera cannot be called {:?}", c.name));
             }
-            if self.cameras[..i].iter().any(|o| o.name == c.name) {
+            // (many disks take Front and front for one file)
+            let same = |o: &CameraSpec| o.name.eq_ignore_ascii_case(&c.name);
+            if self.cameras[..i].iter().any(same) {
                 return bad(format!("two cameras are called {:?}", c.name));
             }
             if c.fps == 0 || c.width < 16 || c.height < 16 || c.width % 2 + c.height % 2 != 0 {
@@ -203,6 +212,7 @@ impl Config {
     fn timing_names(&self) -> Vec<String> {
         let mut names = vec![
             "session".to_string(),
+            "take".into(),
             "state_age_ms".into(),
             "goal_delay_ms".into(),
         ];
@@ -245,12 +255,15 @@ impl Recorder {
         config.check()?;
         let takes_dir = takes_dir(&config.root)?;
         fs::create_dir_all(&takes_dir)?;
+        take::sync_dir(takes_dir.parent().unwrap_or(Path::new(".")))?;
         let guard = File::create(takes_dir.join("lock"))?;
         if guard.try_lock().is_err() {
             return Err(Error::Busy(config.root.clone()));
         }
 
-        session::refuse_other(&session::read(&config.root)?, &config.same)?;
+        let session = Session::begin(&config.cameras, &config.same, &config.notes);
+        let sessions = session::read(&config.root)?;
+        session::refuse_other(&sessions, &session)?;
         let mut found = Vec::new();
         for entry in fs::read_dir(&takes_dir)? {
             let dir = entry?.path();
@@ -264,12 +277,19 @@ impl Recorder {
         };
         let writer = open_dataset(&config, &takes_dir, found.iter().any(saving))?;
         let episodes = writer.as_ref().map_or(0, DatasetWriter::total_episodes);
+        if episodes > 0 && sessions.is_empty() {
+            return Err(Error::Config(format!(
+                "{} does not say what it was recorded with: {} is missing",
+                config.root.display(),
+                session::SESSIONS_FILE
+            )));
+        }
 
         let mut takes = BTreeMap::new();
         for (id, info, dir) in found {
             if let Ok(info) = &info
                 && let Some(episode) = info.episode.filter(|e| *e < episodes)
-                && is_episode(&config, &dir, info, episode)
+                && is_episode(&config.root, &sessions, info, id, episode)?
             {
                 // killed after it was saved, before its folder was cleared
                 fs::remove_dir_all(&dir)?;
@@ -278,10 +298,12 @@ impl Recorder {
             takes.insert(id, leftover(&config, &dir, info, id));
         }
         let shared = Arc::new(Mutex::new(Shared {
+            next: takes.keys().next_back().map_or(1, |id| id + 1),
             takes,
             health: Health::default(),
             episodes,
             recording: None,
+            finished: None,
         }));
 
         let (line, events) = Line::new(config.cameras.len());
@@ -304,7 +326,7 @@ impl Recorder {
                 .spawn(move || saver.run(&orders))?
         };
         Ok(Self {
-            session: Session::begin(&config.same, &config.notes),
+            session,
             config,
             takes_dir,
             line,
@@ -341,6 +363,7 @@ impl Recorder {
 
     /// Every take that is not yet an episode, and those saved since opening.
     pub fn takes(&self) -> Vec<Take> {
+        self.settle();
         lock(&self.shared).takes.values().cloned().collect()
     }
 
@@ -356,7 +379,7 @@ impl Recorder {
         if task.is_empty() {
             return Err(Error::Refused("say what the task is first".into()));
         }
-        let start = self.line.now();
+        self.settle();
         let id = {
             let mut shared = lock(&self.shared);
             if shared.recording.is_some() {
@@ -371,17 +394,18 @@ impl Recorder {
                 };
                 return Err(Error::Refused(format!("nothing is coming from {who}")));
             }
-            if !shared.health.commanded {
+            if !self.line.commanded() {
                 let what =
                     "the arm holds no goal, so there is no action to record: enable it first";
                 return Err(Error::Refused(what.into()));
             }
-            let id = shared.takes.keys().next_back().map_or(1, |id| id + 1);
-            shared.recording = Some((id, start));
+            let id = shared.next;
+            shared.next += 1;
+            shared.recording = Some(id);
             shared.takes.insert(id, blank(id, task, State::Recording));
             id
         };
-        self.begin(id, task, start).inspect_err(|_| {
+        self.begin(id, task).inspect_err(|_| {
             let mut shared = lock(&self.shared);
             shared.recording = None;
             shared.takes.remove(&id);
@@ -389,47 +413,69 @@ impl Recorder {
         Ok(id)
     }
 
-    fn begin(&self, id: u64, task: &str, start: Stamp) -> Result<(), Error> {
+    fn begin(&self, id: u64, task: &str) -> Result<(), Error> {
         let info = TakeInfo {
             task: task.into(),
             stage: Stage::Recording,
             session: self.session.clone(),
-            cameras: self.config.cameras.iter().map(|c| c.name.clone()).collect(),
-            start,
+            fps: self.config.fps,
+            joints: self.config.joints.clone(),
+            limits: self.config.limits,
+            start: self.line.now(),
             stop: None,
             episode: None,
             faults: vec![],
         };
-        let writer = Box::new(TakeWriter::create(take_dir(&self.takes_dir, id), info)?);
-        let (reply, started) = sync_channel(1);
-        if !self.line.order(Order::Start { writer, reply }) {
-            return Err(Error::Stuck);
+        let dir = take_dir(&self.takes_dir, id);
+        let writer = Box::new(TakeWriter::create(dir.clone(), info)?);
+        if self.line.order(Order::Start(writer, Beginning::default())) {
+            return Ok(());
         }
-        started
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| Error::Stuck)
+        // it never began
+        fs::remove_dir_all(dir)?;
+        Err(Error::Stuck)
     }
 
     /// End the take, and say what it is worth. Nothing is saved yet:
-    /// [`keep`](Self::keep) or [`discard`](Self::discard) it.
+    /// [`keep`](Self::keep) or [`discard`](Self::discard) it. Takes as long as
+    /// the last pictures from before this moment need to arrive.
+    ///
+    /// Fails if the disk has not taken it all after ten seconds; the take then
+    /// ends by itself, in [`takes`](Self::takes), as soon as it has.
     pub fn stop(&self) -> Result<Take, Error> {
-        let Some((id, _)) = lock(&self.shared).recording else {
-            return Err(Error::Refused("no take is being recorded".into()));
-        };
-        let (reply, stopped) = sync_channel(1);
         let at = self.line.now();
-        if !self.line.order(Order::Stop { at, reply }) {
+        let id = lock(&self.shared)
+            .recording
+            .ok_or_else(|| Error::Refused("no take is being recorded".into()))?;
+        if !self.line.order(Order::Stop { at }) {
             return Err(Error::Stuck);
         }
-        let (dir, info) = stopped
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| Error::Stuck)?
-            .ok_or(Error::Stuck)?;
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(10) {
+            self.settle();
+            let shared = lock(&self.shared);
+            if shared.recording != Some(id)
+                && let Some(take) = shared.takes.get(&id)
+            {
+                return Ok(take.clone());
+            }
+            drop(shared);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err(Error::Stuck)
+    }
+
+    /// Judge the take that has ended, if one has.
+    fn settle(&self) {
+        let mut shared = lock(&self.shared);
+        let (Some(id), Some((dir, info))) = (shared.recording, shared.finished.take()) else {
+            return;
+        };
+        drop(shared);
         let take = judge(&self.config, &dir, &info, id);
         let mut shared = lock(&self.shared);
         shared.recording = None;
-        shared.takes.insert(id, take.clone());
-        Ok(take)
+        shared.takes.insert(id, take);
     }
 
     /// Make a take an episode, in the background; see its [`State`]. A bad one
@@ -474,7 +520,7 @@ impl Recorder {
     fn end(&mut self) -> Result<(), Error> {
         self.save = None;
         if let Some(logger) = self.logger.take() {
-            self.line.order(Order::End);
+            self.line.end();
             let _ = logger.join();
         }
         match self.saver.take().map(JoinHandle::join) {
@@ -509,11 +555,15 @@ fn decided(shared: &mut Shared, id: u64) -> Result<&mut Take, Error> {
 
 /// The rows of a take, and all that is wrong with it.
 fn rows_of(config: &Config, dir: &Path, info: &TakeInfo) -> Result<(Events, Aligned), Error> {
-    let cameras: Vec<&String> = config.cameras.iter().map(|c| &c.name).collect();
-    if info.cameras.iter().ne(cameras.iter().copied()) {
+    let now = (&config.joints, config.fps, &config.cameras);
+    if (&info.joints, info.fps, &info.session.cameras) != now {
+        let cameras = info.session.cameras.iter();
+        let cameras = cameras.map(|c| format!("{} {}x{} at {}", c.name, c.width, c.height, c.fps));
         return Err(Error::Refused(format!(
-            "it was recorded with other cameras ({})",
-            info.cameras.join(", ")
+            "it was recorded with other settings: {} rows a second of {}; {}",
+            info.fps,
+            info.joints.join(", "),
+            cameras.collect::<Vec<_>>().join(", ")
         )));
     }
     let events = take::read_events(dir, info)?;
@@ -526,14 +576,16 @@ fn rows_of(config: &Config, dir: &Path, info: &TakeInfo) -> Result<(Events, Alig
             .filter_map(|p| p.last().map(|p| p.taken))
             .fold(last, Stamp::min)
     });
-    let mut aligned = align(
-        &events,
-        &config.sources(),
-        config.fps,
-        &config.limits,
-        info.start,
-        stop,
-    );
+    let start = match info.stop {
+        Some(_) => info.start,
+        // (it began a little later than its file says)
+        None => events
+            .readings
+            .first()
+            .map_or(info.start, |r| r.got.max(info.start)),
+    };
+    let sources = config.sources();
+    let mut aligned = align(&events, &sources, info.fps, &info.limits, start, stop);
     let n = config.joints.len();
     let sizes = events.readings.iter().map(|r| r.state.len()).chain(
         events
@@ -546,18 +598,27 @@ fn rows_of(config: &Config, dir: &Path, info: &TakeInfo) -> Result<(Events, Alig
             "the arm reported {wrong} joints, the dataset has {n}"
         )));
     }
-    for f in &info.faults {
-        aligned.faults.retain(|a| a.source != f.source);
-        aligned.faults.push(f.clone());
-    }
-    if info.stage == Stage::Recording {
+    if info.stop.is_none() {
         aligned.faults.push(Fault {
             source: "disk".into(),
             at: stop.saturating_sub(info.start) as f64 / SECOND as f64,
             what: "it was cut off: the program ended while it was being recorded".into(),
         });
     }
-    aligned.faults.sort_by(|a, b| a.at.total_cmp(&b.at));
+    // one for each source: before all what was seen to happen, for that says why
+    // (switched off, a full disk), and what the times show before a mere silence
+    // at the end
+    let (last, mut faults): (Vec<Fault>, Vec<Fault>) = info
+        .faults
+        .iter()
+        .cloned()
+        .partition(|f| f.what == NOTHING_MORE);
+    faults.append(&mut aligned.faults);
+    faults.extend(last);
+    let mut seen = std::collections::BTreeSet::new();
+    faults.retain(|f| seen.insert(f.source.clone()));
+    faults.sort_by(|a, b| a.at.total_cmp(&b.at));
+    aligned.faults = faults;
     Ok((events, aligned))
 }
 
@@ -607,16 +668,21 @@ fn leftover(config: &Config, dir: &Path, info: Result<TakeInfo, Error>, id: u64)
     }
 }
 
-/// Whether `episode` of the dataset is this very take.
-fn is_episode(config: &Config, dir: &Path, info: &TakeInfo, episode: usize) -> bool {
-    let same = || -> Result<bool, Error> {
-        let (events, aligned) = rows_of(config, dir, info)?;
-        let data = DatasetReader::open(&config.root)?.read_episode(episode)?;
-        let mine = |r: &crate::align::Row| events.readings[r.reading].state.clone();
-        let mine: Vec<Vec<f32>> = aligned.rows.iter().map(mine).collect();
-        Ok(!mine.is_empty() && data.features.get(STATE) == Some(&mine))
+/// Whether `episode` of the dataset is this very take: its rows say which
+/// session's and which take they are.
+fn is_episode(
+    root: &Path,
+    sessions: &[Session],
+    info: &TakeInfo,
+    id: u64,
+    episode: usize,
+) -> Result<bool, Error> {
+    let Some(session) = sessions.iter().position(|s| *s == info.session) else {
+        return Ok(false);
     };
-    same().unwrap_or(false)
+    let data = DatasetReader::open(root)?.read_episode(episode)?;
+    let first = data.features.get(TIMING).and_then(|t| t.first());
+    Ok(first.is_some_and(|t| t[..2] == [session as f32, id as f32]))
 }
 
 /// The dataset to go on with, or `None`: a new one is made with its first
@@ -665,16 +731,23 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
         .collect();
     let mut rates = Rates::new();
     let mut take: Option<Box<TakeWriter>> = None;
-    // the goal the arm holds, from before the take
-    let mut held: Option<Goal> = None;
+    // when the take is to end, once everything from before that is here
+    let mut stop: Option<Stamp> = None;
+    // per source, how far it has got
+    let mut seen = vec![0; 1 + cameras.len()];
     let mut lost = line.lost();
     let mut looked = 0;
+    // what is in the queue when the recorder closes is still written, but not
+    // what goes on arriving
+    let mut left = QUEUE;
     loop {
+        let ending = line.is_ending();
         let message = events.recv_timeout(Duration::from_millis(20));
         let now = line.now();
         let mut wrote = Ok(());
         match message {
             Ok(Message::Reading(r)) => {
+                seen[0] = r.got;
                 if let Some(w) = &mut take {
                     wrote = w.reading(&r);
                 }
@@ -683,10 +756,8 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
                 if let Some(w) = &mut take {
                     wrote = w.goal(&g);
                 }
-                held = Some(g);
             }
             Ok(Message::Released) => {
-                held = None;
                 if let Some(w) = &mut take {
                     w.fault(arm(w.info().start, now, "it was switched off".into()));
                 }
@@ -702,48 +773,62 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
                 seq,
                 jpeg,
             }) => {
+                seen[cam + 1] = taken;
                 if let Some(w) = &mut take {
                     wrote = w.picture(cam, taken, seq, &jpeg);
                 }
             }
-            Ok(Message::Order(Order::Start { writer, reply })) => {
-                let mut w = writer;
-                if let Some(g) = &held {
-                    wrote = w.goal(g);
-                }
-                lost = line.lost();
+            Ok(Message::Order(Order::Start(mut w, beginning))) => {
+                wrote = w.begin(&beginning);
+                lost = beginning.lost;
                 take = Some(w);
-                let _ = reply.send(());
+                stop = None;
             }
-            Ok(Message::Order(Order::Stop { at, reply })) => {
-                let done = take.take().map(|mut w| {
-                    spoil(&mut w, line, &mut lost, &cameras, at);
-                    let start = w.info().start;
-                    let (dir, mut info, saved) = w.finish(at);
-                    if let Err(e) = saved {
-                        info.faults.retain(|f| f.source != "disk");
-                        info.faults.push(disk(at.saturating_sub(start), &e));
-                    }
-                    (dir, info)
-                });
-                let _ = reply.send(done);
-            }
-            Ok(Message::Order(Order::End)) | Err(RecvTimeoutError::Disconnected) => {
-                if let Some(mut w) = take.take() {
-                    let _ = w.flush();
+            Ok(Message::Order(Order::Stop { at })) => stop = stop.or(Some(at)),
+            Err(RecvTimeoutError::Disconnected) => left = 0,
+            Err(RecvTimeoutError::Timeout) => {
+                if ending {
+                    left = 0;
                 }
-                return;
             }
-            Err(RecvTimeoutError::Timeout) => {}
         }
         if let (Err(e), Some(w)) = (wrote, &mut take) {
             let at = now.saturating_sub(w.info().start);
             w.fault(disk(at, &e));
         }
+        if ending {
+            left = left.saturating_sub(1);
+        }
+        if left == 0 {
+            if let Some(mut w) = take.take() {
+                let _ = w.flush();
+            }
+            return;
+        }
+        if let Some(at) = stop
+            && (seen.iter().all(|t| *t >= at) || now > at + LAST_WORDS)
+            && let Some(mut w) = take.take()
+        {
+            stop = None;
+            spoil(&mut w, line, &mut lost, &cameras, at);
+            let start = w.info().start;
+            for (i, _) in seen.iter().enumerate().filter(|(_, t)| **t < at) {
+                w.fault(Fault {
+                    source: name(&cameras, i).into(),
+                    at: at.saturating_sub(start) as f64 / SECOND as f64,
+                    what: NOTHING_MORE.into(),
+                });
+            }
+            let (dir, mut info, saved) = w.finish(at);
+            if let Err(e) = saved {
+                info.faults.retain(|f| f.source != "disk");
+                info.faults.push(disk(at.saturating_sub(start), &e));
+            }
+            lock(shared).finished = Some((dir, info));
+        }
         if now.saturating_sub(looked) >= SECOND / 20 {
             looked = now;
-            let mut health = rates.health(line, &cameras, &config.limits);
-            health.commanded = held.is_some();
+            let health = rates.health(line, &cameras, &config.limits);
             if let Some(w) = &mut take {
                 spoil(w, line, &mut lost, &cameras, now);
                 let at = now.saturating_sub(w.info().start);
@@ -752,20 +837,20 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
                 }
             }
             let mut shared = lock(shared);
-            if let (Some((id, start)), Some(w)) = (shared.recording, &take) {
+            if let (Some(id), Some(w)) = (shared.recording, &take) {
+                let start = w.info().start;
                 let mut faults = w.info().faults.clone();
                 for source in health.silent().filter(|_| now > start + SECOND / 5) {
-                    if !faults.iter().any(|f| f.source == source) {
-                        faults.push(Fault {
-                            source: source.into(),
-                            at: now.saturating_sub(start) as f64 / SECOND as f64,
-                            what: "it has gone silent".into(),
-                        });
-                    }
+                    faults.push(Fault {
+                        source: source.into(),
+                        at: now.saturating_sub(start) as f64 / SECOND as f64,
+                        what: "it has gone silent".into(),
+                    });
                 }
                 if let Some(t) = shared.takes.get_mut(&id) {
                     t.seconds = now.saturating_sub(start) as f64 / SECOND as f64;
-                    // (a source that comes back has spoilt the take all the same)
+                    // for the person to see at once; how bad it is in truth is
+                    // judged from the times of everything, when it has ended
                     for f in faults {
                         if !t.faults.iter().any(|x| x.source == f.source) {
                             t.faults.push(f);
@@ -776,6 +861,11 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
             shared.health = health;
         }
     }
+}
+
+/// The name of a source: the arm, then the cameras.
+fn name(cameras: &[(String, u32)], source: usize) -> &str {
+    source.checked_sub(1).map_or("arm", |c| &cameras[c].0)
 }
 
 fn arm(start: Stamp, now: Stamp, what: String) -> Fault {
@@ -805,9 +895,8 @@ fn spoil(
     let new = line.lost();
     for (i, (now_lost, before)) in new.iter().zip(&*lost).enumerate() {
         if now_lost > before {
-            let source = i.checked_sub(1).map_or("arm", |c| cameras[c].0.as_str());
             w.fault(Fault {
-                source: source.into(),
+                source: name(cameras, i).into(),
                 at: now.saturating_sub(w.info().start) as f64 / SECOND as f64,
                 what: format!(
                     "{} of its events were lost: the disk did not keep up",
@@ -908,7 +997,12 @@ impl Saver {
         let wide = |v: &[f32]| v.iter().map(|x| f64::from(*x)).collect::<Vec<f64>>();
         for row in &aligned.rows {
             let (r, g) = (&events.readings[row.reading], &events.goals[row.goal]);
-            let mut timing = vec![session as f64, ms(row.at, r.got), ms(g.sent, r.got)];
+            let mut timing = vec![
+                session as f64,
+                id as f64,
+                ms(row.at, r.got),
+                ms(g.sent, r.got),
+            ];
             for (c, p) in row.pictures.iter().enumerate() {
                 timing.push(ms(row.at, events.pictures[c][*p].taken));
             }
@@ -920,8 +1014,154 @@ impl Saver {
             ])?;
         }
         writer.save_episode(&info.task)?;
-        // it is an episode now, and on disk: its folder has done its work
-        fs::remove_dir_all(&dir)?;
+        // it is an episode now, and on disk: its folder has done its work (one
+        // that will not go is known for what it is on the next opening)
+        let _ = fs::remove_dir_all(&dir);
         Ok(episode)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::folder;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    fn config(root: &Path) -> Config {
+        Config {
+            root: root.into(),
+            fps: 30,
+            robot_type: "arm".into(),
+            joints: vec!["a".into()],
+            cameras: vec![],
+            same: json!({}),
+            notes: json!({}),
+            limits: Limits::default(),
+        }
+    }
+
+    /// Run `f` while an arm answers 200 times a second.
+    fn with_arm(r: &Recorder, f: impl FnOnce()) {
+        let on = AtomicBool::new(true);
+        let arm = r.arm();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let t = Instant::now();
+                arm.goal(t, &[1.0], &[1.0]);
+                while on.load(Relaxed) {
+                    let t = Instant::now();
+                    arm.reading(t, t, &[0.0]);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let end = || !r.health().sources.is_empty() && r.health().silent().next().is_none();
+            while !end() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // (the arm's thread must end though `f` fails)
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            on.store(false, Relaxed);
+            done.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_take_that_ends_after_its_caller_gave_up_is_there_all_the_same() {
+        let r = Recorder::open(config(&folder("gave-up").join("set"))).unwrap();
+        with_arm(&r, || {
+            let id = r.start("pick").unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            // as `stop` does, but nobody waits for it
+            assert!(r.line.order(Order::Stop { at: r.line.now() }));
+            let begun = Instant::now();
+            while r.takes()[0].state != State::Waiting {
+                assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", r.takes());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!((r.takes()[0].id, r.takes()[0].faults.len()), (id, 0));
+            // and the next one can begin
+            let next = r.start("pick").unwrap();
+            assert_eq!((r.stop().unwrap().id, next), (next, id + 1));
+            // a number is never used again, though its take is gone
+            r.discard(next).unwrap();
+            assert_eq!(r.start("pick").unwrap(), next + 1);
+            assert!(r.takes().iter().all(|t| t.id != next));
+        });
+    }
+
+    #[test]
+    fn events_that_were_lost_spoil_the_take() {
+        let r = Recorder::open(config(&folder("lost").join("set"))).unwrap();
+        with_arm(&r, || {
+            r.start("pick").unwrap();
+            let (arm, begun) = (r.arm(), Instant::now());
+            while r.line.lost() == [0] {
+                assert!(begun.elapsed() < Duration::from_secs(20), "never full");
+                let t = Instant::now();
+                arm.reading(t, t, &[0.0]);
+            }
+            let take = r.stop().unwrap();
+            let what = &take.faults[0].what;
+            assert!(what.contains("events were lost"), "{take:?}");
+            // the next one lost nothing
+            r.start("pick").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(r.stop().unwrap().faults, vec![]);
+        });
+    }
+
+    #[test]
+    fn closing_ends_the_logger_though_the_queue_is_full_and_fed() {
+        let (line, events) = Line::new(0);
+        let config = config(Path::new("nowhere"));
+        let shared = Mutex::new(Shared {
+            takes: BTreeMap::new(),
+            next: 1,
+            health: Health::default(),
+            episodes: 0,
+            recording: None,
+            finished: None,
+        });
+        let arm = ArmTap(line.clone());
+        let speak = || {
+            let t = Instant::now();
+            arm.reading(t, t, &[0.0]);
+        };
+        (0..QUEUE).for_each(|_| speak());
+        line.end();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let (line, shared, config, done) = (&line, &shared, &config, &done);
+            s.spawn(move || {
+                log(line, &events, shared, config);
+                done.store(true, Relaxed);
+            });
+            let begun = Instant::now();
+            while !done.load(Relaxed) && begun.elapsed() < Duration::from_secs(10) {
+                speak();
+            }
+            // (one that does not end would hang the test, not fail it)
+            if !done.load(Relaxed) {
+                eprintln!("the logger did not end");
+                std::process::exit(1);
+            }
+        });
+    }
+
+    #[test]
+    fn cameras_that_would_share_a_file_are_refused() {
+        let mut c = config(Path::new("set"));
+        for name in ["Front", "front"] {
+            c.cameras.push(CameraSpec {
+                name: name.into(),
+                width: 160,
+                height: 120,
+                fps: 30,
+            });
+        }
+        assert!(c.check().unwrap_err().to_string().contains("two cameras"));
+        c.cameras.pop();
+        c.check().unwrap();
     }
 }

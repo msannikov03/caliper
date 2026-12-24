@@ -41,7 +41,8 @@ fn frames(file: &Path, from: f64) -> Vec<Vec<u8>> {
 #[test]
 fn ffmpeg_reads_every_picture_where_it_belongs() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
-        assert!(std::env::var_os("CI").is_none(), "CI has to have ffmpeg");
+        let must = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+        assert!(!must, "the Linux CI job has to have ffmpeg");
         eprintln!("skipped: no ffmpeg here");
         return;
     }

@@ -1,13 +1,15 @@
 //! The recorder from end to end: a made-up arm at 100 Hz and virtual cameras
 //! whose pictures carry their own number, through a dataset on disk and back.
 
-use caliper_camera::{Camera, Format, VirtualCamera, VirtualFault};
+use caliper_camera::{Camera, Format, VirtualCamera, VirtualFault, read_number};
 use caliper_dataset::{AnalyzeOptions, DatasetReader, Severity, analyze};
 use caliper_record::{CameraSpec, Config, Error, Limits, Recorder, State, Take};
 use serde_json::json;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -47,6 +49,9 @@ struct Rig {
     stop: Arc<AtomicBool>,
     /// The arm answers while this is set.
     arm_on: Arc<AtomicBool>,
+    /// What really happened: each reading's first joint, each picture's number
+    /// (one list per camera), and when.
+    truth: Arc<Mutex<Vec<Vec<(f64, Instant)>>>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -55,7 +60,12 @@ impl Rig {
         let stop = Arc::new(AtomicBool::new(false));
         let arm_on = Arc::new(AtomicBool::new(true));
         let mut threads = Vec::new();
+        let truth = Arc::new(Mutex::new(vec![
+            Vec::new();
+            1 + recorder.config().cameras.len()
+        ]));
         let (arm, off, on) = (recorder.arm(), stop.clone(), arm_on.clone());
+        let log = truth.clone();
         threads.push(std::thread::spawn(move || {
             let begin = Instant::now();
             for k in 1.. {
@@ -67,7 +77,9 @@ impl Rig {
                     // where the arm is; it is told to go a little further
                     let t = asked.duration_since(begin).as_secs_f32();
                     let q = [30.0 * (t * 2.0).sin(), 50.0 + 20.0 * (t * 3.0).cos()];
-                    arm.reading(asked, Instant::now(), &q);
+                    let got = Instant::now();
+                    arm.reading(asked, got, &q);
+                    log.lock().unwrap()[0].push((f64::from(q[0]), got));
                     let goal = q.map(|v| v + 1.0);
                     arm.goal(Instant::now(), &goal, &goal.map(|v| v + 0.25));
                 }
@@ -87,10 +99,11 @@ impl Rig {
                 fps: c.fps,
             };
             let mut camera = VirtualCamera::open(&format!("virtual:{i}"), format, faults).unwrap();
-            let off = stop.clone();
+            let (off, log) = (stop.clone(), truth.clone());
             threads.push(std::thread::spawn(move || {
                 while !off.load(Relaxed) {
                     if let Ok(p) = camera.next(Duration::from_millis(100)) {
+                        log.lock().unwrap()[i + 1].push((p.seq as f64, p.taken));
                         tap.picture(p.taken, p.seq, p.jpeg);
                     }
                 }
@@ -99,6 +112,7 @@ impl Rig {
         let rig = Self {
             stop,
             arm_on,
+            truth,
             threads,
         };
         wait("every source to speak", || {
@@ -363,4 +377,314 @@ fn takes_left_behind_are_there_again() {
     let d = DatasetReader::open(&root).unwrap();
     assert_eq!(d.read_episode(1).unwrap().len(), good.rows);
     assert_eq!(d.read_episode(0).unwrap().tasks, ["place"]);
+}
+
+/// The numbers the pictures of a video show, by ffmpeg.
+fn numbers(mp4: &Path) -> Vec<u32> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", mp4.to_str().unwrap()])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{mp4:?}");
+    out.stdout
+        .chunks(160 * 120 * 3)
+        .map(|rgb| read_number(rgb, 160, 120).expect("a number"))
+        .collect()
+}
+
+#[test]
+fn every_row_shows_what_there_was_at_its_time() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("skipped: no ffmpeg here");
+        return;
+    }
+    let root = folder("truth").join("set");
+    let r = Recorder::open(config(&root, &["front", "wrist"])).unwrap();
+    // one camera loses pictures, the other is late by a different time each
+    let jitter = VirtualFault::Jitter {
+        most: Duration::from_millis(9),
+    };
+    let rig = Rig::new(
+        &r,
+        &[
+            ("front", &[VirtualFault::DropEvery { nth: 7 }]),
+            ("wrist", &[jitter]),
+        ],
+    );
+    let take = record(&r, "pick", 2.0);
+    assert_eq!(take.faults, vec![]);
+    assert!(
+        (7..=9).contains(&take.missing[0]) && take.missing[1] == 0,
+        "{take:?}"
+    );
+    r.keep(take.id, false).unwrap();
+    saved(&r, take.id);
+    let truth = rig.truth.lock().unwrap().clone();
+    let ep = DatasetReader::open(&root).unwrap().read_episode(0).unwrap();
+    let timing = &ep.features["caliper.timing"];
+    // what each source shows in each row, from the dataset's own files
+    let mut shown = vec![
+        ep.features["observation.state"]
+            .iter()
+            .map(|q| f64::from(q[0]))
+            .collect::<Vec<_>>(),
+    ];
+    for c in ["front", "wrist"] {
+        let mp4 = format!("videos/observation.images.{c}/chunk-000/file-000.mp4");
+        shown.push(
+            numbers(&root.join(mp4))
+                .into_iter()
+                .map(f64::from)
+                .collect(),
+        );
+    }
+    let begin = truth[0][0].1;
+    for (source, column) in [(0, 1), (1, 3), (2, 4)] {
+        assert_eq!(shown[source].len(), ep.len());
+        // when what the row shows happened, plus the age it says that had, is
+        // the row's own time: 1/30 s apart, all through the take
+        let at = |k: usize| {
+            let (_, when) = truth[source]
+                .iter()
+                .find(|(v, _)| *v == shown[source][k])
+                .expect("something that happened");
+            let since = when.duration_since(begin).as_secs_f64();
+            let age = f64::from(timing[k][column]) / 1e3;
+            // and there was nothing newer
+            let row = since + age;
+            let newer = |t: &Instant| {
+                let t = t.duration_since(begin).as_secs_f64();
+                t > since && t < row - 1e-5
+            };
+            assert!(
+                !truth[source].iter().any(|(_, t)| newer(t)),
+                "{source} row {k}"
+            );
+            row
+        };
+        for k in 1..ep.len() {
+            let gap = at(k) - at(0) - k as f64 / 30.0;
+            assert!(gap.abs() < 2e-5, "source {source} row {k}: {gap}");
+        }
+    }
+}
+
+/// Not a test: what [`killed_at_any_moment`] starts and kills.
+#[test]
+#[ignore = "started by killed_at_any_moment"]
+fn child() {
+    let Some(root) = std::env::var_os("CALIPER_CHILD_ROOT") else {
+        return;
+    };
+    let r = Recorder::open(config(Path::new(&root), &["front"])).unwrap();
+    let _rig = Rig::new(&r, &[]);
+    println!("ready");
+    for k in 0.. {
+        let take = record(&r, &format!("task {k}"), 0.2);
+        r.keep(take.id, true).unwrap();
+        if k % 2 == 0 {
+            saved(&r, take.id);
+        }
+    }
+}
+
+#[test]
+fn killed_at_any_moment() {
+    let dir = folder("killed");
+    let one = |n: u64| {
+        let root = dir.join(format!("set-{n}"));
+        // three lives, each ended without warning
+        for life in 0..3 {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "child", "--ignored", "--nocapture"])
+                .env("CALIPER_CHILD_ROOT", &root)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.contains("ready") {
+                line.clear();
+                assert!(
+                    said.read_line(&mut line).unwrap() > 0,
+                    "the child ended early"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(250 + n * 61 + life * 97));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            // whatever there is of the dataset opens, and is whole
+            if root.join("meta/info.json").is_file() {
+                check_whole(&root);
+            }
+        }
+        let r = Recorder::open(config(&root, &["front"])).unwrap();
+        let before = r.episodes();
+        // what was left is there to keep, each once
+        let left: Vec<Take> = r.takes().into_iter().filter(|t| t.rows > 0).collect();
+        assert!(before + left.len() >= 3, "{before} {left:?}");
+        for t in &left {
+            r.keep(t.id, true).unwrap();
+        }
+        for (k, t) in left.iter().enumerate() {
+            assert_eq!(saved(&r, t.id), before + k);
+        }
+        r.close().unwrap();
+        check_whole(&root);
+        let d = DatasetReader::open(&root).unwrap();
+        assert_eq!(d.total_episodes(), before + left.len());
+        // no demonstration twice
+        let mut firsts: Vec<Vec<u32>> = (0..d.total_episodes())
+            .map(|e| {
+                let ep = d.read_episode(e).unwrap();
+                ep.features["observation.state"]
+                    .concat()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            })
+            .collect();
+        firsts.sort();
+        firsts.dedup();
+        assert_eq!(firsts.len(), d.total_episodes());
+    };
+    std::thread::scope(|s| {
+        for n in 0..6 {
+            s.spawn(move || one(n));
+        }
+    });
+}
+
+/// Every episode reads, its video is there, and the doctor sees no error.
+fn check_whole(root: &Path) {
+    let d = DatasetReader::open(root).unwrap();
+    for (e, m) in d.episodes().iter().enumerate() {
+        assert_eq!(d.read_episode(e).unwrap().len() as u64, m.length);
+        for (key, span) in &m.videos {
+            let mp4 = root.join(format!(
+                "videos/{key}/chunk-{:03}/file-{:03}.mp4",
+                span.chunk_index, span.file_index
+            ));
+            let bytes = std::fs::read(&mp4).unwrap();
+            assert!(
+                bytes.windows(4).any(|w| w == b"moov"),
+                "{mp4:?} is not whole"
+            );
+        }
+    }
+    let report = analyze(root, AnalyzeOptions::default()).unwrap();
+    let errors: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn takes_folder(root: &Path) -> PathBuf {
+    root.with_file_name(format!("{}.takes", root.file_name().unwrap().display()))
+}
+
+fn copy_take(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap() {
+        let f = f.unwrap();
+        std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+    }
+}
+
+#[test]
+fn killed_between_the_episode_and_its_clean_up_it_is_not_saved_twice() {
+    let root = folder("twice").join("set");
+    let takes = takes_folder(&root);
+    let aside = root.with_file_name("aside");
+    let r = Recorder::open(config(&root, &[])).unwrap();
+    {
+        let _rig = Rig::new(&r, &[]);
+        for k in 1..=2 {
+            let take = record(&r, "pick", 0.3);
+            copy_take(
+                &takes.join(format!("take-000{k}")),
+                &aside.join(k.to_string()),
+            );
+            r.keep(take.id, false).unwrap();
+            saved(&r, take.id);
+        }
+    }
+    r.close().unwrap();
+    // as the kill leaves them: the first says truly which episode it became,
+    // the second names one that is another demonstration
+    for (k, episode) in [(1, 0), (2, 0)] {
+        let dir = takes.join(format!("take-000{k}"));
+        copy_take(&aside.join(k.to_string()), &dir);
+        let info = std::fs::read_to_string(dir.join("take.json")).unwrap();
+        let info = info
+            .replace("\"recorded\"", "\"saving\"")
+            .replace("\"episode\": null", &format!("\"episode\": {episode}"));
+        assert!(info.contains("saving") && !info.contains("null"), "{info}");
+        std::fs::write(dir.join("take.json"), info).unwrap();
+    }
+    let r = Recorder::open(config(&root, &[])).unwrap();
+    let left: Vec<u64> = r.takes().iter().map(|t| t.id).collect();
+    assert_eq!((left, r.episodes()), (vec![2], 2));
+}
+
+/// A volume with next to no room: `CALIPER_SMALL_DISK` names its folder.
+///
+/// macOS: `hdiutil create -size 4m -fs HFS+ -volname small small.dmg &&
+/// hdiutil attach small.dmg`, then `CALIPER_SMALL_DISK=/Volumes/small`.
+#[test]
+#[ignore = "needs a small disk"]
+fn a_full_disk_spoils_the_take_and_nothing_else() {
+    let disk = PathBuf::from(std::env::var_os("CALIPER_SMALL_DISK").expect("a small disk"));
+    let ballast = disk.join("ballast");
+    let root = disk.join(format!("set-{}", std::process::id()));
+    let r = Recorder::open(config(&root, &["front", "wrist"])).unwrap();
+    let _rig = Rig::new(&r, &[]);
+    let good = record(&r, "pick", 0.5);
+    assert_eq!(good.faults, vec![]);
+
+    // the disk fills up while a take is recorded
+    let id = r.start("pick").unwrap();
+    fill(&ballast);
+    wait("the fault to show", || {
+        r.takes().iter().any(|t| t.id == id && !t.faults.is_empty())
+    });
+    // the arm's side goes on at once, whatever the disk does
+    let t = Instant::now();
+    r.arm().reading(t, t, &[0.0, 0.0]);
+    assert!(t.elapsed() < Duration::from_millis(5));
+    let bad = r.stop().unwrap();
+    assert!(bad.faults.iter().any(|f| f.source == "disk"), "{bad:?}");
+    assert!(r.keep(id, false).is_err());
+
+    // no room to save the good one either: it says so, and stays
+    r.keep(good.id, false).unwrap();
+    let state = |id| r.takes().into_iter().find(|t| t.id == id).unwrap().state;
+    wait("the save to end", || state(good.id) != State::Saving);
+    assert!(
+        matches!(state(good.id), State::Failed { .. }),
+        "{:?}",
+        state(good.id)
+    );
+
+    // room again: it is kept after all
+    std::fs::remove_file(&ballast).unwrap();
+    r.discard(id).unwrap();
+    r.keep(good.id, false).unwrap();
+    assert_eq!(saved(&r, good.id), 0);
+    let next = record(&r, "pick", 0.3);
+    assert_eq!(next.faults, vec![]);
+    drop(r);
+    check_whole(&root);
+}
+
+fn fill(ballast: &Path) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(ballast).unwrap();
+    for size in [1 << 16, 1 << 12, 1 << 9, 1] {
+        while f.write_all(&vec![0; size]).is_ok() {}
+    }
+    let _ = f.sync_all();
 }

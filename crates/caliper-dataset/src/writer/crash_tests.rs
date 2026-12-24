@@ -21,6 +21,7 @@ use arrow::array::AsArray;
 use arrow::datatypes::Int64Type;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -30,14 +31,33 @@ const CAM: &str = "observation.images.cam";
 const FRAMES: usize = 6;
 const FPS: u32 = 30;
 
-fn tmpdir(tag: &str) -> PathBuf {
+/// A folder for one test. Hundreds of datasets go into it, so it is removed
+/// when the test passes, unless they are to be kept.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::env::var_os("CALIPER_CRASH_KEEP").is_none() && !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn tmpdir(tag: &str) -> Scratch {
     hook::no_flush();
     let base =
         std::env::var_os("CALIPER_CRASH_KEEP").map_or_else(std::env::temp_dir, PathBuf::from);
     let p = base.join(format!("caliper_crash_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
-    p
+    Scratch(p)
 }
 
 fn spec() -> DatasetSpec {
@@ -246,9 +266,15 @@ struct Disk {
     root: PathBuf,
     /// Synced contents of the files, by their present path.
     files: BTreeMap<PathBuf, Vec<u8>>,
-    /// Synced names: per folder, its entries and whether each is a folder;
-    /// a file keeps the contents it had on the disk at that moment.
-    names: BTreeMap<PathBuf, BTreeMap<PathBuf, Option<Vec<u8>>>>,
+    /// Synced names in each folder, by its present path.
+    names: BTreeMap<PathBuf, BTreeMap<OsString, Entry>>,
+}
+
+enum Entry {
+    /// With the contents it had on the disk at that moment, or since.
+    File(Vec<u8>),
+    /// Its present path, which may no longer match the name on the disk.
+    Dir(PathBuf),
 }
 
 impl Disk {
@@ -280,12 +306,15 @@ impl Disk {
     fn sync_names(&mut self, dir: &Path) {
         let mut names = BTreeMap::new();
         for e in fs::read_dir(dir).unwrap() {
-            let p = e.unwrap().path();
-            let entry = (!p.is_dir()).then(|| {
+            let e = e.unwrap();
+            let p = e.path();
+            let entry = if p.is_dir() {
+                Entry::Dir(p)
+            } else {
                 // a name without its contents: what an unsynced file shows
-                self.files.get(&p).cloned().unwrap_or_default()
-            });
-            names.insert(p, entry);
+                Entry::File(self.files.get(&p).cloned().unwrap_or_default())
+            };
+            names.insert(e.file_name(), entry);
         }
         self.names.insert(dir.into(), names);
     }
@@ -299,10 +328,8 @@ impl Disk {
             Event::SyncedFile(p) => {
                 let bytes = fs::read(p).unwrap();
                 // under a name that is already on the disk
-                if let Some(Some(old)) = self
-                    .names
-                    .get_mut(p.parent().unwrap())
-                    .and_then(|d| d.get_mut(p))
+                let dir = self.names.get_mut(p.parent().unwrap());
+                if let Some(Entry::File(old)) = dir.and_then(|d| d.get_mut(p.file_name().unwrap()))
                 {
                     old.clone_from(&bytes);
                 }
@@ -314,7 +341,28 @@ impl Disk {
                 }
             }
             Event::Renamed(from, to) => {
-                let bytes = self.files.remove(from).unwrap_or_default();
+                // a folder takes everything under it along
+                let moved = |p: PathBuf| match p.strip_prefix(from) {
+                    Ok(rest) => under(to, rest),
+                    Err(_) => p,
+                };
+                let files = std::mem::take(&mut self.files).into_iter();
+                let (mine, others): (Vec<_>, Vec<_>) =
+                    files.partition(|(p, _)| p.starts_with(from));
+                self.files.extend(others);
+                self.files.remove(to);
+                self.files
+                    .extend(mine.into_iter().map(|(p, bytes)| (moved(p), bytes)));
+                let names = std::mem::take(&mut self.names).into_iter();
+                self.names = names.map(|(d, entries)| (moved(d), entries)).collect();
+                for entry in self.names.values_mut().flat_map(|d| d.values_mut()) {
+                    if let Entry::Dir(at) = entry {
+                        *at = moved(at.clone());
+                    }
+                }
+            }
+            Event::Linked(from, to) => {
+                let bytes = self.files.get(from).cloned().unwrap_or_default();
                 self.files.insert(to.clone(), bytes);
             }
         }
@@ -326,13 +374,22 @@ impl Disk {
 
     fn restore_dir(&self, dir: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
-        for (path, entry) in self.names.get(dir).into_iter().flatten() {
-            let to = to.join(path.file_name().unwrap());
+        for (name, entry) in self.names.get(dir).into_iter().flatten() {
+            let to = to.join(name);
             match entry {
-                Some(bytes) => fs::write(to, bytes).unwrap(),
-                None => self.restore_dir(path, &to),
+                Entry::File(bytes) => fs::write(to, bytes).unwrap(),
+                Entry::Dir(at) => self.restore_dir(at, &to),
             }
         }
+    }
+}
+
+/// `join`, but an empty `rest` adds no trailing slash.
+fn under(dir: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        dir.into()
+    } else {
+        dir.join(rest)
     }
 }
 
@@ -566,4 +623,51 @@ fn a_failed_operation_does_not_break_the_recording() {
         let info = DatasetReader::open(&root).unwrap().info().clone();
         assert_eq!(info.total_episodes as usize, n + 1, "{what}");
     }
+}
+
+/// An edit swaps a whole folder; a power cut at any moment leaves the dataset
+/// complete, before or after the edit, under its own name or the one the
+/// documentation says to look under.
+#[test]
+fn an_edit_never_leaves_only_half_a_dataset() {
+    let base = tmpdir("edit");
+    let shelf = base.join("shelf");
+    let root = fs::canonicalize({
+        let root = shelf.join("set");
+        let mut w = DatasetWriter::create(&root, spec()).unwrap();
+        for _ in 0..3 {
+            record(&mut w);
+        }
+        w.finalize().unwrap()
+    })
+    .unwrap();
+    let shelf = root.parent().unwrap().to_path_buf();
+    let disk = Rc::new(RefCell::new(Disk::new(&shelf)));
+    let seen = Rc::new(RefCell::new(BTreeMap::<&str, usize>::new()));
+    let (d, s, out) = (disk.clone(), seen.clone(), base.join("cuts"));
+    let n = Cell::new(0);
+    hook::seen(move |event| {
+        d.borrow_mut().see(event);
+        let dir = out.join(format!("{:03}", n.replace(n.get() + 1)));
+        d.borrow().restore(&dir);
+        let what = format!("power cut after {event:?}");
+        let (name, old) = (dir.join("set"), dir.join("set.caliper-edit-old"));
+        let (at, episodes, found) = if name.exists() {
+            let n = DatasetReader::open(&name)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+                .total_episodes();
+            (name, n, if n == 3 { "before" } else { "after" })
+        } else {
+            assert!(old.exists(), "{what}: the dataset is gone");
+            (old, 3, "set aside")
+        };
+        check_reads(&at, episodes..=episodes, &what);
+        *s.borrow_mut().entry(found).or_default() += 1;
+    });
+    // the last episode: the others keep the numbers `check_reads` goes by
+    crate::edit::delete_episodes(&root, &[2]).unwrap();
+    hook::clear();
+    check_reads(&root, 2..=2, "afterwards");
+    let seen = seen.borrow();
+    assert!(seen["before"] > 10 && seen["after"] == 1, "{seen:?}");
 }

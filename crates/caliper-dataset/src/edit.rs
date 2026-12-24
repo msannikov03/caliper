@@ -83,7 +83,7 @@
 //! loads. Edit ops remap tag keys alongside episode renumbering.
 
 use crate::Error;
-use crate::fsops::{create_dirs, link_or_copy, sync_dir, sync_file, with_suffix};
+use crate::fsops::{create_dirs, link_or_copy, rename, sync_dir, sync_file, with_suffix};
 use crate::meta::{Info, format_chunk_file_path, format_video_path};
 use crate::reader::{DatasetReader, VideoSpan};
 use crate::writer::{
@@ -500,10 +500,10 @@ fn rewrite(
     }
 
     // Swap. The original is untouched until this first rename.
-    fs::rename(root, &old)?;
-    if let Err(e) = fs::rename(&tmp, root) {
+    rename(root, &old)?;
+    if let Err(e) = rename(&tmp, root) {
         // Try to restore the original so the failure is not destructive.
-        let _ = fs::rename(&old, root);
+        let _ = rename(&old, root);
         let _ = fs::remove_dir_all(&tmp);
         return Err(e.into());
     }

@@ -22,7 +22,9 @@
 //! crate encodes no video), and hand the writer each episode's slot in the
 //! `videos/{key}/chunk-XXX/file-XXX.mp4` layout via
 //! [`register_episode_video`](DatasetWriter::register_episode_video) plus the
-//! pixel stats via [`set_video_stats`](DatasetWriter::set_video_stats). The
+//! pixel stats, per episode
+//! ([`set_episode_video_stats`](DatasetWriter::set_episode_video_stats)) or for
+//! the whole dataset ([`set_video_stats`](DatasetWriter::set_video_stats)). The
 //! writer then owns everything `meta/` needs: the four `videos/{key}/*`
 //! episode columns, the `dtype: "video"` `info.json` entry with its container
 //! `info` sub-dict, and `video_path` — and it verifies at

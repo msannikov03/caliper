@@ -253,26 +253,6 @@ fn video_key_has_no_data_column_and_the_dataset_still_reads() {
 }
 
 #[test]
-fn edit_ops_still_refuse_a_video_dataset() {
-    // The rewrite would have to renumber and move the mp4s too, which it does
-    // not do — so it must refuse BEFORE touching anything, not silently drop
-    // the camera. (Growing the writer's video support does not change this.)
-    let dir = tmpdir("edit");
-    let root = record_episodes(&dir, &[4, 3]);
-    let err = caliper_dataset::edit::delete_episodes(&root, &[0])
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("video"), "{err}");
-    // Untouched: same episode count, both mp4s still there.
-    let r = DatasetReader::open(&root).unwrap();
-    assert_eq!(r.total_episodes(), 2);
-    assert!(
-        dir.join(format_video_path(DEFAULT_VIDEO_PATH, KEY, 0, 1).unwrap())
-            .is_file()
-    );
-}
-
-#[test]
 fn the_dataset_doctor_reads_a_video_dataset_without_inventing_findings() {
     // Rust decodes no mp4s, so the video key is simply outside the doctor's
     // scope — what it must NOT do is report the video feature as missing

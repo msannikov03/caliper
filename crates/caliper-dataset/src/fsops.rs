@@ -22,57 +22,8 @@ pub(crate) enum Event {
     /// The names in this directory are on the disk.
     SyncedDir(PathBuf),
     Renamed(PathBuf, PathBuf),
-}
-
-#[cfg(test)]
-pub(crate) mod hook {
-    use super::Event;
-    use std::cell::{Cell, RefCell};
-
-    type Refuse = Box<dyn FnMut(&Event) -> bool>;
-    type Seen = Box<dyn FnMut(&Event)>;
-    thread_local! {
-        static REFUSE: RefCell<Option<Refuse>> = const { RefCell::new(None) };
-        static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
-        static NO_FLUSH: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Report the syncs of this thread without flushing the disk: thousands of
-    /// commits are checked, and none of the checks can see a flush.
-    pub(crate) fn no_flush() {
-        NO_FLUSH.set(true);
-    }
-
-    pub(super) fn is_flush_off(event: &Event) -> bool {
-        NO_FLUSH.get() && matches!(event, Event::SyncedFile(_) | Event::SyncedDir(_))
-    }
-
-    /// Fail every operation of this thread that `f` picks, before it happens.
-    pub(crate) fn refuse(f: impl FnMut(&Event) -> bool + 'static) {
-        REFUSE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-    }
-
-    /// Call `f` after every operation of this thread.
-    pub(crate) fn seen(f: impl FnMut(&Event) + 'static) {
-        SEEN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-    }
-
-    pub(crate) fn clear() {
-        REFUSE.with(|h| *h.borrow_mut() = None);
-        SEEN.with(|h| *h.borrow_mut() = None);
-    }
-
-    pub(super) fn is_refused(event: &Event) -> bool {
-        REFUSE.with(|h| h.borrow_mut().as_mut().is_some_and(|f| f(event)))
-    }
-
-    pub(super) fn report(event: &Event) {
-        SEEN.with(|h| {
-            if let Some(f) = h.borrow_mut().as_mut() {
-                f(event);
-            }
-        });
-    }
+    /// The second path is another name of the first.
+    Linked(PathBuf, PathBuf),
 }
 
 /// Do `op`, letting the tests refuse it before and look at the disk after.
@@ -224,9 +175,64 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// Give `src` the second name `dst` without reading it (a hard link), or copy
 /// it where the filesystem has no hard links. Returns true if it was copied.
 pub(crate) fn link_or_copy(src: &Path, dst: &Path) -> io::Result<bool> {
-    if fs::hard_link(src, dst).is_ok() {
+    let linked = step(
+        || Event::Linked(src.to_path_buf(), dst.to_path_buf()),
+        || fs::hard_link(src, dst),
+    );
+    if linked.is_ok() {
         return Ok(false);
     }
     fs::copy(src, dst)?;
     Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) mod hook {
+    use super::Event;
+    use std::cell::{Cell, RefCell};
+
+    type Refuse = Box<dyn FnMut(&Event) -> bool>;
+    type Seen = Box<dyn FnMut(&Event)>;
+    thread_local! {
+        static REFUSE: RefCell<Option<Refuse>> = const { RefCell::new(None) };
+        static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+        static NO_FLUSH: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Report the syncs of this thread without flushing the disk: thousands of
+    /// commits are checked, and none of the checks can see a flush.
+    pub(crate) fn no_flush() {
+        NO_FLUSH.set(true);
+    }
+
+    pub(super) fn is_flush_off(event: &Event) -> bool {
+        NO_FLUSH.get() && matches!(event, Event::SyncedFile(_) | Event::SyncedDir(_))
+    }
+
+    /// Fail every operation of this thread that `f` picks, before it happens.
+    pub(crate) fn refuse(f: impl FnMut(&Event) -> bool + 'static) {
+        REFUSE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    /// Call `f` after every operation of this thread.
+    pub(crate) fn seen(f: impl FnMut(&Event) + 'static) {
+        SEEN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(crate) fn clear() {
+        REFUSE.with(|h| *h.borrow_mut() = None);
+        SEEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(super) fn is_refused(event: &Event) -> bool {
+        REFUSE.with(|h| h.borrow_mut().as_mut().is_some_and(|f| f(event)))
+    }
+
+    pub(super) fn report(event: &Event) {
+        SEEN.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(event);
+            }
+        });
+    }
 }

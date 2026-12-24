@@ -26,3 +26,6 @@ default = ["asm"]
 # The encoder's hand-written assembly: several times faster. Needs `nasm` to
 # build on x86 (not on ARM).
 asm = ["rav1e/asm"]
+
+[dev-dependencies]
+caliper-camera.workspace = true

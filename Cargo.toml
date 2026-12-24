@@ -16,6 +16,7 @@ members = [
   "crates/caliper-graph",
   "crates/caliper-calib",
   "crates/caliper-doctor",
+  "crates/caliper-camera",
   # Optional MuJoCo seam. SAFE as a plain member: its `mujoco` feature is off
   # by default, so workspace builds/tests never link (or need) libmujoco —
   # only `--features mujoco` does (see crates/caliper-sim-mujoco/Cargo.toml).
@@ -66,6 +67,7 @@ caliper-trajopt    = { path = "crates/caliper-trajopt", version = "0.4.1" }
 caliper-graph      = { path = "crates/caliper-graph", version = "0.4.1" }
 caliper-calib      = { path = "crates/caliper-calib", version = "0.4.1" }
 caliper-doctor     = { path = "crates/caliper-doctor", version = "0.4.1" }
+caliper-camera     = { path = "crates/caliper-camera", version = "0.4.1" }
 caliper-sim-mujoco = { path = "crates/caliper-sim-mujoco", version = "0.4.1" }
 caliper            = { package = "caliper-robotics", path = "crates/caliper", version = "0.4.1" }
 
@@ -81,3 +83,10 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The virtual camera draws and compresses its pictures in real time. Unoptimised, one
+# 640x480 frame takes longer than its 33 ms, and every test that uses it would see a slow camera.
+[profile.dev.package.caliper-camera]
+opt-level = 2
+[profile.dev.package.jpeg-encoder]
+opt-level = 2

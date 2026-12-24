@@ -6,6 +6,7 @@
 //! both layouts are handled).
 
 use crate::meta::{Info, format_chunk_file_path};
+use crate::table::{episode_files, read_parquet};
 use crate::{CODEBASE_VERSION, Error};
 use arrow::array::{
     Array, BinaryArray, FixedSizeListArray, Float32Array, Float64Array, Int64Array,
@@ -13,7 +14,7 @@ use arrow::array::{
 };
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +85,8 @@ pub struct DatasetReader {
     info: Info,
     episodes: Vec<EpisodeMeta>,
     tasks: Vec<String>,
+    /// First global frame index of each data file, by (chunk, file).
+    file_start: HashMap<(u64, u64), i64>,
 }
 
 impl DatasetReader {
@@ -126,12 +129,30 @@ impl DatasetReader {
             .collect();
         let mut episodes = load_episodes(&root, &video_keys)?;
         episodes.sort_by_key(|e| e.episode_index);
-        let tasks = load_tasks(&root)?;
+        drop_unfinished(&root, &info, &mut episodes)?;
+        // A dataset without episodes may not have a task table yet (LeRobot's
+        // `create` and a recorder's first commit both start with info.json).
+        let tasks = if info.total_episodes == 0
+            && episodes.is_empty()
+            && !root.join("meta/tasks.parquet").exists()
+        {
+            Vec::new()
+        } else {
+            load_tasks(&root)?
+        };
+        let mut file_start = HashMap::new();
+        for e in &episodes {
+            let start = file_start
+                .entry((e.data_chunk_index, e.data_file_index))
+                .or_insert(e.dataset_from_index);
+            *start = e.dataset_from_index.min(*start);
+        }
         Ok(Self {
             root,
             info,
             episodes,
             tasks,
+            file_start,
         })
     }
 
@@ -174,15 +195,7 @@ impl DatasetReader {
             .episodes
             .get(idx)
             .ok_or_else(|| Error::Format(format!("episode {idx} of {}", self.episodes.len())))?;
-        let file_start = self
-            .episodes
-            .iter()
-            .filter(|e| {
-                e.data_chunk_index == ep.data_chunk_index && e.data_file_index == ep.data_file_index
-            })
-            .map(|e| e.dataset_from_index)
-            .min()
-            .expect("episode itself always matches");
+        let file_start = self.file_start[&(ep.data_chunk_index, ep.data_file_index)];
         let start = usize::try_from(ep.dataset_from_index - file_start)
             .map_err(|_| Error::Format("negative episode offset".into()))?;
         let end = usize::try_from(ep.dataset_to_index - file_start)
@@ -196,7 +209,23 @@ impl DatasetReader {
         let path = self.root.join(rel);
         let file = File::open(&path)
             .map_err(|e| Error::Format(format!("cannot open {}: {e}", path.display())))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        // Decode only the row groups the episode lies in: most writers put one
+        // episode in each, so a long file is not read from its start.
+        let mut groups = Vec::new();
+        let mut row_offset = 0usize; // file row at which the first of them starts
+        let mut row = 0usize;
+        for (i, group) in builder.metadata().row_groups().iter().enumerate() {
+            let next = row + usize::try_from(group.num_rows()).unwrap_or(0);
+            if row < end && next > start {
+                if groups.is_empty() {
+                    row_offset = row;
+                }
+                groups.push(i);
+            }
+            row = next;
+        }
+        let reader = builder.with_row_groups(groups).build()?;
 
         let mut out = EpisodeData {
             episode_index: ep.episode_index,
@@ -229,7 +258,6 @@ impl DatasetReader {
             out.images.insert((*name).clone(), Vec::new());
         }
 
-        let mut row_offset = 0usize;
         for batch in reader {
             let batch = batch?;
             let rows = batch.num_rows();
@@ -458,72 +486,71 @@ fn extract_strings(arr: &dyn Array, i: usize) -> Result<Vec<String>, Error> {
     }
 }
 
-/// Read every `meta/episodes/*/*.parquet` (sorted, like lerobot's
-/// `load_nested_dataset`) and pull the offset columns.
-fn load_episodes(root: &Path, video_keys: &[&str]) -> Result<Vec<EpisodeMeta>, Error> {
-    let dir = root.join("meta/episodes");
-    if !dir.exists() {
-        return Ok(Vec::new());
+/// Take out the episodes a commit did not finish. The writer puts the episode
+/// table in place before the frames it names (see `writer::publish_all`), so a
+/// kill between the two leaves rows for a data file that is not there yet.
+/// Only rows past `info.json`'s count qualify, which is written last: a data
+/// file missing from under a finished episode stays an error when it is read.
+fn drop_unfinished(root: &Path, info: &Info, episodes: &mut Vec<EpisodeMeta>) -> Result<(), Error> {
+    while let Some(last) = episodes.last() {
+        let counted = u64::try_from(last.episode_index).is_ok_and(|i| i < info.total_episodes);
+        let data =
+            format_chunk_file_path(&info.data_path, last.data_chunk_index, last.data_file_index)?;
+        if counted || root.join(data).is_file() {
+            break;
+        }
+        episodes.pop();
     }
-    let mut files = Vec::new();
-    for chunk in sorted_dir(&dir)? {
-        if chunk.is_dir() {
-            for f in sorted_dir(&chunk)? {
-                if f.extension().is_some_and(|e| e == "parquet") {
-                    files.push(f);
-                }
+    Ok(())
+}
+
+/// Read the whole episode table and pull the offset columns.
+fn load_episodes(root: &Path, video_keys: &[&str]) -> Result<Vec<EpisodeMeta>, Error> {
+    let mut episodes = Vec::new();
+    for path in episode_files(root)? {
+        let batch = read_parquet(&path)?;
+        let get = |name: &str| -> Result<Vec<i64>, Error> {
+            let idx = batch
+                .schema()
+                .index_of(name)
+                .map_err(|_| Error::Format(format!("meta/episodes missing column '{name}'")))?;
+            let mut v = Vec::new();
+            extract_i64_scalars(batch.column(idx).as_ref(), name, &mut v)?;
+            Ok(v)
+        };
+        let episode_index = get("episode_index")?;
+        let chunk_index = get("data/chunk_index")?;
+        let file_index = get("data/file_index")?;
+        let from_index = get("dataset_from_index")?;
+        let to_index = get("dataset_to_index")?;
+        let length = get("length")?;
+        let tasks_idx = batch
+            .schema()
+            .index_of("tasks")
+            .map_err(|_| Error::Format("meta/episodes missing column 'tasks'".into()))?;
+        let mut spans: Vec<(&str, Vec<VideoSpan>)> = Vec::new();
+        for key in video_keys {
+            if let Some(v) = video_spans(&batch, key)? {
+                spans.push((key, v));
             }
         }
-    }
-    let mut episodes = Vec::new();
-    for path in files {
-        let file = File::open(&path)?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
-        for batch in reader {
-            let batch = batch?;
-            let get = |name: &str| -> Result<Vec<i64>, Error> {
-                let idx = batch
-                    .schema()
-                    .index_of(name)
-                    .map_err(|_| Error::Format(format!("meta/episodes missing column '{name}'")))?;
-                let mut v = Vec::new();
-                extract_i64_scalars(batch.column(idx).as_ref(), name, &mut v)?;
-                Ok(v)
-            };
-            let episode_index = get("episode_index")?;
-            let chunk_index = get("data/chunk_index")?;
-            let file_index = get("data/file_index")?;
-            let from_index = get("dataset_from_index")?;
-            let to_index = get("dataset_to_index")?;
-            let length = get("length")?;
-            let tasks_idx = batch
-                .schema()
-                .index_of("tasks")
-                .map_err(|_| Error::Format("meta/episodes missing column 'tasks'".into()))?;
-            let mut spans: Vec<(&str, Vec<VideoSpan>)> = Vec::new();
-            for key in video_keys {
-                if let Some(v) = video_spans(&batch, key)? {
-                    spans.push((key, v));
-                }
-            }
-            for i in 0..batch.num_rows() {
-                episodes.push(EpisodeMeta {
-                    videos: spans
-                        .iter()
-                        .map(|(key, v)| (key.to_string(), v[i]))
-                        .collect(),
-                    episode_index: episode_index[i],
-                    tasks: extract_strings(batch.column(tasks_idx).as_ref(), i)?,
-                    length: u64::try_from(length[i])
-                        .map_err(|_| Error::Format("negative episode length".into()))?,
-                    data_chunk_index: u64::try_from(chunk_index[i])
-                        .map_err(|_| Error::Format("negative chunk index".into()))?,
-                    data_file_index: u64::try_from(file_index[i])
-                        .map_err(|_| Error::Format("negative file index".into()))?,
-                    dataset_from_index: from_index[i],
-                    dataset_to_index: to_index[i],
-                });
-            }
+        for i in 0..batch.num_rows() {
+            episodes.push(EpisodeMeta {
+                videos: spans
+                    .iter()
+                    .map(|(key, v)| (key.to_string(), v[i]))
+                    .collect(),
+                episode_index: episode_index[i],
+                tasks: extract_strings(batch.column(tasks_idx).as_ref(), i)?,
+                length: u64::try_from(length[i])
+                    .map_err(|_| Error::Format("negative episode length".into()))?,
+                data_chunk_index: u64::try_from(chunk_index[i])
+                    .map_err(|_| Error::Format("negative chunk index".into()))?,
+                data_file_index: u64::try_from(file_index[i])
+                    .map_err(|_| Error::Format("negative file index".into()))?,
+                dataset_from_index: from_index[i],
+                dataset_to_index: to_index[i],
+            });
         }
     }
     Ok(episodes)
@@ -628,14 +655,4 @@ fn refuse_nulls(arr: &dyn Array, name: &str) -> Result<(), Error> {
         )));
     }
     Ok(())
-}
-
-fn sorted_dir(dir: &Path) -> Result<Vec<PathBuf>, Error> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    Ok(entries)
 }

@@ -1,0 +1,28 @@
+[package]
+name = "caliper-record"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Records robot demonstrations into LeRobotDataset v3.0: one clock, honest actions, crash-safe takes"
+keywords = ["robotics", "dataset", "lerobot", "teleoperation", "recording"]
+categories = ["science::robotics"]
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+caliper-dataset.workspace = true
+# Camera pictures arrive as JPEG and leave as AV1 (LeRobot's own default codec,
+# royalty-free). Both are pure Rust: nothing to install, nothing to bundle.
+zune-jpeg = { version = "0.5", default-features = false, features = ["std", "neon", "x86"] }
+rav1e = { version = "0.8", default-features = false, features = ["threading"] }
+
+[features]
+default = ["asm"]
+# The encoder's hand-written assembly: several times faster. Needs `nasm` to
+# build on x86 (not on ARM).
+asm = ["rav1e/asm"]

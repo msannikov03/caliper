@@ -21,8 +21,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Dataset doctor: **D018**, the takes that stand out from the others of their
   task by length, roughness, standing still or where they end, worst first, as
   `review_first` in the report and *Watch these first* in Studio; a take in
-  which nothing moves is a warning. On 19 public SO-101 sets (2,192 episodes)
-  it found 9 takes in which the arm never moves.
+  which nothing moves is a warning. On 24 public SO-101 sets (3,123 episodes)
+  it found 16 takes in which the arm never moves.
 - Dataset doctor: **D019**, a joint resting on the end of its travel while the
   command asks for more: usual when an arm folds to park, a wrong label
   anywhere else.

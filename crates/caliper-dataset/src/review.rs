@@ -41,9 +41,8 @@ pub(crate) struct Motion {
     pub shake: f64,
     /// Fraction of the frames in which no joint moved.
     pub still: f64,
-    /// The furthest any joint got from where it started, as a fraction of its
-    /// range.
-    pub travel: f64,
+    /// Whether anything moves in it at all.
+    pub moves: bool,
     /// Where it ends, each joint as a fraction of its range.
     pub end: Vec<f64>,
 }
@@ -71,38 +70,113 @@ pub(crate) fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
-/// A frame's step below this fraction of the joint's range is no motion: one
-/// count of a 12-bit servo over a 90° range is 0.001.
-const STILL_STEP: f64 = 0.0015;
-/// A take in which no joint gets further than this from its start holds no
-/// demonstration: a servo's flicker, or an arm that was never switched on.
-const NO_TRAVEL: f64 = 0.01;
+/// What a channel's numbers are, as far as its name tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Where a joint, a gripper or a base is; what an unnamed channel is taken
+    /// for.
+    Position,
+    /// How fast it goes, or by how much it steps: anything but 0 is motion.
+    Rate,
+    /// Torque, force, current: no motion to be read from it.
+    Effort,
+}
 
-/// The motion of one episode, from its rows of joint positions (commands, or
-/// readings when there are none). `None` when it is too short to have any, or
-/// holds a non-finite value (D016's business).
+impl Kind {
+    /// By the words of the channel's name: `x.vel` is a rate,
+    /// `shoulder_pan.pos` a position.
+    pub(crate) fn of(name: &str) -> Self {
+        let name = name.to_lowercase();
+        let any = |words: &[&str]| {
+            name.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| words.contains(&w))
+        };
+        if any(&["vel", "velocity", "speed", "delta", "rate", "qvel", "dq"]) {
+            Self::Rate
+        } else if any(&[
+            "torque", "effort", "force", "current", "load", "acc", "accel", "voltage", "temp",
+        ]) {
+            Self::Effort
+        } else {
+            Self::Position
+        }
+    }
+}
+
+/// One channel of the motion: its kind, its range over the dataset, and the
+/// change that is only its sensor's noise.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Channel {
+    pub kind: Kind,
+    pub range: f64,
+    pub noise: f64,
+}
+
+impl Channel {
+    /// `largest` is the largest absolute value in the dataset: it tells
+    /// radians and metres from degrees and percent. The noise is three counts
+    /// of a 12-bit servo, in either.
+    pub(crate) fn new(kind: Kind, range: f64, largest: f64) -> Self {
+        Self {
+            kind,
+            range,
+            noise: if largest <= RADIANS_WITHIN {
+                0.0045
+            } else {
+                0.26
+            },
+        }
+    }
+}
+
+/// Values that never pass this are radians (or metres), not degrees: a full
+/// turn and a little.
+pub(crate) const RADIANS_WITHIN: f64 = 6.5;
+/// A frame's step below this fraction of the joint's range is no motion.
+const STILL_STEP: f64 = 0.0015;
+
+/// The motion of one episode, from its rows: readings, or commands when there
+/// are none (`readings` false; those can ask for a motion that never shows in
+/// them, so such an episode is never called motionless). `None` when it is
+/// too short to have any, or holds a non-finite value (D016's business).
 pub(crate) fn motion(
     episode: i64,
     task: String,
     rows: &[Vec<f32>],
-    range: &[f64],
+    channels: &[Channel],
+    readings: bool,
     fps: f64,
 ) -> Option<Motion> {
-    // joints that move at all: a dead one (D001) would divide by nothing
-    let live: Vec<usize> = (0..range.len()).filter(|&j| range[j] > 0.0).collect();
-    if rows.len() < 4 || live.is_empty() || fps <= 0.0 {
+    if rows.len() < 4 || fps <= 0.0 || rows.iter().flatten().any(|v| !v.is_finite()) {
         return None;
     }
-    if rows.iter().flatten().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let at = |k: usize, j: usize| f64::from(rows[k][j]) / range[j];
+    let raw = |k: usize, j: usize| f64::from(rows[k][j]);
+    let of = |kind: Kind| -> Vec<usize> {
+        (0..channels.len())
+            .filter(|&j| channels[j].kind == kind)
+            .collect()
+    };
+    let (positions, rates) = (of(Kind::Position), of(Kind::Rate));
+    let going = |k: usize| rates.iter().any(|&j| raw(k, j).abs() > channels[j].noise);
+    let moves = !readings
+        || (0..rows.len()).any(|k| {
+            going(k)
+                || positions
+                    .iter()
+                    .any(|&j| (raw(k, j) - raw(0, j)).abs() > channels[j].noise)
+        });
+    // the ones that do more than flicker: what the rest is measured over
+    let live: Vec<usize> = positions
+        .into_iter()
+        .filter(|&j| channels[j].range > channels[j].noise)
+        .collect();
+    let at = |k: usize, j: usize| raw(k, j) / channels[j].range;
     let (mut sq, mut steps, mut still) = (0.0, 0.0, 0usize);
     for k in 1..rows.len() {
-        let mut moved = false;
+        let mut moved = going(k);
         for &j in &live {
             let step = at(k, j) - at(k - 1, j);
-            moved |= step.abs() > STILL_STEP;
+            moved |= step.abs() > STILL_STEP.max(0.5 * channels[j].noise / channels[j].range);
             steps += step * step;
             if k >= 2 {
                 let change = step - (at(k - 1, j) - at(k - 2, j));
@@ -111,7 +185,7 @@ pub(crate) fn motion(
         }
         still += usize::from(!moved);
     }
-    let rms = |sum: f64, n: usize| (sum / (n * live.len()) as f64).sqrt();
+    let rms = |sum: f64, n: usize| (sum / (n * live.len().max(1)) as f64).sqrt();
     let (rough, step) = (rms(sq, rows.len() - 2), rms(steps, rows.len() - 1));
     Some(Motion {
         episode,
@@ -120,10 +194,7 @@ pub(crate) fn motion(
         rough,
         shake: if step > 0.0 { rough / step } else { 0.0 },
         still: still as f64 / (rows.len() - 1) as f64,
-        travel: live
-            .iter()
-            .flat_map(|&j| (1..rows.len()).map(move |k| (at(k, j) - at(0, j)).abs()))
-            .fold(0.0, f64::max),
+        moves,
         end: live.iter().map(|&j| at(rows.len() - 1, j)).collect(),
     })
 }
@@ -136,7 +207,7 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
     }
     let mut out: Vec<EpisodeReview> = all
         .iter()
-        .filter(|m| m.travel < NO_TRAVEL)
+        .filter(|m| !m.moves)
         .map(|m| EpisodeReview {
             episode: m.episode,
             score: MOTIONLESS,
@@ -146,7 +217,7 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
         .collect();
     // (what is usual is taken from the takes that hold a motion)
     for group in tasks.values_mut() {
-        group.retain(|m| m.travel >= NO_TRAVEL);
+        group.retain(|m| m.moves);
     }
     // (a spread needs three at the very least, whatever was asked for)
     for group in tasks
@@ -165,13 +236,13 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
                 .zip(&usual_end)
                 .map(|(a, b)| (a - b) * (a - b))
                 .sum::<f64>()
-                / dim as f64)
+                / dim.max(1) as f64)
                 .sqrt()
         };
         // each measure with the least spread taken as real: below it, takes
         // that are all alike would flag each other over nothing
         let seconds = Spread::of(column(&|m| m.seconds), 0.05, 0.5);
-        let rough = Spread::of(column(&|m| m.rough), 0.15, 0.0);
+        let rough = Spread::of(column(&|m| m.rough), 0.15, ROUGH_SPREAD);
         let shake = Spread::of(column(&|m| m.shake), 0.15, 0.02);
         let still = Spread::of(column(&|m| m.still), 0.0, 0.03);
         let ends = Spread::of(column(&end_off), 0.0, 0.03);
@@ -187,10 +258,14 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
             ));
             why.push((
                 rough.z(m.rough).min(shake.z(m.shake)) / limits.z,
-                format!(
-                    "jerky: {:.1}× the usual change of speed from frame to frame",
-                    m.rough / rough.median.max(f64::MIN_POSITIVE)
-                ),
+                if rough.median > ROUGH_SPREAD {
+                    format!(
+                        "jerky: {:.1}× the usual change of speed from frame to frame",
+                        m.rough / rough.median
+                    )
+                } else {
+                    "jerky: its speed changes from frame to frame, the others' hardly does".into()
+                },
             ));
             why.push((
                 still.z(m.still) / limits.z,
@@ -222,6 +297,10 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
     out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.episode.cmp(&b.episode)));
     out
 }
+
+/// The least spread of the roughness taken as real, as a fraction of a
+/// joint's range: a fifth of a servo's count over a quarter turn.
+const ROUGH_SPREAD: f64 = 2e-4;
 
 /// The score of a take in which nothing moves: before any that only stands
 /// out.
@@ -273,8 +352,13 @@ mod tests {
             .collect()
     }
 
+    /// Two joints in radians.
+    fn chans(a: f64, b: f64) -> [Channel; 2] {
+        [a, b].map(|range| Channel::new(Kind::Position, range, 1.0))
+    }
+
     fn of(ep: i64, rows: &[Vec<f32>]) -> Motion {
-        motion(ep, "pick".into(), rows, &[1.0, 1.0], 30.0).unwrap()
+        motion(ep, "pick".into(), rows, &chans(1.0, 1.0), true, 30.0).unwrap()
     }
 
     /// Ten ordinary takes, a little different each.
@@ -424,16 +508,89 @@ mod tests {
     }
 
     #[test]
-    fn an_episode_too_short_or_not_finite_has_no_motion() {
+    fn a_flat_line_of_takes_does_not_make_one_rounding_error_a_jerk() {
+        // eight exact ramps, and one off by the last bit of one value
+        let ramp: Vec<Vec<f32>> = (0..128).map(|k| vec![k as f32 / 128.0, 0.0]).collect();
+        let mut all: Vec<Motion> = (0..8).map(|e| of(e, &ramp)).collect();
+        let mut off = ramp.clone();
+        off[64][0] = f32::from_bits(off[64][0].to_bits() + 1);
+        all.push(of(8, &off));
+        assert_eq!(review(&all, LIMITS), vec![]);
+        // one that shakes among them does, without a ratio to nothing
+        let mut shaky = ramp;
+        for (k, r) in shaky.iter_mut().enumerate() {
+            r[0] += if k % 2 == 0 { 0.02 } else { 0.0 };
+        }
+        all.push(of(9, &shaky));
         assert_eq!(
-            motion(0, "t".into(), &reach(3, 1.0), &[1.0, 1.0], 30.0),
-            None
+            only(&all).reasons,
+            ["jerky: its speed changes from frame to frame, the others' hardly does"]
         );
+    }
+
+    #[test]
+    fn what_a_channel_is_comes_from_the_words_of_its_name() {
+        for (name, kind) in [
+            ("shoulder_pan.pos", Kind::Position),
+            ("left_gripper", Kind::Position),
+            ("", Kind::Position),
+            // "vel" inside a word is not the word
+            ("level.pos", Kind::Position),
+            ("theta.vel", Kind::Rate),
+            ("Joint1_Velocity", Kind::Rate),
+            ("delta_x", Kind::Rate),
+            ("elbow.torque", Kind::Effort),
+        ] {
+            assert_eq!(Kind::of(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_robot_that_drives_at_one_speed_moves() {
+        // arm still, base at 0.3 m/s from the first frame to the last
+        let c = [
+            Channel::new(Kind::Position, 90.0, 90.0),
+            Channel::new(Kind::Rate, 0.5, 0.5),
+        ];
+        let take = |v: f32| motion(0, "t".into(), &vec![vec![10.0, v]; 60], &c, true, 30.0);
+        let m = take(0.3).unwrap();
+        assert_eq!((m.moves, m.still), (true, 0.0));
+        let m = take(0.0).unwrap();
+        assert_eq!((m.moves, m.still), (false, 1.0));
+    }
+
+    #[test]
+    fn small_and_large_motions_are_told_from_noise_by_size_not_by_range() {
+        let degrees = |range: f64| [Channel::new(Kind::Position, range, 90.0)];
+        // a careful 1.5° in a set whose other task sweeps 180°
+        let fine: Vec<Vec<f32>> = (0..60).map(|k| vec![k as f32 * 0.025]).collect();
+        assert!(
+            motion(0, "t".into(), &fine, &degrees(180.0), true, 30.0)
+                .unwrap()
+                .moves
+        );
+        // one count of flicker, and that is all the joint ever does
+        let flicker: Vec<Vec<f32>> = (0..60).map(|k| vec![(k % 2) as f32 * 0.088]).collect();
+        let m = motion(0, "t".into(), &flicker, &degrees(0.088), true, 30.0).unwrap();
+        assert_eq!((m.moves, m.end.len()), (false, 0));
+        assert_eq!((m.rough, m.shake, m.still), (0.0, 0.0, 1.0));
+        // the same numbers as commands: they may be steps of a moving arm
+        assert!(
+            motion(0, "t".into(), &flicker, &degrees(0.088), false, 30.0)
+                .unwrap()
+                .moves
+        );
+    }
+
+    #[test]
+    fn an_episode_too_short_or_not_finite_has_no_motion() {
+        let of = |rows: &[Vec<f32>], c: [Channel; 2]| motion(0, "t".into(), rows, &c, true, 30.0);
+        assert_eq!(of(&reach(3, 1.0), chans(1.0, 1.0)), None);
         let mut rows = reach(50, 1.0);
         rows[7][1] = f32::NAN;
-        assert_eq!(motion(0, "t".into(), &rows, &[1.0, 1.0], 30.0), None);
+        assert_eq!(of(&rows, chans(1.0, 1.0)), None);
         // a joint that never moves in the whole set is left out, not divided by
-        let m = motion(0, "t".into(), &reach(50, 1.0), &[1.0, 0.0], 30.0).unwrap();
+        let m = of(&reach(50, 1.0), chans(1.0, 0.0)).unwrap();
         assert_eq!(m.end.len(), 1);
         assert!(m.rough.is_finite());
     }

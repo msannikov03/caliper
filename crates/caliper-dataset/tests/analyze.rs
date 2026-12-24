@@ -923,6 +923,7 @@ fn reach_dataset(dir: &Path, unit: f64, wrong: Wrong) -> PathBuf {
             FeatureSpec::vector("action", 3, names()),
         ],
     );
+    let in_unit = |[pan, lift, grip]: [f64; 3]| [pan * unit, lift * unit, grip];
     let mut w = DatasetWriter::create(dir, spec).unwrap();
     let mut seed = 5;
     for ep in 0..18usize {
@@ -967,8 +968,8 @@ fn reach_dataset(dir: &Path, unit: f64, wrong: Wrong) -> PathBuf {
                 }
             }
             w.add_frame(&[
-                ("observation.state", &state.map(|v| v * unit)),
-                ("action", &action.map(|v| v * unit)),
+                ("observation.state", &in_unit(state)),
+                ("action", &in_unit(action)),
             ])
             .unwrap();
         }
@@ -998,13 +999,14 @@ fn d017_flags_a_joint_that_rests_beside_its_command() {
     assert_eq!(d[0].0, Some(1));
     for part in [
         "'shoulder_lift.pos'",
-        "reads 6.2 below its command, in every pose",
+        "reads about 6.2 below its command, in every pose",
         "in 18 of 18 episodes",
-        "about 32 mm at 30 cm",
+        "if these are degrees, about 32 mm at 30 cm",
     ] {
         assert!(d[0].1.contains(part), "{part}: {}", d[0].1);
     }
-    // the same arm in radians: the limit is converted, not 57 times too wide
+    // the same arm in radians, its gripper in percent: the limit is converted,
+    // not 57 times too wide
     let r = run(&reach_dataset(
         &tmpdir("d017_rad"),
         1f64.to_radians(),
@@ -1012,7 +1014,7 @@ fn d017_flags_a_joint_that_rests_beside_its_command() {
     ));
     let d = codes(&r, "D017");
     assert_eq!(d.len(), 1, "{d:?}");
-    assert!(d[0].1.contains("reads 0.108 below"), "{}", d[0].1);
+    assert!(d[0].1.contains("reads about 0.108 below"), "{}", d[0].1);
 }
 
 #[test]
@@ -1052,6 +1054,58 @@ fn d017_says_nothing_of_a_lag_a_grip_a_small_or_an_inconsistent_offset() {
         ..Wrong::default()
     };
     none("d017_deltas", 1.0, deltas);
+}
+
+/// Two arms and a base: 12 takes of rests at three poses. The right shoulder
+/// reads `off` above its command; the left arm and both grippers never rest;
+/// the base holds a speed it does not quite reach.
+fn two_arms_on_a_base(dir: &Path, off: f64) -> PathBuf {
+    let names: Vec<String> = [
+        "left_shoulder.pos",
+        "left_gripper.pos",
+        "right_shoulder.pos",
+        "right_gripper.pos",
+        "theta.vel",
+    ]
+    .map(String::from)
+    .to_vec();
+    let feat = |n: &str| FeatureSpec::vector(n, 5, Some(names.clone()));
+    let spec = DatasetSpec::new(30, "bi", vec![feat("observation.state"), feat("action")]);
+    let mut w = DatasetWriter::create(dir, spec).unwrap();
+    for ep in 0..12usize {
+        for k in 0..90usize {
+            let pose = [0.2, 0.8, 1.4][k / 30];
+            let sway = (k as f64 * 0.2 + ep as f64).sin();
+            let turn = [20.0, 40.0, 60.0][k / 30];
+            let flick = if k % 2 == 0 { 0.3 } else { 0.0 };
+            let action = [sway, 50.0 + 40.0 * sway, pose, 30.0, turn];
+            let state = [
+                sway,
+                50.0 + 40.0 * sway,
+                pose + off,
+                30.0 + flick,
+                0.8 * turn,
+            ];
+            w.add_frame(&[("observation.state", &state), ("action", &action)])
+                .unwrap();
+        }
+        w.save_episode("carry").unwrap();
+    }
+    w.finalize().unwrap()
+}
+
+#[test]
+fn d017_judges_each_joint_by_itself_and_only_positions() {
+    // 0.12 rad on one shoulder, beside grippers in percent, a second arm that
+    // never stops and a base whose speed is 20 % off by nature
+    let r = run(&two_arms_on_a_base(&tmpdir("d017_two"), 0.12));
+    let d = codes(&r, "D017");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].0, Some(2));
+    assert!(d[0].1.contains("if these are radians"), "{}", d[0].1);
+    let r = run(&two_arms_on_a_base(&tmpdir("d017_two_ok"), 0.0));
+    assert_eq!(codes(&r, "D017"), vec![]);
+    assert_eq!(codes(&r, "D019"), vec![]);
 }
 
 #[test]

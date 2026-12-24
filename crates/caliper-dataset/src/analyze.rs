@@ -38,7 +38,7 @@
 
 use crate::Error;
 use crate::reader::DatasetReader;
-use crate::review::{self, EpisodeReview};
+use crate::review::{self, Channel, EpisodeReview, Kind, RADIANS_WITHIN};
 use crate::settle::{self, Follow, Rest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,9 +57,6 @@ const MAX_DUP_PAIRS: usize = 8;
 
 /// Cap on emitted D018 findings (the report's `review_first` holds them all).
 const MAX_STANDOUTS: usize = 10;
-/// Joint values that never pass this are radians, not degrees: a full turn
-/// and a little.
-const RADIANS_WITHIN: f64 = 6.5;
 
 /// How bad a [`Finding`] is for training.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -423,8 +420,8 @@ struct Analyzer<'a> {
     histograms: BTreeMap<String, Vec<HistDof>>,
     /// Action-dof saturation counts (pass 2): (at_min, at_max).
     action_saturation: Vec<(u64, u64)>,
-    /// Where the arm came to rest (pass 2).
-    rests: Vec<Rest>,
+    /// Per joint: where it came to rest (pass 2).
+    rests: Vec<Vec<Rest>>,
     /// Per joint: does the reading follow the command (pass 2).
     follow: Vec<Follow>,
     /// Per episode: its motion in numbers (pass 2).
@@ -927,27 +924,33 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// The channels of one feature, by name and range.
+    fn channels(acc: &FeatAcc) -> Vec<Channel> {
+        acc.dims
+            .iter()
+            .enumerate()
+            .map(|(j, w)| {
+                let kind = acc.names.get(j).map_or(Kind::Position, |n| Kind::of(n));
+                Channel::new(kind, w.range(), w.min.abs().max(w.max.abs()))
+            })
+            .collect()
+    }
+
     /// D017–D019, per episode: where it rests, and its motion in numbers.
     fn measure_motion(&mut self, idx: usize, ep: &crate::EpisodeData) {
         let fps = f64::from(self.reader.fps());
-        let range = |acc: &FeatAcc| -> Vec<f64> { acc.dims.iter().map(Welford::range).collect() };
         if self.paired() {
             let (s, a) = (&ep.features[STATE_FEATURE], &ep.features[ACTION_FEATURE]);
-            let ranges = range(&self.feats[ACTION_FEATURE]);
-            let widest = ranges.iter().copied().fold(0.0, f64::max);
-            // half a percent of the joint's own range, and of a twentieth of
-            // the widest for one that hardly moves: a servo's flicker is no
-            // motion
-            let tol: Vec<f64> = ranges
-                .iter()
-                .map(|r| 0.005 * r.max(0.05 * widest))
-                .collect();
+            let channels = Self::channels(&self.feats[ACTION_FEATURE]);
             let window = ((self.opts.settle_seconds * fps).round() as usize).max(3);
-            self.rests.extend(settle::rests(idx, a, s, &tol, window));
-            self.follow.resize(ranges.len(), Follow::default());
-            for (s, a) in s.iter().zip(a) {
-                for (f, (&s, &a)) in self.follow.iter_mut().zip(s.iter().zip(a)) {
-                    f.push(f64::from(a), f64::from(s));
+            self.rests.resize(channels.len(), Vec::new());
+            self.follow.resize(channels.len(), Follow::default());
+            for (j, c) in channels.iter().enumerate() {
+                // half a percent of its range, but never less than its flicker
+                let tol = (0.005 * c.range).max(c.noise);
+                self.rests[j].extend(settle::rests(idx, a, s, j, tol, window));
+                for (s, a) in s.iter().zip(a) {
+                    self.follow[j].push(f64::from(a[j]), f64::from(s[j]));
                 }
             }
         }
@@ -958,15 +961,12 @@ impl<'a> Analyzer<'a> {
         } else {
             return;
         };
-        let ranges: Vec<f64> = range(&self.feats[name])
-            .into_iter()
-            .map(|r| if r < self.opts.eps_std { 0.0 } else { r })
-            .collect();
         self.motions.extend(review::motion(
             ep.episode_index,
             ep.tasks.join(" / "),
             &ep.features[name],
-            &ranges,
+            &Self::channels(&self.feats[name]),
+            self.has_state,
             fps,
         ));
     }
@@ -1513,42 +1513,50 @@ impl<'a> Analyzer<'a> {
     /// pose (the arm's own offset), or on the end of its travel (commanded
     /// past its stop).
     fn eval_settled_offset(&mut self) {
-        let resting: BTreeSet<usize> = self.rests.iter().map(|r| r.episode).collect();
-        let n = resting.len();
-        if n < self.opts.settle_min_episodes.max(1) {
-            return;
-        }
-        let (s, a) = (&self.feats[STATE_FEATURE], &self.feats[ACTION_FEATURE]);
-        let radians = s
-            .dims
-            .iter()
-            .chain(&a.dims)
-            .all(|w| w.min >= -RADIANS_WITHIN && w.max <= RADIANS_WITHIN);
-        let floor = if radians {
-            self.opts.settle_offset_deg.to_radians()
-        } else {
-            self.opts.settle_offset_deg
-        };
-        let size = |by: f64| {
-            if radians {
-                format!("{:.3}", by.abs())
-            } else {
-                format!("{:.1}", by.abs())
-            }
-        };
         let mut found = Vec::new();
-        for j in 0..a.dim {
-            let label = Self::dof_label(if a.names.is_empty() { s } else { a }, j);
-            // a gripper closed on something rests off its command by design
-            if label.to_lowercase().contains("gripper") || self.follow[j].r() < 0.9 {
+        for (j, rests) in self.rests.iter().enumerate() {
+            let (s, a) = (&self.feats[STATE_FEATURE], &self.feats[ACTION_FEATURE]);
+            let named = if a.names.is_empty() { s } else { a };
+            let label = Self::dof_label(named, j);
+            let n = rests
+                .iter()
+                .map(|r| r.episode)
+                .collect::<BTreeSet<_>>()
+                .len();
+            // a gripper closed on something rests off its command by design,
+            // and only a position has an offset
+            if n < self.opts.settle_min_episodes.max(1)
+                || label.to_lowercase().contains("gripper")
+                || named
+                    .names
+                    .get(j)
+                    .is_some_and(|n| Kind::of(n) != Kind::Position)
+                || self.follow[j].r() < 0.9
+            {
                 continue;
             }
+            let (s, a) = (&s.dims[j], &a.dims[j]);
+            let largest = [s.min, s.max, a.min, a.max]
+                .iter()
+                .fold(0.0, |m: f64, v| m.max(v.abs()));
+            let radians = largest <= RADIANS_WITHIN;
+            let floor = if radians {
+                self.opts.settle_offset_deg.to_radians()
+            } else {
+                self.opts.settle_offset_deg
+            };
+            let size = |by: f64| {
+                if radians {
+                    format!("{:.3}", by.abs())
+                } else {
+                    format!("{:.1}", by.abs())
+                }
+            };
             let said = settle::judge(
-                &self.rests,
-                j,
-                s.dims[j].min,
-                s.dims[j].max,
-                floor.max(self.opts.settle_offset_frac * a.dims[j].range()),
+                rests,
+                s.min,
+                s.max,
+                floor.max(self.opts.settle_offset_frac * a.range()),
                 self.opts.settle_same_way,
             );
             let mut push = |code: &str, severity, message, fix_hint: &str| {
@@ -1565,22 +1573,32 @@ impl<'a> Analyzer<'a> {
             };
             if let Some(o) = said.offset {
                 let side = if o.by > 0.0 { "above" } else { "below" };
-                let (unit, turn) = if radians {
-                    ("radians", o.by.abs())
+                // the numbers do not say their unit (LeRobot also writes
+                // -100..100), so what it comes to at the fingertip is an "if";
+                // beyond a turn they are no angle at all
+                let reach = if largest > 400.0 {
+                    String::new()
                 } else {
-                    ("degrees", o.by.abs().to_radians())
+                    let (unit, turn) = if radians {
+                        ("radians", o.by.abs())
+                    } else {
+                        ("degrees", o.by.abs().to_radians())
+                    };
+                    format!(
+                        "; if these are {unit}, about {:.0} mm at 30 cm from the joint",
+                        turn * 300.0
+                    )
                 };
                 push(
                     "D017",
                     Severity::Warning,
                     format!(
-                        "{label}: at rest the arm reads {} {side} its command, in every pose it \
-                         rests in and in {} of {n} episodes (in {unit} that is about {:.0} mm at \
-                         30 cm from the joint) — a policy learns this offset as part of the task \
-                         and misses by it on an arm that does not have it",
+                        "{label}: at rest the arm reads about {} {side} its command, in every \
+                         pose it rests in and in {} of {n} episodes{reach} — a policy learns this \
+                         offset as part of the task and can miss by it on an arm that does not \
+                         have it",
                         size(o.by),
                         o.episodes,
-                        turn * 300.0
                     ),
                     "the data cannot say why: a leader and follower calibrated differently, or a \
                      joint sagging under load, both look like this. Put both arms in one marked \

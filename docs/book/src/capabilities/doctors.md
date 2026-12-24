@@ -328,16 +328,18 @@ poisoned episodes (`delete` via the edit ops).
 
 **D017 — a joint rests beside its command** *(Warning)*. While an arm moves,
 its reading trails its command; once both stand still that lag is gone, and
-what is left is an offset. When a joint shows the same offset in every pose it
-rests in (at least two fifths of its travel, three episodes each), it is the
-arm's own: 3° or 2 % of the joint's range, whichever is larger, in 80 % of the
-episodes. A policy learns such an offset as part of the task, the training
+what is left is an offset. When every pose a joint rests in shows the same one
+(at least two parts of its travel, three episodes each), it is the arm's own:
+3° or 2 % of the joint's range, whichever is larger, in 80 % of the episodes of
+each pose. A policy learns such an offset as part of the task, the training
 loss never shows it, and it misses by that much on an arm that does not have
-it. The message gives its size at 30 cm from the joint. **The data cannot say
+it. The message gives its size at 30 cm from the joint, *if* the numbers are
+angles: a dataset does not say its unit. **The data cannot say
 why**: a leader and follower calibrated differently and a joint sagging under
 load look the same, so the hint is a test to tell them apart, not a diagnosis.
 Grippers are left out (one closed on something rests off its command by
-design), as are commands that are not positions.
+design), as are channels that are not positions, by their names (`x.vel`,
+`elbow.torque`) and by whether the reading follows the command at all.
 
 **D018 — takes that stand out** *(Info; Warning for a motionless one)*. Every
 take is measured against the others of its task: how long it ran, how rough
@@ -350,8 +352,8 @@ end is a Warning whatever the others do. The ten furthest out become findings;
 has them all.
 
 **D019 — commanded past the end of its travel** *(Info)*. The joint rests on
-the end of its travel while the command asks for more, in at least a fifth of
-the episodes. Usual for an arm folded to park, and harmless there; at the end
+the end of its travel while the command asks for more, by an amount its other
+poses do not show, in at least a fifth of the episodes. Usual for an arm folded to park, and harmless there; at the end
 the task works at, it means the labels ask for a pose the arm never reaches.
 When the joint rests nowhere else, the message says that this cannot be told
 from an arm that is off everywhere.

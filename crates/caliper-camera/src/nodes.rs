@@ -22,6 +22,18 @@ pub(crate) struct Node {
     by_port: String,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl Node {
+    pub(crate) fn at(device: &Path) -> Self {
+        Self {
+            device: device.into(),
+            name: String::new(),
+            by_serial: None,
+            by_port: String::new(),
+        }
+    }
+}
+
 /// Every video node of the system, in the order of their numbers. `sys` is `/sys`.
 pub(crate) fn nodes(sys: &Path) -> Vec<Node> {
     let Ok(entries) = fs::read_dir(sys.join("class/video4linux")) else {

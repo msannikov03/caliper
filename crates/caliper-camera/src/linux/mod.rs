@@ -226,13 +226,18 @@ fn users_of(device: &Path) -> Option<String> {
     (!users.is_empty()).then(|| users.join(" and "))
 }
 
-struct V4l2Camera {
+/// What comes out of the camera, and as what it is handed on.
+struct Stream {
     info: CameraInfo,
-    node: Node,
     format: Format,
     encoding: u32,
     stride: usize,
     meaning: jpeg::Meaning,
+}
+
+struct V4l2Camera {
+    stream: Stream,
+    node: Node,
     /// Before `fd`: the mappings go first when this is dropped.
     buffers: Vec<Mapping>,
     streaming: bool,
@@ -306,9 +311,8 @@ impl V4l2Camera {
             });
         }
 
-        let mut camera = Self {
+        let stream = Stream {
             info,
-            node: node.clone(),
             format,
             encoding,
             stride: picture.bytesperline as usize,
@@ -319,16 +323,22 @@ impl V4l2Camera {
                 },
                 full_range: picture.quantization == sys::QUANTIZATION_FULL_RANGE,
             },
+        };
+        let mut camera = Self {
+            stream,
+            node: node.clone(),
             buffers: Vec::new(),
             streaming: false,
             dynamic_rate: None,
             fd,
         };
-        camera.stream().map_err(|e| failed(node, &camera.info, e))?;
+        camera
+            .run()
+            .map_err(|e| failed(node, &camera.stream.info, e))?;
         Ok(camera)
     }
 
-    fn stream(&mut self) -> io::Result<()> {
+    fn run(&mut self) -> io::Result<()> {
         // With this on, a camera in a dim room exposes longer and quietly gives 15 frames per
         // second or fewer. The rate asked for is the rate promised, so off; not every camera has it.
         let mut dynamic = sys::Control {
@@ -379,8 +389,28 @@ impl V4l2Camera {
         )
     }
 
-    /// One frame out of its buffer.
-    fn image(&self, buffer: &sys::Buffer, now: (Instant, Duration)) -> Result<Image, CameraError> {
+    /// The stream broke off with `error`: is the camera gone, or only broken? On an unplug the
+    /// queue fails first, and the device goes away a moment later.
+    fn ended(&self, error: io::Error) -> CameraError {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match call(&self.fd, sys::QUERYCAP, &mut sys::Capability::default()) {
+                Ok(()) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                Ok(()) => return failed(&self.node, &self.stream.info, error),
+                Err(error) => return failed(&self.node, &self.stream.info, error),
+            }
+        }
+    }
+}
+
+impl Stream {
+    /// One frame out of its buffer. `now`: one moment on both clocks, as for [`taken`].
+    fn image(
+        &self,
+        buffer: &sys::Buffer,
+        data: &[u8],
+        now: (Instant, Duration),
+    ) -> Result<Image, CameraError> {
         let Format { width, height, .. } = self.format;
         let seq = u64::from(buffer.sequence);
         let bad = |what| CameraError::BadFrame {
@@ -391,8 +421,6 @@ impl V4l2Camera {
         if buffer.flags & sys::BUF_FLAG_ERROR != 0 {
             return Err(bad("the driver says its data is damaged".to_owned()));
         }
-        // SAFETY: the buffer is dequeued, and `next` queues it again only after this returns.
-        let data = unsafe { self.buffers[buffer.index as usize].bytes(buffer.bytesused as usize) };
         let jpeg = match self.encoding {
             MJPG => jpeg::whole(data, width, height).map_err(bad)?.into(),
             _ => jpeg::from_yuyv(data, self.stride, width, height, self.meaning)
@@ -407,28 +435,15 @@ impl V4l2Camera {
             jpeg,
         })
     }
-
-    /// The stream broke off with `error`: is the camera gone, or only broken? On an unplug the
-    /// queue fails first, and the device goes away a moment later.
-    fn ended(&self, error: io::Error) -> CameraError {
-        let deadline = Instant::now() + Duration::from_millis(200);
-        loop {
-            match call(&self.fd, sys::QUERYCAP, &mut sys::Capability::default()) {
-                Ok(()) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-                Ok(()) => return failed(&self.node, &self.info, error),
-                Err(error) => return failed(&self.node, &self.info, error),
-            }
-        }
-    }
 }
 
 impl Camera for V4l2Camera {
     fn info(&self) -> &CameraInfo {
-        &self.info
+        &self.stream.info
     }
 
     fn format(&self) -> Format {
-        self.format
+        self.stream.format
     }
 
     fn next(&mut self, timeout: Duration) -> Result<Image, CameraError> {
@@ -437,10 +452,10 @@ impl Camera for V4l2Camera {
             let waited = asked.elapsed();
             match sys::wait(self.fd.as_fd(), timeout.saturating_sub(waited)) {
                 Ok(Ready::Yes) => {}
-                Ok(Ready::HungUp) => return Err(self.info.gone()),
+                Ok(Ready::HungUp) => return Err(self.stream.info.gone()),
                 Ok(Ready::No) if asked.elapsed() < timeout => continue,
                 Ok(Ready::No) => {
-                    let (camera, waited) = (self.info.name.clone(), asked.elapsed());
+                    let (camera, waited) = (self.stream.info.name.clone(), asked.elapsed());
                     return Err(CameraError::Timeout { camera, waited });
                 }
                 Err(error) => return Err(self.ended(error)),
@@ -451,7 +466,11 @@ impl Camera for V4l2Camera {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(self.ended(error)),
             }
-            let image = self.image(&buffer, (Instant::now(), sys::monotonic()));
+            let now = (Instant::now(), sys::monotonic());
+            // SAFETY: the buffer is dequeued, and is queued again only after the last use of `data`.
+            let data =
+                unsafe { self.buffers[buffer.index as usize].bytes(buffer.bytesused as usize) };
+            let image = self.stream.image(&buffer, data, now);
             // This frame is good even when the camera has just gone; the next call will say so.
             let _ = self.queue(buffer.index);
             return image;
@@ -497,6 +516,89 @@ fn taken(buffer: &sys::Buffer, now: (Instant, Duration)) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stream(encoding: u32) -> Stream {
+        Stream {
+            info: CameraInfo {
+                id: "id".into(),
+                name: "Test camera".into(),
+                formats: vec![],
+            },
+            format: Format {
+                width: 16,
+                height: 16,
+                fps: 30,
+            },
+            encoding,
+            stride: 32,
+            meaning: jpeg::Meaning {
+                bt709: false,
+                full_range: false,
+            },
+        }
+    }
+
+    #[test]
+    fn frames_are_handed_on_whole_or_not_at_all() {
+        let now = (Instant::now(), Duration::from_secs(100));
+        let buffer = sys::Buffer {
+            sequence: 7,
+            ..empty_buffer()
+        };
+        let damaged = sys::Buffer {
+            flags: sys::BUF_FLAG_ERROR,
+            ..buffer
+        };
+        let jpeg = jpeg::from_rgb(&[90; 16 * 16 * 3], 16, 16).unwrap();
+        for (encoding, data) in [(MJPG, &jpeg[..]), (YUYV, &[128; 16 * 32][..])] {
+            let stream = stream(encoding);
+            let image = stream.image(&buffer, data, now).unwrap();
+            assert_eq!((image.seq, image.width, image.height), (7, 16, 16));
+            assert!(jpeg::whole(&image.jpeg, 16, 16).is_ok());
+            for bad in [
+                stream.image(&damaged, data, now),
+                stream.image(&buffer, &data[..data.len() - 2], now),
+                stream.image(&buffer, &[], now),
+            ] {
+                assert!(
+                    matches!(bad, Err(CameraError::BadFrame { seq: 7, .. })),
+                    "{bad:?}"
+                );
+            }
+        }
+        // MJPG is not compressed a second time.
+        assert_eq!(*stream(MJPG).image(&buffer, &jpeg, now).unwrap().jpeg, jpeg);
+    }
+
+    #[test]
+    fn system_errors_say_what_to_do() {
+        // A file of our own stands in for the device, so that nobody else has it open.
+        let device = std::env::temp_dir().join(format!("caliper-video-{}", std::process::id()));
+        let _first = File::create(&device).unwrap();
+        let node = Node::at(&device);
+        let info = stream(MJPG).info;
+        let error = |code| failed(&node, &info, io::Error::from_raw_os_error(code));
+        assert!(matches!(error(libc::ENODEV), CameraError::Gone { .. }));
+        assert!(matches!(error(libc::ENOENT), CameraError::Gone { .. }));
+        assert!(
+            matches!(error(libc::EACCES), CameraError::NotAllowed { fix, .. } if fix.contains("video"))
+        );
+        assert!(
+            matches!(error(libc::ENOSPC), CameraError::Other { what, .. } if what.contains("bandwidth"))
+        );
+        assert!(error(libc::EIO).to_string().contains("Input/output error"));
+
+        // Open once is the attempt that has just failed, twice is this program itself.
+        let busy = || match error(libc::EBUSY) {
+            CameraError::Busy { camera, device, by } => (camera, device, by),
+            other => panic!("{other}"),
+        };
+        let (camera, name) = ("Test camera".to_owned(), device.display().to_string());
+        assert_eq!(busy(), (camera.clone(), name.clone(), None));
+        let _second = File::open(&device).unwrap();
+        assert_eq!(busy(), (camera, name, Some("this program".to_owned())));
+        fs::remove_file(&device).unwrap();
+    }
 
     #[test]
     fn the_drivers_time_is_moved_to_our_clock() {

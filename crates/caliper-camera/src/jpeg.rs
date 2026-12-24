@@ -379,6 +379,8 @@ mod tests {
     fn a_whole_frame_passes_unchanged() {
         let full = from_rgb(&rgb(), W, H).unwrap();
         assert_eq!(whole(&full, W, H).unwrap(), full);
+        // Except for what is behind its end.
+        assert_eq!(whole(&[&full[..], &[0, 9]].concat(), W, H).unwrap(), full);
     }
 
     #[test]

@@ -26,6 +26,17 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Dataset doctor: **D019**, a joint resting on the end of its travel while the
   command asks for more: usual when an arm folds to park, a wrong label
   anywhere else.
+- `caliper-camera`: cameras for recording demonstrations, on Linux (V4L2) and
+  macOS (AVFoundation). Every frame is a whole JPEG with the time the driver got
+  it, not the time it was read (32 ms apart on the USB camera we measured), and
+  the camera's own count, so a lost frame shows. A camera that is unplugged,
+  stuck, in use by another program or not allowed says so, by name; unplugged
+  is known at once, and the same id opens it again when it is back. Ids do not
+  change with the video number or the USB socket, and two cameras of one model
+  with the same serial number are told apart by socket. A virtual camera shows
+  each frame's number in the picture and fails on request, for tests. **The
+  Linux side ran on two real cameras; the macOS side has listed real cameras
+  but not yet opened one.**
 - `caliper-hal` feature `feetech`: a serial bus for Feetech STS3215 servos, the
   SO-101's, built on `rustypot` (the bus layer LeRobot uses), and a virtual
   SO-101: six emulated servos that answer on the wire like real ones, for

@@ -18,6 +18,12 @@ live at the repository root.
   the right instrument for physical designs, which Apache/CC do not cover well.
 - **CC-BY** is the natural fit for prose and documentation.
 
+## Third-party notice
+
+`caliper-camera` compresses pictures with the `jpeg-encoder` crate, whose license
+(`(MIT OR Apache-2.0) AND IJG`) asks for this sentence next to any program built
+with it: this software is based in part on the work of the Independent JPEG Group.
+
 ## Status
 
 These are **repo-level** `LICENSE-*` files per artifact type, not per-crate

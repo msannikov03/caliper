@@ -941,7 +941,7 @@ impl LinkState {
                     0.0
                 };
                 let (safe, verdict) = g.monitor.propose(&goal, step);
-                match b.command_joint_positions(&safe) {
+                match b.command_limited(&safe, &goal) {
                     Ok(()) => g.monitor.commit(&safe, &verdict),
                     Err(e) => {
                         let why = format!("a goal could not be sent ({e})");

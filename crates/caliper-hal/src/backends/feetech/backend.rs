@@ -1,7 +1,11 @@
 //! The SO-101 as a [`RobotBackend`].
 
+use std::time::Instant;
+
+use super::watch::Watched;
 use super::{
-    FeetechBus, SO101_IDS, SO101_MOTORS, STS3215_MODEL, ServoReading, So101Calibration, VirtualArm,
+    ArmEvent, FeetechBus, SO101_IDS, SO101_MOTORS, STS3215_MODEL, ServoReading, So101Calibration,
+    VirtualArm,
 };
 use crate::{Error, JointState, RobotBackend, SafetyBackend, check_finite, check_len};
 
@@ -67,6 +71,8 @@ pub struct FeetechBackend {
     /// This backend's last enable cleared the turn counts, and nothing it did
     /// since let a motor go: an enable then keeps the torque on (fast path).
     held_since_reset: bool,
+    /// The goal the arm holds, and who is told what it does.
+    watched: Watched,
 }
 
 impl std::fmt::Debug for FeetechBackend {
@@ -142,6 +148,7 @@ impl FeetechBackend {
             tick: 0,
             speed_cap: None,
             held_since_reset: false,
+            watched: Watched::default(),
         };
         match b.read_raw() {
             Ok(_) => Ok(b),
@@ -157,6 +164,37 @@ impl FeetechBackend {
     /// temperature, alarms.
     pub fn readings(&self) -> &[ServoReading] {
         &self.readings
+    }
+
+    /// Tell `watch` everything the arm does from now on, whoever makes it do so:
+    /// each reading, each goal that went out (a jog's, a program's, a hold's, a
+    /// Stop's) and when it holds none. It begins with the goal held now. Called
+    /// on the thread that drives the arm, so it must return at once. `None` ends
+    /// it.
+    pub fn watch(&mut self, watch: Option<Box<dyn FnMut(ArmEvent) + Send>>) {
+        self.watched.set(watch);
+    }
+
+    /// [`command_joint_positions`](RobotBackend::command_joint_positions) for a
+    /// goal that something in front of the backend has already limited:
+    /// `requested` is what was asked for before that, for
+    /// [`watch`](Self::watch).
+    pub fn command_limited(&mut self, q: &[f64], requested: &[f64]) -> Result<(), Error> {
+        check_len(q.len(), 6)?;
+        check_len(requested.len(), 6)?;
+        check_finite("q", q)?;
+        if self.estopped {
+            return Err(Error::EStopActive);
+        }
+        if !self.enabled {
+            return Err(Error::NotEnabled);
+        }
+        let steps = |q: &[f64]| self.cal.from_joint_rad(&std::array::from_fn(|i| q[i]));
+        let raw = self.cal.clamp_to_range(&steps(q)?);
+        let requested = steps(requested).unwrap_or(raw);
+        self.bus.write_goals(&raw)?;
+        self.watched.goal(raw, requested);
+        Ok(())
     }
 
     /// Each motor's torque flag, read from the motors: true where it holds. Unlike
@@ -215,6 +253,7 @@ impl FeetechBackend {
             return Ok(false);
         }
         self.held_since_reset = false;
+        self.watched.no_goal();
         // RESET drops the torque anyway (the firmware clears torque_enable), so
         // off first, on purpose; then goal = present, checked, before the torque
         // comes back, so nothing moves (the goal itself turns the torque on)
@@ -226,6 +265,7 @@ impl FeetechBackend {
         let goals: Vec<(u8, i64)> = SO101_IDS.into_iter().zip(raw).collect();
         self.set_goals_checked(&goals)?;
         self.bus.set_torque(true)?;
+        self.watched.goal(self.cal.clamp_to_range(&raw), raw);
         self.enabled = true;
         self.held_since_reset = true;
         Ok(true)
@@ -290,6 +330,7 @@ impl FeetechBackend {
     /// nothing is commanded until an enable, and that enable clears the turn
     /// counts again (the full cycle), though the motor reads on by then.
     pub fn torque_seen_off(&mut self) {
+        self.watched.no_goal();
         self.held_since_reset = false;
         self.enabled = false;
     }
@@ -298,6 +339,7 @@ impl FeetechBackend {
     /// it bypass the backend's state, so the backend counts itself disabled:
     /// commands are refused until [`enable`](RobotBackend::enable).
     pub fn bus_mut(&mut self) -> &mut FeetechBus {
+        self.watched.no_goal();
         self.enabled = false;
         self.held_since_reset = false;
         &mut self.bus
@@ -307,6 +349,7 @@ impl FeetechBackend {
     /// are refused until [`enable`](RobotBackend::enable). The servos then go
     /// back to their top speed ([`release_speed_cap`](Self::release_speed_cap)).
     pub fn release_torque(&mut self) -> Result<(), Error> {
+        self.watched.no_goal();
         self.enabled = false;
         self.held_since_reset = false;
         self.bus.set_torque(false)?;
@@ -325,6 +368,7 @@ impl FeetechBackend {
     /// Read every servo; update the readings, positions and velocities. Returns the
     /// raw positions.
     fn read_raw(&mut self) -> Result<[i64; 6], Error> {
+        let asked = Instant::now();
         let r = self.bus.read()?;
         check_len(r.len(), 6)?;
         let raw: [i64; 6] = std::array::from_fn(|i| r[i].position);
@@ -333,6 +377,7 @@ impl FeetechBackend {
         let per_step = self.cal.joint_rad_per_step();
         self.qd = std::array::from_fn(|i| speed[i] as f64 * per_step[i]);
         self.readings = r;
+        self.watched.reading(asked, raw);
         Ok(raw)
     }
 
@@ -340,6 +385,8 @@ impl FeetechBackend {
     /// left limp (a goal would turn its torque on). If the state read fails, servo
     /// by servo: those that answer are held, and the error names the others.
     fn hold(&mut self) -> Result<(), Error> {
+        // until it has gone through, nobody knows what the arm holds
+        self.watched.no_goal();
         let state = self
             .bus
             .sync_read_register("torque_enable")
@@ -355,8 +402,14 @@ impl FeetechBackend {
             .map(|(g, _)| g)
             .collect();
         // a servo can fall silent after the read: then servo by servo
-        self.set_goals_checked(&goals)
-            .or_else(|_| self.hold_one_by_one())
+        if self.set_goals_checked(&goals).is_err() {
+            return self.hold_one_by_one();
+        }
+        if goals.len() == raw.len() {
+            // (outside its limits a servo keeps the goal clamped into them)
+            self.watched.goal(self.cal.clamp_to_range(&raw), raw);
+        }
+        Ok(())
     }
 
     /// Hold servo by servo: one try each first, so a dead motor does not hold up
@@ -649,17 +702,7 @@ impl RobotBackend for FeetechBackend {
     }
 
     fn command_joint_positions(&mut self, q: &[f64]) -> Result<(), Error> {
-        check_len(q.len(), 6)?;
-        check_finite("q", q)?;
-        if self.estopped {
-            return Err(Error::EStopActive);
-        }
-        if !self.enabled {
-            return Err(Error::NotEnabled);
-        }
-        let q: [f64; 6] = std::array::from_fn(|i| q[i]);
-        let raw = self.cal.clamp_to_range(&self.cal.from_joint_rad(&q)?);
-        self.bus.write_goals(&raw)
+        self.command_limited(q, q)
     }
 
     fn read_state(&mut self) -> Result<JointState, Error> {
@@ -694,7 +737,7 @@ impl RobotBackend for FeetechBackend {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use super::super::SO101_GRIPPER_LIMITS_RAD;
     use super::super::calibration::testkit::{calibrate, pose};
@@ -728,6 +771,89 @@ mod tests {
         assert!(arm.stats().instructions > stats.instructions);
         assert!(!b.is_enabled() && !b.is_estopped() && !b.real_time());
         assert_eq!(b.joint_names(), SO101_MOTORS);
+    }
+
+    #[test]
+    fn a_watcher_sees_every_reading_and_every_goal_the_arm_holds() {
+        let (arm, mut b) = arm();
+        let seen: Arc<Mutex<Vec<ArmEvent>>> = Arc::default();
+        let log = seen.clone();
+        b.watch(Some(Box::new(move |e| log.lock().unwrap().push(e))));
+        let take = || std::mem::take(&mut *seen.lock().unwrap());
+        // what the goal registers hold, against what the watcher was told last
+        let goals = || std::array::from_fn::<i64, 6, _>(|i| arm.snapshot(i).goal);
+        let last = |events: &[ArmEvent]| {
+            let goal = events.iter().rev().find_map(|e| match *e {
+                ArmEvent::Goal { raw, requested, .. } => Some(Some((raw, requested))),
+                ArmEvent::NoGoal => Some(None),
+                ArmEvent::Reading { .. } => None,
+            });
+            goal.expect("a word about the goal")
+        };
+        assert_eq!(take(), [ArmEvent::NoGoal], "limp to begin with");
+
+        b.enable().unwrap();
+        assert_eq!(
+            last(&take()),
+            Some((goals(), goals())),
+            "held by the enable"
+        );
+
+        // past the calibrated range: what is sent is cut, what was asked stays
+        let mut far = b.joint_positions();
+        far[1] = 3.0;
+        b.command_joint_positions(&far).unwrap();
+        let (sent, asked) = last(&take()).unwrap();
+        assert_eq!(sent, goals());
+        assert_eq!(sent[1], b.calibration().motors()[1].range_max);
+        assert!(
+            asked[1] > sent[1] && asked[0] == sent[0],
+            "{asked:?} {sent:?}"
+        );
+
+        // cut by something in front of the backend
+        let near = b.joint_positions();
+        b.command_limited(&near, &far).unwrap();
+        let (sent, asked) = last(&take()).unwrap();
+        assert!(sent == goals() && asked[1] > sent[1], "{asked:?} {sent:?}");
+
+        let before = Instant::now();
+        b.read_state().unwrap();
+        match take()[..] {
+            [ArmEvent::Reading { asked, got, raw }] => {
+                assert!(before <= asked && asked <= got && got <= Instant::now());
+                assert_eq!(
+                    b.calibration().to_joint_rad(&raw).unwrap()[..],
+                    b.joint_positions()
+                );
+            }
+            ref other => panic!("{other:?}"),
+        }
+
+        // a refused goal is none; a Stop holds where the arm is
+        assert!(b.command_joint_positions(&[f64::NAN; 6]).is_err());
+        assert_eq!(take(), []);
+        arm.step(0.05);
+        b.estop().unwrap();
+        assert_eq!(last(&take()), Some((goals(), goals())));
+
+        // one that watches from now on hears of the goal held already
+        let log = seen.clone();
+        b.watch(Some(Box::new(move |e| log.lock().unwrap().push(e))));
+        assert_eq!(last(&take()), Some((goals(), goals())));
+
+        b.release_torque().unwrap();
+        assert_eq!(last(&take()), None);
+        b.clear_estop().unwrap();
+        b.enable().unwrap();
+        assert!(last(&take()).is_some());
+        b.torque_seen_off();
+        assert_eq!(last(&take()), None);
+        b.enable().unwrap();
+        // a servo that lets go: the others hold, the arm as a whole does not
+        arm.set_plugged(3, false);
+        assert!(b.disable().is_err());
+        assert_eq!(last(&take()), None);
     }
 
     #[test]

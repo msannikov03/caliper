@@ -1315,9 +1315,9 @@ impl DatasetWriter {
         info.splits.clear();
         let path = self.root.join("meta/info.json");
         fsops::write_partial(&path, &json_bytes(&info)?, true)?;
-        publish(&path, true)?;
+        publish(&path, false)?;
         self.published = Some(0);
-        Ok(())
+        Ok(fsops::sync_dir(fsops::parent(&path))?)
     }
 
     /// Number of episodes in the dataset: those saved so far plus, after
@@ -1487,8 +1487,13 @@ impl DatasetWriter {
             }
         }
         publish(&staged.stats, false)?;
-        publish(&staged.info, durable)?;
+        publish(&staged.info, false)?;
+        // Noted before the sync: whether or not that works, this is what
+        // `check_unchanged` will find.
         self.published = Some(self.total_episodes() as u64);
+        if durable {
+            fsops::sync_dir(fsops::parent(&staged.info))?;
+        }
         self.dirty = false;
         lost.map_or(Ok(()), Err)
     }

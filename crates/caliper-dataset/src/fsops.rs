@@ -27,13 +27,24 @@ pub(crate) enum Event {
 #[cfg(test)]
 pub(crate) mod hook {
     use super::Event;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     type Refuse = Box<dyn FnMut(&Event) -> bool>;
     type Seen = Box<dyn FnMut(&Event)>;
     thread_local! {
         static REFUSE: RefCell<Option<Refuse>> = const { RefCell::new(None) };
         static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+        static NO_FLUSH: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Report the syncs of this thread without flushing the disk: thousands of
+    /// commits are checked, and none of the checks can see a flush.
+    pub(crate) fn no_flush() {
+        NO_FLUSH.set(true);
+    }
+
+    pub(super) fn is_flush_off(event: &Event) -> bool {
+        NO_FLUSH.get() && matches!(event, Event::SyncedFile(_) | Event::SyncedDir(_))
     }
 
     /// Fail every operation of this thread that `f` picks, before it happens.
@@ -72,7 +83,9 @@ fn step(event: impl FnOnce() -> Event, op: impl FnOnce() -> io::Result<()>) -> i
         if hook::is_refused(&event) {
             return Err(io::Error::other(format!("refused by the test: {event:?}")));
         }
-        op()?;
+        if !hook::is_flush_off(&event) {
+            op()?;
+        }
         hook::report(&event);
         Ok(())
     }

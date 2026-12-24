@@ -88,7 +88,7 @@ loop that actually fails: **dataset → checkpoint → closed-loop deploy**. A p
 "converged" and then does nothing on the robot dies somewhere in that loop — echo
 labels, stale normalization stats, a cadence mismatch, an action queue that can't fit
 the tick budget — and every one of those is invisible in the loss curve. The autopsy
-runs every diagnostic that applies (dataset doctor `D001`–`D015`, policy debugger
+runs every diagnostic that applies (dataset doctor `D001`–`D019`, policy debugger
 `P001`–`P008`, seeded eval `E001`–`E003` with Wilson-95 CIs, latency profile
 `L001`–`L003`) and merges them into ONE report whose verdict leads with the most
 severe, most upstream cause:

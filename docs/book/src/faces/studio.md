@@ -46,7 +46,7 @@ lint](../capabilities/doctors.md)):
   (the input file is never modified), and loads that copy — the HUD then
   labels the session as running on a repaired copy.
 - **Dataset doctor** — the **Doctor** button in Data mode streams the open
-  dataset through every `D001`–`D015` check and lists the findings; a finding
+  dataset through every `D001`–`D019` check and lists the findings; a finding
   that names an episode is clickable and jumps the episode table to it, so a
   bad take can be split or deleted on the spot. Structural edits clear the
   report (it described the pre-edit bytes).

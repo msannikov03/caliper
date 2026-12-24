@@ -32,7 +32,7 @@ export interface DoctorReport {
   after: DoctorFinding[] | null;
 }
 
-/** One `dataset_doctor` finding (stable codes D001…D015). */
+/** One `dataset_doctor` finding (stable codes D001…D019). */
 export interface DataDoctorFinding {
   code: string;
   severity: DataSeverity;
@@ -55,6 +55,33 @@ export interface DataDoctorReport {
   warnings: number;
   infos: number;
   findings: DataDoctorFinding[];
+  /** takes to watch first, furthest out first */
+  reviewFirst: EpisodeReview[];
+}
+
+/** A take worth watching, and why. */
+export interface EpisodeReview {
+  episode: number;
+  reasons: string[];
+  /** nothing moves in it */
+  motionless: boolean;
+}
+
+/** The dataset report as the panel shows it: the takes to watch in their own
+ *  list, and the findings without D018 (the same takes, one row each) — with
+ *  the tally of what is left. */
+export function dataReportView(r: DataDoctorReport): {
+  findings: DataDoctorFinding[];
+  watch: EpisodeReview[];
+  summary: string;
+} {
+  const findings = r.findings.filter((f) => f.code !== "D018");
+  const n = (s: DataSeverity) => findings.filter((f) => f.severity === s).length;
+  return {
+    findings,
+    watch: r.reviewFirst,
+    summary: doctorSummary(n("error"), n("warning"), n("info")),
+  };
 }
 
 /** CSS modifier class of a severity chip (both doctors share the chips). */

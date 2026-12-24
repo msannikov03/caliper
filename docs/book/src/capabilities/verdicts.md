@@ -260,7 +260,7 @@ print(render_policy_findings(findings))   # [] means every reachable check passe
 `autopsy(policy_dir, dataset_root, robot=None, task=None)` merges every
 diagnostic that applies into one `AutopsyReport` with one verdict:
 
-- **D-section** — `caliper.data_doctor` on the dataset ([`D001`–`D015`](doctors.md#dataset-doctor-d001d015); v3.0
+- **D-section** — `caliper.data_doctor` on the dataset ([`D001`–`D019`](doctors.md#dataset-doctor-d001d019); v3.0
   on-disk format — the doctor's own error names the converter for v2.x).
 - **P-section** — `analyze_policy`, dataset-aware.
 - **E-section** — `evaluate`, Wilson-95. Only when `robot` **and** `task`

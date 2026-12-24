@@ -4410,7 +4410,7 @@ fn inside_bundle(path: &Path, resource_dir: Option<&Path>) -> bool {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DataFindingDto {
-    /// Stable check code, `D001`…`D015`.
+    /// Stable check code, `D001`…`D019`.
     code: String,
     /// `"error"` | `"warning"` | `"info"`.
     severity: String,
@@ -4436,6 +4436,18 @@ struct DataDoctorDto {
     warnings: usize,
     infos: usize,
     findings: Vec<DataFindingDto>,
+    /// The takes to watch first, furthest out first.
+    review_first: Vec<EpisodeReviewDto>,
+}
+
+/// A take worth watching, and why.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeReviewDto {
+    episode: i64,
+    reasons: Vec<String>,
+    /// Nothing moves in it.
+    motionless: bool,
 }
 
 fn dataset_doctor_impl(path: &str) -> Result<DataDoctorDto, String> {
@@ -4465,11 +4477,20 @@ fn dataset_doctor_impl(path: &str) -> Result<DataDoctorDto, String> {
                 fix_hint: f.fix_hint.clone(),
             })
             .collect(),
+        review_first: report
+            .review_first
+            .into_iter()
+            .map(|r| EpisodeReviewDto {
+                episode: r.episode,
+                reasons: r.reasons,
+                motionless: r.motionless,
+            })
+            .collect(),
     })
 }
 
 /// Pre-training diagnostics over the open LeRobotDataset v3.0 (stable codes
-/// D001–D015): two streaming passes over every episode, so expect seconds —
+/// D001–D019): two streaming passes over every episode, so expect seconds —
 /// not milliseconds — on a large dataset. Deterministic (seeded subsampling).
 #[tauri::command]
 fn dataset_doctor(path: String) -> Result<DataDoctorDto, String> {

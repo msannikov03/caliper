@@ -29,7 +29,7 @@ The full verb set (from the clap `Cmd` enum in `crates/caliper-cli/src/main.rs`)
 | `mjcf` | Export the robot as an MJCF (MuJoCo XML) model. |
 | `graph` | `run` / `validate` a `.caliper-graph.json` dataflow graph. |
 | `doctor` | **Asset doctor**: diagnose a URDF/xacro (`A001`–`A014`); `--repair` writes a repaired copy. |
-| `data doctor` | **Dataset doctor**: pre-training diagnostics over a LeRobotDataset v3.0 (`D001`–`D015`). |
+| `data doctor` | **Dataset doctor**: pre-training diagnostics over a LeRobotDataset v3.0 (`D001`–`D019`). |
 | `data delete` / `split` / `merge` / `tag` | **Dataset edit**: offline episode surgery + the caliper tags sidecar (atomic rewrite, always lerobot-loadable). |
 
 See [Doctors & trajectory lint](../capabilities/doctors.md) for the full

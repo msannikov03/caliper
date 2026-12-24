@@ -530,6 +530,46 @@
   padding: 0 4px;
   white-space: nowrap;
 }
+/* the takes to watch first: their own short list above the findings */
+.data-doctor .dd-watch {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 4px 7px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--hairline);
+}
+.data-doctor .dd-watch-head {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  padding-bottom: 2px;
+}
+.data-doctor .dd-watch-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 6px;
+  padding: 3px 0;
+  border: none;
+  border-radius: var(--r-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.data-doctor .dd-watch-row:hover:not(:disabled) {
+  background: var(--raised);
+}
+.data-doctor .dd-watch-ep {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--accent);
+}
+.data-doctor .dd-watch-row.bad .dd-watch-ep {
+  color: var(--warn);
+}
 /* a finding row + (when the check localizes one) its jump-to-the-instant */
 .data-doctor .dd-item {
   display: flex;

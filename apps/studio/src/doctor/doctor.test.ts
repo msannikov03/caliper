@@ -6,6 +6,7 @@
 import { describe, it, expect } from "vitest";
 import {
   canRepair,
+  dataReportView,
   doctorSummary,
   findingEpisode,
   findingLocation,
@@ -15,7 +16,12 @@ import {
   visibleFindings,
   groupFindings,
 } from "./doctor";
-import type { DataDoctorFinding, DoctorFinding, DoctorReport } from "./doctor";
+import type {
+  DataDoctorFinding,
+  DataDoctorReport,
+  DoctorFinding,
+  DoctorReport,
+} from "./doctor";
 
 function assetFinding(p: Partial<DoctorFinding> = {}): DoctorFinding {
   return {
@@ -64,6 +70,51 @@ describe("sevClass / sevLabel", () => {
     expect(sevLabel("warn")).toBe("WARN");
     expect(sevLabel("warning")).toBe("WARN");
     expect(sevLabel("info")).toBe("INFO");
+  });
+});
+
+describe("dataReportView", () => {
+  const whole = (p: Partial<DataDoctorReport>): DataDoctorReport => ({
+    totalEpisodes: 12,
+    totalFrames: 1200,
+    fps: 30,
+    errors: 0,
+    warnings: 0,
+    infos: 0,
+    findings: [],
+    reviewFirst: [],
+    ...p,
+  });
+
+  it("lists the takes to watch once, not again as findings", () => {
+    const v = dataReportView(
+      whole({
+        warnings: 2,
+        infos: 2,
+        findings: [
+          dataFinding({ code: "D017" }),
+          dataFinding({ code: "D018", episode: 7 }),
+          dataFinding({ code: "D018", severity: "info", episode: 3 }),
+          dataFinding({ code: "D019", severity: "info" }),
+        ],
+        reviewFirst: [
+          { episode: 7, reasons: ["nothing moves in it from start to end"], motionless: true },
+          { episode: 3, reasons: ["jerky"], motionless: false },
+        ],
+      }),
+    );
+    expect(v.findings.map((f) => f.code)).toEqual(["D017", "D019"]);
+    expect(v.watch.map((w) => w.episode)).toEqual([7, 3]);
+    // the tally counts the rows shown under it
+    expect(v.summary).toBe("1 warning · 1 info");
+  });
+
+  it("leaves a report with nothing to watch as it is", () => {
+    const v = dataReportView(whole({ errors: 1, findings: [dataFinding({ severity: "error" })] }));
+    expect(v.watch).toEqual([]);
+    expect(v.findings).toHaveLength(1);
+    expect(v.summary).toBe("1 error");
+    expect(dataReportView(whole({})).summary).toBe("no findings");
   });
 });
 

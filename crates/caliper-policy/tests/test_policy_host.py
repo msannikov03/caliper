@@ -629,7 +629,9 @@ def test_nothing_is_downloaded_or_written(act, tmp_path):
         assert p.child.wait(10) == 0
     assert not [f for f in (tmp_path / "home").rglob("*") if f.is_file()]
     # (What Python compiles before the script's first line is out of its hands.)
-    assert not [f for f in (tmp_path / "pycache").rglob("*") if "lerobot" in str(f) or "torch" in str(f)]
+    # (An environment may itself be called "lerobot".)
+    compiled = (str(f).rpartition("site-packages")[2] for f in (tmp_path / "pycache").rglob("*"))
+    assert not [f for f in compiled if f.startswith(("/lerobot", "/torch"))]
     # LeRobot's own leftover, which is why the app gives it a directory that goes away.
     assert {f.suffix for f in (tmp_path / "tmp").iterdir()} <= {".json"}
 

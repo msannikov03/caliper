@@ -20,15 +20,24 @@ import {
 type Set = (p: Partial<StudioState>) => void;
 type Get = () => StudioState;
 
+/** What `trials_load` found: nothing, a file, or one that was damaged and has been
+ *  set aside. */
+export type TrialsFile = { is: "none" } | { is: "kept"; doc: unknown } | { is: "aside"; why: string };
+
 export interface TrialsSlice {
-  /** Every series kept, the newest last; null until read. */
+  /** Every series kept, the newest last; null until read, and if what is there cannot
+   *  be read (it is then not written over). */
   trials: Series[] | null;
   /** The one on screen. */
   trialsShown: string | null;
   /** Tries are counted into it. */
   trialsOn: boolean;
   trialsError: string | null;
+  /** Why what is on screen is not in the file, until it is. */
+  trialsUnsaved: string | null;
   trialsRead: () => Promise<void>;
+  /** Try once more to save what is unsaved. */
+  trialsSave: () => Promise<void>;
   trialsShow: (id: string) => void;
   /** Count into a new series, or go on with the one on screen. */
   trialsBegin: (name: string) => void;
@@ -36,40 +45,36 @@ export interface TrialsSlice {
   trialsStop: () => void;
   /** Say of try `i` (0-based) whether it worked. One still under way ends. */
   trialsJudge: (i: number, verdict: Verdict) => void;
-  /** The same plan once more: loaded, not moved. */
-  trialsAgain: () => Promise<void>;
   trialsExport: () => Promise<void>;
-  /** The arm's state, or its plan, has changed. */
+  /** The arm's state, or the plan on it or on screen, has changed. */
   trialsWatch: () => void;
 }
 
 export function trialsSlice(set: Set, get: Get): TrialsSlice {
   let on: OnArm | null = null;
   let spent = -1;
-  /** What is in the file is not known yet, or not ours: it is not written over. */
-  let locked = true;
-  let writing: Promise<unknown> = Promise.resolve();
+  let reading: Promise<void> | null = null;
+  /** Saves are numbered: an older one that arrives late is not written. */
+  let saves = 0;
 
   function keep(trials: Series[]): void {
     set({ trials });
-    if (locked) return;
-    // one after another: the last one written is the last one said
-    writing = writing
-      .then(() => invoke("trials_save", { doc: toFile(trials) }))
-      .catch((e) => set({ trialsError: `the trials could not be saved: ${e}` }));
+    void get().trialsSave();
   }
   const shown = () => get().trials?.find((s) => s.id === get().trialsShown) ?? null;
   function change(f: (tries: Try[]) => Try[]): void {
     const id = get().trialsShown;
     keep((get().trials ?? []).map((s) => (s.id === id ? { ...s, tries: f(s.tries) } : s)));
   }
+  const changeLast = (f: (t: Try) => Try) =>
+    change((tries) => tries.map((t, i) => (i < tries.length - 1 ? t : f(t))));
   /** The try on the arm has ended. */
   function end(why: string, verdict?: Verdict): void {
     if (!on) return;
     const seconds = Math.round((Date.now() - on.began) / 100) / 10;
     spent = on.run;
     on = null;
-    change((tries) => tries.map((t, i) => (i < tries.length - 1 ? t : { ...t, seconds, end: why, verdict: verdict ?? t.verdict })));
+    changeLast((t) => ({ ...t, seconds, end: why, verdict: verdict ?? t.verdict }));
   }
 
   return {
@@ -77,23 +82,42 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
     trialsShown: null,
     trialsOn: false,
     trialsError: null,
+    trialsUnsaved: null,
 
-    async trialsRead() {
-      if (get().trials) return;
+    trialsRead() {
+      if (get().trials) return Promise.resolve();
+      reading ??= (async () => {
+        try {
+          const file = await invoke<TrialsFile>("trials_load");
+          const kept = file.is === "kept" ? fromFile(file.doc) : [];
+          if (!kept) {
+            set({ trialsError: "the trials kept here are of a newer Caliper: update it to see them and to count more" });
+            return;
+          }
+          set({
+            trials: kept,
+            trialsShown: kept[kept.length - 1]?.id ?? null,
+            trialsError: file.is === "aside" ? file.why : null,
+          });
+        } catch (e) {
+          // what is there is not known: nothing is counted, and it is not written over
+          set({ trialsError: String(e) });
+        } finally {
+          reading = null;
+        }
+      })();
+      return reading;
+    },
+
+    async trialsSave() {
+      const trials = get().trials;
+      if (!trials) return;
+      const seq = ++saves;
       try {
-        const doc = await invoke<unknown>("trials_load");
-        const kept = doc === null ? [] : fromFile(doc);
-        if (get().trials) return; // (asked twice)
-        locked = kept === null;
-        set({
-          trials: kept ?? [],
-          trialsShown: kept?.[kept.length - 1]?.id ?? null,
-          trialsError: kept ? null : "the trials kept are of a newer Caliper: what is counted now is not saved",
-        });
+        await invoke("trials_save", { seq, doc: toFile(trials) });
+        if (seq === saves) set({ trialsUnsaved: null });
       } catch (e) {
-        // set aside, with its name in `e`: a new one may be begun
-        locked = false;
-        set({ trials: [], trialsError: String(e) });
+        if (seq === saves) set({ trialsUnsaved: String(e) });
       }
     },
 
@@ -102,10 +126,11 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
     },
 
     trialsBegin(name) {
-      if (!name.trim() || get().trialsOn || !get().trials) return;
+      const all = get().trials;
+      if (!name.trim() || get().trialsOn || !all) return;
       const series: Series = { id: crypto.randomUUID(), name: name.trim(), tries: [] };
       set({ trialsShown: series.id, trialsOn: true, trialsError: null });
-      keep([...get().trials!, series]);
+      keep([...all, series]);
     },
 
     trialsResume() {
@@ -129,11 +154,6 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
       change((all) => all.map((t, k) => (k === i ? { ...t, verdict } : t)));
     },
 
-    async trialsAgain() {
-      const plan = get().hwRunPlan;
-      if (plan) await get().hwRunLoad(plan.traj, plan.drive);
-    },
-
     async trialsExport() {
       const s = shown();
       if (!s) return;
@@ -150,31 +170,42 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
 
     trialsWatch() {
       const s = get();
-      const what = step(on, spent, s.hw);
-      if (what?.is === "ends") {
-        end(what.end);
-        return;
+      const plan = s.hwRunPlan;
+      const offered = plan && plan.traj === s.traj ? plan.id : null;
+      const look = () => step(on, spent, get().hw, offered);
+      const what = look();
+      if (what?.is === "begins") {
+        // a run already under way when counting begins is not a whole try, and the
+        // way to a plan's start is none
+        if (!s.trialsOn || (plan?.id === what.run && plan.traj.then)) {
+          spent = what.run;
+          return;
+        }
+        on = { run: what.run, began: Date.now() };
+        const ran = plan?.id === what.run ? plan : null;
+        const kind = ran?.traj.kind;
+        const episode = ran?.traj.episode;
+        const made: Try = {
+          at: new Date().toISOString(),
+          seconds: null,
+          end: null,
+          verdict: null,
+          with: {
+            plan: episode ? `episode ${episode.index}` : kind === "graph" ? s.graphName || kind : (kind ?? "plan"),
+            print: ran ? fingerprint(ran.traj, ran.drive) : "",
+            speeds: [s.hw?.jog?.speedDeg ?? s.hwJogSpeed],
+          },
+        };
+        change((tries) => [...tries, made]);
       }
-      if (what?.is !== "begins") return;
-      if (!s.trialsOn) {
-        // a run already under way when counting begins is not a whole try
-        spent = what.run;
-        return;
+      const speed = s.hw?.jog?.speedDeg;
+      const last = on ? shown()?.tries.slice(-1)[0] : undefined;
+      if (last && speed !== undefined && s.hw?.jog?.run?.running && last.with.speeds.slice(-1)[0] !== speed) {
+        changeLast((t) => ({ ...t, with: { ...t.with, speeds: [...t.with.speeds, speed] } }));
       }
-      const plan = s.hwRunPlan?.id === what.run ? s.hwRunPlan : null;
-      on = { run: what.run, began: Date.now() };
-      const made: Try = {
-        at: new Date().toISOString(),
-        seconds: null,
-        end: null,
-        verdict: null,
-        with: {
-          plan: plan?.traj.kind === "graph" ? s.graphName || "graph" : (plan?.traj.kind ?? "plan"),
-          print: plan ? fingerprint(plan.traj) : "",
-          speedDeg: s.hwJogSpeed,
-        },
-      };
-      change((tries) => [...tries, made]);
+      // (a short one has ended by the time it is seen)
+      const then = look();
+      if (then?.is === "ends") end(then.end);
     },
   };
 }

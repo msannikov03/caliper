@@ -329,6 +329,8 @@ export function recSlice(set: Set, get: Get): RecSlice {
         const d = openHere(get());
         // (a take begun by hand goes on through the run, and is ended by hand)
         if (!get().recRuns || !d || recordingTake(d)) return "go";
+        // (the way to a plan's start is no part of it)
+        if (get().hwRunPlan?.traj.then) return "go";
         // (an episode run again shows what it showed)
         const take = await get().recStart(get().hwRunPlan?.traj.episode?.task);
         if (take === null) return "refused";

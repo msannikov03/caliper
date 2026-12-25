@@ -14,7 +14,7 @@ const tried = (verdict: Try["verdict"]): Try => ({
   seconds: 4.2,
   end: "done",
   verdict,
-  with: { plan: "pick", print: "aa", speedDeg: 30 },
+  with: { plan: "pick", print: "aa", speeds: [30] },
 });
 const slow: Series = { id: "a", name: "slow", tries: [...Array(6).fill(tried("worked")), tried("failed"), tried(null)] };
 const fast: Series = { id: "b", name: "fast", tries: Array(8).fill(tried("failed")) };
@@ -94,6 +94,9 @@ describe("the Trials card", () => {
     render();
     act(() => host.querySelectorAll<HTMLButtonElement>(".trials-try")[2].click());
     expect(host.textContent).toContain("try 3: worked, done, 4.2 s");
+    // (the keys mean the newest: not while another is shown)
+    press("n");
+    expect([verdicts()[2], verdicts()[7]]).toEqual(["worked", null]);
     act(() => button("Leave out").click());
     expect(verdicts()[2]).toBe("void");
     expect(host.textContent).toContain("1 left out");
@@ -106,7 +109,7 @@ describe("the Trials card", () => {
       select.value = "b";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    expect(host.textContent).toContain("86 % here, 0 % there: a real difference, most likely");
+    expect(host.textContent).toContain("86 % here, 0 % there: hardly chance");
   });
 
   it("counts into a new series under a name", () => {

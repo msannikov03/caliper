@@ -406,7 +406,7 @@ function Replay({ d }: { d: RecDataset }) {
   else if (shown && v.state === "refused") said = `episode ${shown.index}: ${v.why}`;
   else if (shown && v.state === "ready") {
     // (which joint is off, and what else is in the way, the Run bar says)
-    const next = v.off === null ? "hold Run to replay it" : "take the arm to its start, then hold Run";
+    const next = v.off === null ? "hold Run to replay it" : "plan the way to its start, then hold Run";
     said = `episode ${shown.index} is on the arm: ${replayPace(v.secs, v.rate)} · ${next}`;
   }
   return (

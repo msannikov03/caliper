@@ -242,6 +242,13 @@ describe("every run a take", () => {
     await S.recRunEnded(1);
     expect(did()).toEqual([]);
   });
+  it("records no way to a plan's start", async () => {
+    S.recSetRuns(true);
+    S.hwRunPlan = { traj: { then: {} } } as never;
+    expect(await S.recRunBegins(1)).toBe("go");
+    await S.recRunEnded(1);
+    expect(did()).toEqual([]);
+  });
   it("begins before the run and ends once the arm is at rest", async () => {
     S.recSetRuns(true);
     expect(await S.recRunBegins(1)).toBe("go");

@@ -755,7 +755,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     S.hw = arm(run({ t: 0, off: start }));
     render();
     expect(runBtn().disabled).toBe(true);
-    expect(note()).toBe(start);
+    expect(note()).toBe(`${start}, or plan to its start`);
     // back on it: on again
     S.hw = arm(run({ t: 1, off: null }));
     render();
@@ -763,43 +763,70 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(note()).toBe("stopped at 50% · hold Run to go on");
   });
 
-  // a graph program runs from where the graph says: off its start, the arm
-  // goes there (held), the session's "plan from where it is" not said
-  it("a graph program off its start: Go to its start, held, sends the program's first pose", () => {
+  const planTo = () => [...host.querySelectorAll<HTMLButtonElement>(".run-bar button")].find((b) => b.textContent === "Plan to its start");
+  // a graph program runs from where the graph says: off its start, the way
+  // there is planned (checked as any), the session's "plan from where it is" not said
+  it("off a plan's start: the way there is planned, not driven straight", () => {
     const move = vi.fn(async () => true);
-    const start = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
-    const G = { ...T, kind: "graph", q: [start, start.map((v) => v + 0.1)] };
-    Object.assign(S, { traj: G, hwMovePress: move });
+    const way = vi.fn(async () => {});
+    const G = { ...T, kind: "graph", q: [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], [0.2, 0.3, 0.4, 0.5, 0.6, 0.6]] };
+    Object.assign(S, { traj: G, hwMovePress: move, planToStart: way });
     S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     const off = "the arm is not at the plan's start (joint 2 is 13.0° off it): plan from where it is";
     S.hw = arm(run({ t: 0, off }));
     render();
     expect(runBtn().disabled).toBe(true);
-    expect(note()).toBe("the arm is not at the plan's start (joint 2 is 13.0° off it): go to its start first");
-    const go = host.querySelector<HTMLButtonElement>('button[aria-label="go to the program\'s start"]')!;
-    act(() => void go.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
-    expect(move).toHaveBeenCalledTimes(1);
-    expect((move.mock.calls[0] as unknown as [number, number[]])[1]).toEqual(start);
-    act(() => void go.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 })));
-    // there: Run on, the button gone
+    expect(note()).toBe("the arm is not at the plan's start (joint 2 is 13.0° off it): plan to its start first");
+    act(() => planTo()!.click());
+    expect(way).toHaveBeenCalledTimes(1);
+    expect(move).not.toHaveBeenCalled();
+    // none there: said, until the arm is at the start some other way
+    S.hwRunPlan = { ...(S.hwRunPlan as object), refusal: "no way to its start: joint 2 would hit the table" };
+    render();
+    expect(note()).toBe("no way to its start: joint 2 would hit the table");
     S.hw = arm(run({ t: 0, off: null }));
     render();
     expect(runBtn().disabled).toBe(false);
-    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
-    // off only at the gripper (a program driving it; Go to leaves it): no
-    // button, the gripper moved in Jog
+    expect(note()).toContain("hold Run, let go to stop");
+    expect(planTo()).toBeUndefined();
+    // off only at the gripper (a program driving it; a plan leaves it): moved in Jog
+    S.hwRunPlan = { ...(S.hwRunPlan as object), refusal: null };
     const grip = "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is";
     S.hw = arm(run({ t: 0, off: grip }));
     render();
     expect(note()).toMatch(/joint 6 is 9.0° off it\): open the gripper that far in Jog, then Load it again/);
-    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
-    // a Motion plan (made from where the arm is): no button either
+    expect(planTo()).toBeUndefined();
+    // latched: nothing is offered before the Stop is cleared
+    S.hw = { ...arm(run({ t: 0, off })), estopped: true };
+    render();
+    expect(planTo()).toBeUndefined();
+    // a plan of Motion's, run again: the same offer
     S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     S.traj = (S.hwRunPlan as { traj: unknown }).traj;
     S.hw = arm(run({ t: 0, off }));
     render();
-    expect(note()).toBe(off);
-    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
+    expect(note()).toBe(`${off}, or plan to its start`);
+    expect(planTo()).toBeDefined();
+  });
+
+  it("the way to a start says where it leads, and goes back without moving", () => {
+    const again = vi.fn(async () => {});
+    const G = { ...T, kind: "graph" };
+    const W = { ...T, then: G };
+    Object.assign(S, { traj: W, loadPlanAgain: again });
+    S.hwRunPlan = { id: 4, traj: W, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
+    S.hw = arm({ ...run({ off: null }), id: 4 });
+    render();
+    expect(note()).toMatch(/s to the start of the program · hold Run, let go to stop/);
+    const back = [...host.querySelectorAll<HTMLButtonElement>(".run-bar button")].find((b) => b.textContent === "Back to the program")!;
+    act(() => back.click());
+    expect(again).toHaveBeenCalledTimes(1);
+    S.hw = arm({ ...run({ t: 2 }), id: 4 });
+    render();
+    expect(note()).toBe("there · let go to load the program");
+    S.hwRunPlan = { ...(S.hwRunPlan as object), status: "refused", why: "it meets the table" };
+    render();
+    expect(note()).toBe("the way to the start of the program: it meets the table");
   });
 
   it("a program's refusals in its own words: its start, the gripper, a start past a soft limit", () => {
@@ -809,7 +836,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     const off = "the arm is not at the plan's start (joint 3 is 4.0° off it): plan from where it is";
     S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: off, drive: ARM_ONLY };
     render();
-    expect(note()).toBe("the arm is not at the plan's start (joint 3 is 4.0° off it): go to its start first");
+    expect(note()).toBe("the arm is not at the plan's start (joint 3 is 4.0° off it): plan to its start first");
     // the session refused it at load: its start past a soft limit
     const past = "joint 2 reads -106.0°, past its soft limit at -103.1°: jog it inward (or Go to a pose), then plan again";
     S.hwRunPlan = { id: 3, traj: G, status: "refused", why: past, seen: false, refusal: null, drive: ARM_ONLY };
@@ -834,12 +861,12 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     }
   });
 
-  it("an episode replayed: how long and how fast against its recording, its start gone to, its own words", () => {
-    const move = vi.fn(async () => true);
+  it("an episode replayed: how long and how fast against its recording, the way to its start, its own words", () => {
+    const way = vi.fn(async () => {});
     const start = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
     const E = { ...T, kind: "replay", q: [start, start.map((v) => v + 0.1)], episode: { index: 3, task: "pick" } };
     const plan = { id: 3, traj: E, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
-    Object.assign(S, { traj: E, hwMovePress: move, hwRunPlan: plan });
+    Object.assign(S, { traj: E, planToStart: way, hwRunPlan: plan });
     S.hw = arm(run({ off: null }));
     render();
     // 2 s recorded, its fastest joint at 1 rad/s, run at 30°/s
@@ -850,11 +877,9 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     S.hw = arm(run({ off: "the arm is not at the plan's start (joint 2 is 13.0° off it): plan from where it is" }));
     render();
     expect(runBtn().disabled).toBe(true);
-    expect(note()).toContain("go to its start first");
-    const go = host.querySelector<HTMLButtonElement>('button[aria-label="go to the episode\'s start"]')!;
-    act(() => void go.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
-    expect((move.mock.calls[0] as unknown as [number, number[]])[1]).toEqual(start);
-    act(() => void go.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 })));
+    expect(note()).toContain("plan to its start first");
+    act(() => planTo()!.click());
+    expect(way).toHaveBeenCalledTimes(1);
     S.hw = arm(run({ off: "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is" }));
     render();
     expect(note()).toContain("open the gripper that far in Jog, then Replay it again");

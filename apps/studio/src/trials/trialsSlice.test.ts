@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-let kept: unknown = null;
+let kept: TrialsFile = { is: "none" };
 const saves: { series: { tries: unknown[] }[] }[] = [];
+let full: string | null = null;
 const files: Record<string, string> = {};
 let fails: string | null = null;
 vi.mock("@tauri-apps/api/core", () => ({
@@ -10,7 +11,10 @@ vi.mock("@tauri-apps/api/core", () => ({
       if (fails) throw fails;
       return kept;
     }
-    if (cmd === "trials_save") saves.push(structuredClone(args.doc));
+    if (cmd === "trials_save") {
+      if (full) throw full;
+      saves.push(structuredClone(args.doc));
+    }
     if (cmd === "trials_export") files[args.path] = args.text;
     return null;
   },
@@ -19,14 +23,15 @@ const save = vi.fn();
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: (o: unknown) => save(o) }));
 
 import type { StudioState } from "../store";
-import { trialsPress, trialsSlice } from "./trialsSlice";
+import { trialsPress, trialsSlice, type TrialsFile } from "./trialsSlice";
 
 let S: StudioState;
 const traj = { kind: "graph", dt: 0.02, q: [[0], [1]] };
+let speedDeg = 30;
 /** The arm's next state: plan `id` at `t` of 2 s. */
 function arm(id: number | null, t = 0, p: object = {}): void {
   const run = id === null ? null : { id, t, duration: 2, running: true, peak: 1, ...p };
-  S.hw = { sessionId: 1, estopped: false, jog: { latched: null, run } } as never;
+  S.hw = { sessionId: 1, estopped: false, jog: { latched: null, run, speedDeg } } as never;
   S.trialsWatch();
 }
 const tries = () => S.trials!.find((s) => s.id === S.trialsShown)!.tries;
@@ -34,10 +39,13 @@ const tries = () => S.trials!.find((s) => s.id === S.trialsShown)!.tries;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-12-24T21:00:00Z"));
-  kept = null;
+  kept = { is: "none" };
   fails = null;
+  full = null;
+  speedDeg = 30;
   saves.length = 0;
-  S = { hw: null, hwRunPlan: { id: 3, traj, drive: [true] }, graphName: "pick", hwJogSpeed: 30, hwRunLoad: vi.fn() } as never;
+  for (const f of Object.keys(files)) delete files[f];
+  S = { hw: null, traj, hwRunPlan: { id: 3, traj, drive: [true] }, graphName: "pick", hwJogSpeed: 99 } as never;
   Object.assign(S, trialsSlice((p) => Object.assign(S, p), () => S));
 });
 afterEach(() => vi.useRealTimers());
@@ -54,7 +62,7 @@ describe("counting", () => {
         seconds: null,
         end: null,
         verdict: null,
-        with: { plan: "pick", print: expect.stringMatching(/^[0-9a-f]{8}$/), speedDeg: 30 },
+        with: { plan: "pick", print: expect.stringMatching(/^[0-9a-f]{8}$/), speeds: [30] },
       },
     ]);
     vi.advanceTimersByTime(4200);
@@ -69,8 +77,6 @@ describe("counting", () => {
     expect(trialsPress(() => S, "failed")).toBe(false);
     expect(tries()[0].verdict).toBe("worked");
     // the same plan loaded once more is the next one, judged before its end
-    await S.trialsAgain();
-    expect(S.hwRunLoad).toHaveBeenCalledWith(traj, [true]);
     S.hwRunPlan = { ...S.hwRunPlan!, id: 4 };
     arm(4, 1.2);
     trialsPress(() => S, "failed");
@@ -100,6 +106,42 @@ describe("counting", () => {
     expect(tries()[0].verdict).toBe("void");
   });
 
+  it("counts a run that was over before it was seen, and says how it ended", async () => {
+    await S.trialsRead();
+    S.trialsBegin("cube");
+    arm(3, 2);
+    expect(tries()).toMatchObject([{ end: "done", verdict: null }]);
+    S.hwRunPlan = { ...S.hwRunPlan!, id: 4 };
+    arm(4, 0.4, { running: false });
+    expect(tries()[1]).toMatchObject({ end: null });
+  });
+
+  it("notes a speed that was changed on the way", async () => {
+    await S.trialsRead();
+    S.trialsBegin("cube");
+    arm(3, 0.5);
+    speedDeg = 60;
+    arm(3, 0.5, { running: false });
+    expect(tries()[0].with.speeds).toEqual([30]);
+    arm(3, 0.6);
+    arm(3, 0.7);
+    expect(tries()[0].with.speeds).toEqual([30, 60]);
+  });
+
+  it("ends a try whose plan was put away, and counts no way to a start", async () => {
+    await S.trialsRead();
+    S.trialsBegin("cube");
+    arm(3, 0.5);
+    S.traj = null;
+    arm(3, 0.5, { running: false });
+    expect(tries()[0].end).toContain("left before it was done");
+    S.traj = { ...traj, then: traj } as never;
+    S.hwRunPlan = { ...S.hwRunPlan!, id: 4, traj: S.traj! };
+    arm(4, 0.5);
+    arm(4, 2);
+    expect(tries()).toHaveLength(1);
+  });
+
   it("keeps the arm's reason when a try is cut short", async () => {
     await S.trialsRead();
     S.trialsBegin("cube");
@@ -111,38 +153,65 @@ describe("counting", () => {
 });
 
 describe("the file", () => {
-  const old = { version: 1, series: [{ id: "a", name: "old", tries: [] }] };
+  const old: TrialsFile = { is: "kept", doc: { version: 1, series: [{ id: "a", name: "old", tries: [] }] } };
+  const tick = () => vi.advanceTimersByTimeAsync(0);
   it("is read once, and what is new goes after what was there", async () => {
     kept = old;
-    await S.trialsRead();
+    // (asked for twice while it is on its way)
+    const first = S.trialsRead();
+    fails = "busy";
+    await Promise.all([first, S.trialsRead()]);
+    expect(S.trialsError).toBeNull();
     expect(S.trialsShown).toBe("a");
     S.trialsBegin("new");
     S.trialsStop();
-    kept = null;
     await S.trialsRead();
     expect(S.trials!.map((s) => s.name)).toEqual(["old", "new"]);
-    await vi.advanceTimersByTimeAsync(0);
+    await tick();
     expect(saves[0].series).toHaveLength(2);
     S.trialsShow("a");
     S.trialsResume();
     arm(3, 0.1);
     expect(S.trials![0].tries).toHaveLength(1);
   });
-  it("of a newer version is not written over", async () => {
-    kept = { version: 2, series: [] };
+  it("of a newer version, or that cannot be read now, is left alone: nothing is counted", async () => {
+    kept = { is: "kept", doc: { version: 2, series: [] } };
     await S.trialsRead();
-    expect(S.trialsError).toContain("not saved");
+    expect(S.trialsError).toContain("a newer Caliper");
     S.trialsBegin("cube");
-    await vi.advanceTimersByTimeAsync(0);
-    expect(saves).toEqual([]);
+    expect([S.trials, S.trialsOn]).toEqual([null, false]);
+    fails = "the trials could not be read: permission denied";
+    await S.trialsRead();
+    expect(S.trialsError).toContain("permission denied");
+    S.trialsBegin("cube");
+    await tick();
+    expect([S.trials, saves.length]).toEqual([null, 0]);
+    // asked again, it can be
+    fails = null;
+    kept = old;
+    await S.trialsRead();
+    expect([S.trials!.length, S.trialsError]).toEqual([1, null]);
   });
   it("that was damaged was set aside: said, and a new one begins", async () => {
-    fails = "the trials kept are damaged; they are now in /x/trials.damaged-1.json";
+    kept = { is: "aside", why: "the trials kept are damaged; they are now in /x/trials.damaged-1.json" };
     await S.trialsRead();
     expect(S.trialsError).toContain("damaged-1");
     S.trialsBegin("cube");
-    await vi.advanceTimersByTimeAsync(0);
+    await tick();
     expect(saves).toHaveLength(1);
+  });
+  it("that could not be written is said until it is", async () => {
+    await S.trialsRead();
+    full = "no space left";
+    S.trialsBegin("cube");
+    await tick();
+    expect(S.trialsUnsaved).toBe("no space left");
+    save.mockResolvedValueOnce("/x/c.csv");
+    await S.trialsExport();
+    expect(S.trialsUnsaved).toBe("no space left");
+    full = null;
+    await S.trialsSave();
+    expect([S.trialsUnsaved, saves.length]).toEqual([null, 1]);
   });
   it("is not begun before it was read", () => {
     S.trialsBegin("cube");

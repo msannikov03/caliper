@@ -58,11 +58,9 @@ function Rate({ s }: { s: Series }) {
 }
 
 /** The tries, and what is said of the one picked (the newest, until another is). */
-function Tries({ s }: { s: Series }) {
+function Tries({ s, picked, pick }: { s: Series; picked: number | null; pick: (i: number | null) => void }) {
   const judge = useStore((st) => st.trialsJudge);
-  const [picked, setPicked] = useState<number | null>(null);
   const n = s.tries.length;
-  useEffect(() => setPicked(null), [n]);
   if (n === 0) return <p className="hint">no try yet: hold Run, and each run of a plan is one</p>;
   const i = Math.min(picked ?? n - 1, n - 1);
   const t = s.tries[i];
@@ -86,7 +84,7 @@ function Tries({ s }: { s: Series }) {
             aria-label={tryTitle(t, k)}
             aria-pressed={k === i}
             title={tryTitle(t, k)}
-            onClick={() => setPicked(k)}
+            onClick={() => pick(k === n - 1 ? null : k)}
           />
         ))}
       </div>
@@ -122,11 +120,15 @@ function Compare({ s, all }: { s: Series; all: Series[] }) {
 
 const seriesLabel = (s: Series) => `${s.name} (${count(s).worked} of ${count(s).judged})`;
 
-/** The run is over: the same plan again, without planning it anew. */
+/** The run is over, or was left on its way: the same plan again, without planning it
+ *  anew. */
 function Again() {
-  const done = useStore((s) => ["done", "dropped"].includes(hwRunView(s).state));
-  const again = useStore((s) => s.trialsAgain);
-  if (!done) return null;
+  const over = useStore((s) => {
+    const v = hwRunView(s);
+    return !s.hwRunPlan?.traj.then && (v.state === "done" || v.state === "dropped" || (v.state === "ready" && v.pct > 0));
+  });
+  const again = useStore((s) => s.loadPlanAgain);
+  if (!over) return null;
   return (
     <button className="btn small" title="load the same plan again; nothing moves until Run is held" onClick={() => void again()}>
       <Icon name="reload" size={12} />
@@ -184,11 +186,17 @@ export function TrialsCard() {
   const on = useStore((s) => s.trialsOn);
   const error = useStore((s) => s.trialsError);
   const read = useStore((s) => s.trialsRead);
+  const unsaved = useStore((s) => s.trialsUnsaved);
   const stop = useStore((s) => s.trialsStop);
-  const save = useStore((s) => s.trialsExport);
+  const save = useStore((s) => s.trialsSave);
+  const toCsv = useStore((s) => s.trialsExport);
   const [open, setOpen] = useState(false);
+  const [picked, setPicked] = useState<number | null>(null);
+  const n = shown?.tries.length ?? 0;
+  useEffect(() => setPicked(null), [n, shown?.id]);
   useEffect(() => {
-    if (!here || !on) return;
+    // (an earlier one is on screen: its buttons are what is meant)
+    if (!here || !on || picked !== null) return;
     const onKey = (e: KeyboardEvent) => {
       const verdict = VERDICT_KEYS[plainKey(e) ?? ""];
       if (!verdict || behindDialog()) return;
@@ -196,7 +204,7 @@ export function TrialsCard() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [here, on]);
+  }, [here, on, picked]);
   if (!here) return null;
   const unfolded = open || on;
   const asks = on && shown !== null && unjudged(shown) !== null;
@@ -227,7 +235,7 @@ export function TrialsCard() {
           {on && shown && <p className="trials-name">{shown.name}</p>}
           {shown && (
             <>
-              <Tries s={shown} />
+              <Tries s={shown} picked={picked} pick={setPicked} />
               <Rate s={shown} />
               <Compare key={shown.id} s={shown} all={all} />
               <div className="btn-row">
@@ -237,7 +245,7 @@ export function TrialsCard() {
                   </button>
                 )}
                 {on && <Again />}
-                <button className="btn small ghost" disabled={shown.tries.length === 0} onClick={() => void save()}>
+                <button className="btn small ghost" disabled={shown.tries.length === 0} onClick={() => void toCsv()}>
                   Save CSV
                 </button>
               </div>
@@ -246,6 +254,14 @@ export function TrialsCard() {
         </>
       )}
       {error && <p className="hint warn">{error}</p>}
+      {unsaved && (
+        <div className="trials-new">
+          <p className="hint warn">not saved: {unsaved}</p>
+          <button className="btn small" onClick={() => void save()}>
+            Save again
+          </button>
+        </div>
+      )}
     </div>
   );
 }

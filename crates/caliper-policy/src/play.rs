@@ -116,6 +116,12 @@ impl Player {
         self.chunk = start.is_some().then_some(chunk);
     }
 
+    /// The arm is not to go on: it stays at `at`, and there is nothing to play.
+    pub fn stay(&mut self, at: Vec<f64>) {
+        self.at = at;
+        self.chunk = None;
+    }
+
     /// What is left of the chunk after its first `rows`, s on the policy's clock.
     fn after(&self, rows: usize) -> f64 {
         self.chunk.as_ref().map_or(0.0, |c| {

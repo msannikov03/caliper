@@ -285,8 +285,18 @@ impl PolicyFeed {
             h.report.blocked += dt;
             return Ok(None);
         }
+        let last = h.player.at().to_vec();
         let to = h.player.step(dt, speeds);
         if let (Some(q), Some(s)) = (&to, seen) {
+            // The path was looked at, but between two answers the arm goes over from one to
+            // the other beside both. It never stands where it touches: from there no path
+            // starts, not even one away.
+            if let Err(why) = h.terms.rules.touches(&s.clamp(q), "on its way") {
+                h.player.stay(last);
+                h.cut = Some(why);
+                h.report.blocked += dt;
+                return Ok(None);
+            }
             for (j, q) in q.iter().enumerate() {
                 let (lo, hi) = s.soft[j];
                 if *q < lo - HELD_BACK || *q > hi + HELD_BACK {

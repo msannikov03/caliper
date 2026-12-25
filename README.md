@@ -300,6 +300,9 @@ re-exports the engine; the three faces build on it.
 | `caliper-planning` | RRT-Connect / RRT\* planner, smoothing, reachability |
 | `caliper-collision` | Pure-nalgebra collision checker (OBB-SAT, GJK, half-space) |
 | `caliper-hal` | `RobotBackend` trait, control loop, safety, teleop, dataset, HW codecs |
+| `caliper-dataset` | LeRobotDataset v3.0: read, write, append, edit, and the dataset doctor |
+| `caliper-camera` | Cameras: pictures as JPEG with the time they were taken |
+| `caliper-record` | Records demonstrations: one clock, honest actions, crash-safe takes |
 | `caliper-graph` | Phase-8 dataflow IR + deterministic graph executor |
 | `caliper` | Umbrella facade re-exporting the engine modules |
 | `caliper-cli` | Command-line face |

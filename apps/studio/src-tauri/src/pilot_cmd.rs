@@ -836,7 +836,8 @@ while line := sys.stdin.buffer.readline():
         for f in set_terms(&state, sid, terms(&policy, &ids)).unwrap() {
             println!("{} {}: {}", f.code, f.severity, f.message);
         }
-        out.until("the policy", |s| s.policy.is_some());
+        let s = out.until("the policy", |s| s.policy.is_some());
+        println!("read at {:.1} Hz before it runs", s.read_hz);
         let shown = preview(&state, sid).unwrap();
         println!(
             "preview: {} rows, cut {:?}, took {:.3} s",

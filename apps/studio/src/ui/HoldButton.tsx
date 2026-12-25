@@ -2,6 +2,13 @@ import { useEffect, useMemo, useRef, type KeyboardEvent, type MouseEvent, type P
 import { holdToRun } from "../hw/holdToRun";
 import { useStore } from "../store";
 
+/** Key events later than this, ms, end a hold by a key: they wait in line (a held key
+ *  repeats, and a page that draws slowly takes them one by one), and its release would
+ *  come as late. As long as the arm goes on without hearing from the window. */
+export const LATE_KEYS_MS = 300;
+/** How long ago it was pressed. */
+const age = (ev: { timeStamp: number }) => performance.now() - ev.timeStamp;
+
 /** A hold-to-run control for the real arm: it moves while held (press,
  *  Space or Enter), and stops on let go, on leaving it, on another button
  *  (a context menu can swallow the main one's release), on a lost window or
@@ -49,7 +56,7 @@ export function HoldButton({
   // the next one of the key still held a fresh press. It would start a hold that
   // ended by itself anew, or take the arm back from the leader that F gave it to.
   const keyCatch = useRef<(() => void) | null>(null);
-  const catchKey = (key: string) => {
+  const catchKey = (key: string, first: number) => {
     if (keyCatch.current) return;
     const done = () => {
       window.removeEventListener("keyup", on, true);
@@ -59,6 +66,8 @@ export function HoldButton({
     };
     let another = false;
     const on = (ev: globalThis.KeyboardEvent) => {
+      // (against the hold's own first press: only the line that has grown since)
+      if (age(ev) - first > LATE_KEYS_MS) hold.stop();
       if (ev.key !== key) {
         if (ev.type === "keyup") another = true;
         return;
@@ -127,7 +136,7 @@ export function HoldButton({
         e.preventDefault();
         e.stopPropagation();
         if (e.repeat || disabled) return;
-        catchKey(e.key);
+        catchKey(e.key, age(e.nativeEvent));
         hold.start();
       }}
       onKeyUp={(e: KeyboardEvent) => {

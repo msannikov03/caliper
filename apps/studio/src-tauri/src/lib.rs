@@ -41,6 +41,8 @@ mod awake;
 mod calib_files;
 mod follow;
 mod grip;
+#[cfg(any(target_os = "linux", test))]
+mod held_keys;
 mod hw;
 mod hw_link;
 // wired into the session thread in PR5's hw_link step
@@ -4870,6 +4872,14 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             if let Some(how) = &fd_hygiene {
                 log::info!("AppImage: inherited descriptors set close-on-exec ({how})");
+            }
+            // (the config's windows are there before this runs)
+            #[cfg(target_os = "linux")]
+            for (name, window) in app.webview_windows() {
+                match window.gtk_window() {
+                    Ok(w) => held_keys::once(&w),
+                    Err(e) => log::warn!("window {name}: a held key's repeats reach it: {e}"),
+                }
             }
             // Saved poses persist next to the saved graphs.
             if let Ok(dir) = app.path().app_data_dir() {

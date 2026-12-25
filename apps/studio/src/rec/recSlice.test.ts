@@ -76,6 +76,14 @@ describe("setting up", () => {
     await S.recLook();
     expect(calls[1]).toEqual({ cmd: "rec_cameras", args: { virtualToo: true } });
   });
+  it("asked twice at once, it looks once: a camera is not started twice", async () => {
+    answer = (cmd) => (cmd === "rec_status" ? structuredClone(status) : [camera]);
+    S.recPicks = [{ id: "usb-1", name: "front", format }];
+    await Promise.all([S.recLook(), S.recLook()]);
+    expect(did()).toEqual(["rec_cameras", "rec_camera_start"]);
+    await S.recLook();
+    expect(did().filter((c) => c === "rec_cameras")).toHaveLength(2);
+  });
   it("starts a picked camera at once and remembers it for the next time", async () => {
     await S.recPickCamera(camera, true);
     expect(calls).toEqual([{ cmd: "rec_camera_start", args: { id: "usb-1", format } }]);
@@ -178,6 +186,21 @@ describe("take after take", () => {
     expect(did()).toEqual(["rec_close", "rec_camera_stop"]);
     expect(S.recStatus).toEqual({ cameras: [], dataset: null });
     expect(S.recError).toMatch(/session ended/);
+  });
+  it("keeps the cameras on when another session is there by then", async () => {
+    status.cameras = [{ id: "usb-1", name: "front", format, seq: 1, error: null }];
+    S.hw = null;
+    answer = (cmd) => {
+      if (cmd === "rec_close") {
+        status.dataset = null;
+        S.hw = { sessionId: 8, link: "arm", port: "/dev/ttyACM0" } as never;
+      }
+      return structuredClone(status);
+    };
+    await S.recPoll();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(did()).toEqual(["rec_close"]);
+    expect(S.recStatus.cameras).toHaveLength(1);
   });
 });
 

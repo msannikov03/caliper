@@ -232,6 +232,28 @@ export function pilotLine(p: HwPolicy | null | undefined): { text: string; tone:
   return { text: "hold Run: the arm goes slowly to where it starts, then does what it says", tone: "idle" };
 }
 
+/** How long the arm stands after each answer, s. The next is asked for ahead only while less
+ *  than half of it would be over by the time it came (`Player::wants` in caliper-policy,
+ *  whose test has the numbers this one's has). */
+export function pauseOf(chunk: number, steps: number, fps: number, takes: number): number {
+  const acts = (chunk - 1) / fps;
+  if (takes + 0.06 <= acts / 2) return 0;
+  // (it goes on with what is left of the one before; on average, if it asks again at once)
+  return Math.max(0, takes - Math.min(acts - Math.min(steps / fps, acts), acts / 2));
+}
+
+/** Said once it is loaded, of one whose answers come too late to go on without a stop;
+ *  null: it keeps up. */
+export function slowLine(look: PilotLook, warmMs: number, fps: number | null, steps: number | null): string | null {
+  const [thinks, rate] = [warmMs / 1000, fps ?? FPS.default];
+  const pause = pauseOf(look.chunk, steps ?? look.steps, rate, thinks);
+  if (pause < 0.1) return null;
+  const why = `An answer takes ${secs(thinks)} here and is ${secs(look.chunk / rate)} of motion: the arm will stand for about ${secs(pause)} after each.`;
+  return look.kind === "diffusion"
+    ? `${why} Fewer denoising steps are faster: in its config.json, "noise_scheduler_type": "DDIM" and "num_inference_steps": 10.`
+    : `${why} A faster GPU helps.`;
+}
+
 /** A Python in its list: the environment it is of, not the way there. */
 export function pythonName(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
@@ -250,7 +272,7 @@ export function reportLines(r: PilotReport): string[] {
   const of = (s: number) => s >= 0.1 && s >= 0.02 * r.time;
   const answers = `${r.answers} answer${r.answers === 1 ? "" : "s"}, the slowest ${r.slowest.toFixed(2)} s`;
   const lines = [`${secs(r.time)}: ${answers}`];
-  if (of(r.waited)) lines.push(`stood ${secs(r.waited)} waiting for it: it thinks longer than it acts`);
+  if (of(r.waited)) lines.push(`stood ${secs(r.waited)} waiting for its next answer`);
   if (of(r.blocked)) lines.push(`stood ${secs(r.blocked)} because its way was not clear`);
   if (of(r.slowed)) lines.push(`${secs(r.slowed)} behind it: it asked for more than the speed allows`);
   r.heldBack.forEach((s, j) => {

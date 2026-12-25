@@ -53,12 +53,14 @@ Let go, and it stops where it is and holds.
   [its dataset](#its-dataset) does. Where that is not at hand, check this yourself.
 - **Looks again after** is how many of an answer's actions are done before it looks
   again. Fewer reacts sooner; the next answer is asked for while this one is still played.
+  [How long it thinks](#how-long-it-thinks) matters here.
 - **Surface** is how far below the table's surface it may send the arm. Pressing on the
   table is part of many tasks.
 
 Every answer is checked as a path before any of it is sent: the arm against itself and
 against the table. It is played up to the last pose that is clear, and the card says what
-was in the way. Then the same limits as for a jog hold: soft limits, speed, the latch on
+was in the way. Each goal is checked once more for contact as it is sent, as between two
+answers the arm passes beside both paths. Then the same limits as for a jog hold: soft limits, speed, the latch on
 a joint that cannot follow, **Stop**.
 
 When you let go, the card says how it went, and only what went another way than the
@@ -77,6 +79,28 @@ pose, and a camera that sees something else than in training.
 
 **[Trials](trials.md)** counts each hold as a try, together with a fingerprint of the
 policy's files: two checkpoints of one name are not the same policy.
+
+### How long it thinks
+
+The next answer is asked for while the arm still plays the last one, so it goes on without a
+stop. That works as long as thinking takes less than about half of what an answer lasts.
+From then on the arm stands after each answer. The card says for how long once the policy
+is loaded, before anything runs. Measured, one answer with two 640×480 cameras (Diffusion)
+or its own (the others):
+
+| Policy | Where | An answer takes | and is | The arm stands after it |
+|---|---|---|---|---|
+| ACT | GTX 1080 Ti | 0.02 s | 3.3 s of motion | not at all |
+| SmolVLA | Apple GPU (mps) | 0.25 s | 1.7 s | not at all |
+| SmolVLA | the same Mac's CPU | 1.9 s | 1.7 s | 1.9 s |
+| Diffusion, 100 steps | GTX 1080 Ti | 2.2 s | 0.5 s | 2.0 s |
+| Diffusion, 100 steps | RTX 5090 | 0.44 s | 0.5 s | 0.2 s |
+| Diffusion, DDIM with 10 steps | GTX 1080 Ti | 0.23 s | 0.5 s | hardly |
+
+LeRobot saves a Diffusion policy with 100 denoising steps unless told otherwise. Fewer are
+two lines in the checkpoint's `config.json`, without training it anew:
+`"noise_scheduler_type": "DDIM"` and `"num_inference_steps": 10`. Diffusion also needs
+`pip install 'lerobot[diffusion]'`; it is given two looks, one action apart, as in training.
 
 ## Taking over
 
@@ -109,11 +133,12 @@ arm's limits, where it stands, and the cameras.
 | F015, F017 | an adapter without its base model, or no weights |
 | F016 | nothing says how many actions a second it was trained at |
 | F018 | the arm was calibrated anew since [its dataset](#its-dataset) was recorded |
+| F019 | a joint that did not follow in training: it never read what it was sent |
 
 ## What does not run yet
 
-- Policies that look at several past moments (`n_obs_steps` over 1, the default of
-  Diffusion Policy), at depth, or at a simulation's state.
+- Policies that look at depth, or at a simulation's state, and policies other than
+  Diffusion that look at several past moments (`n_obs_steps` over 1).
 - Processors that need code from outside LeRobot. A checkpoint is read as data: weights as
   safetensors, never pickle.
 - `temporal_ensemble_coeff` is not applied: an answer is played as it came.

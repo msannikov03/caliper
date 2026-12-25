@@ -12,7 +12,7 @@ use caliper::model::Model;
 use caliper_policy::checkpoint::{self, Checkpoint};
 use caliper_policy::data::{self, Data};
 use caliper_policy::fit::{self, Arm, Camera, Severity, Units, UnitsGuess};
-use caliper_policy::host::{Chunk, Host, Picture};
+use caliper_policy::host::{Chunk, Host, Moment, Picture};
 use caliper_policy::play::farthest;
 use serde::{Deserialize, Serialize};
 
@@ -53,15 +53,9 @@ struct Open {
 struct HostBrain(Host);
 
 impl Brain for HostBrain {
-    fn ask(
-        &mut self,
-        state: &[f64],
-        task: &str,
-        pictures: &[Picture],
-        stop: &AtomicBool,
-    ) -> Result<Chunk, String> {
+    fn ask(&mut self, moments: &[Moment], task: &str, stop: &AtomicBool) -> Result<Chunk, String> {
         self.0
-            .ask(state, task, pictures, ANSWER, stop)
+            .ask(moments, task, ANSWER, stop)
             .map_err(|e| e.to_string())
     }
 
@@ -417,6 +411,7 @@ pub(crate) fn set_terms(
         body: req.units.mode(),
         fps: req.fps,
         steps,
+        back: c.history - 1,
         who: serde_json::json!({
             "by": "policy",
             "name": name_of(&c.dir),
@@ -744,8 +739,8 @@ mod tests {
         }
     }
 
-    /// Hold Run for `secs`, and how many holds that took: on a busy machine a press can come
-    /// too late, and the watchdog ends the hold. Any other end is a failure.
+    /// Hold Run for `secs`, and how many holds that took: on a busy machine a press or a
+    /// picture can come too late, which ends the hold. Any other end is a failure.
     fn run(state: &AppState, out: &Collect, sid: u64, secs: f64) -> u64 {
         for hold in 1..=10 {
             let begun = std::time::Instant::now();
@@ -756,12 +751,16 @@ mod tests {
                 let speed_deg = 60.0;
                 let req = HwRequest::RunPolicy { hold, speed_deg };
                 if let Err(e) = crate::hw::ask(state, Some(sid), req) {
+                    if e.contains("is not read yet: try again") {
+                        break;
+                    }
                     assert_eq!(e, crate::hw_link::HOLD_OVER);
                     let s = out.until("why it ended", |s| {
                         s.policy.as_ref().is_some_and(|p| p.ended.is_some())
                     });
                     let ended = s.policy.unwrap().ended.unwrap();
-                    assert!(ended.contains("stopped pressing Run"), "{ended}");
+                    let late = ["stopped pressing Run", "no picture for"];
+                    assert!(late.iter().any(|l| ended.contains(l)), "{ended}");
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));

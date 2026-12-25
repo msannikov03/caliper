@@ -8,6 +8,8 @@ by the bytes of its pictures (JPEG, in the order it names them):
 
     out {"type":"ready","kind":"act","device":"mps","chunk":100,"steps":100,"lerobot":"0.7.1","warmMs":41}
     in  {"type":"ask","id":1,"state":[...],"task":"pick","images":[{"key":...,"width":...,"height":...,"bytes":...}]}
+        A policy that looks back is given the earlier moments too, a step apart, the oldest first:
+        "before":[{"state":[...],"images":[...]}], and their pictures' bytes come before the present ones.
     out {"type":"chunk","id":1,"actions":[[...],...],"ms":{"pictures":4,"policy":38,"total":44}}
     in  {"type":"reset"}            no answer
     in  {"type":"stop"}             it exits with 0
@@ -80,15 +82,15 @@ def listen(pipe, inbox):
                 break
             if kind == "ask":
                 message["id"] = int(message["id"])
-                pictures = []
-                for image in message["images"]:
-                    size = int(image["bytes"])
-                    if not 0 <= size <= MAX_PICTURE:
-                        raise ValueError(f"a picture of {size} bytes")
-                    pictures.append(pipe.read(size))
-                    if len(pictures[-1]) < size:
-                        os._exit(0)
-                message["pictures"] = pictures
+                for moment in [*message.setdefault("before", []), message]:
+                    moment["pictures"] = []
+                    for image in moment["images"]:
+                        size = int(image["bytes"])
+                        if not 0 <= size <= MAX_PICTURE:
+                            raise ValueError(f"a picture of {size} bytes")
+                        moment["pictures"].append(pipe.read(size))
+                        if len(moment["pictures"][-1]) < size:
+                            os._exit(0)
             elif kind != "reset":
                 raise ValueError(f"a message of type {kind!r}")
             inbox.put(message)
@@ -165,6 +167,9 @@ def pick_device(asked):
 # in LeRobot 0.4.4 and 0.7.1). A fine-tuned one often has inputs that had no camera in training either.
 GO_WITHOUT = {"smolvla", "pi0", "pi05", "pi0_fast", "xvla"}
 
+# These may look back: they predict from queues of the last `n_obs_steps` observations.
+LOOK_BACK = {"diffusion"}
+
 
 class Runner:
     """A policy with its processors, asked for whole chunks."""
@@ -176,7 +181,12 @@ class Runner:
         self.device = device
         self.config = config = read_config(PreTrainedConfig, directory)
         self.state, self.cameras = self.inputs()
-        refuse_history(config)
+        self.back = steps_back(config)
+        self.steps = getattr(config, "n_action_steps", None)
+        if config.type in LOOK_BACK:
+            # All it predicts from the present on, not only what LeRobot plays of it: the app does not
+            # stand still while the next answer is made.
+            config.n_action_steps = config.horizon - self.back
         config.device = device
         config.pretrained_path = Path(directory)
         # The backbone's ImageNet weights would be downloaded only to be overwritten by the checkpoint's.
@@ -227,12 +237,15 @@ class Runner:
         import torch
 
         start = time.perf_counter()
-        batch = self.observation(message)
+        before = message.get("before") or []
+        if len(before) != self.back:
+            raise Refused(f"the policy looks at {self.back} earlier moments, not {len(before)}")
+        batches = [self.observation({**m, "task": message.get("task")}) for m in [*before, message]]
         decoded = time.perf_counter()
         amp = self.device == "cuda" and getattr(self.config, "use_amp", False)
         # As LeRobot's own loop does it (lerobot/inference/sync.py; in 0.4 utils/control_utils.py).
         with torch.inference_mode(), torch.autocast("cuda") if amp else contextlib.nullcontext():
-            raw = self.chunk(self.pre(batch))
+            raw = self.chunk([self.pre(batch) for batch in batches])
             if self.rows is None:
                 self.whole = self.takes_whole_chunks(raw)
             actions = self.post(raw) if self.whole else self.row_by_row(raw)
@@ -272,8 +285,10 @@ class Runner:
         batch["robot_type"] = ""
         return batch
 
-    def chunk(self, batch):
-        policy = self.policy
+    def chunk(self, batches):
+        import torch
+
+        policy, batch = self.policy, batches[-1]
         if hasattr(policy, "get_base_model"):
             policy = policy.get_base_model()
         queues = getattr(policy, "_queues", None)
@@ -282,6 +297,10 @@ class Runner:
         else:
             # Diffusion and its like predict from queues of observations that only select_action fills.
             policy.reset()
+            for earlier in batches[:-1]:
+                # (with an action left to play it only takes the observation in)
+                policy._queues["action"].append(torch.zeros(()))
+                policy.select_action(earlier)
             predict, chunks = policy.predict_action_chunk, []
 
             def keep(*args, **kwargs):
@@ -328,7 +347,8 @@ class Runner:
             images.append({"key": key, "width": width, "height": height})
             pictures.append(jpeg.getvalue())
         state = [float(i + 1) for i in range(self.state or 0)]
-        message = {"state": state, "task": "warm up", "images": images, "pictures": pictures}
+        moment = {"state": state, "images": images, "pictures": pictures}
+        message = {**moment, "task": "warm up", "before": [moment] * self.back}
         for _ in range(2):
             _, ms = self.answer(message)
         self.reset()
@@ -346,17 +366,20 @@ def read_config(base, directory):
         ) from e
 
 
-def refuse_history(config):
-    """A policy that looks back wants the observations of the last steps, a step apart. Asked once a
-    chunk there is only the present one, and LeRobot's own chunk runner refuses these too."""
+def steps_back(config):
+    """How many earlier observations it wants with the present one, each a step before the next."""
     steps = getattr(config, "n_obs_steps", 1) or 1
     back = [getattr(config, f"{kind}observation_delta_indices", None) for kind in ("", "image_", "state_")]
     memory = [getattr(config, f"use_{kind}_memory", False) for kind in ("visual", "proprioceptive")]
+    if config.type in LOOK_BACK and not any(memory):
+        if all(indices in (None, list(range(1 - steps, 1))) for indices in back):
+            return steps - 1
     if steps > 1 or any(i < 0 for indices in back for i in indices or []) or any(memory):
         raise Refused(
-            f"this {config.type} policy looks back at earlier observations (n_obs_steps {steps}); "
-            "only policies that go by the present one can be run"
+            f"this {config.type} policy looks back at earlier observations (n_obs_steps {steps}), "
+            "in a way that is not known here"
         )
+    return 0
 
 
 def load_policy(cls, config, directory):
@@ -453,7 +476,7 @@ def start(directory, asked):
         print(f"this policy does not run on mps, so it runs on cpu: {type(e).__name__}: {e}", file=sys.stderr)
         runner = Runner(directory, "cpu")
         warm = runner.warm_up()
-    steps = getattr(runner.config, "n_action_steps", None) or runner.rows
+    steps = runner.steps or runner.rows
     return runner, {
         "type": "ready",
         "kind": runner.config.type,

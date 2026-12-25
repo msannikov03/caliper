@@ -18,6 +18,7 @@ import {
   pilotLine,
   pythonName,
   reportLines,
+  slowLine,
   wholeNumber,
   type PilotFinding,
   type PilotLook,
@@ -292,6 +293,7 @@ function Run() {
   const running = isPiloted(hw);
   const p = hw?.policy;
   const line = pilotLine(p);
+  const slow = useStore((s) => s.pilotLook && s.pilotReady && slowLine(s.pilotLook, s.pilotReady.warmMs, s.pilotFps, s.pilotSteps));
   return (
     <>
       <button
@@ -320,6 +322,7 @@ function Run() {
       <p className={`hw-follow-line tone-${blocked ? "idle" : line.tone}`} role="status">
         {blocked ?? line.text}
       </p>
+      {slow && !running && <p className="hint warning">{slow}</p>}
       {!running && p?.report && reportLines(p.report).map((l) => <p key={l} className="hint">{l}</p>)}
       <Slider
         label="Speed"

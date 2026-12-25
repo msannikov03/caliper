@@ -114,6 +114,14 @@ pub struct Picture {
     pub jpeg: Arc<[u8]>,
 }
 
+/// What there was to see at one time.
+#[derive(Clone, Debug, Default)]
+pub struct Moment {
+    /// The arm's joints, in LeRobot units.
+    pub state: Vec<f64>,
+    pub pictures: Vec<Picture>,
+}
+
 /// What the policy wants to do next, one row a step of the dataset's clock.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chunk {
@@ -302,30 +310,36 @@ impl Host {
     /// is done for: drop it).
     pub fn ask(
         &mut self,
-        state: &[f64],
+        moments: &[Moment],
         task: &str,
-        pictures: &[Picture],
         patience: Duration,
         stop: &AtomicBool,
     ) -> Result<Chunk, Error> {
         if let Some(e) = &self.over {
             return Err(e.clone());
         }
-        if !state.iter().all(|v| v.is_finite()) {
+        let Some((now, before)) = moments.split_last() else {
+            return Err(Error::Ask("there is nothing to look at".into()));
+        };
+        if !moments.iter().flat_map(|m| &m.state).all(|v| v.is_finite()) {
             return Err(Error::Ask("the arm's reading is not finite".into()));
         }
         self.id += 1;
-        let images: Vec<_> = pictures
-            .iter()
-            .map(|p| {
+        let said = |m: &Moment| {
+            let images = m.pictures.iter().map(|p| {
                 json!({"key": p.key, "width": p.width, "height": p.height, "bytes": p.jpeg.len()})
-            })
-            .collect();
-        let ask = json!({
-            "type": "ask", "id": self.id, "state": state, "task": task, "images": images,
-        });
+            });
+            json!({"state": m.state, "images": images.collect::<Vec<_>>()})
+        };
+        let mut ask = said(now);
+        ask["type"] = json!("ask");
+        ask["id"] = json!(self.id);
+        ask["task"] = json!(task);
+        if !before.is_empty() {
+            ask["before"] = before.iter().map(said).collect();
+        }
         let mut bytes = format!("{ask}\n").into_bytes();
-        for p in pictures {
+        for p in moments.iter().flat_map(|m| &m.pictures) {
             bytes.extend_from_slice(&p.jpeg);
         }
         self.say(bytes);
@@ -334,7 +348,7 @@ impl Host {
         loop {
             match self.next(deadline, patience, stop)? {
                 Message::Chunk { id, actions, ms } if id == self.id => {
-                    return self.check(actions, ms, state.len());
+                    return self.check(actions, ms, now.state.len());
                 }
                 Message::Error {
                     id: Some(id),

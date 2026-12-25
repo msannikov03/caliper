@@ -223,7 +223,6 @@ pub fn open(dir: &Path) -> Result<Checkpoint, Error> {
         state = state_stats.as_ref().and_then(Stats::len).or(state);
     }
     let number = |key: &str| config[key].as_u64().map(|n| n.max(1) as usize);
-    let chunk = number("chunk_size").or(number("horizon")).unwrap_or(1);
     let remembers = ["use_visual_memory", "use_proprioceptive_memory"]
         .iter()
         .any(|key| config[key] == true);
@@ -231,6 +230,10 @@ pub fn open(dir: &Path) -> Result<Checkpoint, Error> {
         Some(frames) if remembers => frames,
         _ => number("n_obs_steps").unwrap_or(1),
     };
+    // (a horizon begins at the first moment it looks at)
+    let ahead = |horizon: usize| horizon.saturating_sub(history - 1).max(1);
+    let chunk = number("chunk_size").or(number("horizon").map(ahead));
+    let chunk = chunk.unwrap_or(1);
     let relative = match find(&pre, "relative_actions_processor") {
         Some(step) => step["config"]["enabled"] == true,
         None => config["use_relative_actions"] == true,
@@ -1032,11 +1035,11 @@ mod tests {
         config["n_obs_steps"] = json!(2);
         config["fps"] = json!(30.0);
         let c = f.open();
-        assert_eq!((c.chunk, c.steps, c.history, c.fps), (16, 8, 2, Some(30.0)));
+        assert_eq!((c.chunk, c.steps, c.history, c.fps), (15, 8, 2, Some(30.0)));
         f.at(CONFIG)["n_action_steps"] = json!(99);
         f.at(CONFIG)["fps"] = json!(0);
         let c = f.open();
-        assert_eq!((c.steps, c.fps), (16, None));
+        assert_eq!((c.steps, c.fps), (15, None));
 
         // π0.5's memory
         let config = f.at(CONFIG);

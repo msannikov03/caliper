@@ -116,6 +116,12 @@ impl Player {
         self.chunk = start.is_some().then_some(chunk);
     }
 
+    /// The arm is not to go on: it stays at `at`, and there is nothing to play.
+    pub fn stay(&mut self, at: Vec<f64>) {
+        self.at = at;
+        self.chunk = None;
+    }
+
     /// What is left of the chunk after its first `rows`, s on the policy's clock.
     fn after(&self, rows: usize) -> f64 {
         self.chunk.as_ref().map_or(0.0, |c| {
@@ -270,6 +276,50 @@ mod tests {
         );
         assert!(near(played.slowed, 0.0));
         assert!(near(p.time(), 1.0), "the clock waits too");
+    }
+
+    // Studio says before a run how long the arm will stand after each answer
+    // (`pauseOf` in pilot.ts). The same table is in its test.
+    #[test]
+    fn how_long_it_stands_between_answers() {
+        for (chunk, steps, takes, pause) in [
+            (100, 100, 0.02, 0.0),
+            (50, 50, 0.25, 0.0),
+            (50, 50, 0.7, 0.0),
+            (50, 50, 1.0, 1.0), // no longer asked ahead
+            (50, 50, 1.9, 1.9),
+            (50, 10, 1.0, 0.18), // after every other one
+            (15, 8, 0.1, 0.0),
+            (15, 8, 0.23, 0.03),
+            (15, 8, 0.44, 0.24),
+            (15, 8, 2.15, 1.95),
+        ] {
+            let mut p = Player::new(FPS, steps, vec![0.0, 0.0]);
+            let (mut due, mut answers, mut from) = (None, 0, Played::default());
+            // (the first has nothing before it)
+            while answers < 6 {
+                if due.is_none() && p.wants(if answers == 0 { 0.0 } else { takes }) {
+                    due = Some((takes, p.time()));
+                }
+                if let Some((left, asked)) = &mut due {
+                    *left -= DT;
+                    if *left < 1e-9 {
+                        p.give(line(*asked, 0.0, 0.0, chunk));
+                        answers += 1;
+                        if answers == 1 {
+                            from = p.played();
+                        }
+                        due = None;
+                    }
+                }
+                p.step(DT, at_most(1.0));
+            }
+            let stood = (p.played().waited - from.waited) / 5.0;
+            assert!(
+                (stood - pause).abs() < 0.04,
+                "{chunk} {steps} {takes}: {stood}"
+            );
+        }
     }
 
     #[test]

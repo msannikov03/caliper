@@ -2540,7 +2540,7 @@ mod tests {
 
     use crate::hw::Tap;
     use crate::pilot::{Asker, Brain, Terms};
-    use caliper_policy::host::{Chunk, Picture};
+    use caliper_policy::host::{Chunk, Moment};
     use std::sync::{Arc, Mutex};
 
     /// A stand-in for a policy: what it answers to a state, and the states it was asked at;
@@ -2553,12 +2553,13 @@ mod tests {
     impl<F: FnMut(&[f64]) -> Result<Vec<[f64; 6]>, String> + Send> Brain for StandIn<F> {
         fn ask(
             &mut self,
-            state: &[f64],
+            moments: &[Moment],
             _: &str,
-            _: &[Picture],
             _: &std::sync::atomic::AtomicBool,
         ) -> Result<Chunk, String> {
-            self.asked.lock().unwrap().push(state.to_vec());
+            let state = &moments[moments.len() - 1].state;
+            let all: Vec<f64> = moments.iter().flat_map(|m| m.state.clone()).collect();
+            self.asked.lock().unwrap().push(all);
             Ok(Chunk {
                 actions: (self.answer)(state)?.iter().map(|a| a.to_vec()).collect(),
                 policy_ms: 1.0,
@@ -2598,6 +2599,7 @@ mod tests {
             body: caliper::hal::NormMode::Degrees,
             fps: 30.0,
             steps: usize::MAX,
+            back: 0,
             task: "pick".into(),
             who: serde_json::json!({ "by": "policy", "fingerprint": "ab12" }),
             looks: Vec::new(),
@@ -2683,6 +2685,48 @@ mod tests {
         let asked = asked.lock().unwrap();
         let forgot: Vec<_> = (0..asked.len()).filter(|&n| asked[n].is_empty()).collect();
         assert_eq!(forgot, [0, 1 + r.answers as usize], "{asked:?}");
+    }
+
+    // One that looks back is shown where the arm was an action before as well, and what it
+    // answers counts from the later look. The arm and the policy each go at their own time.
+    #[test]
+    fn a_policy_that_looks_back_sees_two_moments() {
+        let (arm, mut l) = jog_link();
+        let asked = Asked::default();
+        let brain = StandIn {
+            answer: |s: &[f64]| Ok(pans(s, 40.0)),
+            asked: asked.clone(),
+        };
+        let (_pilot, feed) = crate::pilot::Pilot::start(Box::new(brain), 0.0).unwrap();
+        let mut terms = policy_terms();
+        terms.back = 1;
+        feed.set_terms(terms).unwrap();
+        let feed = Some(crate::hw::Driver(feed));
+        ok(&mut l, HwRequest::Policy { feed });
+        let (before, begun) = (deg(&arm)[0], std::time::Instant::now());
+        for k in 1..=200 {
+            tick(&mut l, 1);
+            if k % 10 == 1 {
+                run_policy(&mut l, 1).unwrap();
+            }
+            let next = std::time::Duration::from_millis(10 * k);
+            std::thread::sleep(next.saturating_sub(begun.elapsed()));
+        }
+        let gone = deg(&arm)[0] - before;
+        let asked = asked.lock().unwrap();
+        let apart: Vec<f64> = (asked.iter().filter(|a| !a.is_empty()))
+            .map(|a| a[6] - a[0])
+            .collect();
+        assert!(
+            asked.iter().all(|a| [0, 12].contains(&a.len())),
+            "{asked:?}"
+        );
+        assert!(apart.len() >= 2 && apart[0].abs() < 0.2, "{apart:?}");
+        // 40 °/s for a thirtieth of a second, and what a busy machine makes of it: less, where
+        // the arm stood
+        let most = apart[1..].iter().copied().fold(0.0, f64::max);
+        assert!((0.6..4.0).contains(&most), "{apart:?}");
+        assert!((40.0..82.0).contains(&gone), "{gone}");
     }
 
     // A policy that has collapsed to one pose says nothing wrong, and the arm stands. That
@@ -2811,6 +2855,59 @@ mod tests {
         assert!((units(&mut l)[1] - stood[1]).abs() < 1.0);
     }
 
+    // Stopped at the surface it can lift off again, whatever its answers take: where it was
+    // stopped is a pose that was cleared.
+    #[test]
+    fn a_policy_stopped_at_the_surface_can_lift_off() {
+        for ms in [6, 16] {
+            let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let goes = down.clone();
+            let (_, mut l, mut asker, _) = policy_link(move |s| {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let by = if goes.load(std::sync::atomic::Ordering::Relaxed) {
+                    2.0
+                } else {
+                    -2.0
+                };
+                let at = |k: f64| {
+                    let mut a: [f64; 6] = s.try_into().unwrap();
+                    a[1] += by * k;
+                    a
+                };
+                Ok((0..=20).map(|k| at(f64::from(k))).collect())
+            });
+            // (as long as it takes: the rest of the answer before is played first)
+            let until = |l: &mut LinkState,
+                         asker: &mut Asker,
+                         hold,
+                         done: &dyn Fn(f64, &PolicyDto) -> bool| {
+                for _ in 0..60 {
+                    policy_for(l, asker, hold, 0.1).unwrap();
+                    let (at, p) = (units(l)[1], policy_dto(l));
+                    if done(at, &p) {
+                        return at;
+                    }
+                }
+                panic!("{ms} ms, hold {hold}: {} {:?}", units(l)[1], policy_dto(l));
+            };
+            for (hold, let_go) in [(1, false), (2, true)] {
+                down.store(true, std::sync::atomic::Ordering::Relaxed);
+                let low = until(&mut l, &mut asker, hold, &|_, p| {
+                    let why = p.blocked.as_deref().unwrap_or_default();
+                    why.contains("the policy takes")
+                });
+                down.store(false, std::sync::atomic::Ordering::Relaxed);
+                if let_go {
+                    ok(&mut l, HwRequest::JogRelease { hold });
+                    tick(&mut l, 20);
+                }
+                until(&mut l, &mut asker, hold + u64::from(let_go), &|at, _| {
+                    at < low - 10.0
+                });
+            }
+        }
+    }
+
     #[test]
     fn a_policy_that_fails_ends_the_hold_and_says_why() {
         let (_, mut l, mut asker, _) = policy_link(|_| Err("cuda ran out of memory".into()));
@@ -2910,9 +3007,15 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
         };
+        // (refused while a machine that is busy with something else has let the arm be silent)
+        let id = (0..20).find_map(|_| {
+            hold(&mut l, 1, false);
+            recorder.start("pick").ok()
+        });
+        let id = id.expect("a take begins");
+        let began = std::time::Instant::now();
         hold(&mut l, 1, false);
-        let id = recorder.start("pick").unwrap();
-        hold(&mut l, 1, false);
+        let took = began.elapsed().as_secs_f64();
         hold(&mut l, 2, true);
         recorder.stop().unwrap();
         recorder.keep(id, true).unwrap();
@@ -2925,8 +3028,9 @@ mod tests {
             (0, &"ab12".into())
         );
         assert_eq!(said[1].driver, serde_json::json!({ "by": "leader" }));
-        // (half of about a second)
-        assert!((8..25).contains(&said[1].row), "{said:?}");
+        // (a leader's first goal comes a tick after it is pressed)
+        let row = said[1].row as f64;
+        assert!((row - took * 30.0).abs() < 6.0, "{took} s: {said:?}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

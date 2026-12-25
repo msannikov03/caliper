@@ -577,6 +577,8 @@ pub(crate) struct LinkState {
     /// Why following ended by itself (not: Follow let go of, a latch, which says
     /// it itself), until it begins again.
     follow_end: Option<String>,
+    /// The leader's faults counted when the hold that follows began.
+    follow_faults: u64,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -619,6 +621,7 @@ impl LinkState {
             recording: None,
             leader: None,
             follow_end: None,
+            follow_faults: 0,
         }
     }
 
@@ -1103,7 +1106,7 @@ impl LinkState {
             // the leader's pose: its own calibration made it LeRobot's numbers,
             // this arm's makes them its angles
             let now = match &self.leader {
-                Some(l) => l.newest(std::time::Instant::now()),
+                Some(l) => l.since(std::time::Instant::now(), self.follow_faults),
                 None => Err("it was disconnected".into()),
             };
             let led = now.and_then(|r| {
@@ -1680,10 +1683,13 @@ impl LinkState {
             // (one that goes on is judged at every tick)
             match &self.leader {
                 None => Some("connect the leader first".into()),
-                Some(l) if begins => {
-                    let why = l.newest(std::time::Instant::now()).err()?;
-                    Some(format!("leader: {why}"))
-                }
+                Some(l) if begins => match l.begin(std::time::Instant::now()) {
+                    Ok(faults) => {
+                        self.follow_faults = faults;
+                        None
+                    }
+                    Err(why) => Some(format!("leader: {why}")),
+                },
                 Some(_) => None,
             }
         });
@@ -2396,6 +2402,7 @@ mod tests {
     fn leads(units: [f64; 6]) -> LeaderReading {
         LeaderReading {
             units,
+            raw: [2048; 6],
             torque_on: [false; 6],
         }
     }
@@ -2676,6 +2683,56 @@ mod tests {
             tick(&mut l, 20);
             assert_eq!(arm.snapshot(0).goal, goal, "{what}: its last goal");
             assert_eq!(l.jog().unwrap().latched, None);
+        }
+    }
+
+    // The arm's thread was held up while something happened to the leader, and by
+    // the time it looks the leader is fine: following ends all the same, says why,
+    // and only a new hold follows it.
+    #[test]
+    fn what_happened_between_two_ticks_ends_the_following() {
+        let ms = std::time::Duration::from_millis;
+        let rest = || leads([0.0, 0.0, 0.0, 0.0, 0.0, 50.0]);
+        let mut round = rest();
+        round.raw[4] = 0;
+        round.units[4] = -170.0;
+        let mut on = rest();
+        on.torque_on[0] = true;
+        let mut near = rest();
+        near.raw[4] = 4095;
+        let cases = [
+            ("wrist_roll jumped", vec![(0, near), (10, round)]),
+            ("for 0.17 s", vec![(0, rest()), (170, rest())]),
+            (
+                "torque is on (shoulder_pan)",
+                vec![(0, rest()), (10, on), (20, rest())],
+            ),
+        ];
+        for (what, came) in cases {
+            let (arm, mut l, feed) = follow_link();
+            let t = heard();
+            feed.hear(t, came[0].1);
+            follow(&mut l, 1).unwrap();
+            tick(&mut l, 5);
+            assert!(l.following());
+            let before = deg(&arm);
+            for &(at, r) in &came[1..] {
+                feed.hear(t + ms(at), r);
+            }
+            assert_eq!(l.leader().unwrap().problem, None, "{what}: fine again");
+            tick(&mut l, 1);
+            assert!(!l.following(), "{what}");
+            let said = l.follow_end.clone().unwrap();
+            assert!(
+                said.starts_with("leader: ") && said.contains(what),
+                "{said}"
+            );
+            assert_eq!(follow(&mut l, 1).unwrap_err(), HOLD_OVER);
+            tick(&mut l, 30);
+            assert_still(before, deg(&arm), None, 1.0);
+            follow(&mut l, 2).unwrap();
+            tick(&mut l, 5);
+            assert!(l.following(), "{what}: a new hold");
         }
     }
 

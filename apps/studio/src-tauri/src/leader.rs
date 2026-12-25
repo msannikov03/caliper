@@ -47,6 +47,59 @@ struct Newest {
     reading: Option<(Instant, LeaderReading, f64)>,
     /// Why there will be no more.
     lost: Option<Arc<str>>,
+    /// What came between two readings that nobody may follow across, though the
+    /// newest is fine again: how many times, and the last one.
+    faults: u64,
+    fault: Option<Arc<str>>,
+}
+
+fn silent(time: Duration) -> String {
+    format!("nothing came from it for {:.2} s", time.as_secs_f64())
+}
+
+fn held(motors: &str) -> String {
+    format!(
+        "its torque is on ({motors}), so it cannot be moved by hand: let go of it in the \
+         program that holds it, or unplug its power for a moment"
+    )
+}
+
+impl Newest {
+    /// A reading asked for at `asked`, and here at `got`.
+    fn hear(&mut self, asked: Instant, got: Instant, r: LeaderReading, hz: f64) {
+        if let Some((at, before, _)) = &self.reading {
+            // as old as the one before got while it was the newest
+            let gap = got.saturating_duration_since(*at);
+            let came_on = r.held().filter(|_| before.held().is_none());
+            let why = if gap > SILENT {
+                Some(silent(gap))
+            } else if let Some(on) = came_on {
+                Some(held(&on))
+            } else {
+                r.jumped(before, gap)
+            };
+            if let Some(why) = why {
+                self.faults += 1;
+                self.fault = Some(why.into());
+            }
+        }
+        self.reading = Some((asked, r, hz));
+    }
+
+    fn now(self, now: Instant) -> Result<LeaderReading, String> {
+        if let Some(why) = self.lost {
+            return Err(format!("it is gone ({why}): connect it again"));
+        }
+        let (at, reading, _) = self.reading.ok_or("nothing has come from it yet")?;
+        let age = now.saturating_duration_since(at);
+        if age > SILENT {
+            return Err(silent(age));
+        }
+        if let Some(on) = reading.held() {
+            return Err(held(&on));
+        }
+        Ok(reading)
+    }
 }
 
 /// The leader as the arm's session has it.
@@ -64,24 +117,25 @@ impl LeaderFeed {
     /// Where the hand holds the leader now, or why nobody can say.
     pub(crate) fn newest(&self, now: Instant) -> Result<LeaderReading, String> {
         let n = lock(&self.newest).clone();
-        if let Some(why) = n.lost {
-            return Err(format!("it is gone ({why}): connect it again"));
+        n.now(now)
+    }
+
+    /// The faults counted so far, for a hold that begins now, or why it cannot.
+    pub(crate) fn begin(&self, now: Instant) -> Result<u64, String> {
+        let n = lock(&self.newest).clone();
+        let faults = n.faults;
+        n.now(now).map(|_| faults)
+    }
+
+    /// As [`newest`](Self::newest), for a hold that began when `faults` were
+    /// counted: refused if there has been another. The arm's thread may not have
+    /// looked while it lasted.
+    pub(crate) fn since(&self, now: Instant, faults: u64) -> Result<LeaderReading, String> {
+        let n = lock(&self.newest).clone();
+        match &n.fault {
+            Some(why) if n.faults != faults => Err(why.to_string()),
+            _ => n.now(now),
         }
-        let (at, reading, _) = n.reading.ok_or("nothing has come from it yet")?;
-        let age = now.saturating_duration_since(at);
-        if age > SILENT {
-            return Err(format!(
-                "nothing came from it for {:.2} s",
-                age.as_secs_f64()
-            ));
-        }
-        if let Some(on) = reading.held() {
-            return Err(format!(
-                "its torque is on ({on}), so it cannot be moved by hand: let go of it in the \
-                 program that holds it, or unplug its power for a moment"
-            ));
-        }
-        Ok(reading)
     }
 
     /// Reads a second.
@@ -103,6 +157,12 @@ impl LeaderFeed {
     #[cfg(test)]
     pub(crate) fn put(&self, at: Instant, reading: LeaderReading) {
         lock(&self.newest).reading = Some((at, reading, 100.0));
+    }
+
+    /// As the thread does it, with what came before looked at.
+    #[cfg(test)]
+    pub(crate) fn hear(&self, at: Instant, reading: LeaderReading) {
+        lock(&self.newest).hear(at, at, reading, 100.0);
     }
 }
 
@@ -181,7 +241,8 @@ fn run(
         match arm.read() {
             Ok(r) => {
                 failed = 0;
-                lock(newest).reading = Some((now, r, rate.tick(now)));
+                let hz = rate.tick(now);
+                lock(newest).hear(now, Instant::now(), r, hz);
             }
             Err(e) => {
                 failed += 1;
@@ -298,10 +359,12 @@ pub(crate) fn calibration_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caliper::hal::FeetechBus;
 
     fn reading(torque: bool) -> LeaderReading {
         LeaderReading {
             units: [0.0; 6],
+            raw: [2048; 6],
             torque_on: [false, false, torque, false, false, false],
         }
     }
@@ -320,6 +383,78 @@ mod tests {
         assert!(why.contains("torque is on (elbow_flex)"), "{why}");
         lock(&f.newest).lost = Some("no answer".into());
         assert!(f.newest(now).unwrap_err().contains("gone (no answer)"));
+    }
+
+    // What happened between two readings is counted, however good the newest: a hold
+    // from before ends with the reason, one that begins after does not.
+    #[test]
+    fn a_fault_is_not_forgotten_with_the_next_good_reading() {
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        let mut far = reading(false);
+        far.raw[4] = 10;
+        let cases = [
+            ("for 0.17 s", vec![(170, reading(false))]),
+            (
+                "torque is on (elbow_flex)",
+                vec![(10, reading(true)), (20, reading(false))],
+            ),
+            ("wrist_roll jumped", vec![(10, far)]),
+        ];
+        for (what, came) in cases {
+            let f = LeaderFeed::by_hand();
+            let mut near = reading(false);
+            near.raw[4] = 4090;
+            f.hear(
+                t,
+                if what.contains("wrist") {
+                    near
+                } else {
+                    reading(false)
+                },
+            );
+            let held = f.begin(t).unwrap();
+            let mut at = t;
+            for (after, r) in came {
+                at = t + ms(after);
+                f.hear(at, r);
+            }
+            assert!(f.newest(at).is_ok(), "{what}: fine again");
+            let why = f.since(at, held).unwrap_err();
+            assert!(why.contains(what), "{why}");
+            let anew = f.begin(at).unwrap();
+            assert!(f.since(at, anew).is_ok(), "{what}");
+        }
+        // nothing at all: readings in time, and a torque that stays on is one fault
+        let f = LeaderFeed::by_hand();
+        for k in 0..5 {
+            f.hear(t + ms(140 * k), reading(false));
+        }
+        assert_eq!(f.begin(t + ms(560)), Ok(0));
+        for k in 5..8 {
+            f.hear(t + ms(140 * k), reading(true));
+        }
+        assert_eq!(lock(&f.newest).faults, 1);
+    }
+
+    // The thread counts them: a torque switched on for a moment.
+    #[test]
+    fn the_thread_counts_what_it_saw() {
+        let v = VirtualLeader::new().unwrap();
+        let (_leader, feed) = Leader::open_virtual(&v).unwrap();
+        wait_for("a reading", || feed.newest(Instant::now()).is_ok());
+        let faults = || lock(&feed.newest).faults;
+        let before = faults();
+        let torque = |on| {
+            FeetechBus::virtual_so101(&v.arm)
+                .write_register(3, "torque_enable", on)
+                .unwrap()
+        };
+        torque(1);
+        wait_for("the fault", || faults() > before);
+        torque(0);
+        wait_for("it back", || feed.newest(Instant::now()).is_ok());
+        assert!(feed.since(Instant::now(), before).is_err());
     }
 
     fn wait_for(what: &str, f: impl Fn() -> bool) {

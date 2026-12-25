@@ -1,9 +1,10 @@
 //! The leader arm: a second SO-101, moved by a person's hand.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use super::backend::{SETTINGS, SO101_BAUD, check_motors};
-use super::{FeetechBus, NormMode, SO101_IDS, SO101_MOTORS, So101Calibration, VirtualArm};
+use super::{FeetechBus, MAX_RAW, NormMode, SO101_IDS, SO101_MOTORS, So101Calibration, VirtualArm};
 use crate::{Error, check_len};
 
 /// A leader arm: where the hand holds it, in LeRobot's units.
@@ -16,11 +17,19 @@ pub struct So101Leader {
     cal: So101Calibration,
 }
 
+/// Faster than a hand turns a joint through its gears, °/s.
+const HAND_DEG_PER_S: f64 = 1500.0;
+
+/// What a reading may be off by besides, encoder steps (about 10°).
+const HAND_SLACK: f64 = 114.0;
+
 /// One reading of a leader.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LeaderReading {
     /// The body in degrees, the gripper 0 to 100.
     pub units: [f64; 6],
+    /// The encoders, 0 to 4095: past an end they go on from the other.
+    pub raw: [i64; 6],
     /// Each motor's torque: one that is on holds its joint against the hand.
     pub torque_on: [bool; 6],
 }
@@ -34,6 +43,29 @@ impl LeaderReading {
             .filter_map(|(name, on)| on.then_some(name))
             .collect();
         (!on.is_empty()).then(|| on.join(", "))
+    }
+
+    /// A joint that went further since `before`, `gap` ago at most, than a hand can
+    /// turn it, and why. The wrist roll has no stops: turned on past its encoder's
+    /// end it reads a whole turn away, and an arm that followed would go all the way
+    /// round.
+    pub fn jumped(&self, before: &Self, gap: Duration) -> Option<String> {
+        let per_deg = (MAX_RAW + 1) as f64 / 360.0;
+        let most = HAND_DEG_PER_S * per_deg * gap.as_secs_f64() + HAND_SLACK;
+        (0..6).find_map(|i| {
+            let went = (self.raw[i] - before.raw[i]).abs();
+            let name = SO101_MOTORS[i];
+            if (went as f64) <= most {
+                None
+            } else if went > MAX_RAW / 2 {
+                Some(format!(
+                    "{name} jumped: it was turned past its encoder's end, so turn it back first"
+                ))
+            } else {
+                let deg = went as f64 / per_deg;
+                Some(format!("{name} jumped {deg:.0}° between two readings"))
+            }
+        })
     }
 }
 
@@ -69,6 +101,7 @@ impl So101Leader {
         let raw: [i64; 6] = std::array::from_fn(|i| raw[i]);
         Ok(LeaderReading {
             units: self.cal.to_lerobot(&raw, NormMode::Degrees)?,
+            raw,
             torque_on: std::array::from_fn(|i| torque[i] != 0),
         })
     }
@@ -134,6 +167,52 @@ mod tests {
             panic!("connected");
         };
         assert!(e.to_string().contains("different calibration"), "{e}");
+    }
+
+    // The wrist turned on and on by a quick hand: nothing is said until its encoder
+    // begins again from the other end, and then it is.
+    #[test]
+    fn a_wrist_turned_past_its_encoders_end_has_jumped() {
+        let (arm, cal) = leader();
+        let mut l = So101Leader::virtual_so101(&arm, cal).unwrap();
+        // (a real one has no stops, or gives way past them)
+        arm.set_stops(4, -170.0, 500.0);
+        let tick = Duration::from_millis(10);
+        let mut before = l.read().unwrap();
+        for k in 0..200 {
+            arm.hand_to(4, 400.0, 600.0);
+            arm.step(tick.as_secs_f64());
+            let now = l.read().unwrap();
+            let said = now.jumped(&before, tick);
+            if (now.raw[4] - before.raw[4]).abs() > 2048 {
+                let why = said.expect("said");
+                assert!(
+                    why.starts_with("wrist_roll jumped: it was turned past"),
+                    "{why}"
+                );
+                assert!(k > 5, "{k}");
+                // as long as a leader may be silent, a whole turn is still told
+                assert!(now.jumped(&before, Duration::from_millis(150)).is_some());
+                return;
+            }
+            assert_eq!(said, None, "{before:?} {now:?}");
+            before = now;
+        }
+        panic!("its encoder never came to its end");
+    }
+
+    // A reading that is wrong, and not by a turn: further than the time allows.
+    #[test]
+    fn a_joint_that_leaps_has_jumped() {
+        let (arm, cal) = leader();
+        let mut l = So101Leader::virtual_so101(&arm, cal).unwrap();
+        let before = l.read().unwrap();
+        let mut now = before;
+        now.raw[2] += 512; // 45°
+        let ms = Duration::from_millis;
+        let why = now.jumped(&before, ms(10)).unwrap();
+        assert_eq!(why, "elbow_flex jumped 45° between two readings");
+        assert_eq!(now.jumped(&before, ms(30)), None);
     }
 
     #[test]

@@ -47,6 +47,7 @@ mod hw_link;
 mod jog;
 mod leader;
 mod live;
+mod pilot;
 mod policy;
 mod rec;
 mod replay;
@@ -2687,14 +2688,21 @@ pub(crate) struct ArmRules {
     wide: CollisionModel,
     /// The pairs looked up with [`cannot_touch_kept`], as found.
     apart: Mutex<std::collections::HashMap<(usize, usize), bool>>,
+    /// What moves the arm, for the messages.
+    who: &'static str,
 }
 
 impl ArmRules {
     /// Refused for a robot whose collision shapes did not all load (or that
     /// has none): nothing could be checked.
     pub(crate) fn new(model: &Model) -> Result<Self, String> {
+        Self::with(model, 0.0, "plan")
+    }
+
+    /// For what a `who` asks for, which may go as far down as `floor`, m.
+    pub(crate) fn with(model: &Model, floor: f64, who: &'static str) -> Result<Self, String> {
         let model = Arc::new(model.clone());
-        let cm = CollisionModel::new(model.clone(), WorldScene::new().with_ground(0.0), 0.0);
+        let cm = CollisionModel::new(model.clone(), WorldScene::new().with_ground(floor), 0.0);
         if cm.num_colliders() == 0 {
             return Err(
                 "the robot has no collision shapes, so a plan's path cannot be checked".into(),
@@ -2712,11 +2720,20 @@ impl ArmRules {
             cm,
             wide,
             apart: Mutex::default(),
+            who,
         })
     }
 
     fn name(&self, f: usize) -> String {
         self.model.frame_name(f).to_string()
+    }
+
+    fn again(&self) -> &'static str {
+        if self.who == "plan" {
+            "plan"
+        } else {
+            "try"
+        }
     }
 
     /// Links `a` and `b` cannot touch at all (see [`cannot_touch`]).
@@ -2745,15 +2762,19 @@ impl ArmRules {
         let start = self.cm.query(q).map_err(|e| e.to_string())?;
         if let Some(&(a, b)) = start.self_pairs.first() {
             return Err(format!(
-                "the arm reads as touching itself where the plan starts ({} and {}): jog it clear, then plan again",
+                "the arm reads as touching itself where the {0} starts ({1} and {2}): jog it clear, then {3} again",
+                self.who,
                 self.name(a),
-                self.name(b)
+                self.name(b),
+                self.again()
             ));
         }
         if let Some(&f) = start.world_hits.iter().find(|&&f| self.moving(f)) {
             return Err(format!(
-                "the arm reads as below the surface it stands on where the plan starts ({}): jog it up, then plan again",
-                self.name(f)
+                "the arm reads as below the surface it stands on where the {0} starts ({1}): jog it up, then {2} again",
+                self.who,
+                self.name(f),
+                self.again()
             ));
         }
         let near = self.wide.query(q).map_err(|e| e.to_string())?;
@@ -2771,14 +2792,16 @@ impl ArmRules {
         let rep = self.cm.query(q).map_err(|e| e.to_string())?;
         if let Some(&(a, b)) = rep.self_pairs.first() {
             return Err(format!(
-                "the plan takes the arm into itself ({} and {}, {at})",
+                "the {} takes the arm into itself ({} and {}, {at})",
+                self.who,
                 self.name(a),
                 self.name(b)
             ));
         }
         if let Some(&f) = rep.world_hits.iter().find(|&&f| self.moving(f)) {
             return Err(format!(
-                "the plan takes {} below the surface the arm stands on ({at})",
+                "the {} takes {} below the surface the arm stands on ({at})",
+                self.who,
                 self.name(f)
             ));
         }
@@ -2793,7 +2816,8 @@ impl ArmRules {
         };
         match near.self_pairs.iter().find(|p| !held(p)) {
             Some(&(a, b)) => Err(format!(
-                "the plan takes {} within {:.0} mm of {} ({at})",
+                "the {} takes {} within {:.0} mm of {} ({at})",
+                self.who,
                 self.name(a),
                 SELF_MARGIN_M * 1000.0,
                 self.name(b)

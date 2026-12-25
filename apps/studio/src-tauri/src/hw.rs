@@ -37,6 +37,7 @@ use std::path::PathBuf;
 
 use crate::hw_link::{CalibDto, CheckDto, HandTo, JogDto, LeaderDto, Link, LinkState};
 use crate::leader::{Leader, LeaderFeed, LeaderFilesDto, VirtualLeader, VIRTUAL_LEADER};
+use crate::pilot::{PolicyDto, PolicyFeed};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -196,6 +197,8 @@ pub struct HwStateEvent {
     jog: Option<JogDto>,
     /// The leader arm, if one is connected, and how following it goes.
     leader: Option<LeaderDto>,
+    /// The policy, if one is loaded, and how running it goes.
+    policy: Option<PolicyDto>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -329,6 +332,23 @@ impl PartialEq for Tap {
 impl std::fmt::Debug for Tap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Tap")
+    }
+}
+
+/// A policy, for the session to run.
+#[derive(Clone)]
+pub(crate) struct Driver(pub(crate) PolicyFeed);
+
+impl PartialEq for Driver {
+    // as a leader's
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+impl std::fmt::Debug for Driver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Driver")
     }
 }
 
@@ -467,6 +487,18 @@ pub(crate) enum HwRequest {
     /// to its pose at the jog speed, then with it. A press may change the speed
     /// (°/s). Released by [`JogRelease`](Self::JogRelease).
     Follow {
+        hold: u64,
+        speed_deg: f64,
+    },
+    /// The policy to run from now on (`None`: none). Nothing moves; a run of the one
+    /// before ends.
+    Policy {
+        feed: Option<Driver>,
+    },
+    /// Hold-to-run where the policy wants the arm, while presses of `hold` keep coming,
+    /// no joint faster than `speed_deg` °/s; first to where it starts, at the jog speed.
+    /// Released by [`JogRelease`](Self::JogRelease).
+    RunPolicy {
         hold: u64,
         speed_deg: f64,
     },
@@ -798,6 +830,7 @@ fn run<E: HwEmitter>(
                         notice: link.notice(),
                         jog: link.jog(),
                         leader: link.leader(),
+                        policy: link.policy(),
                     });
                 }
                 reads += 1;
@@ -1949,7 +1982,7 @@ pub async fn hw_doctor(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -2006,7 +2039,7 @@ mod tests {
 
     /// The SO-101, loaded once: its 34 meshes cost seconds of CPU, which the
     /// timing-sensitive live tests running alongside would feel.
-    fn so101() -> Arc<Model> {
+    pub(crate) fn so101() -> Arc<Model> {
         static MODEL: std::sync::OnceLock<Arc<Model>> = std::sync::OnceLock::new();
         MODEL
             .get_or_init(|| {
@@ -3604,6 +3637,7 @@ mod tests {
                 run: None,
             }),
             leader: None,
+            policy: None,
         };
         // going to a pose the shoulder lift cannot reach: it stops short
         use crate::hw_link::TargetDto;

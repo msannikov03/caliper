@@ -5352,6 +5352,7 @@ dependencies = [
  "caliper-collision",
  "caliper-dataset",
  "caliper-doctor",
+ "caliper-policy",
  "caliper-record",
  "caliper-robotics",
  "caliper-sim-mujoco",

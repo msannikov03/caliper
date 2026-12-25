@@ -1035,7 +1035,7 @@ impl Jog {
     }
 
     /// `dt` as a step counts it: a stalled loop does not turn into a jump.
-    fn counted(&self, dt: f64) -> f64 {
+    pub fn counted(&self, dt: f64) -> f64 {
         if dt.is_finite() {
             dt.clamp(0.0, self.params.max_dt)
         } else {

@@ -1,0 +1,553 @@
+//! A trained policy that drives the arm.
+//!
+//! Two threads share a [`Live`]. The arm's loop says each tick what it read
+//! ([`PolicyFeed::saw`]) and, while Run is held, asks where the policy wants the arm now
+//! ([`PolicyFeed::step`]): it never waits for the policy. The policy's thread looks (the
+//! arm's last reading, each camera's newest picture), asks, turns the answer into this
+//! arm's joint angles and clears its path, then hands it to the [`Player`].
+//!
+//! What the arm does with it is the session's: a policy's pose goes the way a leader's
+//! does ([`crate::follow`]), through the soft limits, the speed, the grip and the latch.
+//!
+//! **The path is cleared before the arm goes along it**: the arm must not touch itself, nor
+//! go further below the surface than the floor it was given ([`ArmRules`]). A chunk is cut
+//! before the first pose that breaks a rule. The arm goes up to there, and waits for an
+//! answer that leads elsewhere; the person holding Run sees why it stands.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use caliper::hal::backends::feetech::NormMode;
+use caliper::hal::So101Calibration;
+use caliper_policy::host::{Chunk, Picture};
+use caliper_policy::play::{farthest, Player, Rows, Speeds, NEAR};
+use serde::Serialize;
+
+use crate::ArmRules;
+
+/// An arm reading older than this is none.
+const SILENT: Duration = Duration::from_millis(150);
+/// The poses a path is checked at are at most this far apart, rad (1°).
+const CHECK_STEP: f64 = std::f64::consts::PI / 180.0;
+/// With nowhere to go, asked again after this.
+const AGAIN: Duration = Duration::from_millis(200);
+/// How often its thread looks whether there is something to do.
+const IDLE: Duration = Duration::from_millis(3);
+/// The next is asked for by the slowest of this many answers.
+const TAKES: usize = 5;
+/// Past a soft limit by more than this, a joint counts as held back, rad (0.5°).
+const HELD_BACK: f64 = 0.5 * std::f64::consts::PI / 180.0;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What answers for the policy: the process that runs it.
+pub(crate) trait Brain: Send {
+    fn ask(
+        &mut self,
+        state: &[f64],
+        task: &str,
+        pictures: &[Picture],
+        stop: &AtomicBool,
+    ) -> Result<Chunk, String>;
+
+    /// What comes next has nothing to do with what was before.
+    fn reset(&mut self) -> Result<(), String>;
+}
+
+/// A camera's newest picture, under the policy's own name for it.
+pub(crate) type Look = Box<dyn Fn() -> Result<Picture, String> + Send>;
+
+/// How a policy is run.
+pub(crate) struct Terms {
+    /// How its actions and its state say the body joints.
+    pub(crate) body: NormMode,
+    /// Actions a second.
+    pub(crate) fps: f64,
+    /// How many of a chunk's actions are played before it looks again.
+    pub(crate) steps: usize,
+    pub(crate) task: String,
+    pub(crate) looks: Vec<Look>,
+}
+
+/// The arm, as last read.
+#[derive(Clone, Debug)]
+pub(crate) struct Seen {
+    pub(crate) at: Instant,
+    pub(crate) raw: [i64; 6],
+    pub(crate) cal: So101Calibration,
+    /// Each joint's soft limits, rad.
+    pub(crate) soft: Vec<(f64, f64)>,
+    /// The last goal sent, or where it is: rad.
+    pub(crate) goal: Vec<f64>,
+}
+
+impl Seen {
+    fn clamp(&self, q: &[f64]) -> Vec<f64> {
+        let within = |(q, &(lo, hi)): (&f64, &(f64, f64))| q.clamp(lo, hi);
+        q.iter().zip(&self.soft).map(within).collect()
+    }
+}
+
+/// What a hold came to.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportDto {
+    /// s, from the first answer on.
+    pub(crate) time: f64,
+    /// Of it, with nothing to do because the next answer was late.
+    pub(crate) waited: f64,
+    /// Of it, because its way was not clear.
+    pub(crate) blocked: f64,
+    /// Of it, lost by going slower than the policy asked.
+    pub(crate) slowed: f64,
+    /// Answers played.
+    pub(crate) answers: u32,
+    /// How long the slowest of them took, s.
+    pub(crate) slowest: f64,
+    /// Time each joint was held back at its soft limit, s.
+    pub(crate) held_back: [f64; 6],
+}
+
+/// The policy at the arm, as the UI shows it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyDto {
+    /// While Run is held.
+    pub(crate) running: bool,
+    /// It has not answered yet.
+    pub(crate) thinking: bool,
+    /// On its way to where the first answer starts.
+    pub(crate) approaching: bool,
+    /// Why the arm stands: its way on is not clear.
+    pub(crate) blocked: Option<String>,
+    /// Why the last hold ended by itself.
+    pub(crate) ended: Option<String>,
+    /// The hold's, or the last one's.
+    pub(crate) report: Option<ReportDto>,
+}
+
+/// What it would do from where the arm is, looking once.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Preview {
+    /// From where the arm is: joint angles, rad, inside the soft limits.
+    pub(crate) rows: Vec<Vec<f64>>,
+    /// The first of them that is not cleared, and why.
+    pub(crate) cut: Option<(usize, String)>,
+    /// How long the answer took, s.
+    pub(crate) took: f64,
+}
+
+struct Hold {
+    n: u64,
+    player: Player,
+    /// Why it cannot go on.
+    problem: Option<String>,
+    /// Why the chunk that is played ends early.
+    cut: Option<String>,
+    report: ReportDto,
+}
+
+impl Hold {
+    /// Why the arm stands, if its way is not clear.
+    fn blocked(&self) -> Option<&String> {
+        self.cut.as_ref().filter(|_| self.player.left() == 0.0)
+    }
+
+    fn report(&self) -> ReportDto {
+        let p = self.player.played();
+        ReportDto {
+            time: p.time + self.report.blocked,
+            waited: p.waited,
+            slowed: p.slowed,
+            ..self.report.clone()
+        }
+    }
+}
+
+#[derive(Default)]
+struct Live {
+    seen: Option<Seen>,
+    hold: Option<Hold>,
+    holds: u64,
+    /// The last hold's.
+    report: Option<ReportDto>,
+    /// Who waits for a preview.
+    preview: Option<mpsc::Sender<Result<Preview, String>>>,
+}
+
+/// The arm session's end of it.
+#[derive(Clone)]
+pub(crate) struct PolicyFeed {
+    live: Arc<Mutex<Live>>,
+    fps: f64,
+    steps: usize,
+}
+
+impl PolicyFeed {
+    pub(crate) fn saw(&self, seen: Seen) {
+        lock(&self.live).seen = Some(seen);
+    }
+
+    /// Run is held from now on.
+    pub(crate) fn begin(&self) -> Result<(), String> {
+        let mut l = lock(&self.live);
+        if l.preview.is_some() {
+            return Err("it is being asked what it would do".into());
+        }
+        let at = match &l.seen {
+            Some(s) if s.at.elapsed() < SILENT => s.goal.clone(),
+            _ => return Err("the arm is not read yet: try again".into()),
+        };
+        l.holds += 1;
+        l.hold = Some(Hold {
+            n: l.holds,
+            player: Player::new(self.fps, self.steps, at),
+            problem: None,
+            cut: None,
+            report: ReportDto::default(),
+        });
+        Ok(())
+    }
+
+    /// Run is not held (any more).
+    pub(crate) fn end(&self) {
+        let mut l = lock(&self.live);
+        if let Some(h) = l.hold.take() {
+            l.report = Some(h.report());
+        }
+    }
+
+    /// Where it wants the arm `dt` s on, rad; `None`: where it is. Or why the hold is over.
+    pub(crate) fn step(&self, dt: f64, speeds: Speeds) -> Result<Option<Vec<f64>>, String> {
+        let mut l = lock(&self.live);
+        let Live { hold, seen, .. } = &mut *l;
+        let Some(h) = hold else {
+            return Err("it is not running".into());
+        };
+        if let Some(why) = &h.problem {
+            return Err(why.clone());
+        }
+        if h.blocked().is_some() {
+            h.report.blocked += dt;
+            return Ok(None);
+        }
+        let to = h.player.step(dt, speeds);
+        if let (Some(q), Some(s)) = (&to, seen) {
+            for (j, q) in q.iter().enumerate() {
+                let (lo, hi) = s.soft[j];
+                if *q < lo - HELD_BACK || *q > hi + HELD_BACK {
+                    h.report.held_back[j] += dt;
+                }
+            }
+        }
+        Ok(to)
+    }
+
+    pub(crate) fn dto(&self, ended: Option<String>) -> PolicyDto {
+        let l = lock(&self.live);
+        let h = l.hold.as_ref();
+        PolicyDto {
+            running: h.is_some(),
+            thinking: h.is_some_and(|h| h.report.answers == 0 && h.cut.is_none()),
+            approaching: h.is_some_and(|h| h.player.approaches()),
+            blocked: h.and_then(Hold::blocked).cloned(),
+            ended,
+            report: h.map(Hold::report).or_else(|| l.report.clone()),
+        }
+    }
+
+    /// Look once and say what it would do. Nothing moves.
+    pub(crate) fn preview(&self, patience: Duration) -> Result<Preview, String> {
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut l = lock(&self.live);
+            if l.hold.is_some() {
+                return Err("let go of Run first".into());
+            }
+            l.preview = Some(tx);
+        }
+        rx.recv_timeout(patience).unwrap_or_else(|_| {
+            lock(&self.live).preview = None;
+            Err("it did not answer".into())
+        })
+    }
+}
+
+/// The policy's thread. Dropped, it ends, and what answers goes with it.
+pub(crate) struct Pilot {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Pilot {
+    /// `warm`: how long an answer takes, s, until there have been some.
+    pub(crate) fn start(
+        brain: Box<dyn Brain>,
+        terms: Terms,
+        rules: ArmRules,
+        warm: f64,
+    ) -> Result<(Self, PolicyFeed), String> {
+        let (mut asker, feed) = Asker::new(brain, terms, rules, warm);
+        let stop = asker.stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("caliper-policy".into())
+            .spawn(move || asker.run())
+            .map_err(|e| format!("failed to start the policy's thread: {e}"))?;
+        let thread = Some(thread);
+        Ok((Self { stop, thread }, feed))
+    }
+}
+
+impl Drop for Pilot {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub(crate) struct Asker {
+    brain: Box<dyn Brain>,
+    terms: Terms,
+    rules: ArmRules,
+    live: Arc<Mutex<Live>>,
+    stop: Arc<AtomicBool>,
+    takes: VecDeque<f64>,
+    /// The hold it answered last.
+    hold: u64,
+}
+
+/// What there is to do for the thread.
+enum Job {
+    /// Hold `n` wants its next chunk, asked at `asked` on its clock.
+    Drive {
+        n: u64,
+        asked: f64,
+        seen: Seen,
+    },
+    Preview(mpsc::Sender<Result<Preview, String>>, Seen),
+}
+
+impl Asker {
+    pub(crate) fn new(
+        brain: Box<dyn Brain>,
+        terms: Terms,
+        rules: ArmRules,
+        warm: f64,
+    ) -> (Self, PolicyFeed) {
+        let feed = PolicyFeed {
+            live: Arc::default(),
+            fps: terms.fps,
+            steps: terms.steps,
+        };
+        let asker = Self {
+            brain,
+            terms,
+            rules,
+            live: feed.live.clone(),
+            stop: Arc::default(),
+            takes: VecDeque::from([warm]),
+            hold: 0,
+        };
+        (asker, feed)
+    }
+
+    fn run(&mut self) {
+        while !self.stop.load(Ordering::Acquire) {
+            std::thread::sleep(self.turn());
+        }
+        if let Some(h) = &mut lock(&self.live).hold {
+            h.problem = Some("it was taken off".into());
+        }
+    }
+
+    /// Do what there is to do; when to look again.
+    pub(crate) fn turn(&mut self) -> Duration {
+        match self.job() {
+            None => IDLE,
+            Some(Job::Drive { n, asked, seen }) => {
+                let fresh = n != self.hold;
+                self.hold = n;
+                if self.drive(n, asked, &seen, fresh) {
+                    IDLE
+                } else {
+                    AGAIN
+                }
+            }
+            Some(Job::Preview(to, seen)) => {
+                self.hold = 0;
+                let _ = to.send(self.preview(&seen));
+                lock(&self.live).preview = None;
+                IDLE
+            }
+        }
+    }
+
+    fn job(&self) -> Option<Job> {
+        let l = lock(&self.live);
+        let seen = l.seen.clone().filter(|s| s.at.elapsed() < SILENT)?;
+        if let Some(to) = &l.preview {
+            return Some(Job::Preview(to.clone(), seen));
+        }
+        let h = l.hold.as_ref().filter(|h| h.problem.is_none())?;
+        let takes = self.takes.iter().copied().fold(0.0, f64::max);
+        h.player.wants(takes).then(|| Job::Drive {
+            n: h.n,
+            asked: h.player.time(),
+            seen,
+        })
+    }
+
+    /// One answer for hold `n`. False: it leads nowhere.
+    fn drive(&mut self, n: u64, asked: f64, seen: &Seen, fresh: bool) -> bool {
+        let begun = Instant::now();
+        let rows = self.answer(seen, fresh);
+        let live = self.live.clone();
+        let mut l = lock(&live);
+        // (let go of meanwhile, or held anew: this answer is for nobody)
+        let hold = |l: &mut Live| l.hold.as_ref().filter(|h| h.n == n).map(|_| ());
+        if hold(&mut l).is_none() {
+            return true;
+        }
+        let mut rows = match rows {
+            Ok(rows) => rows,
+            Err(why) => {
+                l.hold.as_mut().expect("seen above").problem = Some(why);
+                return true;
+            }
+        };
+        let player = &l.hold.as_ref().expect("seen above").player;
+        let from = seen.clamp(player.at());
+        let first = ((player.time() - asked) * self.terms.fps).max(0.0) as usize;
+        let first = first.min(rows.len() - 1);
+        drop(l);
+        let aims: Vec<_> = rows[first..].iter().map(|r| seen.clamp(r)).collect();
+        let (clear, mut why) = clear(&self.rules, &from, &aims);
+        rows.truncate(if clear == 0 { 0 } else { first + clear });
+        let chunk = Rows { asked, rows };
+        // where it joins the chunk now: the arm went on while its path was looked at
+        let mut l = lock(&live);
+        if hold(&mut l).is_none() {
+            return true;
+        }
+        let player = &l.hold.as_ref().expect("seen above").player;
+        let join = player
+            .start_of(&chunk)
+            .map(|to| (seen.clamp(player.at()), seen.clamp(&to)))
+            .filter(|(at, to)| farthest(at, to) > NEAR);
+        let mut chunk = chunk;
+        if let Some((at, to)) = join {
+            drop(l);
+            if let (0, Some(w)) = self::clear(&self.rules, &at, &[to]) {
+                why = Some(w);
+                chunk.rows.clear();
+            }
+            l = lock(&live);
+            if hold(&mut l).is_none() {
+                return true;
+            }
+        }
+        let h = l.hold.as_mut().expect("seen above");
+        let somewhere = !chunk.rows.is_empty();
+        h.player.give(chunk);
+        h.cut = why;
+        let took = begun.elapsed().as_secs_f64();
+        h.report.answers += 1;
+        h.report.slowest = h.report.slowest.max(took);
+        drop(l);
+        self.takes.push_back(took);
+        if self.takes.len() > TAKES {
+            self.takes.pop_front();
+        }
+        somewhere
+    }
+
+    fn preview(&mut self, seen: &Seen) -> Result<Preview, String> {
+        let begun = Instant::now();
+        let rows = self.answer(seen, true)?;
+        let took = begun.elapsed().as_secs_f64();
+        let from = seen.clamp(&seen.goal);
+        let mut rows: Vec<_> = rows.iter().map(|r| seen.clamp(r)).collect();
+        let (n, why) = clear(&self.rules, &from, &rows);
+        rows.insert(0, from);
+        Ok(Preview {
+            rows,
+            cut: why.map(|w| (n + 1, w)),
+            took,
+        })
+    }
+
+    /// Look, ask, and the answer as this arm's joint angles, rad: at least one row.
+    fn answer(&mut self, seen: &Seen, fresh: bool) -> Result<Vec<Vec<f64>>, String> {
+        if fresh {
+            self.brain.reset()?;
+        }
+        let state = seen
+            .cal
+            .to_lerobot(&seen.raw, self.terms.body)
+            .map_err(|e| e.to_string())?;
+        let pictures: Vec<_> = self
+            .terms
+            .looks
+            .iter()
+            .map(|look| look())
+            .collect::<Result<_, _>>()?;
+        let chunk = self
+            .brain
+            .ask(&state, &self.terms.task, &pictures, &self.stop)?;
+        let rows: Vec<Vec<f64>> = chunk
+            .actions
+            .iter()
+            .map(|a| {
+                let a: &[f64; 6] = a[..].try_into().map_err(|_| {
+                    format!(
+                        "it answered with {} numbers for the arm's 6 joints",
+                        a.len()
+                    )
+                })?;
+                if !a.iter().all(|x| x.is_finite()) {
+                    return Err("it answered with something that is not a number".into());
+                }
+                let deg = seen.cal.lerobot_in_degrees(a, self.terms.body);
+                Ok(seen.cal.lerobot_to_joint_rad(&deg).to_vec())
+            })
+            .collect::<Result<_, String>>()?;
+        if rows.is_empty() {
+            return Err("it answered with nothing".into());
+        }
+        Ok(rows)
+    }
+}
+
+/// How many of `rows` the arm may go to, one after the other, from `from`, and why not to
+/// the next.
+fn clear(rules: &ArmRules, from: &[f64], rows: &[Vec<f64>]) -> (usize, Option<String>) {
+    let mut close = match rules.start(from) {
+        Ok(close) => close,
+        Err(why) => return (0, Some(why)),
+    };
+    let (mut last, mut checked) = (from.to_vec(), from.to_vec());
+    for (k, row) in rows.iter().enumerate() {
+        let steps = (farthest(&last, row) / CHECK_STEP).ceil().max(1.0) as usize;
+        for i in 1..=steps {
+            let f = i as f64 / steps as f64;
+            let q: Vec<f64> = last.iter().zip(row).map(|(a, b)| a + (b - a) * f).collect();
+            let end = k + 1 == rows.len() && i == steps;
+            if farthest(&checked, &q) < CHECK_STEP * 0.999 && !end {
+                continue;
+            }
+            if let Err(why) = rules.check(&q, &mut close, &format!("action {}", k + 1)) {
+                return (k, Some(why));
+            }
+            checked = q;
+        }
+        last.clone_from(row);
+    }
+    (rows.len(), None)
+}

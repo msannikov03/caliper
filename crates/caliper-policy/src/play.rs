@@ -101,10 +101,15 @@ impl Player {
         self.chunk.is_some() && !self.on && !self.begun
     }
 
+    /// Where the arm would be wanted now, playing `chunk`.
+    pub fn start_of(&self, chunk: &Rows) -> Option<Vec<f64>> {
+        Self::row(&chunk.rows, (self.time - chunk.asked) * self.fps)
+    }
+
     /// Play `chunk` from now on, in place of what is left of the one before. One without
     /// rows is nothing to play.
     pub fn give(&mut self, chunk: Rows) {
-        let start = Self::row(&chunk.rows, (self.time - chunk.asked) * self.fps);
+        let start = self.start_of(&chunk);
         self.on = start
             .as_ref()
             .is_none_or(|to| farthest(&self.at, to) <= NEAR);
@@ -124,9 +129,16 @@ impl Player {
         self.after(usize::MAX)
     }
 
-    /// Whether it is time to ask for the next chunk, if an answer takes `takes` s.
+    /// Whether it is time to ask for the next chunk, if an answer takes `takes` s. Ahead,
+    /// unless more than half of a chunk would be over by the time it came: then at its
+    /// end, and all of the next is played.
     pub fn wants(&self, takes: f64) -> bool {
-        self.after(self.steps) <= takes + SPARE_S
+        let all = self
+            .chunk
+            .as_ref()
+            .map_or(0.0, |c| (c.rows.len() - 1) as f64 / self.fps);
+        let ahead = takes + SPARE_S;
+        self.after(self.steps) <= if ahead > all / 2.0 { 1e-9 } else { ahead }
     }
 
     /// Where the arm is wanted `dt` s on. `None` with nothing to play.
@@ -345,6 +357,26 @@ mod tests {
             farthest(&p.step(DT, at_most(1.0)).unwrap(), &before),
             DT
         ));
+    }
+
+    // 6 s for an answer good for 1 s: asked ahead, each would be over when it came.
+    #[test]
+    fn a_policy_slower_than_its_chunks_still_gets_them_played() {
+        let mut p = player(0.0);
+        p.give(line(0.0, 0.0, 0.5, 31));
+        for k in 1..=4 {
+            let mut n = 0;
+            while !p.wants(6.0) {
+                p.step(DT, at_most(1.0));
+                n += 1;
+                assert!(n < 200);
+            }
+            assert!(p.at()[0] > 0.5 * f64::from(k) - 0.01, "{k}: {:?}", p.at());
+            let asked = p.time();
+            (0..600).for_each(|_| drop(p.step(DT, at_most(1.0))));
+            p.give(line(asked, 0.5 * asked, 0.5, 31));
+        }
+        assert!((p.played().waited - 24.0).abs() < 0.1, "{:?}", p.played());
     }
 
     // Twice as fast as it may go: the same path in twice the time.

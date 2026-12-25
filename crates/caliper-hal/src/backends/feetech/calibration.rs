@@ -361,6 +361,21 @@ impl So101Calibration {
         Ok(out)
     }
 
+    /// Values in LeRobot's units, the body in `body`, with the body in degrees. Unlike
+    /// [`from_lerobot`](Self::from_lerobot), neither rounded to a step nor clamped.
+    pub fn lerobot_in_degrees(&self, v: &[f64; 6], body: NormMode) -> [f64; 6] {
+        std::array::from_fn(|i| {
+            if i == GRIPPER || body != NormMode::RangeM100To100 {
+                return v[i];
+            }
+            let m = &self.motors[i];
+            let half = (m.range_max - m.range_min) as f64 / 2.0 * 360.0 / MAX_RAW as f64;
+            // (LeRobot's degrees take no notice of the drive mode, its -100 to 100 do)
+            let sign = if m.drive_mode != 0 { -1.0 } else { 1.0 };
+            sign * v[i] / 100.0 * half
+        })
+    }
+
     /// Values in LeRobot's units (the body in degrees, the gripper 0 to 100) as
     /// this arm's joint angles, radians: how a follower takes a leader's pose.
     /// The angle [`to_joint_rad`](Self::to_joint_rad) gives the raw position
@@ -1131,6 +1146,30 @@ mod tests {
                 );
                 for i in 0..6 {
                     assert!((a[i] - b[i]).abs() < 1e-12, "{inverted} {i}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    // One raw position, in LeRobot's two ways: the same degrees.
+    #[test]
+    fn its_hundreds_are_its_degrees() {
+        for inverted in [false, true] {
+            let mut cal = calibrate_virtual(&VirtualArm::so101_leader()).unwrap();
+            for m in &mut cal.motors {
+                m.drive_mode = u8::from(inverted);
+            }
+            for part in [0.0, 0.3, 1.0] {
+                let raw: [i64; 6] = std::array::from_fn(|i| {
+                    let m = cal.motors[i];
+                    m.range_min + ((m.range_max - m.range_min) as f64 * part) as i64
+                });
+                let [hundreds, degrees] = [NormMode::RangeM100To100, NormMode::Degrees]
+                    .map(|m| (cal.to_lerobot(&raw, m).unwrap(), m))
+                    .map(|(v, m)| cal.lerobot_in_degrees(&v, m));
+                for i in 0..6 {
+                    let (a, b) = (hundreds[i], degrees[i]);
+                    assert!((a - b).abs() < 1e-9, "{inverted} {part} {i}: {a} {b}");
                 }
             }
         }

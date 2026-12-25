@@ -29,6 +29,8 @@ use crate::grip::Grip;
 use crate::hw::{findings_dto, HwFindingDto, HwRequest, Reply};
 use crate::jog::{Jog, JogParams, JogStep};
 use crate::leader::LeaderFeed;
+use crate::pilot::{PolicyDto, PolicyFeed, Seen};
+use caliper_policy::play::Speeds;
 use caliper_record::ArmTap;
 
 /// The wrist roll's slot: it has no stops (LeRobot gives it the whole encoder).
@@ -327,6 +329,30 @@ impl ArmGate {
     }
 }
 
+/// Whose pose a hold that follows goes after.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    Leader,
+    Policy,
+}
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Leader => "leader",
+            Self::Policy => "policy",
+        }
+    }
+
+    /// The control that is held.
+    fn control(self) -> &'static str {
+        match self {
+            Self::Leader => "Follow",
+            Self::Policy => "Run",
+        }
+    }
+}
+
 /// The leader and how following it goes, as the UI shows it.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -586,6 +612,10 @@ pub(crate) struct LinkState {
     recording: Option<ArmTap>,
     /// The leader arm to follow, if one is connected.
     leader: Option<LeaderFeed>,
+    /// The policy to run, if one is loaded.
+    policy: Option<PolicyFeed>,
+    /// Which of them the hold that follows goes after, or the last one did.
+    source: Source,
     /// Why following ended by itself (not: Follow let go of, a latch, which says
     /// it itself), until it begins again.
     follow_end: Option<String>,
@@ -632,6 +662,8 @@ impl LinkState {
             all_hold: true,
             recording: None,
             leader: None,
+            policy: None,
+            source: Source::Leader,
             follow_end: None,
             follow_faults: 0,
         }
@@ -682,9 +714,23 @@ impl LinkState {
         self.gate.as_ref().is_some_and(|g| g.jog.following())
     }
 
+    fn follows(&self, source: Source) -> bool {
+        self.source == source && self.following()
+    }
+
+    /// Why following `source` ended by itself.
+    fn ended(&self, source: Source) -> Option<String> {
+        self.follow_end.clone().filter(|_| self.source == source)
+    }
+
+    pub(crate) fn policy(&self) -> Option<PolicyDto> {
+        Some(self.policy.as_ref()?.dto(self.ended(Source::Policy)))
+    }
+
     pub(crate) fn leader(&self) -> Option<LeaderDto> {
         let l = self.leader.as_ref()?;
-        let state = self.gate.as_ref().and_then(|g| g.jog.follow_state());
+        let gate = self.gate.as_ref().filter(|_| self.source == Source::Leader);
+        let state = gate.and_then(|g| g.jog.follow_state());
         Some(LeaderDto {
             port: l.port.to_string(),
             read_hz: l.hz(),
@@ -694,7 +740,7 @@ impl LinkState {
                 joint: s.joint,
                 to_go_deg: s.to_go.to_degrees(),
             }),
-            ended: self.follow_end.clone(),
+            ended: self.ended(Source::Leader),
         })
     }
 
@@ -994,6 +1040,7 @@ impl LinkState {
     }
 
     pub(crate) fn jog_tick(&mut self, dt: f64, q: &[f64], all_hold: bool) {
+        self.tell_policy(q);
         let followed = self.following();
         self.move_tick(dt, q, all_hold);
         if !followed || self.following() {
@@ -1008,12 +1055,31 @@ impl LinkState {
         }
         let why = self.follow_end.take().unwrap_or_else(|| {
             if all_hold {
-                "the window stopped pressing Follow".into()
+                format!("the window stopped pressing {}", self.source.control())
             } else {
                 "a motor's torque went off".into()
             }
         });
         self.follow_ended(why);
+    }
+
+    /// The policy hears where the arm is, and whether it still drives it.
+    fn tell_policy(&self, q: &[f64]) {
+        let Some(p) = &self.policy else { return };
+        if !self.follows(Source::Policy) {
+            p.end();
+        }
+        if let (Some(Link::Arm(b)), Some(g)) = (&self.link, &self.gate) {
+            let raw = b.readings().iter().map(|r| r.position).collect::<Vec<_>>();
+            let Ok(raw) = raw.try_into() else { return };
+            p.saw(Seen {
+                at: std::time::Instant::now(),
+                raw,
+                cal: *b.calibration(),
+                soft: g.soft.clone(),
+                goal: if g.armed { g.monitor.last() } else { q }.to_vec(),
+            });
+        }
     }
 
     /// Following ended by itself: said, and no demonstration goes on past it.
@@ -1120,21 +1186,38 @@ impl LinkState {
             g.armed = true;
         }
         if g.jog.following() {
-            // the leader's pose: its own calibration made it LeRobot's numbers,
-            // this arm's makes them its angles
-            let now = match &self.leader {
-                Some(l) => l.since(std::time::Instant::now(), self.follow_faults),
-                None => Err("it was disconnected".into()),
+            let asked = match self.source {
+                // the leader's pose: its own calibration made it LeRobot's numbers,
+                // this arm's makes them its angles
+                Source::Leader => match &self.leader {
+                    Some(l) => l
+                        .since(std::time::Instant::now(), self.follow_faults)
+                        .map(|r| Some(b.calibration().lerobot_to_joint_rad(&r.units).to_vec())),
+                    None => Err("it was disconnected".into()),
+                },
+                Source::Policy => match &self.policy {
+                    Some(p) => {
+                        let slow = g.jog.speed();
+                        let play = g.jog.follow_speed().unwrap_or(slow);
+                        let speeds = Speeds {
+                            approach: slow.min(play),
+                            play,
+                        };
+                        p.step(g.jog.counted(dt), speeds)
+                    }
+                    None => Err("it was taken off".into()),
+                },
             };
-            let led = now.and_then(|r| {
-                let asked = b.calibration().lerobot_to_joint_rad(&r.units).to_vec();
+            let led = asked.and_then(|asked| {
+                // (a policy still thinking: the arm keeps its goal)
+                let Some(asked) = asked else { return Ok(()) };
                 let within = |(&q, &(lo, hi)): (&f64, &(f64, f64))| q.clamp(lo, hi);
                 let aim = asked.iter().zip(&g.soft).map(within).collect();
                 g.jog.lead(Lead { asked, aim })
             });
             if let Err(why) = led {
                 g.jog.end_follow();
-                self.follow_end = Some(format!("leader: {why}"));
+                self.follow_end = Some(format!("{}: {why}", self.source.name()));
             }
         }
         g.set_speeds(b, dt);
@@ -1471,18 +1554,24 @@ impl LinkState {
                 if feed.is_some() && !matches!(self.link(), Link::Arm(_)) {
                     return Err("calibrate the arm first".into());
                 }
-                let followed = self.following();
-                if let Some(g) = &mut self.gate {
-                    g.jog.end_follow();
-                }
-                self.follow_end = None;
-                if followed {
-                    self.follow_ended("leader: it was disconnected".into());
-                }
+                self.taken_off(Source::Leader, "it was disconnected");
                 self.leader = feed.map(|f| f.0);
                 Ok(Vec::new())
             }
-            HwRequest::Follow { hold, speed_deg } => self.follow_press(hold, speed_deg, holding),
+            HwRequest::Policy { feed } => {
+                if feed.is_some() && !matches!(self.link(), Link::Arm(_)) {
+                    return Err("calibrate the arm first".into());
+                }
+                self.taken_off(Source::Policy, "it was taken off");
+                self.policy = feed.map(|f| f.0);
+                Ok(Vec::new())
+            }
+            HwRequest::Follow { hold, speed_deg } => {
+                self.follow_press(Source::Leader, hold, speed_deg, holding)
+            }
+            HwRequest::RunPolicy { hold, speed_deg } => {
+                self.follow_press(Source::Policy, hold, speed_deg, holding)
+            }
             HwRequest::Jog { hold, joint, dir } => self.jog_press(hold, joint, dir, holding),
             HwRequest::MoveTo { hold, target } => self.move_press(hold, target, holding),
             HwRequest::RunLoad {
@@ -1688,9 +1777,21 @@ impl LinkState {
         self.pressed(hold, pressed)
     }
 
-    /// Follow pressed: refused as any press, and with no leader that a hand can
-    /// move.
-    fn follow_press(&mut self, hold: u64, speed: f64, holding: bool) -> Reply {
+    /// `source` goes: following it ends, and its last words with it.
+    fn taken_off(&mut self, source: Source, why: &str) {
+        if self.follows(source) {
+            if let Some(g) = &mut self.gate {
+                g.jog.end_follow();
+            }
+            self.follow_ended(format!("{}: {why}", source.name()));
+        } else if self.source == source {
+            self.follow_end = None;
+        }
+    }
+
+    /// Follow pressed, or Run of a policy: refused as any press, and with no leader that
+    /// a hand can move, or no policy. A new press of the one takes over from the other.
+    fn follow_press(&mut self, source: Source, hold: u64, speed: f64, holding: bool) -> Reply {
         // first: a hold that ended by itself said why, and its late presses
         // have nothing to add
         let over = match &self.gate {
@@ -1700,24 +1801,24 @@ impl LinkState {
         if over {
             return Err(HOLD_OVER.into());
         }
-        let begins = !self.following();
+        let begins = !self.follows(source);
         let refused = self.press_refused(holding).or_else(|| {
             if !FOLLOW_SPEED_DEG.contains(&speed) {
                 let (lo, hi) = (FOLLOW_SPEED_DEG.start(), FOLLOW_SPEED_DEG.end());
                 return Some(format!("following goes at {lo} to {hi}°/s"));
             }
-            // (one that goes on is judged at every tick)
-            match &self.leader {
-                None => Some("connect the leader first".into()),
-                Some(l) if begins => match l.begin(std::time::Instant::now()) {
-                    Ok(faults) => {
-                        self.follow_faults = faults;
-                        None
-                    }
-                    Err(why) => Some(format!("leader: {why}")),
-                },
-                Some(_) => None,
+            if !begins {
+                return None; // (one that goes on is judged at every tick)
             }
+            let ready = match (source, &self.leader, &self.policy) {
+                (Source::Leader, None, _) => return Some("connect the leader first".into()),
+                (Source::Policy, _, None) => return Some("load a policy first".into()),
+                (Source::Leader, Some(l), _) => l
+                    .begin(std::time::Instant::now())
+                    .map(|faults| self.follow_faults = faults),
+                (Source::Policy, _, Some(p)) => p.begin(),
+            };
+            ready.err().map(|why| format!("{}: {why}", source.name()))
         });
         if let Some(why) = refused {
             self.end_hold(hold);
@@ -1728,6 +1829,7 @@ impl LinkState {
         };
         let pressed = g.jog.press_follow(hold, speed.to_radians());
         if begins && pressed == Ok(true) {
+            self.source = source;
             self.follow_end = None;
         }
         self.pressed(hold, pressed)
@@ -2419,6 +2521,247 @@ mod tests {
         let d2 = deg(&arm);
         hold_for(&mut l, 2, 0, -1, 0.5).unwrap();
         assert!(deg(&arm)[0] < d2[0] - 10.0);
+    }
+
+    // ===== a policy =====
+
+    use crate::pilot::{Asker, Brain, Terms};
+    use caliper_policy::host::{Chunk, Picture};
+    use std::sync::{Arc, Mutex};
+
+    /// A stand-in for a policy: what it answers to a state, and the states it was asked at.
+    struct StandIn<F> {
+        answer: F,
+        asked: Arc<Mutex<Vec<Vec<f64>>>>,
+    }
+
+    impl<F: FnMut(&[f64]) -> Result<Vec<[f64; 6]>, String> + Send> Brain for StandIn<F> {
+        fn ask(
+            &mut self,
+            state: &[f64],
+            _: &str,
+            _: &[Picture],
+            _: &std::sync::atomic::AtomicBool,
+        ) -> Result<Chunk, String> {
+            self.asked.lock().unwrap().push(state.to_vec());
+            Ok(Chunk {
+                actions: (self.answer)(state)?.iter().map(|a| a.to_vec()).collect(),
+                policy_ms: 1.0,
+                total_ms: 1.0,
+            })
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    type Asked = Arc<Mutex<Vec<Vec<f64>>>>;
+
+    /// An arm under torque with a policy loaded that answers with `answer`: 30 actions a
+    /// second, in degrees, down to 1 cm below the surface.
+    fn policy_link(
+        answer: impl FnMut(&[f64]) -> Result<Vec<[f64; 6]>, String> + Send + 'static,
+    ) -> (VirtualArm, LinkState, Asker, Asked) {
+        let (arm, mut l) = jog_link();
+        let model = crate::hw::tests::so101();
+        let rules = crate::ArmRules::with(&model, -0.01, "policy").unwrap();
+        let asked = Asked::default();
+        let brain = StandIn {
+            answer,
+            asked: asked.clone(),
+        };
+        let terms = Terms {
+            body: caliper::hal::NormMode::Degrees,
+            fps: 30.0,
+            steps: usize::MAX,
+            task: "pick".into(),
+            looks: Vec::new(),
+        };
+        let (asker, feed) = Asker::new(Box::new(brain), terms, rules, 0.0);
+        let feed = Some(crate::hw::Driver(feed));
+        ok(&mut l, HwRequest::Policy { feed });
+        (arm, l, asker, asked)
+    }
+
+    fn run_policy(l: &mut LinkState, hold: u64) -> Reply {
+        let speed_deg = 120.0;
+        l.serve(HwRequest::RunPolicy { hold, speed_deg }, true)
+    }
+
+    /// Hold Run for `secs`, the policy answering at once.
+    fn policy_for(l: &mut LinkState, asker: &mut Asker, hold: u64, secs: f64) -> Reply {
+        for k in 0..(secs / 0.01).round() as usize {
+            tick(l, 1);
+            if k % 10 == 0 {
+                run_policy(l, hold)?;
+            }
+            asker.turn();
+        }
+        Ok(Vec::new())
+    }
+
+    fn policy_dto(l: &LinkState) -> PolicyDto {
+        l.policy().expect("a policy")
+    }
+
+    /// 31 actions from `from`, the pan turning `v` °/s.
+    fn pans(from: &[f64], v: f64) -> Vec<[f64; 6]> {
+        let at = |k: f64| {
+            let mut a: [f64; 6] = from.try_into().unwrap();
+            a[0] += v * k / 30.0;
+            a
+        };
+        (0..=30).map(|k| at(f64::from(k))).collect()
+    }
+
+    // It is asked at the state LeRobot would read, and the arm goes where it says at the
+    // rate it says; let go of Run, the arm stops.
+    #[test]
+    fn the_arm_does_what_the_policy_says() {
+        let (arm, mut l, mut asker, asked) = policy_link(|s| Ok(pans(s, 40.0)));
+        assert!(!policy_dto(&l).running);
+        let (start, before) = (units(&mut l), deg(&arm));
+        policy_for(&mut l, &mut asker, 1, 2.0).unwrap();
+        let first = asked.lock().unwrap()[0].clone();
+        for (a, b) in first.iter().zip(start) {
+            assert!((a - b).abs() < 0.2, "{first:?} {start:?}");
+        }
+        let gone = deg(&arm)[0] - before[0];
+        // (each look is behind the goal by the servo's lag, and is where it goes on from)
+        assert!((55.0..80.5).contains(&gone), "{gone}");
+        let p = policy_dto(&l);
+        assert!(p.running && !p.thinking && p.blocked.is_none(), "{p:?}");
+        assert!((2..=4).contains(&p.report.unwrap().answers));
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 30);
+        let stood = deg(&arm)[0];
+        tick(&mut l, 30);
+        assert!((deg(&arm)[0] - stood).abs() < 0.1);
+        let p = policy_dto(&l);
+        assert!(!p.running && p.ended.is_none(), "{p:?}");
+        assert!((1.8..2.0).contains(&p.report.unwrap().time));
+        // its hold is over: a late press starts nothing
+        assert_eq!(run_policy(&mut l, 1), Err(HOLD_OVER.into()));
+    }
+
+    // The first answer starts 40° away: at the jog speed there, whatever it plays at.
+    #[test]
+    fn it_goes_slowly_to_where_the_policy_starts() {
+        let (arm, mut l, mut asker, _) = policy_link(|s| {
+            let mut a: [f64; 6] = s.try_into().unwrap();
+            a[0] = 40.0;
+            Ok(vec![a; 31])
+        });
+        let before = deg(&arm)[0];
+        policy_for(&mut l, &mut asker, 1, 0.5).unwrap();
+        assert!(policy_dto(&l).approaching);
+        let gone = deg(&arm)[0] - before;
+        assert!((12.0..15.1).contains(&gone), "at 30°/s: {gone}");
+        policy_for(&mut l, &mut asker, 1, 1.5).unwrap();
+        assert!((units(&mut l)[0] - 40.0).abs() < 0.5);
+        assert!(!policy_dto(&l).approaching);
+    }
+
+    // It folds the arm into the surface: up to where that is clear and no further, and
+    // the reason stays to be read while Run is held.
+    #[test]
+    fn the_arm_stops_before_a_pose_that_is_not_clear() {
+        let (_, mut l, mut asker, asked) = policy_link(|s| {
+            let at = |k: f64| {
+                let mut a: [f64; 6] = s.try_into().unwrap();
+                a[1] += 2.0 * k;
+                a
+            };
+            Ok((0..=45).map(|k| at(f64::from(k))).collect())
+        });
+        policy_for(&mut l, &mut asker, 1, 6.0).unwrap();
+        let p = policy_dto(&l);
+        let why = p.blocked.clone().unwrap_or_default();
+        assert!(why.contains("the policy takes"), "{p:?}");
+        assert!(
+            p.running && p.report.clone().unwrap().blocked > 1.0,
+            "{p:?}"
+        );
+        let stood = units(&mut l);
+        assert!(stood[1] > 20.0, "it went as far as it could: {stood:?}");
+        // it goes on asking
+        let n = asked.lock().unwrap().len();
+        policy_for(&mut l, &mut asker, 1, 0.5).unwrap();
+        assert!(asked.lock().unwrap().len() > n);
+        assert!((units(&mut l)[1] - stood[1]).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_policy_that_fails_ends_the_hold_and_says_why() {
+        let (_, mut l, mut asker, _) = policy_link(|_| Err("cuda ran out of memory".into()));
+        let e = policy_for(&mut l, &mut asker, 1, 1.0).unwrap_err();
+        assert_eq!(e, HOLD_OVER);
+        let p = policy_dto(&l);
+        assert!(!p.running);
+        assert_eq!(p.ended.unwrap(), "policy: cuda ran out of memory");
+        assert!(l.leader().is_none());
+    }
+
+    // Answers that would throw the arm: too few numbers, or not numbers.
+    #[test]
+    fn an_answer_that_is_no_pose_ends_the_hold() {
+        let (_, mut l, mut asker, _) = policy_link(|s| {
+            let mut a: [f64; 6] = s.try_into().unwrap();
+            a[2] = f64::NAN;
+            Ok(vec![a; 5])
+        });
+        let before = units(&mut l);
+        let _ = policy_for(&mut l, &mut asker, 1, 0.5);
+        assert!(policy_dto(&l).ended.unwrap().contains("not a number"));
+        assert!((units(&mut l)[2] - before[2]).abs() < 0.2);
+    }
+
+    // Follow, pressed while the policy runs: the leader has the arm, and the policy's Run
+    // is over.
+    #[test]
+    fn a_leader_takes_over_from_the_policy() {
+        let (_, mut l, mut asker, _) = policy_link(|s| Ok(pans(s, 40.0)));
+        let feed = LeaderFeed::by_hand();
+        let lead = Some(crate::hw::Lead(feed.clone()));
+        ok(&mut l, HwRequest::Leader { feed: lead });
+        policy_for(&mut l, &mut asker, 1, 0.5).unwrap();
+        let here = units(&mut l);
+        for k in 0..100 {
+            feed.put(heard(), leads(here));
+            if k % 10 == 0 {
+                follow(&mut l, 2).unwrap();
+            }
+            tick(&mut l, 1);
+            asker.turn();
+        }
+        assert!(follow_dto(&l).matched);
+        assert!((units(&mut l)[0] - here[0]).abs() < 1.0);
+        let p = policy_dto(&l);
+        assert!(!p.running && p.ended.is_none(), "{p:?}");
+        assert_eq!(run_policy(&mut l, 1), Err(HOLD_OVER.into()));
+        assert!(
+            follow_dto(&l).matched,
+            "a late press of Run changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_preview_moves_nothing() {
+        let (arm, mut l, mut asker, _) = policy_link(|s| Ok(pans(s, 60.0)));
+        tick(&mut l, 5);
+        let before = deg(&arm);
+        let feed = l.policy.clone().unwrap();
+        let asks = std::thread::spawn(move || feed.preview(std::time::Duration::from_secs(20)));
+        while !asks.is_finished() {
+            tick(&mut l, 1);
+            asker.turn();
+            std::thread::yield_now();
+        }
+        let p = asks.join().unwrap().unwrap();
+        assert_eq!((p.rows.len(), p.cut), (32, None));
+        assert!((p.rows[31][0] - p.rows[0][0] - 60f64.to_radians()).abs() < 0.01);
+        assert_eq!(deg(&arm), before);
     }
 
     // ===== following a leader =====

@@ -792,14 +792,33 @@ impl VirtualArm {
     /// zero, as happens on real arms. Slot order is id order: shoulder_pan,
     /// shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper.
     pub fn so101() -> Self {
-        let joints = [
+        Self::so101_with([
             (2100.0, -115.0, 115.0),
             (3900.0, -105.0, 105.0),
             (1500.0, -100.0, 100.0),
             (2600.0, -100.0, 100.0),
             (2048.0, -170.0, 170.0),
             (1800.0, -55.0, 55.0),
-        ];
+        ])
+    }
+
+    /// Another SO-101, to lead [`so101`](Self::so101): built with its horns and
+    /// stops elsewhere, and a trigger that turns less than a gripper, as a real
+    /// leader's. Neither its encoders nor its angles are the other arm's: only
+    /// through both calibrations does one's pose become the other's.
+    pub fn so101_leader() -> Self {
+        Self::so101_with([
+            (1700.0, -110.0, 100.0),
+            (400.0, -96.0, 108.0),
+            (2500.0, -92.0, 104.0),
+            (900.0, -104.0, 94.0),
+            (1200.0, -170.0, 170.0),
+            (2900.0, -20.0, 32.0),
+        ])
+    }
+
+    /// Joints in id order: the horn's count at the middle, and the stops, degrees.
+    fn so101_with(joints: [(f64, f64, f64); 6]) -> Self {
         let servos = joints
             .iter()
             .enumerate()

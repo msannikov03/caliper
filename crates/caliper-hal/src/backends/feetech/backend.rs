@@ -17,7 +17,7 @@ pub const SO101_BAUD: u32 = 1_000_000;
 const ACCELERATION: i64 = 254;
 
 /// The registers that change how a servo follows its goals.
-const SETTINGS: [&str; 10] = [
+pub(super) const SETTINGS: [&str; 10] = [
     "p_coefficient",
     "d_coefficient",
     "i_coefficient",
@@ -635,7 +635,7 @@ pub fn check_so101_model(joint_names: &[String]) -> Result<(), Error> {
 
 /// The SO-101's six motors on `bus`, each an STS3215 in position mode, holding
 /// `cal`: what connecting checks. Reads only.
-fn check_motors(bus: &mut FeetechBus, cal: &So101Calibration) -> Result<(), Error> {
+pub(super) fn check_motors(bus: &mut FeetechBus, cal: &So101Calibration) -> Result<(), Error> {
     if bus.ids() != SO101_IDS {
         return Err(Error::Backend(format!(
             "the bus holds motors {:?}, not the SO-101's 1-6",

@@ -104,6 +104,22 @@ describe("a policy", () => {
     expect(pilotBlocked(S())).toBe("load the policy first");
   });
 
+  it("is asked for once at a time", async () => {
+    vi.mocked(open).mockClear();
+    let pick!: (dir: string | null) => void;
+    vi.mocked(open).mockReturnValueOnce(new Promise((r) => (pick = r)) as never);
+    const first = S().pilotChoose();
+    await S().pilotChoose();
+    await S().pilotChoosePython();
+    expect(open).toHaveBeenCalledTimes(1);
+    pick(null);
+    await first;
+    expect(S().pilotLook).toBeNull();
+    vi.mocked(open).mockResolvedValueOnce("/p/act");
+    await S().pilotChoose();
+    expect(S().pilotLook?.dir).toBe("/p/act");
+  });
+
   it("is run at the rate its dataset was recorded at, which may be the one at hand", async () => {
     useStore.setState({ recRoot: "/data/pick" });
     const rate = async (fps: number | null) => {

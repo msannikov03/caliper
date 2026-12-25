@@ -168,6 +168,18 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
   /** The hold a take was asked for. */
   let recorded = 0;
 
+  /** On Linux a dialog does not keep the window from being used: one at a time. */
+  let choosing = false;
+  async function chosen(what: Parameters<typeof openDialog>[0]): Promise<unknown> {
+    if (choosing) return null;
+    choosing = true;
+    try {
+      return await openDialog(what);
+    } finally {
+      choosing = false;
+    }
+  }
+
   async function look(dir: string, quiet: boolean): Promise<void> {
     const mine = ++looks;
     try {
@@ -242,12 +254,12 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
     },
 
     async pilotChoose() {
-      const dir = await openDialog({ directory: true, title: "A trained policy: the folder with its config.json" });
+      const dir = await chosen({ directory: true, title: "A trained policy: the folder with its config.json" });
       if (typeof dir === "string") await look(dir, false);
     },
 
     async pilotChoosePython() {
-      const file = await openDialog({ title: "The Python that has LeRobot" });
+      const file = await chosen({ title: "The Python that has LeRobot" });
       if (typeof file === "string") get().pilotSetPython(file);
     },
 

@@ -38,6 +38,11 @@ checkpoint does not say: the rate, and, if Caliper recorded it, how the arm was 
 then. A policy knows poses only as numbers. After a new calibration the same numbers are
 other poses, and it will be off by the difference: the card says by how much (F018).
 
+It also has the pictures. **Did a camera move since training?**, under the policy's cameras,
+lays the first one over what each camera sees now. Where a table's edge or the arm's base is
+double, the camera was moved: put it back until it is not. No number tells of this, and a small shift
+is easily overlooked. A camera on the arm sees the same only with the arm where it was then.
+
 It looks at the dataset in the **Record** card, at the folder the checkpoint names, and in
 LeRobot's cache, and believes one only if its training numbers agree with the checkpoint's.
 

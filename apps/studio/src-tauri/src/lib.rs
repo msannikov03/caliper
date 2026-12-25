@@ -5010,6 +5010,7 @@ pub fn run() {
             hw::hw_leader_disconnect,
             hw::hw_follow,
             pilot_cmd::pilot_look,
+            pilot_cmd::pilot_then,
             pilot_cmd::pilot_check,
             pilot_cmd::pilot_pythons,
             pilot_cmd::pilot_load,

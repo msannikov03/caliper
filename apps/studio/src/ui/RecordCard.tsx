@@ -6,7 +6,6 @@
 // ============================================================
 
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../store";
 import { baseName } from "../commands";
 import { armMode, hwRunView } from "../hw/hwSlice";
@@ -34,49 +33,9 @@ import {
   type RecTake,
 } from "../rec/rec";
 import { openHere, recPress } from "../rec/recSlice";
+import { CameraView } from "./CameraView";
 import { Icon } from "./icons";
 import "./rec.css";
-
-/** Between two pictures of the preview. */
-const LOOK_MS = 80;
-
-/** What a camera sees now. */
-function Preview({ id, name, error }: { id: string; name: string; error: string | null }) {
-  const img = useRef<HTMLImageElement>(null);
-  useEffect(() => {
-    let on = true;
-    const urls: string[] = [];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const look = async () => {
-      try {
-        const jpeg = await invoke<ArrayBuffer>("rec_picture", { id });
-        if (on && img.current && jpeg.byteLength > 0) {
-          const next = URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
-          urls.push(next);
-          // those before it go once it is there (or cannot be shown)
-          img.current.onload = img.current.onerror = () => {
-            while (urls[0] !== next) URL.revokeObjectURL(urls.shift()!);
-          };
-          img.current.src = next;
-        }
-      } catch {
-        // the feed has just ended: its error comes with the status
-      }
-      if (on) timer = setTimeout(() => void look(), LOOK_MS);
-    };
-    void look();
-    return () => {
-      on = false;
-      clearTimeout(timer);
-      urls.forEach((url) => URL.revokeObjectURL(url));
-    };
-  }, [id]);
-  return (
-    <div className={`rec-view${error ? " off" : ""}`} title={error ?? name}>
-      <img ref={img} alt={`what ${name} sees`} />
-    </div>
-  );
-}
 
 function Cameras() {
   const cameras = useStore((s) => s.recCameras);
@@ -122,7 +81,7 @@ function Cameras() {
             </label>
             {mine && (
               <div className="rec-set">
-                {feed && <Preview id={c.id} name={mine.name} error={feed.error} />}
+                {feed && <CameraView id={c.id} name={mine.name} error={feed.error} />}
                 <div className="rec-fields">
                   <input
                     aria-label={`name of ${c.name} in the dataset`}
@@ -229,7 +188,7 @@ function Sources({ d, feeds }: { d: RecDataset; feeds: RecFeed[] }) {
           {feeds
             .filter((f) => f.name)
             .map((f) => (
-              <Preview key={f.id} id={f.id} name={f.name!} error={f.error} />
+              <CameraView key={f.id} id={f.id} name={f.name!} error={f.error} />
             ))}
         </div>
       )}

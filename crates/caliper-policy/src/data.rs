@@ -22,6 +22,7 @@ const MOVED: f64 = 1.0;
 pub struct Data {
     /// What its folder is called.
     pub name: String,
+    pub root: PathBuf,
     pub fps: f64,
     /// The arm's calibration, as LeRobot's file has it, if Caliper recorded it: in degrees
     /// then, and the same in all of it.
@@ -76,6 +77,7 @@ fn read(c: &Checkpoint, root: &Path, named: bool) -> Option<Data> {
         .filter(Value::is_object);
     Some(Data {
         name: root.file_name()?.to_string_lossy().into_owned(),
+        root: root.to_path_buf(),
         fps: info["fps"].as_f64().filter(|fps| *fps > 0.0)?,
         calibration,
     })
@@ -115,6 +117,25 @@ fn grown(ours: &Stats, numbers: &Value) -> bool {
 }
 
 impl Data {
+    /// The first of its videos for the input `key` (`observation.images.front`), if it has
+    /// videos. LeRobot kept them the other way round before its format 3.
+    pub fn video(&self, key: &str) -> Option<PathBuf> {
+        if !plain(key) || key.contains('/') {
+            return None;
+        }
+        let videos = self.root.join("videos");
+        let kept = [
+            videos.join(key).join("chunk-000"),
+            videos.join("chunk-000").join(key),
+        ];
+        kept.iter().find_map(|at| {
+            let files = std::fs::read_dir(at).ok()?.flatten().map(|f| f.path());
+            files
+                .filter(|f| f.extension().is_some_and(|e| e == "mp4"))
+                .min()
+        })
+    }
+
     /// F018, if the arm, calibrated as `now`, is not calibrated as it was in this dataset.
     pub fn calibrated_anew(&self, now: &Value) -> Option<Finding> {
         let moved = recalibrated(self.calibration.as_ref()?, now);
@@ -190,6 +211,32 @@ mod tests {
 
     fn write(root: &Path, file: &str, v: &Value) {
         std::fs::write(root.join("meta").join(file), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn its_first_video() {
+        let f = Fixture::act("data-videos");
+        let (_at, root) = dataset(&f, "videos-set");
+        let d = find(&f.open(), Some(&root), None).unwrap();
+        assert_eq!(d.root, root);
+        let key = "observation.images.front";
+        assert_eq!(d.video(key), None);
+        let put = |at: &str| {
+            let at = root.join("videos").join(at);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, b"x").unwrap();
+            at
+        };
+        // LeRobot's format 2.1, then 3; its first episode may be gone
+        let old = put("chunk-000/observation.images.front/episode_000003.mp4");
+        assert_eq!(d.video(key).unwrap(), old);
+        put("observation.images.front/chunk-000/file-004.mp4");
+        let first = put("observation.images.front/chunk-000/file-001.mp4");
+        put("observation.images.front/chunk-000/file-000.txt");
+        assert_eq!(d.video(key).unwrap(), first);
+        for no in ["observation.images.wrist", "..", "a/b", ""] {
+            assert_eq!(d.video(no), None, "{no}");
+        }
     }
 
     fn numbers(root: &Path) -> Value {

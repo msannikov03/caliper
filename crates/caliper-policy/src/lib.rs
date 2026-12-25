@@ -16,4 +16,5 @@ pub mod fit;
 #[doc(hidden)]
 pub mod fixture;
 pub mod host;
+pub mod picture;
 pub mod play;

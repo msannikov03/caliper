@@ -5,6 +5,7 @@
 // pilot/pilot.ts; what goes out, in pilot/pilotSlice.ts.
 // ============================================================
 
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../store";
 import {
@@ -25,6 +26,7 @@ import {
   type PilotUnits,
 } from "../pilot/pilot";
 import { pilotBlocked, pilotCameras, pilotTerms, setUpLine } from "../pilot/pilotSlice";
+import { CameraView } from "./CameraView";
 import { HoldButton } from "./HoldButton";
 import { Icon } from "./icons";
 import "./policy.css";
@@ -84,6 +86,79 @@ function Cameras({ look, disabled }: { look: PilotLook; disabled: boolean }) {
         </label>
       ))}
       {feeds.length === 0 && <p className="hint">Tick the arm's cameras in Record: they are offered here.</p>}
+      {look.dataset !== null && <Moved look={look} map={map} />}
+    </>
+  );
+}
+
+/** What one camera saw first in training, laid over what it sees now. */
+function Then({ look, camera, id, share }: { look: PilotLook; camera: string; id: string; share: number }) {
+  const python = useStore((s) => s.pilotPython);
+  const [url, setUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const { dir } = look;
+  useEffect(() => {
+    if (!python) return;
+    let made: string | null = null;
+    let on = true;
+    setUrl(null);
+    setError(null);
+    invoke<ArrayBuffer>("pilot_then", { dir, dataset: useStore.getState().recRoot, key: camera, python }).then(
+      (jpeg) => {
+        if (!on) return;
+        made = URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
+        setUrl(made);
+      },
+      (e) => on && setError(String(e)),
+    );
+    return () => {
+      on = false;
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [dir, camera, python]);
+  const name = look.cameras.find((c) => c.key === camera)?.robot ?? camera;
+  return (
+    <>
+      <CameraView id={id} name={name} error={null}>
+        {url && <img className="pilot-then" src={url} alt={`what ${name} saw in training`} style={{ opacity: share / 100 }} />}
+      </CameraView>
+      {error && <p className="hint warning">{name}: {error}</p>}
+      {!error && !url && <p className="hint">{python ? `reading what ${name} saw…` : "Pick a Python with LeRobot: it reads the dataset's videos."}</p>}
+    </>
+  );
+}
+
+/** Whether a camera still is where it was in training: a small move no number tells of. */
+function Moved({ look, map }: { look: PilotLook; map: Record<string, string | null> }) {
+  const [open, setOpen] = useState(false);
+  const [share, setShare] = useState(50);
+  const pairs = look.cameras.flatMap((c) => (map[c.key] ? [{ key: c.key, id: map[c.key]! }] : []));
+  if (pairs.length === 0) return null;
+  return (
+    <>
+      <button className="pilot-setup" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span>Did a camera move since training?</span>
+        <Icon name="chevron" size={12} />
+      </button>
+      {open && (
+        <>
+          <p className="hint">
+            The first picture of “{look.dataset}” over what each camera sees now. Move the camera until what stands still (the table's edge,
+            the arm's base) is not double. A camera on the arm sees the same only with the arm where it was then.
+          </p>
+          <Slider
+            label="Training"
+            title="how much of training's picture is seen"
+            unit=" %"
+            at={{ min: 0, max: 100, step: 5 }}
+            value={share}
+            set={setShare}
+          />
+          {pairs.map((p) => (
+            <Then key={p.key + p.id} look={look} camera={p.key} id={p.id} share={share} />
+          ))}
+        </>
+      )}
     </>
   );
 }

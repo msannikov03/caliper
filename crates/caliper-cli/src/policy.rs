@@ -175,7 +175,7 @@ mod tests {
         );
 
         c.state_stats.as_mut().unwrap().std = Some(vec![0.01; 6]);
-        assert!(check_text(&c).contains("\nWARNING (6)\n  [F010] joint 1 (shoulder_pan)"));
+        assert!(check_text(&c).contains("\nWARNING (6)\n  [F010] Joint 1 (shoulder_pan)"));
         assert!(check_text(&c).ends_with("\nRead the warnings before you run it on an SO-101.\n"));
         c.history = 2;
         let text = check_text(&c);

@@ -832,6 +832,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
           return;
         }
         set({ hw: hwInfoFromConnect(dto.sessionId, port!), hwJogSpeed: JOG_SPEED.default });
+        void get().hwTellGrip();
         scheduleFlush(get, set);
       } catch (e) {
         if (!abandoned()) {
@@ -1039,7 +1040,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
           if (take === "refused") note(get().recError ?? "the take could not begin");
           if (take !== "go") return false;
         }
-        const on = await invoke<boolean>("hw_run", { sessionId: sid, hold, id: plan.id, gripDeg: get().hwFollowGrip });
+        const on = await invoke<boolean>("hw_run", { sessionId: sid, hold, id: plan.id });
         if (on === true) note(null);
         else void get().recRunEnded(hold); // let go of before the arm heard of it
         return still(get, sid) && on === true;

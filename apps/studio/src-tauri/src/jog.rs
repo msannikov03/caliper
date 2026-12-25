@@ -35,7 +35,7 @@
 //!   more while healthy, so its limit grows with what its goal just moved; the
 //!   gripper, which closes on things, is not watched.
 
-use crate::follow::{Follow, FollowParams, FollowState, Lead, Trail};
+use crate::follow::{Follow, FollowState, Lead, Trail};
 use crate::grip::{Grip, Hand};
 
 /// What a press gets while the arm follows a leader.
@@ -61,7 +61,7 @@ pub enum JogStep {
     /// Send this goal, through the gate.
     Goal(Vec<f64>),
     /// Send `goal`, through the gate: what may be sent of `asked` (the leader's
-    /// pose; a plan's, when the gripper is held back).
+    /// pose; when the gripper is held back, a plan's or a button's).
     Lead { goal: Vec<f64>, asked: Vec<f64> },
     /// Hold the arm where it is (goal = present), and say why. Reported once:
     /// the jog stays latched until [`clear`](Jog::clear).
@@ -323,17 +323,6 @@ struct Press {
     seg: Option<f64>,
 }
 
-/// The gripper as a hold that closes it on things left it: squeezing something, maybe. It goes
-/// on squeezing (the arm keeps its last goal), so its lag is still no error.
-#[derive(Debug)]
-struct Squeeze {
-    gripper: usize,
-    /// How far past the reading its goal may be, rad.
-    grip: f64,
-    /// Its goal when the hold ended; `None` until the first tick after.
-    goal: Option<f64>,
-}
-
 #[derive(Debug)]
 pub struct Jog {
     params: JogParams,
@@ -354,10 +343,12 @@ pub struct Jog {
     trail: Trail,
     /// The last tick sent a goal of following, which the trail has not got yet.
     followed: bool,
-    squeeze: Option<Squeeze>,
-    /// How a run that drives the gripper closes it on things; `None`: as any
+    /// How the gripper closes on things, whatever closes it; `None`: as any
     /// joint, and stopped by one it latches.
     grip: Option<Grip>,
+    /// How far past its reading the gripper's goal may be, rad: the grip's lead,
+    /// or what is left of a wider one that was lowered.
+    squeeze: f64,
 }
 
 impl Jog {
@@ -396,8 +387,8 @@ impl Jog {
             lead: None,
             trail: Trail::default(),
             followed: false,
-            squeeze: None,
             grip: None,
+            squeeze: 0.0,
         };
         jog.set_speed(speed)?;
         Ok(jog)
@@ -412,8 +403,7 @@ impl Jog {
         Ok(())
     }
 
-    /// How runs that drive the gripper close it on things, from here on (a run
-    /// held too).
+    /// How the gripper closes on things from here on, in a hold under way too.
     pub fn set_grip(&mut self, grip: Grip) -> Result<(), String> {
         if !(grip.lead.is_finite() && grip.lead > 0.0) || grip.joint >= self.hard.len() {
             return Err(format!("not a way to grip: {grip:?}"));
@@ -738,7 +728,7 @@ impl Jog {
     fn settle(&mut self) {
         self.trail.clear();
         self.followed = false;
-        self.squeeze = None;
+        self.squeeze = 0.0;
     }
 
     /// Refused while following, and hold `hold` over.
@@ -752,15 +742,14 @@ impl Jog {
 
     /// Press (or keep pressing) Follow as part of hold `hold`: the arm goes
     /// after the pose last given to [`lead`](Jog::lead). A renewed press may
-    /// change `params`. Refused while another control is held; as
+    /// change `speed` (rad/s, once matched). Refused while another control is held; as
     /// [`press`](Jog::press) otherwise.
-    pub fn press_follow(&mut self, hold: u64, params: FollowParams) -> Result<bool, String> {
+    pub fn press_follow(&mut self, hold: u64, speed: f64) -> Result<bool, String> {
         if !self.admit(hold)? {
             return Ok(false);
         }
-        let positive = |x: f64| x.is_finite() && x > 0.0;
-        if !positive(params.speed) || !positive(params.grip) || params.gripper >= self.hard.len() {
-            return Err(format!("not a way to follow: {params:?}"));
+        if !(speed.is_finite() && speed > 0.0) {
+            return Err(format!("a follow speed of {speed} rad/s is not one"));
         }
         let follow = match self.press.take() {
             Some(Press {
@@ -768,14 +757,14 @@ impl Jog {
                 motion: Motion::Follow(mut f),
                 ..
             }) if h == hold => {
-                f.params = params;
+                f.speed = speed;
                 f
             }
             None
             | Some(Press {
                 motion: Motion::Follow(_),
                 ..
-            }) => Follow::new(params),
+            }) => Follow::new(speed),
             Some(other) => {
                 self.press = Some(other);
                 return Err("let go of the arm's buttons first".into());
@@ -810,18 +799,6 @@ impl Jog {
         self.follow().is_some()
     }
 
-    /// The gripper, if what is held now may close it on things.
-    fn gripping(&self) -> Option<Grip> {
-        match &self.press.as_ref()?.motion {
-            Motion::Follow(f) => Some(f.params.grip()),
-            Motion::Run(id) => {
-                let run = self.run.as_ref().filter(|r| r.id == *id)?;
-                self.grip.filter(|g| run.drive[g.joint])
-            }
-            Motion::Joint { .. } | Motion::Target(_) => None,
-        }
-    }
-
     fn follow(&self) -> Option<&Follow> {
         match &self.press.as_ref()?.motion {
             Motion::Follow(f) => Some(f),
@@ -837,9 +814,7 @@ impl Jog {
     /// The speed goals may go at, rad/s, when that is not the jog speed: the
     /// follow speed, once matched.
     pub fn follow_speed(&self) -> Option<f64> {
-        self.follow()
-            .filter(|f| f.matched())
-            .map(|f| f.params.speed)
+        self.follow().filter(|f| f.matched()).map(|f| f.speed)
     }
 
     /// No joint may still be on its way to a goal sent at the follow speed.
@@ -854,17 +829,9 @@ impl Jog {
 
     /// The press held, if any, ends, and its hold is over.
     fn end_press(&mut self) {
-        let grip = self.gripping();
         if let Some(p) = self.press.take() {
             self.over = self.over.max(p.hold);
             self.lead = None;
-            if let Some(g) = grip {
-                self.squeeze = Some(Squeeze {
-                    gripper: g.joint,
-                    grip: g.lead,
-                    goal: None,
-                });
-            }
         }
     }
 
@@ -927,12 +894,40 @@ impl Jog {
     /// One loop: `dt` since the last tick, `last` the gate's last goal,
     /// `measured` the pose just read.
     pub fn tick(&mut self, dt: f64, last: &[f64], measured: &[f64]) -> JogStep {
+        match (self.next(dt, last, measured), self.grip) {
+            // whatever moves the arm: a goal that squeezes too hard is held back
+            // (following and a run that drives the gripper do it on their way)
+            (JogStep::Goal(asked), Some(g)) => {
+                let j = g.joint;
+                let reach = self.speed * self.counted(dt);
+                let held = g.hold(asked[j], last[j], measured[j], reach);
+                if held == asked[j] {
+                    return JogStep::Goal(asked);
+                }
+                let mut goal = asked.clone();
+                goal[j] = held;
+                JogStep::Lead { goal, asked }
+            }
+            (step, _) => step,
+        }
+    }
+
+    /// `dt` as a step counts it: a stalled loop does not turn into a jump.
+    fn counted(&self, dt: f64) -> f64 {
+        if dt.is_finite() {
+            dt.clamp(0.0, self.params.max_dt)
+        } else {
+            0.0
+        }
+    }
+
+    /// The tick, but for the limit on the gripper's squeeze.
+    fn next(&mut self, dt: f64, last: &[f64], measured: &[f64]) -> JogStep {
         if self.latched.is_some() {
             return JogStep::Idle;
         }
         // the heartbeat runs on the time that really passed (one that is not a
-        // time ends the press); the step on at most max_dt of it, so a stalled
-        // loop does not turn into a jump
+        // time ends the press); the step on at most max_dt of it
         let elapsed = if dt.is_finite() {
             dt.max(0.0)
         } else {
@@ -947,11 +942,7 @@ impl Jog {
             self.latched = Some(why.clone());
             return JogStep::Latch(why);
         }
-        let step = if dt.is_finite() {
-            dt.clamp(0.0, self.params.max_dt)
-        } else {
-            0.0
-        };
+        let step = self.counted(dt);
         let Some(p) = self.press.as_mut() else {
             return JogStep::Idle;
         };
@@ -965,7 +956,7 @@ impl Jog {
             let Some(lead) = &self.lead else {
                 return JogStep::Idle;
             };
-            let goal = f.step(lead, step, self.speed, last, measured);
+            let goal = f.step(lead, step, self.speed, self.grip, last, measured);
             // sent every tick, the same goal too: what was asked for has moved
             let asked = lead.asked.clone();
             self.followed = true;
@@ -1038,7 +1029,7 @@ impl Jog {
             if let Some(g) = grip {
                 // held back, it goes after what it holds at the speed at most
                 let (j, was) = (g.joint, last[g.joint]);
-                let to = aim[j].unwrap_or(was).max(measured[j] - g.lead);
+                let to = aim[j].unwrap_or(was).max(g.bound(measured[j]));
                 if (to - was).abs() > reach + ARRIVED {
                     goal[j] = was + reach.copysign(to - was);
                 } else {
@@ -1088,7 +1079,7 @@ impl Jog {
     }
 
     /// What the lag limits go by, beside the jog's own: the last goals of a
-    /// following arm, and the gripper a hold leaves behind squeezing.
+    /// following arm, and how hard the gripper may be squeezing.
     fn note_following(&mut self, elapsed: f64, last: &[f64], measured: &[f64]) {
         self.trail.age(elapsed);
         // (the last goal of a hold let go of since, too)
@@ -1096,31 +1087,11 @@ impl Jog {
         if (followed || self.following()) && last.len() == self.hard.len() {
             self.trail.mark(last);
         }
-        if self.gripping().is_some() {
-            self.squeeze = None;
-        } else if let Some(s) = &mut self.squeeze {
-            let i = s.gripper;
-            let (Some(&goal), Some(&at), Some(limit)) =
-                (last.get(i), measured.get(i), self.params.lag_limit[i])
-            else {
-                return;
-            };
-            // moved by something else since, and back within the usual limit:
-            // the gripper is watched as ever
-            let moved = *s.goal.get_or_insert(goal) != goal;
-            if moved && (goal - at).abs() <= limit {
-                self.squeeze = None;
+        if let Some(g) = self.grip {
+            if let (Some(goal), Some(at)) = (last.get(g.joint), measured.get(g.joint)) {
+                self.squeeze = g.lead.max(self.squeeze.min(at - goal));
             }
         }
-    }
-
-    /// How much more than its usual limit joint `i` may lag, rad.
-    fn more_lag(&self, i: usize) -> f64 {
-        if self.gripping().is_some_and(|g| g.joint == i) {
-            return f64::INFINITY;
-        }
-        let squeeze = self.squeeze.as_ref().filter(|s| s.gripper == i);
-        squeeze.map_or(0.0, |s| s.grip)
     }
 
     /// One row of `run`'s log for hold `hold`, `elapsed` after the last.
@@ -1179,9 +1150,14 @@ impl Jog {
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), g| {
                     (a.min(g), b.max(g))
                 });
-            let off = (from - measured[i]).max(measured[i] - to);
+            // and the gripper that much further open, with something in it
+            let squeeze = match self.grip {
+                Some(g) if g.joint == i => self.squeeze,
+                _ => 0.0,
+            };
+            let off = (from - measured[i]).max(measured[i] - to - squeeze);
             // a NaN reading or goal compares false: caught here, not passed
-            if lag.is_nan() || off > limit + self.more_lag(i) {
+            if lag.is_nan() || off > limit {
                 return Some(format!(
                     "joint {} is {:.1}° from where it was sent",
                     i + 1,
@@ -2451,8 +2427,12 @@ mod tests {
         let e = with.press_run(2, 9, &p[0], &open).unwrap_err();
         assert!(e.contains("joint 6"), "{e}");
         with.press_run(3, 9, &p[0], &p[0]).unwrap();
-        // read further above its goal than the grip's lead, that goal stays
-        assert_eq!(goal(with.tick(0.01, &p[0], &open))[G], p[0][G]);
+        // but whatever moves the arm squeezes no harder than the grip
+        let JogStep::Lead { goal, asked } = with.tick(0.01, &p[0], &open) else {
+            panic!("not held back");
+        };
+        assert!((goal[G] - p[0][G] - 0.5 * 0.01).abs() < 1e-9, "{goal:?}");
+        assert_eq!(asked[G], p[0][G]);
         let mut read = p[0].clone();
         read[G] += 11f64.to_radians();
         assert!(matches!(with.tick(0.01, &p[0], &read), JogStep::Latch(_)));

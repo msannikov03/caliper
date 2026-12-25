@@ -349,7 +349,6 @@
     "sessionId": 7
   },
   "followReq": {
-    "gripDeg": 10,
     "hold": 6,
     "sessionId": 7,
     "speedDeg": 120
@@ -489,6 +488,10 @@
     "t": 0.03,
     "tick": 3,
     "unsaved": false
+  },
+  "gripReq": {
+    "deg": 10,
+    "sessionId": 7
   },
   "handReq": {
     "sessionId": 7,
@@ -776,7 +779,6 @@
     "truncated": false
   },
   "runReq": {
-    "gripDeg": 5,
     "hold": 5,
     "id": 2,
     "sessionId": 7

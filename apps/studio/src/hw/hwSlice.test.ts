@@ -179,6 +179,9 @@ describe("connecting", () => {
     ];
     expect(listenAt).toBeLessThan(connectAt);
     expect(invoked("hw_connect")[0][1]).toEqual({ req: { port: VIRTUAL_PORT, calibration: null } });
+    // a new session has the default grip: it is told the slider's
+    const { hwGrip: deg, hw } = useStore.getState();
+    expect(invoked("hw_grip")).toEqual([["hw_grip", { sessionId: hw!.sessionId, deg }]]);
     expect(useStore.getState().hw).toMatchObject({ sessionId: 7, port: VIRTUAL_PORT, seen: false });
   });
 
@@ -269,7 +272,7 @@ describe("connecting", () => {
     disconnected();
     await first;
     await second;
-    expect(order).toEqual(["hw_disconnect", "hw_disconnect:done", "hw_connect"]);
+    expect(order).toEqual(["hw_disconnect", "hw_disconnect:done", "hw_connect", "hw_grip"]);
     expect(useStore.getState().hw).toMatchObject({ sessionId: 8 });
   });
 
@@ -876,7 +879,7 @@ describe("a plan run on the arm", () => {
     expect(view().state).toBe("ready");
     expect(useStore.getState().hwRunPlan!.seen).toBe(true);
     expect(await useStore.getState().hwRunPress(5)).toBe(true);
-    expect(invoked("hw_run")[0][1]).toEqual({ sessionId: 7, hold: 5, id: load.id, gripDeg: 5 });
+    expect(invoked("hw_run")[0][1]).toEqual({ sessionId: 7, hold: 5, id: load.id });
     // the preview goes where the plan goes; the 3D arm stays the reading
     useStore.getState().seek(0.04);
     s = useStore.getState();

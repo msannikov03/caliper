@@ -659,6 +659,7 @@ function JointDeck() {
         <span className="deck-hint">{hint}</span>
         <span className="sp" />
         {jogs && <JogSpeed />}
+        {jogs && <GripSlider title="how hard the gripper squeezes what it closes on" />}
         {latch && (
           <button
             className="btn"

@@ -450,13 +450,10 @@ pub(crate) enum HwRequest {
         out: LogOut,
     },
     /// Hold-to-run along the plan loaded as `id`, while presses of `hold` keep
-    /// coming. A plan that drives the gripper may close it on things, at most
-    /// `grip_deg` (degrees) past where it is; a press may change it. Released by
-    /// [`JogRelease`](Self::JogRelease).
+    /// coming. Released by [`JogRelease`](Self::JogRelease).
     Run {
         hold: u64,
         id: u64,
-        grip_deg: f64,
     },
     /// The leader arm to follow from now on (`None`: none). Nothing moves; a
     /// following under way ends.
@@ -465,11 +462,10 @@ pub(crate) enum HwRequest {
     },
     /// Hold-to-run after the leader, while presses of `hold` keep coming: first
     /// to its pose at the jog speed, then with it. A press may change the speed
-    /// (°/s) and the grip (degrees). Released by [`JogRelease`](Self::JogRelease).
+    /// (°/s). Released by [`JogRelease`](Self::JogRelease).
     Follow {
         hold: u64,
         speed_deg: f64,
-        grip_deg: f64,
     },
     /// Hold `hold` let go of: never refused.
     JogRelease {
@@ -478,6 +474,11 @@ pub(crate) enum HwRequest {
     /// The jog speed, °/s (the slider's range).
     JogSpeed {
         deg_per_s: f64,
+    },
+    /// How far past the measured gripper its goal may be when anything closes it,
+    /// degrees (the slider's range). Holds for the whole session, and at once.
+    Grip {
+        deg: f64,
     },
     /// A joint that stopped following latched the jog: go on.
     JogClear,
@@ -1813,11 +1814,10 @@ pub async fn hw_run(
     session_id: u64,
     hold: u64,
     id: u64,
-    grip_deg: f64,
     app: tauri::AppHandle,
 ) -> Result<bool, String> {
     blocking(app, move |st| {
-        let r = ask(st, Some(session_id), HwRequest::Run { hold, id, grip_deg });
+        let r = ask(st, Some(session_id), HwRequest::Run { hold, id });
         match r {
             Ok(_) => Ok(true),
             Err(e) if e == crate::hw_link::HOLD_OVER => Ok(false),
@@ -1869,15 +1869,10 @@ pub async fn hw_follow(
     session_id: u64,
     hold: u64,
     speed_deg: f64,
-    grip_deg: f64,
     app: tauri::AppHandle,
 ) -> Result<bool, String> {
     blocking(app, move |st| {
-        let req = HwRequest::Follow {
-            hold,
-            speed_deg,
-            grip_deg,
-        };
+        let req = HwRequest::Follow { hold, speed_deg };
         match ask(st, Some(session_id), req) {
             Ok(_) => Ok(true),
             Err(e) if e == crate::hw_link::HOLD_OVER => Ok(false),
@@ -1916,6 +1911,12 @@ pub async fn hw_jog_speed(
         HwRequest::JogSpeed { deg_per_s },
     )
     .await
+}
+
+/// How hard the gripper closes on things, whatever closes it.
+#[tauri::command]
+pub async fn hw_grip(session_id: u64, deg: f64, app: tauri::AppHandle) -> Result<(), String> {
+    send(app, "hw_grip", session_id, HwRequest::Grip { deg }).await
 }
 
 /// Go on after a joint stopped following.
@@ -2509,16 +2510,7 @@ mod tests {
         );
         let near = 1.5f64.to_radians();
         run_load_on(&state, sid, 3, plan(&|_| q0[5] + near), 0.02, drive).unwrap();
-        ask(
-            &state,
-            Some(sid),
-            HwRequest::Run {
-                hold: 1,
-                id: 3,
-                grip_deg: 5.0,
-            },
-        )
-        .unwrap();
+        ask(&state, Some(sid), HwRequest::Run { hold: 1, id: 3 }).unwrap();
         ask(&state, Some(sid), HwRequest::JogRelease { hold: 1 }).unwrap();
         disconnect(&state).unwrap();
     }
@@ -2586,27 +2578,10 @@ mod tests {
         // is held again, as the UI's next press would
         let mut hold = 1;
         for _ in 0..125 {
-            if let Err(e) = ask(
-                &state,
-                Some(sid),
-                HwRequest::Run {
-                    hold,
-                    id: 7,
-                    grip_deg: 5.0,
-                },
-            ) {
+            if let Err(e) = ask(&state, Some(sid), HwRequest::Run { hold, id: 7 }) {
                 assert_eq!(e, "that hold is over");
                 hold += 1;
-                ask(
-                    &state,
-                    Some(sid),
-                    HwRequest::Run {
-                        hold,
-                        id: 7,
-                        grip_deg: 5.0,
-                    },
-                )
-                .unwrap();
+                ask(&state, Some(sid), HwRequest::Run { hold, id: 7 }).unwrap();
             }
             std::thread::sleep(Duration::from_millis(40));
             if out.states.lock().unwrap().last().is_some_and(at_end) {
@@ -2986,7 +2961,6 @@ mod tests {
                     let press = HwRequest::Follow {
                         hold: 1,
                         speed_deg: 30.0,
-                        grip_deg: 10.0,
                     };
                     let _ = ask(state, Some(sid), press);
                     std::thread::sleep(Duration::from_millis(50));
@@ -3164,12 +3138,7 @@ mod tests {
         episode(&state, "pick it up", || {
             let begun = Instant::now();
             while run(&out.last()).is_none_or(|r| r.t < r.duration) {
-                let grip_deg = 5.0;
-                let press = HwRequest::Run {
-                    hold: 8,
-                    id: 1,
-                    grip_deg,
-                };
+                let press = HwRequest::Run { hold: 8, id: 1 };
                 ask(&state, Some(sid), press).unwrap();
                 assert!(
                     begun.elapsed() < Duration::from_secs(60),
@@ -3312,7 +3281,6 @@ mod tests {
             let press = HwRequest::Follow {
                 hold: 1,
                 speed_deg: 120.0,
-                grip_deg: 10.0,
             };
             ask(&state, Some(sid), press)
         };
@@ -3646,12 +3614,12 @@ mod tests {
             "dt": 0.02,
             "drive": [true, true, true, true, true, false],
         });
-        let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2, "gripDeg": 5 });
+        let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2 });
         // what the UI's connectLeader and hwFollowPress send, as their tests check
         let leader_connect_req =
             serde_json::json!({ "port": "/dev/ttyACM1", "calibration": "/c/leader.json" });
-        let follow_req =
-            serde_json::json!({ "sessionId": 7, "hold": 6, "speedDeg": 120, "gripDeg": 10 });
+        let follow_req = serde_json::json!({ "sessionId": 7, "hold": 6, "speedDeg": 120 });
+        let grip_req = serde_json::json!({ "sessionId": 7, "deg": 10 });
         let leader_files = LeaderFilesDto {
             folder: Some("/c".into()),
             files: vec!["/c/leader.json".into()],
@@ -3694,6 +3662,7 @@ mod tests {
             "leaderConnectReq": leader_connect_req,
             "leaderFiles": leader_files,
             "followReq": follow_req,
+            "gripReq": grip_req,
             "runReport": run_report,
             "runExportReq": run_export_req,
         });

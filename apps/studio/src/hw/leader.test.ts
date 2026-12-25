@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { hwInfoFromConnect, VIRTUAL_PORT, type HwInfo, type HwJog } from "./hw";
 import {
-  FOLLOW_GRIP,
+  GRIP,
   FOLLOW_SPEED,
   followBlocked,
   followLine,
@@ -74,6 +74,6 @@ describe("Follow", () => {
   });
   it("keeps its sliders in the ranges the session takes", () => {
     expect([10, 124, 999, NaN].map((v) => onSlider(FOLLOW_SPEED, v))).toEqual([30, 120, 240, 120]);
-    expect([0, 7.4, 99].map((v) => onSlider(FOLLOW_GRIP, v))).toEqual([3, 7, 30]);
+    expect([0, 7.4, 99].map((v) => onSlider(GRIP, v))).toEqual([3, 7, 30]);
   });
 });

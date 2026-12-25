@@ -24,7 +24,7 @@ use caliper::hal::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::follow::{FollowParams, Lead};
+use crate::follow::Lead;
 use crate::grip::Grip;
 use crate::hw::{findings_dto, HwFindingDto, HwRequest, Reply};
 use crate::jog::{Jog, JogParams, JogStep};
@@ -61,17 +61,24 @@ const HOLD_RETRY_S: f64 = 0.3;
 
 /// The most a joint turns while following a leader, °/s: the slider's range.
 pub(crate) const FOLLOW_SPEED_DEG: std::ops::RangeInclusive<f64> = 30.0..=240.0;
-/// How far past the measured gripper its goal may be when following closes it,
-/// degrees: the slider's range. The more, the harder it squeezes: a servo's
-/// torque grows with the way to its goal. The UI's default, 5°, is a guess until
-/// a real arm is measured. The gripper's `overload_torque` is 25, and Feetech's
+/// How far past the measured gripper its goal may be when something closes it (a
+/// leader, a run, its button), degrees: the slider's range. The more, the harder it squeezes: a servo's
+/// torque grows with the way to its goal. The default, 5°, is a guess until a real
+/// arm is measured. The gripper's `overload_torque` is 25, and Feetech's
 /// tables read it as the load, in percent, above which 2 s make an alarm: at the
 /// virtual arm's 4 per mille a step (itself a guess) 5° stays under that, 10° does
 /// not. A small lead also slows the closing: a gripper 0.15 s late behind its goal
 /// closes at 33°/s with 5°.
 pub(crate) const GRIP_DEG: std::ops::RangeInclusive<f64> = 3.0..=30.0;
-/// The slider's default: what a plan loaded and not yet run is judged by.
+/// The grip of a session that was not told another.
 const GRIP_DEFAULT_DEG: f64 = 5.0;
+
+fn grip(deg: f64) -> Grip {
+    Grip {
+        joint: GRIPPER,
+        lead: deg.to_radians(),
+    }
+}
 
 /// What the latch did to the arm.
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +237,7 @@ impl ArmGate {
         b: &mut FeetechBackend,
         limits: &[Option<(f64, f64)>],
         speed: f64,
+        grip: Grip,
         q: &[f64],
     ) -> Result<Self, String> {
         let cal = *b.calibration();
@@ -255,10 +263,7 @@ impl ArmGate {
             lag_limit: vec![Some(JOG_LAG_LIMIT_DEG.to_radians()); 6],
         };
         let mut jog = Jog::new(params, hard.to_vec(), speed)?;
-        jog.set_grip(Grip {
-            joint: GRIPPER,
-            lead: GRIP_DEFAULT_DEG.to_radians(),
-        })?;
+        jog.set_grip(grip)?;
         Ok(ArmGate {
             monitor,
             jog,
@@ -540,6 +545,8 @@ pub(crate) struct LinkState {
     gate_error: Option<String>,
     /// The jog speed, °/s: kept across calibrations.
     jog_speed_deg: f64,
+    /// The session's grip: see [`GRIP_DEG`].
+    grip_deg: f64,
     /// The highest hold that is over, across gates: a new gate's jog starts
     /// with every hold up to it over (a late press of one is not a press).
     hold_over: u64,
@@ -589,6 +596,7 @@ impl LinkState {
             gate: None,
             gate_error: None,
             jog_speed_deg: JOG_SPEED_DEG,
+            grip_deg: GRIP_DEFAULT_DEG,
             hold_over: 0,
             all_hold: true,
             recording: None,
@@ -1004,7 +1012,10 @@ impl LinkState {
         }
         if self.gate.is_none() && self.gate_error.is_none() {
             let made = match &self.limits {
-                Some(limits) => ArmGate::new(b, limits, self.jog_speed_deg.to_radians(), q),
+                Some(limits) => {
+                    let speed = self.jog_speed_deg.to_radians();
+                    ArmGate::new(b, limits, speed, grip(self.grip_deg), q)
+                }
                 None => Err("the model's joint limits are not known".into()),
             };
             match made {
@@ -1434,11 +1445,7 @@ impl LinkState {
                 self.leader = feed.map(|f| f.0);
                 Ok(Vec::new())
             }
-            HwRequest::Follow {
-                hold,
-                speed_deg,
-                grip_deg,
-            } => self.follow_press(hold, speed_deg, grip_deg, holding),
+            HwRequest::Follow { hold, speed_deg } => self.follow_press(hold, speed_deg, holding),
             HwRequest::Jog { hold, joint, dir } => self.jog_press(hold, joint, dir, holding),
             HwRequest::MoveTo { hold, target } => self.move_press(hold, target, holding),
             HwRequest::RunLoad {
@@ -1447,7 +1454,7 @@ impl LinkState {
                 dt,
                 drive,
             } => self.run_load(id, samples, dt, drive),
-            HwRequest::Run { hold, id, grip_deg } => self.run_press(hold, id, grip_deg, holding),
+            HwRequest::Run { hold, id } => self.run_press(hold, id, holding),
             HwRequest::Measured { out } => {
                 let q = self.gate.as_ref().map(|g| g.measured.clone());
                 // the asker may have given up: nothing to send to then
@@ -1479,6 +1486,17 @@ impl LinkState {
                 Ok(Vec::new())
             }
             HwRequest::JogSpeed { deg_per_s } => self.jog_speed(deg_per_s),
+            HwRequest::Grip { deg } => {
+                if !GRIP_DEG.contains(&deg) {
+                    let (lo, hi) = (GRIP_DEG.start(), GRIP_DEG.end());
+                    return Err(format!("a grip is {lo} to {hi}°"));
+                }
+                if let Some(g) = &mut self.gate {
+                    g.jog.set_grip(grip(deg))?;
+                }
+                self.grip_deg = deg;
+                Ok(Vec::new())
+            }
             HwRequest::JogClear => {
                 if latched {
                     return refuse_latched();
@@ -1611,14 +1629,8 @@ impl LinkState {
     }
 
     /// The run of plan `id` pressed: refused as any press, and off the plan.
-    /// `grip`: how far past the measured gripper a plan that drives it may send
-    /// it to close, degrees.
-    fn run_press(&mut self, hold: u64, id: u64, grip: f64, holding: bool) -> Reply {
-        let refused = self.press_refused(holding).or_else(|| {
-            let (lo, hi) = (GRIP_DEG.start(), GRIP_DEG.end());
-            (!GRIP_DEG.contains(&grip)).then(|| format!("a grip is {lo} to {hi}°"))
-        });
-        if let Some(why) = refused {
+    fn run_press(&mut self, hold: u64, id: u64, holding: bool) -> Reply {
+        if let Some(why) = self.press_refused(holding) {
             self.end_hold(hold);
             return Err(why);
         }
@@ -1626,18 +1638,13 @@ impl LinkState {
             unreachable!("refused without a gate");
         };
         let start = g.run_from().to_vec();
-        let lead = grip.to_radians();
-        let set = g.jog.set_grip(Grip {
-            joint: GRIPPER,
-            lead,
-        });
-        let pressed = set.and_then(|()| g.jog.press_run(hold, id, &start, &g.measured));
+        let pressed = g.jog.press_run(hold, id, &start, &g.measured);
         self.pressed(hold, pressed)
     }
 
     /// Follow pressed: refused as any press, and with no leader that a hand can
     /// move.
-    fn follow_press(&mut self, hold: u64, speed: f64, grip: f64, holding: bool) -> Reply {
+    fn follow_press(&mut self, hold: u64, speed: f64, holding: bool) -> Reply {
         // first: a hold that ended by itself said why, and its late presses
         // have nothing to add
         let over = match &self.gate {
@@ -1649,15 +1656,9 @@ impl LinkState {
         }
         let begins = !self.following();
         let refused = self.press_refused(holding).or_else(|| {
-            if !FOLLOW_SPEED_DEG.contains(&speed) || !GRIP_DEG.contains(&grip) {
-                let (s, g) = (FOLLOW_SPEED_DEG, GRIP_DEG);
-                return Some(format!(
-                    "following goes at {} to {}°/s, with a grip of {} to {}°",
-                    s.start(),
-                    s.end(),
-                    g.start(),
-                    g.end()
-                ));
+            if !FOLLOW_SPEED_DEG.contains(&speed) {
+                let (lo, hi) = (FOLLOW_SPEED_DEG.start(), FOLLOW_SPEED_DEG.end());
+                return Some(format!("following goes at {lo} to {hi}°/s"));
             }
             // (one that goes on is judged at every tick)
             match &self.leader {
@@ -1676,12 +1677,7 @@ impl LinkState {
         let Some(g) = self.gate.as_mut() else {
             unreachable!("refused without a gate");
         };
-        let params = FollowParams {
-            speed: speed.to_radians(),
-            gripper: GRIPPER,
-            grip: grip.to_radians(),
-        };
-        let pressed = g.jog.press_follow(hold, params);
+        let pressed = g.jog.press_follow(hold, speed.to_radians());
         if begins && pressed == Ok(true) {
             self.follow_end = None;
         }
@@ -2397,16 +2393,11 @@ mod tests {
     }
 
     fn follow(l: &mut LinkState, hold: u64) -> Reply {
-        follow_at(l, hold, 120.0, 5.0)
+        follow_at(l, hold, 120.0)
     }
 
-    fn follow_at(l: &mut LinkState, hold: u64, speed_deg: f64, grip_deg: f64) -> Reply {
-        let req = HwRequest::Follow {
-            hold,
-            speed_deg,
-            grip_deg,
-        };
-        l.serve(req, true)
+    fn follow_at(l: &mut LinkState, hold: u64, speed_deg: f64) -> Reply {
+        l.serve(HwRequest::Follow { hold, speed_deg }, true)
     }
 
     /// When a leader put by hand was heard from: just now, however slowly the
@@ -2624,9 +2615,9 @@ mod tests {
         feed.put(heard(), held);
         let e = follow(&mut l, 2).unwrap_err();
         assert!(e.contains("torque is on (elbow_flex)"), "{e}");
-        for (speed, grip) in [(20.0, 10.0), (250.0, 10.0), (120.0, 2.0), (f64::NAN, 10.0)] {
+        for speed in [20.0, 250.0, f64::NAN] {
             feed.put(heard(), leads([0.0; 6]));
-            assert!(follow_at(&mut l, 3, speed, grip).is_err(), "{speed} {grip}");
+            assert!(follow_at(&mut l, 3, speed).is_err(), "{speed}");
         }
         // Stop
         feed.put(heard(), leads([0.0; 6]));
@@ -3521,8 +3512,7 @@ mod tests {
     }
 
     fn run(l: &mut LinkState, hold: u64, id: u64) -> Reply {
-        let grip_deg = 5.0;
-        l.serve(HwRequest::Run { hold, id, grip_deg }, true)
+        l.serve(HwRequest::Run { hold, id }, true)
     }
 
     /// Hold run `id` for `secs`, pressed again every 0.1 s; the first refusal
@@ -3867,55 +3857,58 @@ mod tests {
         assert!(why.contains("joint 3"), "{why}");
     }
 
-    // How hard it squeezes is what the press says, also from one press to the next.
+    // How hard it squeezes is the session's grip, changed while it does too.
     #[test]
-    fn a_run_squeezes_as_hard_as_the_press_says() {
+    fn a_run_squeezes_as_hard_as_the_session_says() {
         let (arm, mut l) = jog_link();
         hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
         ok(&mut l, HwRequest::JogRelease { hold: 1 });
         tick(&mut l, 50);
         load_pick(&mut l, 1, 35.0, 30.0);
         arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
-        for (grip_deg, ticks) in [(3.0, 180), (8.0, 60)] {
+        for (deg, ticks) in [(3.0, 180), (8.0, 60)] {
+            ok(&mut l, HwRequest::Grip { deg });
             for k in 0..ticks {
                 if k % 10 == 0 {
-                    let press = HwRequest::Run {
-                        hold: 2,
-                        id: 1,
-                        grip_deg,
-                    };
-                    l.serve(press, true).unwrap();
+                    run(&mut l, 2, 1).unwrap();
                 }
                 tick(&mut l, 1);
             }
             let read = q_now(&mut l)[GRIPPER];
             let past = read - l.gate.as_ref().unwrap().monitor.last()[GRIPPER];
-            assert!(
-                (past.to_degrees() - grip_deg).abs() < 0.3,
-                "{grip_deg}: {past}"
-            );
+            assert!((past.to_degrees() - deg).abs() < 0.3, "{deg}: {past}");
         }
     }
 
+    // One grip for the session: 5° until it is told another, which is one of the
+    // slider's, and it outlives a gate (a new calibration's, here a new model's).
+    // With it the gripper's own button closes on a thing and holds it: no latch,
+    // no alarm.
     #[test]
-    fn a_run_takes_the_grips_the_slider_has() {
-        let (_, mut l) = jog_link();
-        load_pick(&mut l, 1, 5.0, 5.0);
-        for (hold, grip_deg) in [(1, 2.9), (2, 31.0), (3, f64::NAN)] {
-            let run = HwRequest::Run {
-                hold,
-                id: 1,
-                grip_deg,
-            };
-            let e = l.serve(run, true).unwrap_err();
+    fn the_sessions_grip_holds_for_the_grippers_button_too() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        let past = |l: &mut LinkState| {
+            let read = q_now(l)[GRIPPER];
+            (read - l.gate.as_ref().unwrap().monitor.last()[GRIPPER]).to_degrees()
+        };
+        hold_for(&mut l, 2, GRIPPER, -1, 5.0).unwrap();
+        assert!((past(&mut l) - 5.0).abs() < 0.3, "{}", past(&mut l));
+        for bad in [2.9, 31.0, f64::NAN] {
+            let e = refused(&mut l, HwRequest::Grip { deg: bad });
             assert_eq!(e, "a grip is 3 to 30°");
         }
-        let run = HwRequest::Run {
-            hold: 4,
-            id: 1,
-            grip_deg: 30.0,
-        };
-        l.serve(run, true).unwrap();
+        ok(&mut l, HwRequest::Grip { deg: 8.0 });
+        let limits = l.limits.clone().unwrap();
+        l.set_model_limits(limits);
+        tick(&mut l, 1);
+        hold_for(&mut l, 3, GRIPPER, -1, 5.0).unwrap();
+        assert!((past(&mut l) - 8.0).abs() < 0.3, "{}", past(&mut l));
+        ok(&mut l, HwRequest::JogRelease { hold: 3 });
+        tick(&mut l, 1_000);
+        assert_eq!(l.jog().unwrap().latched, None);
+        assert!(!arm.snapshot(GRIPPER).overloaded);
     }
 
     // A program that starts elsewhere (a graph's, from its own start): off

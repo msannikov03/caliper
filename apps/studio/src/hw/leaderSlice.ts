@@ -13,7 +13,7 @@ import type { StudioState } from "../store";
 import type { HwPort } from "./hw";
 import { holdToRun, type HoldToRun } from "./holdToRun";
 import {
-  FOLLOW_GRIP,
+  GRIP,
   FOLLOW_SPEED,
   followBlocked,
   leaderBlocker,
@@ -41,9 +41,10 @@ export interface LeaderSlice {
   hwFollowOn: boolean;
   /** the most a joint turns while following, °/s */
   hwFollowSpeed: number;
-  /** how far past the measured gripper it may be sent to close, degrees:
-   *  following, and running a plan that drives it (remembered across launches) */
-  hwFollowGrip: number;
+  /** how far past the measured gripper it may be sent to close, degrees,
+   *  whatever closes it: the session's one number, as the jog speed is
+   *  (remembered across launches) */
+  hwGrip: number;
   /** Look for ports again, and for the leader's calibration where LeRobot
    *  keeps it: the only one there is taken, if none was chosen. */
   refreshHwLeader: () => Promise<void>;
@@ -56,7 +57,9 @@ export interface LeaderSlice {
    *  jog speed, then follows it. */
   hwFollowToggle: () => void;
   hwSetFollowSpeed: (degPerS: number) => void;
-  hwSetFollowGrip: (deg: number) => void;
+  hwSetGrip: (deg: number) => void;
+  /** Tell the session the grip: a new one has the default. */
+  hwTellGrip: () => Promise<void>;
 }
 
 /** What hwSlice.ts lends: its ways to ask the session and to remember. */
@@ -80,13 +83,15 @@ export function dropFollow(): void {
 }
 
 export function leaderSlice(set: Set, get: Get, io: SessionIo): LeaderSlice {
+  /** a grip is on its way to the session */
+  let telling = false;
   return {
     hwLeaderPort: io.remembered(PORT_KEY),
     hwLeaderCalibration: io.remembered(CAL_KEY),
     hwLeaderFolder: null,
     hwFollowOn: false,
     hwFollowSpeed: FOLLOW_SPEED.default,
-    hwFollowGrip: onSlider(FOLLOW_GRIP, Number(io.remembered(GRIP_KEY) ?? NaN)),
+    hwGrip: onSlider(GRIP, Number(io.remembered(GRIP_KEY) ?? NaN)),
 
     async refreshHwLeader() {
       const sid = get().hw?.sessionId;
@@ -156,11 +161,8 @@ export function leaderSlice(set: Set, get: Get, io: SessionIo): LeaderSlice {
         return;
       }
       follow = holdToRun(
-        // the sliders as they are now: a press carries them
-        (hold) => {
-          const { hwFollowSpeed: speedDeg, hwFollowGrip: gripDeg } = get();
-          return io.pressOut("hw_follow", { hold, speedDeg, gripDeg });
-        },
+        // the speed as its slider is now: a press carries it
+        (hold) => io.pressOut("hw_follow", { hold, speedDeg: get().hwFollowSpeed }),
         // let go, or over there (a latch, a silent leader): off, and it stays
         // off until switched on again
         (hold) => {
@@ -177,10 +179,29 @@ export function leaderSlice(set: Set, get: Get, io: SessionIo): LeaderSlice {
       set({ hwFollowSpeed: onSlider(FOLLOW_SPEED, v) });
     },
 
-    hwSetFollowGrip(v) {
-      const grip = onSlider(FOLLOW_GRIP, v);
+    hwSetGrip(v) {
+      const grip = onSlider(GRIP, v);
       io.remember(GRIP_KEY, String(grip));
-      set({ hwFollowGrip: grip });
+      set({ hwGrip: grip });
+      void get().hwTellGrip();
+    },
+
+    async hwTellGrip() {
+      // one at a time, so that the slider's last value is the last to arrive
+      if (telling) return;
+      telling = true;
+      try {
+        let told = "";
+        for (;;) {
+          const { hw, hwGrip: deg } = get();
+          const now = `${hw?.sessionId} ${deg}`;
+          if (!hw || now === told) return;
+          told = now;
+          await io.pressOut("hw_grip", { deg });
+        }
+      } finally {
+        telling = false;
+      }
     },
   };
 }

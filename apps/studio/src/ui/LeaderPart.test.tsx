@@ -44,7 +44,7 @@ beforeEach(() => {
     hwLeaderCalibration: null,
     hwFollowOn: false,
     hwFollowSpeed: 120,
-    hwFollowGrip: 5,
+    hwGrip: 5,
     refreshHwLeader: vi.fn(async () => {}),
     setHwLeaderPort: vi.fn(),
     pickHwLeaderCalibration: vi.fn(async () => {}),
@@ -52,7 +52,7 @@ beforeEach(() => {
     disconnectHwLeader: vi.fn(async () => {}),
     hwFollowToggle: vi.fn(),
     hwSetFollowSpeed: vi.fn(),
-    hwSetFollowGrip: vi.fn(),
+    hwSetGrip: vi.fn(),
   });
   host = document.createElement("div");
   document.body.append(host);

@@ -1685,7 +1685,7 @@ fn run_load_on(
 /// The pose the arm was last read at: `None` before its first read, or with
 /// no session to ask (the plan's load is then refused by the session's own
 /// answer, after the check).
-fn measured_of(st: &AppState, session_id: u64) -> Option<Vec<f64>> {
+pub(crate) fn measured_of(st: &AppState, session_id: u64) -> Option<Vec<f64>> {
     let (tx, rx) = mpsc::channel();
     ask(
         st,
@@ -3695,6 +3695,21 @@ pub(crate) mod tests {
                     to_go_deg: 34.2,
                 }),
                 ended: None,
+            }),
+            policy: Some(PolicyDto {
+                run: 2,
+                running: true,
+                thinking: false,
+                approaching: false,
+                blocked: Some("the policy takes gripper_link below the surface".into()),
+                ended: None,
+                report: Some(crate::pilot::ReportDto {
+                    time: 4.5,
+                    blocked: 1.0,
+                    answers: 3,
+                    slowest: 0.21,
+                    ..Default::default()
+                }),
             }),
             ..state.clone()
         };

@@ -60,9 +60,9 @@ pub(crate) trait Brain: Send {
 }
 
 /// A camera's newest picture, under the policy's own name for it.
-pub(crate) type Look = Box<dyn Fn() -> Result<Picture, String> + Send>;
+pub(crate) type Look = Box<dyn Fn() -> Result<Picture, String> + Send + Sync>;
 
-/// How a policy is run.
+/// How a policy is run at this arm. Can be changed between two holds.
 pub(crate) struct Terms {
     /// How its actions and its state say the body joints.
     pub(crate) body: NormMode,
@@ -72,6 +72,8 @@ pub(crate) struct Terms {
     pub(crate) steps: usize,
     pub(crate) task: String,
     pub(crate) looks: Vec<Look>,
+    /// Where the arm may go.
+    pub(crate) rules: ArmRules,
 }
 
 /// The arm, as last read.
@@ -117,6 +119,8 @@ pub struct ReportDto {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyDto {
+    /// Which hold of Run it is, or was, since it was loaded; 0 before the first.
+    pub(crate) run: u64,
     /// While Run is held.
     pub(crate) running: bool,
     /// It has not answered yet.
@@ -144,6 +148,7 @@ pub(crate) struct Preview {
 
 struct Hold {
     n: u64,
+    terms: Arc<Terms>,
     player: Player,
     /// Why it cannot go on.
     problem: Option<String>,
@@ -171,6 +176,7 @@ impl Hold {
 
 #[derive(Default)]
 struct Live {
+    terms: Option<Arc<Terms>>,
     seen: Option<Seen>,
     hold: Option<Hold>,
     holds: u64,
@@ -184,11 +190,26 @@ struct Live {
 #[derive(Clone)]
 pub(crate) struct PolicyFeed {
     live: Arc<Mutex<Live>>,
-    fps: f64,
-    steps: usize,
 }
 
+/// Said to who runs it before [`PolicyFeed::set_terms`].
+const NO_TERMS: &str = "say how it is to be run first";
+
 impl PolicyFeed {
+    pub(crate) fn set_terms(&self, terms: Terms) -> Result<(), String> {
+        let mut l = lock(&self.live);
+        if l.hold.is_some() {
+            return Err("let go of Run first".into());
+        }
+        l.terms = Some(Arc::new(terms));
+        Ok(())
+    }
+
+    /// Its actions a second.
+    pub(crate) fn fps(&self) -> Option<f64> {
+        lock(&self.live).terms.as_ref().map(|t| t.fps)
+    }
+
     pub(crate) fn saw(&self, seen: Seen) {
         lock(&self.live).seen = Some(seen);
     }
@@ -203,10 +224,12 @@ impl PolicyFeed {
             Some(s) if s.at.elapsed() < SILENT => s.goal.clone(),
             _ => return Err("the arm is not read yet: try again".into()),
         };
+        let terms = l.terms.clone().ok_or(NO_TERMS)?;
         l.holds += 1;
         l.hold = Some(Hold {
             n: l.holds,
-            player: Player::new(self.fps, self.steps, at),
+            player: Player::new(terms.fps, terms.steps, at),
+            terms,
             problem: None,
             cut: None,
             report: ReportDto::default(),
@@ -252,6 +275,7 @@ impl PolicyFeed {
         let l = lock(&self.live);
         let h = l.hold.as_ref();
         PolicyDto {
+            run: l.holds,
             running: h.is_some(),
             thinking: h.is_some_and(|h| h.report.answers == 0 && h.cut.is_none()),
             approaching: h.is_some_and(|h| h.player.approaches()),
@@ -268,6 +292,9 @@ impl PolicyFeed {
             let mut l = lock(&self.live);
             if l.hold.is_some() {
                 return Err("let go of Run first".into());
+            }
+            if l.terms.is_none() {
+                return Err(NO_TERMS.into());
             }
             l.preview = Some(tx);
         }
@@ -286,13 +313,8 @@ pub(crate) struct Pilot {
 
 impl Pilot {
     /// `warm`: how long an answer takes, s, until there have been some.
-    pub(crate) fn start(
-        brain: Box<dyn Brain>,
-        terms: Terms,
-        rules: ArmRules,
-        warm: f64,
-    ) -> Result<(Self, PolicyFeed), String> {
-        let (mut asker, feed) = Asker::new(brain, terms, rules, warm);
+    pub(crate) fn start(brain: Box<dyn Brain>, warm: f64) -> Result<(Self, PolicyFeed), String> {
+        let (mut asker, feed) = Asker::new(brain, warm);
         let stop = asker.stop.clone();
         let thread = std::thread::Builder::new()
             .name("caliper-policy".into())
@@ -314,8 +336,6 @@ impl Drop for Pilot {
 
 pub(crate) struct Asker {
     brain: Box<dyn Brain>,
-    terms: Terms,
-    rules: ArmRules,
     live: Arc<Mutex<Live>>,
     stop: Arc<AtomicBool>,
     takes: VecDeque<f64>,
@@ -330,26 +350,18 @@ enum Job {
         n: u64,
         asked: f64,
         seen: Seen,
+        terms: Arc<Terms>,
     },
-    Preview(mpsc::Sender<Result<Preview, String>>, Seen),
+    Preview(mpsc::Sender<Result<Preview, String>>, Seen, Arc<Terms>),
 }
 
 impl Asker {
-    pub(crate) fn new(
-        brain: Box<dyn Brain>,
-        terms: Terms,
-        rules: ArmRules,
-        warm: f64,
-    ) -> (Self, PolicyFeed) {
+    pub(crate) fn new(brain: Box<dyn Brain>, warm: f64) -> (Self, PolicyFeed) {
         let feed = PolicyFeed {
             live: Arc::default(),
-            fps: terms.fps,
-            steps: terms.steps,
         };
         let asker = Self {
             brain,
-            terms,
-            rules,
             live: feed.live.clone(),
             stop: Arc::default(),
             takes: VecDeque::from([warm]),
@@ -371,18 +383,23 @@ impl Asker {
     pub(crate) fn turn(&mut self) -> Duration {
         match self.job() {
             None => IDLE,
-            Some(Job::Drive { n, asked, seen }) => {
+            Some(Job::Drive {
+                n,
+                asked,
+                seen,
+                terms,
+            }) => {
                 let fresh = n != self.hold;
                 self.hold = n;
-                if self.drive(n, asked, &seen, fresh) {
+                if self.drive(n, asked, &seen, &terms, fresh) {
                     IDLE
                 } else {
                     AGAIN
                 }
             }
-            Some(Job::Preview(to, seen)) => {
+            Some(Job::Preview(to, seen, terms)) => {
                 self.hold = 0;
-                let _ = to.send(self.preview(&seen));
+                let _ = to.send(self.preview(&seen, &terms));
                 lock(&self.live).preview = None;
                 IDLE
             }
@@ -393,7 +410,7 @@ impl Asker {
         let l = lock(&self.live);
         let seen = l.seen.clone().filter(|s| s.at.elapsed() < SILENT)?;
         if let Some(to) = &l.preview {
-            return Some(Job::Preview(to.clone(), seen));
+            return Some(Job::Preview(to.clone(), seen, l.terms.clone()?));
         }
         let h = l.hold.as_ref().filter(|h| h.problem.is_none())?;
         let takes = self.takes.iter().copied().fold(0.0, f64::max);
@@ -401,13 +418,14 @@ impl Asker {
             n: h.n,
             asked: h.player.time(),
             seen,
+            terms: h.terms.clone(),
         })
     }
 
     /// One answer for hold `n`. False: it leads nowhere.
-    fn drive(&mut self, n: u64, asked: f64, seen: &Seen, fresh: bool) -> bool {
+    fn drive(&mut self, n: u64, asked: f64, seen: &Seen, terms: &Terms, fresh: bool) -> bool {
         let begun = Instant::now();
-        let rows = self.answer(seen, fresh);
+        let rows = self.answer(seen, terms, fresh);
         let live = self.live.clone();
         let mut l = lock(&live);
         // (let go of meanwhile, or held anew: this answer is for nobody)
@@ -424,11 +442,11 @@ impl Asker {
         };
         let player = &l.hold.as_ref().expect("seen above").player;
         let from = seen.clamp(player.at());
-        let first = ((player.time() - asked) * self.terms.fps).max(0.0) as usize;
+        let first = ((player.time() - asked) * terms.fps).max(0.0) as usize;
         let first = first.min(rows.len() - 1);
         drop(l);
         let aims: Vec<_> = rows[first..].iter().map(|r| seen.clamp(r)).collect();
-        let (clear, mut why) = clear(&self.rules, &from, &aims);
+        let (clear, mut why) = clear(&terms.rules, &from, &aims);
         rows.truncate(if clear == 0 { 0 } else { first + clear });
         let chunk = Rows { asked, rows };
         // where it joins the chunk now: the arm went on while its path was looked at
@@ -444,7 +462,7 @@ impl Asker {
         let mut chunk = chunk;
         if let Some((at, to)) = join {
             drop(l);
-            if let (0, Some(w)) = self::clear(&self.rules, &at, &[to]) {
+            if let (0, Some(w)) = self::clear(&terms.rules, &at, &[to]) {
                 why = Some(w);
                 chunk.rows.clear();
             }
@@ -468,13 +486,13 @@ impl Asker {
         somewhere
     }
 
-    fn preview(&mut self, seen: &Seen) -> Result<Preview, String> {
+    fn preview(&mut self, seen: &Seen, terms: &Terms) -> Result<Preview, String> {
         let begun = Instant::now();
-        let rows = self.answer(seen, true)?;
+        let rows = self.answer(seen, terms, true)?;
         let took = begun.elapsed().as_secs_f64();
         let from = seen.clamp(&seen.goal);
         let mut rows: Vec<_> = rows.iter().map(|r| seen.clamp(r)).collect();
-        let (n, why) = clear(&self.rules, &from, &rows);
+        let (n, why) = clear(&terms.rules, &from, &rows);
         rows.insert(0, from);
         Ok(Preview {
             rows,
@@ -484,23 +502,20 @@ impl Asker {
     }
 
     /// Look, ask, and the answer as this arm's joint angles, rad: at least one row.
-    fn answer(&mut self, seen: &Seen, fresh: bool) -> Result<Vec<Vec<f64>>, String> {
+    fn answer(&mut self, seen: &Seen, terms: &Terms, fresh: bool) -> Result<Vec<Vec<f64>>, String> {
         if fresh {
             self.brain.reset()?;
         }
         let state = seen
             .cal
-            .to_lerobot(&seen.raw, self.terms.body)
+            .to_lerobot(&seen.raw, terms.body)
             .map_err(|e| e.to_string())?;
-        let pictures: Vec<_> = self
-            .terms
+        let pictures: Vec<_> = terms
             .looks
             .iter()
             .map(|look| look())
             .collect::<Result<_, _>>()?;
-        let chunk = self
-            .brain
-            .ask(&state, &self.terms.task, &pictures, &self.stop)?;
+        let chunk = self.brain.ask(&state, &terms.task, &pictures, &self.stop)?;
         let rows: Vec<Vec<f64>> = chunk
             .actions
             .iter()
@@ -514,7 +529,7 @@ impl Asker {
                 if !a.iter().all(|x| x.is_finite()) {
                     return Err("it answered with something that is not a number".into());
                 }
-                let deg = seen.cal.lerobot_in_degrees(a, self.terms.body);
+                let deg = seen.cal.lerobot_in_degrees(a, terms.body);
                 Ok(seen.cal.lerobot_to_joint_rad(&deg).to_vec())
             })
             .collect::<Result<_, String>>()?;

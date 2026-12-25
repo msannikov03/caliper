@@ -393,6 +393,20 @@ impl So101Calibration {
         })
     }
 
+    /// The other way: joint angles, radians, in LeRobot's units with the body in `body`.
+    pub fn joint_rad_to_lerobot(&self, q: &[f64; 6], body: NormMode) -> [f64; 6] {
+        let (lo, hi) = SO101_GRIPPER_LIMITS_RAD;
+        // what 100 stands for, in degrees
+        let full = self.lerobot_in_degrees(&[100.0; 6], body);
+        std::array::from_fn(|i| {
+            if i == GRIPPER {
+                (q[i] - lo) / (hi - lo) * 100.0
+            } else {
+                (q[i] - self.joint_zero_rad[i]).to_degrees() / full[i] * 100.0
+            }
+        })
+    }
+
     /// Raw positions as the SO-101 model's joint angles, radians (provisional rule,
     /// see the type).
     pub fn to_joint_rad(&self, raw: &[i64; 6]) -> Result<[f64; 6], Error> {
@@ -1170,6 +1184,17 @@ mod tests {
                 for i in 0..6 {
                     let (a, b) = (hundreds[i], degrees[i]);
                     assert!((a - b).abs() < 1e-9, "{inverted} {part} {i}: {a} {b}");
+                }
+                // and back again from the angles
+                let q = cal.lerobot_to_joint_rad(&degrees);
+                for mode in [NormMode::RangeM100To100, NormMode::Degrees] {
+                    let (back, was) = (
+                        cal.joint_rad_to_lerobot(&q, mode),
+                        cal.to_lerobot(&raw, mode).unwrap(),
+                    );
+                    for i in 0..6 {
+                        assert!((back[i] - was[i]).abs() < 1e-9, "{back:?} {was:?}");
+                    }
                 }
             }
         }

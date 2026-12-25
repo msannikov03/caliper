@@ -48,6 +48,7 @@ mod jog;
 mod leader;
 mod live;
 mod pilot;
+mod pilot_cmd;
 mod policy;
 mod rec;
 mod replay;
@@ -111,6 +112,8 @@ struct AppState {
     hw_run_asked: Mutex<(u64, u64)>,
     /// The cameras being read and the dataset being recorded. See [`rec`].
     rec: rec::Rec,
+    /// The trained policy loaded. See [`pilot_cmd`].
+    pilot: pilot_cmd::PilotState,
     /// A Stop not yet cleared, whatever session latched it: the next connect
     /// starts stopped (decision 19.3). The virtual arm's apart: clearing a Stop
     /// there does not clear one latched on a real arm.
@@ -3576,7 +3579,15 @@ fn episode_to_trajectory(
     q: Vec<Vec<f64>>,
     fps: u32,
 ) -> TrajectoryDto {
-    let dt = 1.0 / f64::from(fps);
+    TrajectoryDto {
+        episode: Some(EpisodeDto { index, task }),
+        ..rows_to_trajectory(model, "replay", q, f64::from(fps))
+    }
+}
+
+/// One pose per row at `fps`, as a trajectory of `kind`.
+fn rows_to_trajectory(model: &Model, kind: &str, q: Vec<Vec<f64>>, fps: f64) -> TrajectoryDto {
+    let dt = 1.0 / fps;
     let mut qd: Vec<Vec<f64>> = q
         .windows(2)
         .map(|w| w[0].iter().zip(&w[1]).map(|(a, b)| (b - a) / dt).collect())
@@ -3588,9 +3599,8 @@ fn episode_to_trajectory(
         qds: qd,
     };
     TrajectoryDto {
-        kind: "replay".into(),
+        kind: kind.into(),
         dt,
-        episode: Some(EpisodeDto { index, task }),
         ..clip_to_trajectory(model, &clip)
     }
 }
@@ -4993,6 +5003,14 @@ pub fn run() {
             hw::hw_leader_connect,
             hw::hw_leader_disconnect,
             hw::hw_follow,
+            pilot_cmd::pilot_look,
+            pilot_cmd::pilot_check,
+            pilot_cmd::pilot_pythons,
+            pilot_cmd::pilot_load,
+            pilot_cmd::pilot_unload,
+            pilot_cmd::pilot_terms,
+            pilot_cmd::pilot_preview,
+            pilot_cmd::hw_run_policy,
             rec::rec_cameras,
             rec::rec_camera_start,
             rec::rec_camera_stop,

@@ -2577,8 +2577,10 @@ mod tests {
             steps: usize::MAX,
             task: "pick".into(),
             looks: Vec::new(),
+            rules,
         };
-        let (asker, feed) = Asker::new(Box::new(brain), terms, rules, 0.0);
+        let (asker, feed) = Asker::new(Box::new(brain), 0.0);
+        feed.set_terms(terms).unwrap();
         let feed = Some(crate::hw::Driver(feed));
         ok(&mut l, HwRequest::Policy { feed });
         (arm, l, asker, asked)

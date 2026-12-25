@@ -21,6 +21,7 @@ import { Transport } from "./ui/Transport";
 import { SimSessionCard, SimSideCard } from "./ui/SimulatePanel";
 import { HwCard, HwMotorsCard } from "./ui/HwCard";
 import { RecordCard } from "./ui/RecordCard";
+import { PolicyCard } from "./ui/PolicyCard";
 import { TrialsCard } from "./ui/TrialsCard";
 import { Rail } from "./ui/Rail";
 import { Deck, nudgeJoint } from "./ui/Deck";
@@ -312,6 +313,7 @@ export default function App() {
             </div>
             <div className="hud-col right">
               <RecordCard />
+              <PolicyCard />
               <TrialsCard />
               {!isData && <SingularityHud />}
               {!docked && <SimSideCard />}

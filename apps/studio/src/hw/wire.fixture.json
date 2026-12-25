@@ -111,6 +111,7 @@
       }
     ],
     "notice": null,
+    "policy": null,
     "q": null,
     "qd": null,
     "readErrors": 1,
@@ -294,6 +295,7 @@
       }
     ],
     "notice": null,
+    "policy": null,
     "q": [
       0.1,
       -0.2,
@@ -466,6 +468,30 @@
       }
     ],
     "notice": null,
+    "policy": {
+      "approaching": false,
+      "blocked": "the policy takes gripper_link below the surface",
+      "ended": null,
+      "report": {
+        "answers": 3,
+        "blocked": 1.0,
+        "heldBack": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "slowed": 0.0,
+        "slowest": 0.21,
+        "time": 4.5,
+        "waited": 0.0
+      },
+      "run": 2,
+      "running": true,
+      "thinking": false
+    },
     "q": [
       0.1,
       -0.2,
@@ -638,6 +664,7 @@
       }
     ],
     "notice": null,
+    "policy": null,
     "q": [
       0.1,
       -0.2,
@@ -893,6 +920,7 @@
       }
     ],
     "notice": null,
+    "policy": null,
     "q": [
       0.1,
       -0.2,
@@ -1019,6 +1047,7 @@
       }
     ],
     "notice": null,
+    "policy": null,
     "q": [
       0.1,
       -0.2,
@@ -1119,6 +1148,7 @@
       }
     ],
     "notice": "the arm is left uncalibrated: calibrate it again, or write its file to the motors",
+    "policy": null,
     "q": null,
     "qd": null,
     "readErrors": 1,

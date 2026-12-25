@@ -1,0 +1,47 @@
+/* --- a trained policy on the arm (PolicyCard.tsx) --- */
+.policy-card .h-toggle {
+  width: 20px;
+  height: 20px;
+  margin: -2px -6px -2px auto;
+}
+.policy-card .h-toggle svg {
+  transition: transform 0.15s ease;
+}
+.policy-card .h-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.policy-card[data-running] {
+  border-color: var(--accent);
+}
+.policy-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.policy-row:has(> .policy-dir) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.policy-row select,
+.policy-row input {
+  min-width: 0;
+  width: 100%;
+}
+.policy-name,
+.policy-dir {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.policy-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.policy-card .hint.error {
+  color: var(--danger);
+}
+.policy-card .hint.warning {
+  color: var(--warn);
+}

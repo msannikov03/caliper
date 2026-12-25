@@ -9,8 +9,10 @@
 //! - **Following**, each joint goes to the leader's newest pose at no more than
 //!   the follow speed. A leader moved faster is followed late, not in jumps.
 //! - **Distances are the goals'**, not the readings': a loaded joint rests a few
-//!   degrees below its goal and would never count as there. How far a reading
-//!   may be from its goal is the lag latch's business.
+//!   degrees below its goal and would never count as there. But the arm must have
+//!   come along: matched, it goes at the follow speed, and a joint still held up
+//!   by something would shoot off once free. So each reading must be within the
+//!   joint's usual lag limit of the leader's pose as well.
 //! - **The gripper closes on things**; that is what demonstrations are for: see
 //!   [`grip`](crate::grip).
 
@@ -38,7 +40,7 @@ pub struct Lead {
 /// How far a hold has come.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FollowState {
-    /// Every joint has been within [`MATCH_TOL`]: it follows.
+    /// Every joint has been within [`MATCH_TOL`], and read near: it follows.
     pub matched: bool,
     /// The joint farthest from the leader's pose, and how far, rad.
     pub joint: usize,
@@ -50,15 +52,19 @@ pub struct FollowState {
 pub struct Follow {
     /// The most a joint turns once matched, rad/s.
     pub speed: f64,
+    /// How near the leader's pose each joint must be read to match, rad; `None`:
+    /// not looked at.
+    near: Vec<Option<f64>>,
     /// `None` before the first step.
     pub state: Option<FollowState>,
     hand: Hand,
 }
 
 impl Follow {
-    pub fn new(speed: f64) -> Self {
+    pub fn new(speed: f64, near: Vec<Option<f64>>) -> Self {
         Self {
             speed,
+            near,
             state: None,
             hand: Hand::default(),
         }
@@ -84,16 +90,26 @@ impl Follow {
             let j = g.joint;
             to[j] = self.hand.step(g, dt, to[j], last[j], measured[j]);
         }
-        let (joint, to_go) = lead
-            .aim
-            .iter()
-            .zip(last)
-            .enumerate()
+        let farthest = |to_go: &dyn Fn(usize) -> Option<f64>| {
+            (0..last.len())
+                .filter_map(|j| Some((j, to_go(j)?)))
+                .fold((0, 0.0), |far, x| if x.1 > far.1 { x } else { far })
+        };
+        let is_gripper = |j| grip.is_some_and(|g| g.joint == j);
+        let (mut joint, mut to_go) = farthest(&|j| {
             // (stopped by something, it does not keep the arm from following)
-            .filter(|&(j, _)| !(grip.is_some_and(|g| g.joint == j) && self.hand.stopped()))
-            .map(|(j, (a, l))| (j, (a - l).abs()))
-            .fold((0, 0.0), |far, x| if x.1 > far.1 { x } else { far });
-        let matched = self.matched() || to_go <= MATCH_TOL;
+            let done = is_gripper(j) && self.hand.stopped();
+            (!done).then(|| (lead.aim[j] - last[j]).abs())
+        });
+        // the goals are there: is the arm? (the gripper may have closed on a thing)
+        let (behind, by) = farthest(&|j| {
+            let off = (lead.aim[j] - measured[j]).abs();
+            (!is_gripper(j) && off > self.near[j]?).then_some(off)
+        });
+        let matched = self.matched() || (to_go <= MATCH_TOL && by == 0.0);
+        if !matched && to_go <= MATCH_TOL {
+            (joint, to_go) = (behind, by);
+        }
         self.state = Some(FollowState {
             matched,
             joint,
@@ -299,6 +315,29 @@ mod tests {
             .unwrap();
         }
         assert!((arm.last()[0] - before - rad(12.0)).abs() < 1e-9);
+        assert!(j.follow_state().unwrap().matched);
+    }
+
+    // The goals are there and a joint is not: something holds it 12° away. It is
+    // not matched, so nothing goes at the follow speed, and that joint is named.
+    // Freed, and there, it is.
+    #[test]
+    fn a_joint_held_up_on_the_way_is_not_matched() {
+        let (mut j, mut arm) = (jog(), Arm::at([0.0; 6], 2));
+        let leader = [12.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        arm.stop = Some((0, 0.0));
+        for _ in 0..30 {
+            tick(&mut j, &mut arm, (120.0, 5.0), leader).unwrap();
+        }
+        // 9° of the way sent: within the 5°, and within what a joint may lag
+        assert!((arm.last()[0] - rad(9.0)).abs() < 1e-9);
+        let s = j.follow_state().unwrap();
+        assert!(!s.matched && s.joint == 0, "{s:?}");
+        assert!((s.to_go - rad(12.0)).abs() < 1e-9, "{s:?}");
+        assert_eq!(j.follow_speed(), None);
+        // let go of, resting a little low as a loaded joint does
+        arm.stop = Some((0, rad(3.0)));
+        tick(&mut j, &mut arm, (120.0, 5.0), leader).unwrap();
         assert!(j.follow_state().unwrap().matched);
     }
 

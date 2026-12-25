@@ -764,7 +764,7 @@ impl Jog {
             | Some(Press {
                 motion: Motion::Follow(_),
                 ..
-            }) => Follow::new(speed),
+            }) => Follow::new(speed, self.params.lag_limit.clone()),
             Some(other) => {
                 self.press = Some(other);
                 return Err("let go of the arm's buttons first".into());

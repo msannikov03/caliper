@@ -25,11 +25,13 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   - Each answer is checked as a path (the arm against itself and the table) before any
     of it is sent (#5372), and the next one is asked for while it is played.
   - After a run: how often and for how long the arm waited, was stopped or slowed down,
-    and which joints were where they never were in training (#5082).
+    and which joints were where they never were in training. An arm that hardly moved,
+    against what it did in training, is told of: a policy that collapsed to one pose
+    fails quietly (#5082).
   - Pressing Follow at a leader arm takes over from it. A take that is recorded goes on.
   - Trials count each hold as a try, with a fingerprint of the policy's files (#4617).
 - New crate `caliper-policy`: reads a LeRobot checkpoint without Python, says whether it
-  fits the arm (`F001`–`F017`), runs it in a process of the LeRobot that is installed, and
+  fits the arm (`F001`–`F018`), runs it in a process of the LeRobot that is installed, and
   plays its answers on a clock. `caliper policy check DIR` prints the first two.
 - `caliper-record`: `meta/caliper_drivers.json` says for each take who asked for its
   actions, a leader, a plan, a jog or a policy, and from which row on.

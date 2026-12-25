@@ -619,7 +619,8 @@ fn child() {
     let _rig = Rig::new(&r, &[]);
     let life = std::env::var("CALIPER_CHILD_LIFE").unwrap();
     println!("ready");
-    for k in 0.. {
+    let mut k = 0;
+    loop {
         let task = format!("life {life} take {k}");
         let take = record(&r, &task, 0.2);
         // it is on disk: from here on it may not be lost
@@ -628,6 +629,7 @@ fn child() {
         if k % 2 == 0 {
             saved(&r, take.id);
         }
+        k += 1;
     }
 }
 

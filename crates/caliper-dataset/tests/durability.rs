@@ -1,12 +1,13 @@
 //! Crash safety of the v3.0 writer (`set_commit_every_episode`).
 //!
-//! A kill is simulated with `std::mem::forget`: the writer's `Drop`
-//! auto-finalizes, so merely dropping it would hide exactly the failure these
-//! tests are about.
+//! A kill is simulated with `std::mem::forget` and a copy of the folder: the
+//! writer's `Drop` auto-finalizes, so merely dropping it would hide exactly the
+//! failure these tests are about, and a writer that is never dropped keeps the
+//! dataset it was opened on.
 
 use caliper_dataset::{
-    DEFAULT_VIDEO_PATH, DatasetReader, DatasetSpec, DatasetWriter, FeatureSpec, FeatureStats,
-    format_video_path,
+    DEFAULT_VIDEO_PATH, DatasetReader, DatasetSpec, DatasetWriter, Error, FeatureSpec,
+    FeatureStats, format_video_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,15 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
+/// What `w` leaves of `dir` when it is killed now.
+fn killed(w: DatasetWriter, dir: &Path) -> PathBuf {
+    std::mem::forget(w);
+    let left = dir.with_extension("killed");
+    let _ = fs::remove_dir_all(&left);
+    copy_tree(dir, &left);
+    left
+}
+
 /// Every episode the reader lists must also read back in full.
 fn assert_consistent(root: &Path) -> usize {
     let r = DatasetReader::open(root).unwrap();
@@ -81,7 +91,7 @@ fn a_killed_recorder_keeps_every_saved_episode() {
     add(&mut w, 7, 100.0);
     w.save_episode("b").unwrap();
     add(&mut w, 3, 200.0); // the take in progress when the process dies
-    std::mem::forget(w);
+    let dir = killed(w, &dir);
 
     let r = DatasetReader::open(&dir).unwrap();
     assert_eq!(r.total_episodes(), 2);
@@ -101,7 +111,8 @@ fn a_killed_recorder_keeps_every_saved_episode() {
     );
     assert!(dir.join("data/chunk-000/file-001.parquet").is_file());
     // And the folder is never written over.
-    assert!(DatasetWriter::create(&dir, spec()).is_err());
+    let err = DatasetWriter::create(&dir, spec()).err().expect("refused");
+    assert!(err.to_string().contains("refusing to overwrite"), "{err}");
 }
 
 #[test]
@@ -110,7 +121,7 @@ fn without_commit_a_crashed_folder_is_still_refused() {
     let mut w = DatasetWriter::create(&dir, spec()).unwrap();
     add(&mut w, 5, 0.0);
     w.save_episode("a").unwrap();
-    std::mem::forget(w);
+    let dir = killed(w, &dir);
     // Default (packed) mode only writes meta/ at finalize: nothing to read,
     // but the data file on disk must not be overwritten by a new recording.
     assert!(DatasetReader::open(&dir).is_err());
@@ -257,50 +268,75 @@ fn video_datasets_commit_before_their_stats_exist() {
     assert!(stats.get(KEY).is_some(), "video stats land at finalize");
 }
 
-/// A directory squatting on episode 1's data path makes its seal (the rename
-/// into place) fail — the stand-in for a full disk or an I/O error.
+/// A directory squatting on a data file's path makes its seal (the rename into
+/// place) fail — the stand-in for a full disk or an I/O error.
 fn block_data_file(dir: &Path, file: usize) -> PathBuf {
     let blocker = dir.join(format!("data/chunk-000/file-{file:03}.parquet"));
     fs::create_dir_all(blocker.join("x")).unwrap();
     blocker
 }
 
+/// (Every single operation of a commit is failed in `src/writer/crash_tests.rs`;
+/// these two are what a caller sees of it.)
 #[test]
-fn a_failed_seal_loses_only_its_episode_and_meta_never_names_it() {
-    let dir = tmpdir("sealfail");
+fn an_episode_that_could_not_be_saved_is_held() {
+    let dir = tmpdir("held");
     let mut w = DatasetWriter::create(&dir, spec()).unwrap();
     w.set_commit_every_episode(true);
     add(&mut w, 5, 0.0);
     w.save_episode("a").unwrap();
-    let blocker = block_data_file(&dir, 1);
+    // A file where the task table is staged is as good as a full disk.
+    let blocker = dir.join("meta/tasks.parquet.partial");
+    fs::create_dir(&blocker).unwrap();
     add(&mut w, 6, 100.0);
-    let err = w.save_episode("b").unwrap_err().to_string();
-    assert!(err.contains("lost"), "{err}");
-    assert_eq!(w.total_episodes(), 1);
-    // on disk: still the first commit
+    let err = w.save_episode("b").unwrap_err();
+    assert!(matches!(err, Error::State(_)), "{err}");
+    let err = err.to_string();
+    assert!(
+        err.contains("episode 1 was not saved") && err.contains("still held"),
+        "{err}"
+    );
+    assert_eq!((w.total_episodes(), w.buffered_frames()), (1, 6));
     assert_eq!(assert_consistent(&dir), 1);
-    // the next episode goes to a NEW file (the failed one is never reopened)
-    fs::remove_dir_all(&blocker).unwrap();
-    add(&mut w, 7, 200.0);
-    w.save_episode("c").unwrap();
+    // What it had written stays; the next try goes to a file of its own.
+    fs::remove_dir(&blocker).unwrap();
+    w.save_episode("b").unwrap();
+    assert_eq!((w.total_episodes(), w.buffered_frames()), (2, 0));
     w.finalize().unwrap();
     assert_eq!(assert_consistent(&dir), 2);
-    assert!(dir.join("data/chunk-000/file-002.parquet").is_file());
-    assert!(!dir.join("data/chunk-000/file-001.parquet").exists());
+    let data = dir.join("data/chunk-000");
+    assert!(data.join("file-001.parquet.partial").is_file());
+    assert!(!data.join("file-001.parquet").exists());
+    assert!(data.join("file-002.parquet").is_file());
 }
 
 #[test]
-fn drop_after_a_failed_seal_does_not_publish_the_lost_episode() {
-    let dir = tmpdir("sealdrop");
+fn an_episode_that_is_in_but_not_counted_yet_is_published_later() {
+    let dir = tmpdir("uncounted");
     let mut w = DatasetWriter::create(&dir, spec()).unwrap();
     w.set_commit_every_episode(true);
     add(&mut w, 5, 0.0);
     w.save_episode("a").unwrap();
-    block_data_file(&dir, 1);
+    w.publish().unwrap(); // nothing to do
+    let stats = dir.join("meta/stats.json");
+    let away = dir.with_extension("stats");
+    fs::rename(&stats, &away).unwrap();
+    fs::create_dir(&stats).unwrap();
     add(&mut w, 6, 100.0);
-    assert!(w.save_episode("b").is_err());
-    drop(w); // auto-finalize
-    assert_eq!(assert_consistent(&dir), 1);
+    let err = w.save_episode("b").unwrap_err();
+    assert!(matches!(err, Error::Unpublished(_)), "{err}");
+    assert_eq!((w.total_episodes(), w.buffered_frames()), (2, 0));
+    let r = DatasetReader::open(&dir).unwrap();
+    assert_eq!((r.total_episodes(), r.info().total_episodes), (2, 1));
+    assert!(matches!(w.publish(), Err(Error::Unpublished(_))));
+    // finalize says the same, and append can finish it
+    let left = killed(w, &dir);
+    assert!(DatasetWriter::append(&left, spec()).is_err());
+    fs::remove_dir(left.join("meta/stats.json")).unwrap();
+    let w = DatasetWriter::append(&left, spec()).unwrap();
+    assert_eq!(w.total_episodes(), 2);
+    let r = DatasetReader::open(&left).unwrap();
+    assert_eq!((r.info().total_episodes, r.info().total_frames), (2, 11));
 }
 
 #[test]
@@ -362,6 +398,11 @@ fn a_recorder_killed_again_and_again_loses_nothing() {
             assert!(child.try_wait().unwrap().is_none(), "round {round}: died");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        // It has the dataset, from another process, for as long as it lives.
+        assert!(matches!(
+            DatasetWriter::append(&dir, spec()),
+            Err(Error::Busy(_))
+        ));
         std::thread::sleep(std::time::Duration::from_micros(round * 3_700));
         child.kill().unwrap();
         child.wait().unwrap();

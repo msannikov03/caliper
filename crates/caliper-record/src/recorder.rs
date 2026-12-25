@@ -1013,10 +1013,15 @@ impl Saver {
                 (TIMING, &timing),
             ])?;
         }
-        writer.save_episode(&info.task)?;
-        // it is an episode now, and on disk: its folder has done its work (one
-        // that will not go is known for what it is on the next opening)
-        let _ = fs::remove_dir_all(&dir);
+        match writer.save_episode(&info.task) {
+            // it is an episode now, and on disk: its folder has done its work
+            // (one that will not go is known for what it is on the next opening)
+            Ok(()) => drop(fs::remove_dir_all(&dir)),
+            // it is one, but `info.json` does not count it yet: the next save,
+            // the closing or the next opening sees to that
+            Err(caliper_dataset::Error::Unpublished(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
         Ok(episode)
     }
 }

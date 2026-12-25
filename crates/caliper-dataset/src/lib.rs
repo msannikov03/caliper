@@ -30,7 +30,8 @@
 //! A dataset can be gone on with another day, whoever wrote it:
 //! [`DatasetWriter::append`]. A live recorder commits each episode as it is
 //! saved ([`DatasetWriter::set_commit_every_episode`]) and then loses, by a
-//! kill or a power cut, only the take in progress.
+//! kill or a power cut, only the take in progress. A dataset has one writer or
+//! edit at a time, across programs ([`Error::Busy`]); reading is always free.
 //!
 //! Offline edit operations (delete / split / merge episodes + a tags sidecar
 //! lerobot ignores) live in [`edit`] — they rewrite through the same
@@ -51,6 +52,7 @@ pub mod analyze;
 pub mod edit;
 mod error;
 mod fsops;
+mod lock;
 mod meta;
 mod reader;
 mod review;

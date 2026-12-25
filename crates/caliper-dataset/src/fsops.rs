@@ -6,6 +6,8 @@
 //! after each single operation, which is every state a kill can leave, and
 //! check the order of syncs, which is every state a power cut can leave.
 
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,28 +61,28 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// What the system says for "not on this filesystem", where std has no
+/// `ErrorKind` for it: ENOTTY, EOPNOTSUPP under its various numbers, ENOLCK.
+pub(crate) fn is_unsupported(e: &io::Error) -> bool {
+    let codes: &[i32] = if cfg!(target_vendor = "apple") {
+        &[25, 45, 77, 102]
+    } else if cfg!(target_os = "linux") {
+        &[25, 37, 95]
+    } else {
+        &[]
+    };
+    matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    ) || e.raw_os_error().is_some_and(|c| codes.contains(&c))
+}
+
 /// Some filesystems (network shares, some removable drives) cannot be told to
 /// flush. Recording there must still work, so that is not a failure; a real
 /// I/O error is.
 fn unless_unsupported(result: io::Result<()>) -> io::Result<()> {
-    // What the system says for "not on this filesystem", where std has no
-    // `ErrorKind` for it: ENOTTY, and EOPNOTSUPP under its various numbers.
-    let codes: &[i32] = if cfg!(target_vendor = "apple") {
-        &[25, 45, 102]
-    } else if cfg!(target_os = "linux") {
-        &[25, 95]
-    } else {
-        &[]
-    };
     match result {
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) || e.raw_os_error().is_some_and(|c| codes.contains(&c)) =>
-        {
-            Ok(())
-        }
+        Err(e) if is_unsupported(&e) => Ok(()),
         other => other,
     }
 }
@@ -117,26 +119,23 @@ pub(crate) fn parent(path: &Path) -> &Path {
     }
 }
 
-/// Create `dir` and what is missing above it. With `durable`, each new
-/// directory's own name is on the disk before this returns.
-pub(crate) fn create_dirs(dir: &Path, durable: bool) -> io::Result<()> {
+/// Create `dir` and what is missing above it. The directories that got a new
+/// name, which is not on the disk yet, are added to `changed`.
+pub(crate) fn create_dirs(dir: &Path, changed: &mut BTreeSet<PathBuf>) -> io::Result<()> {
     if dir.is_dir() {
         return Ok(());
     }
     if parent(dir) != dir {
-        create_dirs(parent(dir), durable)?;
+        create_dirs(parent(dir), changed)?;
     }
+    changed.insert(parent(dir).to_path_buf());
     step(
         || Event::MadeDir(dir.to_path_buf()),
         || match fs::create_dir(dir) {
             Err(_) if dir.is_dir() => Ok(()), // made by someone else just now
             other => other,
         },
-    )?;
-    if durable {
-        sync_dir(parent(dir))?;
-    }
-    Ok(())
+    )
 }
 
 /// Write `bytes` to `<path>.partial`; [`publish`] renames it onto `path`.
@@ -182,16 +181,42 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Give `src` the second name `dst` without reading it (a hard link), or copy
 /// it where the filesystem has no hard links. Returns true if it was copied.
+/// A `dst` that is there already is an error, never written over: it may be
+/// another name of a file that is all somebody has.
 pub(crate) fn link_or_copy(src: &Path, dst: &Path) -> io::Result<bool> {
     let linked = step(
         || Event::Linked(src.to_path_buf(), dst.to_path_buf()),
         || fs::hard_link(src, dst),
     );
-    if linked.is_ok() {
-        return Ok(false);
+    match linked {
+        Ok(()) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is there already", dst.display()),
+        ));
     }
     fs::copy(src, dst)?;
     Ok(true)
+}
+
+/// `name`, or the first of `name-2`, `name-3`, … that nothing in any of `dirs`
+/// has.
+pub(crate) fn free_name(name: &OsStr, dirs: &[&Path]) -> OsString {
+    let mut free = name.to_os_string();
+    let mut n = 2;
+    while dirs
+        .iter()
+        .any(|d| fs::symlink_metadata(d.join(&free)).is_ok())
+    {
+        free = name.to_os_string();
+        free.push(format!("-{n}"));
+        n += 1;
+    }
+    free
 }
 
 #[cfg(test)]

@@ -20,9 +20,9 @@ not re-export).
 | `caliper-trajopt` | CHOMP-style collision-aware trajectory optimization over an initial waypoint path. |
 | `caliper-hal` | Hardware/sim abstraction: the `RobotBackend` contract, computed-torque control loop, `SafetyMonitor`, teleop, LeRobot dataset record/replay, feature-gated CAN / Dynamixel skeletons. |
 | `caliper-dataset` | LeRobotDataset v3.0: read, write, append, edit, and the dataset doctor. |
-| `caliper-camera` | Cameras by one small interface: pictures as JPEG with the time they were taken, and virtual cameras for tests. |
 | `caliper-record` | Records demonstrations into LeRobotDataset v3.0: one clock for arm and cameras, the action as it was sent, takes that survive a crash, AV1 video. |
 | `caliper-calib` | Kinematic (joint-offset / zero) calibration by damped Gauss–Newton. |
+| `caliper-camera` | Cameras for recording: V4L2 (Linux), AVFoundation (macOS) and a virtual one. Whole JPEG frames with the driver's own times; errors that name the camera. Not re-exported by the umbrella crate. |
 | `caliper-graph` | Phase-8 dataflow IR (serde) + deterministic graph executor. |
 | `caliper` | Umbrella facade re-exporting the engine modules. |
 | `caliper-cli` | The command-line face. |

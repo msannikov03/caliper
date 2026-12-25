@@ -20,7 +20,7 @@ pub enum CameraError {
     #[error("{camera}: not connected. Check its cable, then open it again")]
     Gone { camera: String },
     /// Another program is using it. `by` names the program when the system lets us see it.
-    #[error("{camera} ({device}) is in use by {}. Close that program, then try again",
+    #[error("{camera} ({device}) is in use by {}, which has to let it go first",
         .by.as_deref().unwrap_or("another program"))]
     Busy {
         camera: String,

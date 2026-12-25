@@ -100,10 +100,10 @@ describe("the leader in the Arm card", () => {
     S.hwFollowOn = true;
     render();
     expect(host.querySelector("[role=status]")!.textContent).toBe("matching: 34° to go (elbow_flex)");
-    expect(button("switch off").getAttribute("aria-pressed")).toBe("true");
+    expect(button("Switch Follow off").getAttribute("aria-pressed")).toBe("true");
     // the arm's other controls are off meanwhile: this one never is
-    expect(button("switch off").disabled).toBe(false);
-    act(() => button("switch off").click());
+    expect(button("Switch Follow off").disabled).toBe(false);
+    act(() => button("Switch Follow off").click());
     press("F");
     expect(S.hwFollowToggle).toHaveBeenCalledTimes(2);
     const field = document.createElement("input");

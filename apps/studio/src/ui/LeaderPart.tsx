@@ -127,9 +127,9 @@ function Follow({ leader }: { leader: HwLeader }) {
         title={on ? "stop following: the arm stops where it is (F)" : (blocked ?? "the arm follows the leader (F)")}
         onClick={() => toggle()}
       >
-        {on ? "Following: switch off" : "Follow"}
+        {on ? "Switch Follow off" : "Follow"}
       </button>
-      <p className={`hint tone-${line.tone}`} role="status">
+      <p className={`hw-follow-line tone-${line.tone}`} role="status">
         {line.text}
       </p>
       <label className="deck-speed" title="the most a joint turns while following">

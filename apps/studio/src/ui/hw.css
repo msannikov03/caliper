@@ -61,6 +61,11 @@
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
+.hw-follow-line {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
 .hw-leader .deck-speed input {
   flex: 1;
   width: auto;

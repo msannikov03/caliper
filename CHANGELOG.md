@@ -238,6 +238,25 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   Torque on only keeps the hold: if it is gone, it changes nothing and says
   so (the full cycle is then Torque off, then on). A session that ends latched,
   with a hold owed, or whose final hold failed leaves nothing to take over.
+- Studio: the arm follows a leader arm moved by hand. Tried on the virtual arms
+  only: no real leader or follower has been moved with it yet.
+  - A second SO-101 is connected under the Arm card, with its own LeRobot
+    calibration, and is only ever read. It is not connected if its motors hold
+    another calibration, and not followed while its torque is on.
+  - Follow (F) is a hold that a switch keeps pressing. The arm first goes to the
+    leader's pose at the jog speed, then follows at up to 120°/s (30 to 240). It
+    ends, and does not begin again by itself, with Stop, a latch, the torque off,
+    the window gone, or a leader silent for 0.15 s. Jog, Go and Run are refused
+    meanwhile.
+  - A blocked joint still latches: it may lag 10° plus what its goal moved in the
+    last 0.15 s. The gripper may close on things: its goal stays within Grip (5°,
+    3 to 30) of where it is. That default is a guess until a real one is measured.
+  - Recorded, `action` is what the arm was sent and `caliper.requested` the
+    leader's own pose; the leader's calibration and settings go into the session's
+    notes. A leader lost during a take makes the take bad, by name.
+  - A virtual leader, moved by a made-up hand, for the virtual arm.
+- `caliper-hal`: `So101Leader`, a leader arm that can only be read, and
+  `VirtualArm::so101_leader` and `VirtualArm::put_in_the_way`.
 
 ### Changed
 - `caliper-dataset`: with `set_commit_every_episode(true)` (what live recorders

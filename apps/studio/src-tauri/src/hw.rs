@@ -3305,6 +3305,64 @@ mod tests {
         disconnect(&state).unwrap();
     }
 
+    // A motor's torque goes off by itself, the arm holding still or following a
+    // press: the take says that, and what the motor reports if it does; switched
+    // off by the user, it says that.
+    #[test]
+    fn a_take_says_why_the_torque_went_off() {
+        type Off<'a> = (&'a str, &'a dyn Fn(&AppState, u64, &VirtualArm));
+        let motor_off = |arm: &VirtualArm| {
+            FeetechBus::virtual_so101(arm)
+                .write_register(2, "torque_enable", 0)
+                .unwrap()
+        };
+        // jogged until the arm refuses, `off` between the presses (a goal sent in
+        // between turns a torque on again)
+        let jogged = |state: &AppState, sid: u64, off: &dyn Fn()| {
+            let begun = Instant::now();
+            let press = HwRequest::Jog {
+                hold: 1,
+                joint: 0,
+                dir: 1,
+            };
+            while ask(state, Some(sid), press.clone()).is_ok() {
+                off();
+                assert!(begun.elapsed() < Duration::from_secs(5), "it goes on");
+            }
+        };
+        let cases: [Off; 5] = [
+            ("a motor's torque went off", &|_, _, arm| motor_off(arm)),
+            ("a motor's torque went off", &|state, sid, arm| {
+                jogged(state, sid, &|| motor_off(arm));
+            }),
+            ("(shoulder_lift) reports overheating", &|_, _, arm| {
+                arm.set_temperature(1, 90.0);
+            }),
+            ("(shoulder_lift) reports overheating", &|state, sid, arm| {
+                jogged(state, sid, &|| arm.set_temperature(1, 90.0))
+            }),
+            ("it was switched off", &|state, sid, _| {
+                ask(state, Some(sid), HwRequest::TorqueOff).unwrap();
+            }),
+        ];
+        for (n, (what, off)) in cases.into_iter().enumerate() {
+            let (state, sid, out, _) = recording(&format!("let-go-{n}"));
+            let arm = virtual_arm(&state).unwrap().0;
+            out.until("the recorder to hear the arm", |_| {
+                in_set(&state, |r| Ok(r.health().commanded)).unwrap()
+            });
+            in_set(&state, |r| r.start("hold still").map(drop)).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            off(&state, sid, &arm);
+            out.until("the arm let go", |s| !s.enabled);
+            std::thread::sleep(Duration::from_millis(50));
+            let take = in_set(&state, |r| r.stop()).unwrap();
+            assert!(take.faults[0].what.contains(what), "{n}: {take:?}");
+            crate::rec::close_dataset(&state).unwrap();
+            disconnect(&state).unwrap();
+        }
+    }
+
     /// Something done in the open dataset.
     fn in_set<T>(
         state: &AppState,

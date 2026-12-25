@@ -170,6 +170,12 @@ fn alarm_latch(readings: &[ServoReading]) -> Option<String> {
         Some(format!("joint {} ({name}) reports {what}", r.id))
     })
 }
+
+/// What is said of a torque that went off by itself.
+fn let_go(readings: &[ServoReading]) -> String {
+    alarm_latch(readings).unwrap_or_else(|| "a motor's torque went off".into())
+}
+
 /// The gripper's joint: a "go to" leaves it as it is (decision pending: it
 /// would close the gripper on whatever it holds).
 pub(crate) const GRIPPER: usize = 5;
@@ -962,6 +968,11 @@ impl LinkState {
             // it may have been turned while limp: the next torque on clears
             // the turn counts again
             if let Some(Link::Arm(b)) = self.link.as_mut() {
+                // by itself: said to the take before it hears that the arm holds
+                // no goal, which it takes for an arm switched off
+                if let Some(tap) = self.recording.as_ref().filter(|_| b.is_enabled()) {
+                    tap.spoil(&let_go(b.readings()));
+                }
                 b.torque_seen_off();
             }
             if let Some(g) = &mut self.gate {
@@ -2515,7 +2526,7 @@ mod tests {
     fn a_follow_speed_lowered_reaches_the_servos() {
         let (arm, mut l, feed) = follow_link();
         let jog = goal_speeds(&arm); // at 30°/s
-        let mut hold = |l: &mut LinkState, speed: f64, n: usize| {
+        let hold = |l: &mut LinkState, speed: f64, n: usize| {
             for k in 0..n {
                 feed.put(heard(), leads([0.0, 0.0, 0.0, 0.0, 0.0, 50.0]));
                 if k % 10 == 0 {

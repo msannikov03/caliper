@@ -176,7 +176,7 @@ pub fn open(dir: &Path) -> Result<Checkpoint, Error> {
 
     let normalizer = find(&pre, "normalizer_processor");
     let unnormalizer = find(&post, "unnormalizer_processor");
-    let ours = !pre.iter().any(moves_joints);
+    let ours = gets_the_arms_joints(&pre);
     let mut before = read_stats(&dir, PRE, normalizer.filter(|_| ours))?;
     let mut after = read_stats(&dir, POST, unnormalizer.filter(|_| ours))?;
 
@@ -414,17 +414,42 @@ fn find<'a>(steps: &'a [Value], name: &str) -> Option<&'a Value> {
     steps.iter().find(|s| s["registry_name"] == name)
 }
 
-/// The two steps of LeRobot that change the joints' units or order before the normalizer.
-fn moves_joints(step: &Value) -> bool {
-    let config = &step["config"];
-    match step["registry_name"].as_str() {
-        Some("joint_affine_processor") => {
-            config["scales"].as_array().is_some_and(|s| !s.is_empty())
+/// Whether the normalizer gets the arm's joints as the arm has them: LeRobot has steps that
+/// change their units or order before it, or fill them up to a width of the policy's own (G0.5,
+/// MolmoAct2). One that is not known here may.
+fn gets_the_arms_joints(pre: &[Value]) -> bool {
+    let normalizer = |s: &&Value| s["registry_name"] != "normalizer_processor";
+    pre.iter().take_while(normalizer).all(|step| {
+        let config = &step["config"];
+        match step["registry_name"].as_str() {
+            Some("joint_affine_processor") => {
+                config["scales"].as_array().is_none_or(|s| s.is_empty())
+            }
+            Some("joint_reorder_processor") => config["observation_indices"][STATE].is_null(),
+            Some(name) => LEAVE_JOINTS.contains(&name),
+            None => false,
         }
-        Some("joint_reorder_processor") => !config["observation_indices"][STATE].is_null(),
-        _ => false,
-    }
+    })
 }
+
+/// Steps that leave the state as it is (LeRobot 0.4.4 to 0.7.1).
+const LEAVE_JOINTS: [&str; 15] = [
+    "rename_observations_processor",
+    "to_batch_processor",
+    "device_processor",
+    "relative_actions_processor",
+    "tokenizer_processor",
+    "smolvla_new_line_processor",
+    "pi0_new_line_processor",
+    "multi_task_dit_task_tokenizer",
+    "render_runtime_messages_processor",
+    "render_training_messages_processor",
+    "image_augmentation_processor",
+    "xvla_add_domain_id",
+    "xvla_image_to_float",
+    "xvla_image_scale",
+    "xvla_imagenet_normalize",
+];
 
 /// The file with a step's numbers: a plain name, in the checkpoint's own directory.
 fn state_file(dir: &Path, pipeline: &str, step: &Value) -> Result<Option<PathBuf>, Error> {
@@ -1105,6 +1130,25 @@ mod tests {
         step(&mut f, PRE, "joint_reorder_processor")["config"]["observation_indices"] =
             json!({"observation.state": [5, 4, 3, 2, 1, 0]});
         assert_eq!(f.open().state_stats, None);
+    }
+
+    // lerobot/g05_so101: it takes the arm's 6 numbers, and makes 20 of them for itself.
+    #[test]
+    fn training_numbers_of_a_state_of_its_own_are_not_the_arms() {
+        let mut f = Fixture::act("own-state");
+        for stat in ["mean", "std", "min", "max"] {
+            f.stats
+                .insert(format!("observation.state.{stat}"), vec![1.0; 20]);
+        }
+        let own = json!({"registry_name": "g05_embodiment_projection", "config": {}});
+        f.at(PRE)["steps"].as_array_mut().unwrap().insert(2, own);
+        let c = f.open();
+        assert_eq!((c.state, c.state_stats, c.norm.len()), (Some(6), None, 0));
+        // after the normalizer it is nobody's business
+        let steps = f.at(PRE)["steps"].as_array_mut().unwrap();
+        let own = steps.remove(2);
+        steps.push(own);
+        assert_eq!(f.open().state, Some(20));
     }
 
     #[test]

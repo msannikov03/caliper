@@ -15,7 +15,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Studio: **Policy**, for a connected and calibrated SO-101. A trained LeRobot policy
   drives the arm while Run is held, through the same limits, latch and Stop as every
   other motion. See [the book](docs/book/src/capabilities/policies.md). Tried with the
-  virtual arm and a public ACT checkpoint.
+  virtual arm, a public ACT and a public SmolVLA checkpoint.
   - What speaks against a checkpoint is said before anything is loaded: another robot,
     a camera that is missing (LeRobot issue #5118), a joint that never moved in training
     (#5289), actions past this arm's limits, joints in other units.

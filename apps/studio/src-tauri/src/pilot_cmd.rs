@@ -767,15 +767,23 @@ while line := sys.stdin.buffer.readline():
 
         let policy = look(&dir).unwrap();
         assert_eq!((policy.kind.as_str(), policy.chunk), ("act", 100));
-        let check_with = |cameras| {
+        let check_in = |units, cameras| {
             let req = CheckReq {
                 dir: dir.to_path_buf(),
                 session_id: Some(sid),
-                units: Some(UnitsDto::Degrees),
+                units,
                 cameras,
             };
             check(&state, &req).unwrap()
         };
+        let check_with = |cameras| check_in(Some(UnitsDto::Degrees), cameras);
+        // which units it has is asked until somebody says so
+        let asks = |units| {
+            check_in(units, cameras(&policy, &ids))
+                .iter()
+                .any(|f| f.code == "F009")
+        };
+        assert!(asks(None) && !asks(Some(UnitsDto::Hundred)));
         let errors = |found: &[PilotFindingDto]| -> Vec<&'static str> {
             let error = |f: &&PilotFindingDto| f.severity == "error";
             found.iter().filter(error).map(|f| f.code).collect()

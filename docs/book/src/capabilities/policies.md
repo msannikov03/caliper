@@ -5,9 +5,9 @@ arm, through the same gate as every other motion, and says what kept it from doi
 what it wanted. In Studio it is the **Policy** card; `caliper policy check` looks at a
 checkpoint without an arm.
 
-> Tried with the virtual arm and a public ACT checkpoint (LeRobot 0.7.0, on an RTX 5090
-> and on an M-series Mac). No physical arm has been driven by a policy through Caliper yet:
-> keep a hand on the power switch the first time.
+> Tried with the virtual arm and two public checkpoints: an ACT (on an RTX 5090 and on an
+> M-series Mac) and a SmolVLA trained on an SO-101 (on the Mac). No physical arm has been
+> driven by a policy through Caliper yet: keep a hand on the power switch the first time.
 
 ## What you need
 
@@ -101,5 +101,8 @@ arm's limits, where it stands, and the cameras.
 - `temporal_ensemble_coeff` is not applied: an answer is played as it came.
 - Arms other than the SO-101.
 
-ACT is what has been run with real weights. SmolVLA, Diffusion Policy with one moment and
-relative actions were run with made-up weights, and gave LeRobot's own numbers.
+ACT and SmolVLA have been run with real weights, and gave LeRobot's own numbers: an answer
+of SmolVLA takes 0.25 s on an M-series Mac. Diffusion Policy with one moment and relative
+actions were compared in the same way with made-up weights. Other kinds that LeRobot can
+load (π0.5, GR00T, X-VLA, …) are read and checked, and nothing keeps them from running, but
+none of them has been run here.

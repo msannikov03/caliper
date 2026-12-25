@@ -79,3 +79,32 @@ pub(crate) fn write(
     write_whole(&root.join(DRIVERS_FILE), &serde_json::to_vec_pretty(&all)?)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // The machine went off while the first was saved: it is saved again.
+    #[test]
+    fn a_take_that_is_saved_again_is_there_once() {
+        let root = std::env::temp_dir().join(format!("caliper-drivers-{}", std::process::id()));
+        fs::create_dir_all(root.join("meta")).unwrap();
+        let by = |who: &str| {
+            vec![From {
+                row: 0,
+                driver: json!({ "by": who }),
+            }]
+        };
+        write(&root, 0, 3, by("jog")).unwrap();
+        write(&root, 1, 3, by("plan")).unwrap();
+        write(&root, 0, 3, by("leader")).unwrap();
+        let all = read(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let of = |session| {
+            let its = all.iter().filter(|d| (d.session, d.take) == (session, 3));
+            its.map(|d| &d.drivers).collect::<Vec<_>>()
+        };
+        assert_eq!((of(0), of(1)), (vec![&by("leader")], vec![&by("plan")]));
+    }
+}

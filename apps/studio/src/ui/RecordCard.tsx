@@ -10,6 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../store";
 import { baseName } from "../commands";
 import { armMode } from "../hw/hwSlice";
+import { behindDialog } from "../keys";
 import {
   faultLines,
   formatKey,
@@ -28,7 +29,7 @@ import {
   type RecFeed,
   type RecTake,
 } from "../rec/rec";
-import { recPress } from "../rec/recSlice";
+import { openHere, recPress } from "../rec/recSlice";
 import { Icon } from "./icons";
 import "./rec.css";
 
@@ -40,16 +41,18 @@ function Preview({ id, name, error }: { id: string; name: string; error: string 
   const img = useRef<HTMLImageElement>(null);
   useEffect(() => {
     let on = true;
-    let url: string | null = null;
+    const urls: string[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     const look = async () => {
       try {
         const jpeg = await invoke<ArrayBuffer>("rec_picture", { id });
         if (on && img.current && jpeg.byteLength > 0) {
           const next = URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
-          const old = url;
-          url = next;
-          img.current.onload = () => old && URL.revokeObjectURL(old);
+          urls.push(next);
+          // those before it go once it is there (or cannot be shown)
+          img.current.onload = img.current.onerror = () => {
+            while (urls[0] !== next) URL.revokeObjectURL(urls.shift()!);
+          };
           img.current.src = next;
         }
       } catch {
@@ -61,7 +64,7 @@ function Preview({ id, name, error }: { id: string; name: string; error: string 
     return () => {
       on = false;
       clearTimeout(timer);
-      if (url) URL.revokeObjectURL(url);
+      urls.forEach((url) => URL.revokeObjectURL(url));
     };
   }, [id]);
   return (
@@ -280,6 +283,7 @@ function Takes({ d }: { d: RecDataset }) {
   const runs = useStore((s) => s.recRuns);
   const setRuns = useStore((s) => s.recSetRuns);
   const busy = useStore((s) => s.recBusy);
+  const closing = useStore((s) => s.recClosing);
   const start = useStore((s) => s.recStart);
   const stop = useStore((s) => s.recStop);
   const close = useStore((s) => s.recClose);
@@ -327,7 +331,8 @@ function Takes({ d }: { d: RecDataset }) {
         </button>
       )}
       {!now && why && <p className="hint">{why}</p>}
-      {!now && newest && <Verdict take={newest} cameras={cameras} />}
+      {/* (its own buttons for each take: one held down or focused for this take never acts on the next) */}
+      {!now && newest && <Verdict key={`${d.id} ${newest.id}`} take={newest} cameras={cameras} />}
       {!now && waiting.length > 1 && (
         <p className="hint">{waiting.length - 1} more waiting to be kept or thrown away</p>
       )}
@@ -335,13 +340,6 @@ function Takes({ d }: { d: RecDataset }) {
         <input type="checkbox" checked={runs} onChange={(e) => setRuns(e.target.checked)} />
         Every run of a plan is a take
       </label>
-      {remarks.notes.map((n) => (
-        <p key={`${n.code} ${n.severity}`} className={`hint rec-note${n.severity === "error" ? " warn" : ""}`} title={n.message}>
-          <span>{n.message}</span>
-          {n.more > 0 && <small>and {n.more} more like it</small>}
-        </p>
-      ))}
-      {remarks.rest > 0 && <p className="hint">{remarks.rest} more kinds of remarks: see Data</p>}
       <div className="rec-line">
         <span className="hint" title={d.root}>
           {d.episodes} episode{d.episodes === 1 ? "" : "s"} in {baseName(d.root)}
@@ -355,7 +353,7 @@ function Takes({ d }: { d: RecDataset }) {
           title="takes not decided on stay in the folder beside the dataset"
           onClick={() => void close()}
         >
-          Close
+          {closing ? (saving > 0 ? "Saving, then closing" : "Closing") : "Close"}
         </button>
         <button
           className="btn small ghost"
@@ -366,6 +364,13 @@ function Takes({ d }: { d: RecDataset }) {
           Open in Data
         </button>
       </div>
+      {remarks.notes.map((n) => (
+        <p key={`${n.code} ${n.severity}`} className={`hint rec-note${n.severity === "error" ? " warn" : ""}`} title={n.message}>
+          <span>{n.message}</span>
+          {n.more > 0 && <small>and {n.more} more like it</small>}
+        </p>
+      ))}
+      {remarks.rest > 0 && <p className="hint">{remarks.rest} more kinds of remarks: see Data</p>}
     </>
   );
 }
@@ -373,7 +378,7 @@ function Takes({ d }: { d: RecDataset }) {
 export function RecordCard() {
   const mode = useStore((s) => s.mode);
   const hw = useStore((s) => s.hw);
-  const d = useStore((s) => s.recStatus.dataset);
+  const d = useStore(openHere);
   const error = useStore((s) => s.recError);
   const look = useStore((s) => s.recLook);
   const [open, setOpen] = useState(false);
@@ -382,7 +387,7 @@ export function RecordCard() {
     if (!shown || !d) return;
     const onKey = (e: KeyboardEvent) => {
       const key = recKey(e);
-      if (!key) return;
+      if (!key || behindDialog()) return;
       e.preventDefault();
       recPress(useStore.getState, key);
     };

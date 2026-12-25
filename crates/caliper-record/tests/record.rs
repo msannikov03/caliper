@@ -418,6 +418,83 @@ fn a_take_is_not_kept_under_other_settings() {
 }
 
 #[test]
+fn cameras_named_in_another_order_are_the_same_cameras() {
+    let root = folder("order").join("set");
+    let both = ["front", "wrist"];
+    let first = config(&root, &both);
+    let mut other = first.clone();
+    other.cameras.reverse();
+    let mut numbers = Vec::new();
+    for (sitting, config) in [first, other.clone(), other].into_iter().enumerate() {
+        let r = Recorder::open(config).unwrap();
+        // the take left from last time is as good as it was
+        for take in r.takes() {
+            assert_eq!((take.faults.len(), take.rows > 0), (0, true));
+            r.keep(take.id, false).unwrap();
+            numbers.push(saved(&r, take.id));
+        }
+        let rig = Rig::new(&r, &[("front", &[]), ("wrist", &[])]);
+        assert_eq!(record(&r, "pick", 0.4).faults, vec![], "{sitting}");
+        drop((r, rig));
+    }
+    // and with no take left to tell the order by
+    let mut turned = config(&root, &both);
+    turned.cameras.reverse();
+    let r = Recorder::open(turned.clone()).unwrap();
+    let last = r.takes().remove(0).id;
+    r.keep(last, false).unwrap();
+    numbers.push(saved(&r, last));
+    r.close().unwrap();
+    let r = Recorder::open(turned).unwrap();
+    assert_eq!((r.episodes(), r.takes().len()), (3, 0));
+    drop(r);
+    assert_eq!(numbers, [0, 1, 2]);
+    check_whole(&root);
+}
+
+#[test]
+fn a_save_that_fails_leaves_no_video_behind() {
+    let root = folder("failed-save").join("set");
+    let r = Recorder::open(config(&root, &["front", "wrist"])).unwrap();
+    let rig = Rig::new(&r, &[("front", &[]), ("wrist", &[])]);
+    let take = record(&r, "pick", 0.4);
+    drop(rig);
+    // the second camera's pictures cannot be read
+    let file = takes_folder(&root)
+        .join(format!("take-{:04}", take.id))
+        .join("wrist.mjpeg");
+    let whole = std::fs::read(&file).unwrap();
+    std::fs::write(&file, vec![0; whole.len()]).unwrap();
+    r.keep(take.id, false).unwrap();
+    wait("the save to fail", || {
+        matches!(r.takes()[0].state, State::Failed { .. })
+    });
+    let videos = || {
+        let mut out = Vec::new();
+        let mut dirs = vec![root.join("videos")];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    };
+    assert_eq!(videos(), Vec::<PathBuf>::new());
+    // the take is still there, to be tried again
+    std::fs::write(&file, whole).unwrap();
+    r.keep(take.id, false).unwrap();
+    assert_eq!(saved(&r, take.id), 0);
+    assert_eq!(videos().len(), 2);
+    r.close().unwrap();
+    check_whole(&root);
+}
+
+#[test]
 fn a_dataset_that_does_not_say_what_it_was_recorded_with_is_refused() {
     let root = folder("unsaid").join("set");
     let r = Recorder::open(config(&root, &["front"])).unwrap();

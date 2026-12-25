@@ -5,7 +5,7 @@
 import { useEffect } from "react";
 import { useStore } from "../store";
 import { baseName } from "../commands";
-import { plainKey } from "../keys";
+import { behindDialog, plainKey } from "../keys";
 import { portLabel } from "../hw/hw";
 import { hwMoveBlocked } from "../hw/hwSlice";
 import {
@@ -103,12 +103,14 @@ function Follow({ leader }: { leader: HwLeader }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (plainKey(e) !== "f") return;
+      // (switched off by it from anywhere)
+      if (!on && behindDialog()) return;
       e.preventDefault();
       toggle();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggle]);
+  }, [toggle, on]);
   const line = followLine(leader);
   return (
     <>

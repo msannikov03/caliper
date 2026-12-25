@@ -29,6 +29,7 @@ const take = (p: Partial<RecTake> = {}): RecTake => ({
 });
 
 const dataset = (p: Partial<RecDataset> = {}): RecDataset => ({
+  id: 1,
   root: "/data/set",
   sessionId: 1,
   fps: 30,
@@ -134,7 +135,17 @@ describe("what a take is worth", () => {
 
 describe("the keys", () => {
   const key = (k: string, p: object = {}) =>
-    recKey({ key: k, repeat: false, metaKey: false, ctrlKey: false, altKey: false, target: null, ...p });
+    recKey({
+      key: k,
+      repeat: false,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      defaultPrevented: false,
+      isComposing: false,
+      target: null,
+      ...p,
+    });
   it("record, keep, throw away; nothing while typing, held or with a modifier", () => {
     expect([key("r"), key("R"), key("k"), key("x"), key("a")]).toEqual([
       "record",
@@ -145,8 +156,12 @@ describe("the keys", () => {
     ]);
     expect(key("r", { repeat: true })).toBeNull();
     expect(key("r", { metaKey: true })).toBeNull();
-    expect(key("k", { target: { tagName: "INPUT", type: "text" } })).toBeNull();
+    expect(key("x", { defaultPrevented: true })).toBeNull();
+    expect(key("x", { isComposing: true })).toBeNull();
+    const within = (what: string) => ({ closest: (css: string) => (css.includes(what) ? {} : null) });
+    for (const what of ["input:not([type=range])", "textarea", "select", "[contenteditable]"])
+      expect(key("k", { target: within(what) })).toBeNull();
     // a slider just moved keeps the focus, and is not typed in
-    expect(key("k", { target: { tagName: "INPUT", type: "range" } })).toBe("keep");
+    expect(key("k", { target: within("button") })).toBe("keep");
   });
 });

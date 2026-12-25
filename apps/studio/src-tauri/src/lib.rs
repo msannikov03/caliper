@@ -4847,13 +4847,14 @@ pub fn run() {
                 if let Err(e) = live::live_stop_impl(&state) {
                     log::error!(target: "studio::live", "stopping the session on exit: {e}");
                 }
-                // the dataset next, while its arm is still there to be told
-                rec::shut_down(app);
                 // the port closes, and a connect under way is called off; the arm
                 // is left as it is (holding if the torque is on)
                 if let Err(e) = hw::disconnect(&state) {
                     log::error!(target: "studio::hw", "disconnecting on exit: {e}");
                 }
+                // the dataset last: what was kept is saved first, which can take
+                // a while, and no arm goes on moving meanwhile
+                rec::shut_down(app);
             }
         });
 }

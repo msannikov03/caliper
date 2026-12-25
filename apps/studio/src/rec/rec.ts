@@ -73,6 +73,8 @@ export interface RecNote {
 }
 
 export interface RecDataset {
+  /** Which opening it is: what is asked of an earlier one is refused. */
+  id: number;
   root: string;
   sessionId: number;
   fps: number;

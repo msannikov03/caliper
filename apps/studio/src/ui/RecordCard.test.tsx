@@ -28,6 +28,7 @@ const take = (p: Partial<RecTake> = {}): RecTake => ({
   ...p,
 });
 const dataset = (p: object = {}) => ({
+  id: 1,
   root: "/data/pick-cube",
   sessionId: 1,
   fps: 30,
@@ -104,6 +105,40 @@ describe("RecordCard", () => {
     draw();
     press(button("Open"));
     expect(S.recOpen).toHaveBeenCalledOnce();
+  });
+
+  it("a button pressed for one take never acts on the next", () => {
+    const first = dataset({ takes: [take()] });
+    S.recStatus = { cameras: [], dataset: first };
+    draw();
+    const old = button("Throw away");
+    // the newer one, meant to be kept, could not be saved
+    const failed = take({ id: 2, state: { is: "failed", why: "the disk is full" } });
+    S.recStatus = { cameras: [], dataset: dataset({ takes: [take(), failed] }) };
+    draw();
+    expect(old.isConnected).toBe(false);
+    expect(button("Throw away").isConnected).toBe(true);
+  });
+
+  it("shows nothing of a dataset that belongs to the arm before", () => {
+    S.recStatus = { cameras: [], dataset: dataset({ sessionId: 0, takes: [take()] }) };
+    draw();
+    expect(host.textContent).toBe("Record");
+  });
+
+  it("the keys act on it, but not through a palette or a dialog", () => {
+    S.recStatus = { cameras: [], dataset: dataset({ takes: [take()] }) };
+    draw();
+    const x = () => act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "x" })));
+    for (const over of ['<div class="cmdk-backdrop"></div>', '<div role="dialog"></div>']) {
+      const above = document.body.appendChild(document.createElement("div"));
+      above.innerHTML = over;
+      x();
+      expect(S.recDiscard).not.toHaveBeenCalled();
+      above.remove();
+    }
+    x();
+    expect(S.recDiscard).toHaveBeenCalledOnce();
   });
 
   it("names the silent source and keeps the button off", () => {

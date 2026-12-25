@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -40,6 +40,8 @@ pub(crate) struct Rec {
 
 /// An open dataset.
 struct Open {
+    /// Which opening it is: a click meant for an earlier one does nothing.
+    id: u64,
     recorder: Recorder,
     /// The arm session it records.
     session_id: u64,
@@ -198,12 +200,15 @@ pub(crate) struct ArmFacts {
     pub(crate) leader: Option<Value>,
 }
 
+pub(crate) fn calibration_of(b: &FeetechBackend) -> Result<Value, String> {
+    serde_json::from_str(&b.calibration().to_calibration().to_json()).map_err(|e| e.to_string())
+}
+
 /// The arm as a dataset is told of it. Reads the servos' settings; the arm goes
 /// on holding.
 pub(crate) fn arm_facts(b: &mut FeetechBackend) -> Result<ArmFacts, String> {
-    let calibration = b.calibration().to_calibration().to_json();
     Ok(ArmFacts {
-        calibration: serde_json::from_str(&calibration).map_err(|e| e.to_string())?,
+        calibration: calibration_of(b)?,
         settings: json!(b.read_settings().map_err(|e| e.to_string())?),
         leader: None,
     })
@@ -292,6 +297,7 @@ pub struct SourceDto {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetDto {
+    pub(crate) id: u64,
     root: String,
     session_id: u64,
     fps: u32,
@@ -309,7 +315,7 @@ pub struct DatasetDto {
 #[serde(rename_all = "camelCase")]
 pub struct RecStatusDto {
     cameras: Vec<FeedDto>,
-    dataset: Option<DatasetDto>,
+    pub(crate) dataset: Option<DatasetDto>,
 }
 
 pub(crate) fn status(rec: &Rec) -> RecStatusDto {
@@ -334,6 +340,7 @@ pub(crate) fn status(rec: &Rec) -> RecStatusDto {
         check_new_episodes(o, episodes);
         let checked = lock(&o.checked);
         DatasetDto {
+            id: o.id,
             root: o.recorder.config().root.display().to_string(),
             session_id: o.session_id,
             fps: o.recorder.config().fps,
@@ -416,6 +423,17 @@ pub(crate) fn start_camera(st: &AppState, id: String, format: Format) -> Result<
     Ok(())
 }
 
+pub(crate) fn stop_camera(st: &AppState, id: &str) -> Result<(), String> {
+    let open = lock(&st.rec.open);
+    if open.is_some() {
+        return Err("the cameras are fixed while a dataset is open".into());
+    }
+    let feed = lock(&st.rec.feeds).remove(id);
+    drop(open);
+    drop(feed); // (waits for its thread)
+    Ok(())
+}
+
 /// Open (or go on with) a dataset for the arm session and the cameras picked.
 pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String> {
     let mut slot = lock(&st.rec.open);
@@ -423,27 +441,32 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         return Err("a dataset is open already: close it first".into());
     }
     let facts = crate::hw::arm_facts_of(st, req.session_id)?;
-    let feeds = lock(&st.rec.feeds);
+    // (none can come or go while `slot` is held; the lock on them is not kept,
+    // or their pictures would stand still for as long as this takes)
+    let feeds: BTreeMap<String, (Format, Arc<Shared>)> = lock(&st.rec.feeds)
+        .iter()
+        .map(|(id, f)| (id.clone(), (f.format, f.shared.clone())))
+        .collect();
     let mut cameras = Vec::new();
     let mut seen = serde_json::Map::new();
     let mut ids = serde_json::Map::new();
     let known = caliper_camera::list().unwrap_or_default();
     for c in &req.cameras {
-        let f = feeds
+        let (format, _) = feeds
             .get(&c.id)
             .ok_or_else(|| format!("camera {} is not running", c.name))?;
         cameras.push(CameraSpec {
             name: c.name.clone(),
-            width: f.format.width,
-            height: f.format.height,
-            fps: f.format.fps,
+            width: format.width,
+            height: format.height,
+            fps: format.fps,
         });
         // its make and size have to stay the same; the socket it is in may
         // change, and is only written down
         let make = known.iter().find(|k| k.id == c.id).map(|k| k.name.clone());
         seen.insert(
             c.name.clone(),
-            json!({"camera": make.unwrap_or_else(|| c.id.clone()), "format": f.format.to_string()}),
+            json!({"camera": make.unwrap_or_else(|| c.id.clone()), "format": format.to_string()}),
         );
         ids.insert(c.name.clone(), json!(c.id));
     }
@@ -453,6 +476,7 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         // actions are this arm's either way
         notes["leader"] = leader;
     }
+    let calibration = facts.calibration.clone();
     let recorder = Recorder::open(Config {
         root: req.root,
         fps: req.fps,
@@ -468,18 +492,20 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         st,
         Some(req.session_id),
         HwRequest::Record {
-            tap: Some(crate::hw::Tap(recorder.arm())),
+            tap: Some(crate::hw::Tap(recorder.arm(), calibration)),
         },
     )?;
     for c in &req.cameras {
-        *lock(&feeds[&c.id].shared.tap) = recorder.camera(&c.name);
+        *lock(&feeds[&c.id].1.tap) = recorder.camera(&c.name);
     }
     let checked = Checked {
         // what was there before is not news
         episodes: recorder.episodes(),
         ..Checked::default()
     };
+    static OPENED: AtomicU64 = AtomicU64::new(1);
     *slot = Some(Open {
+        id: OPENED.fetch_add(1, Relaxed),
         recorder,
         session_id: req.session_id,
         cameras: req.cameras.into_iter().map(|c| (c.id, c.name)).collect(),
@@ -490,7 +516,9 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
 
 /// Close the open dataset, if any: what is being saved is saved first.
 pub(crate) fn close_dataset(st: &AppState) -> Result<(), String> {
-    let Some(o) = lock(&st.rec.open).take() else {
+    // (held to the end: closed means saved, for quitting and for the next one)
+    let mut slot = lock(&st.rec.open);
+    let Some(o) = slot.take() else {
         return Ok(());
     };
     for f in lock(&st.rec.feeds).values() {
@@ -501,13 +529,15 @@ pub(crate) fn close_dataset(st: &AppState) -> Result<(), String> {
     o.recorder.close().map_err(|e| e.to_string())
 }
 
-/// Do something with the open dataset's recorder.
+/// Do something with the recorder of the open dataset, if it is still `dataset`.
 pub(crate) fn with<T>(
     st: &AppState,
+    dataset: u64,
     f: impl FnOnce(&Recorder) -> Result<T, caliper_record::Error>,
 ) -> Result<T, String> {
     let slot = lock(&st.rec.open);
-    let o = slot.as_ref().ok_or("no dataset is open")?;
+    let o = slot.as_ref().filter(|o| o.id == dataset);
+    let o = o.ok_or("that dataset is not open any more")?;
     f(&o.recorder).map_err(|e| e.to_string())
 }
 
@@ -548,19 +578,12 @@ pub async fn rec_camera_start(
 
 #[tauri::command]
 pub async fn rec_camera_stop(id: String, app: tauri::AppHandle) -> Result<(), String> {
-    crate::hw::blocking(app, move |st| {
-        if lock(&st.rec.open).is_some() {
-            return Err("the cameras are fixed while a dataset is open".into());
-        }
-        let feed = lock(&st.rec.feeds).remove(&id);
-        drop(feed);
-        Ok(())
-    })
-    .await
+    crate::hw::blocking(app, move |st| stop_camera(st, &id)).await
 }
 
-/// A camera's newest picture, as a JPEG (empty: none yet).
-#[tauri::command]
+/// A camera's newest picture, as a JPEG (empty: none yet). Not on the main
+/// thread, which also passes a Stop on.
+#[tauri::command(async)]
 pub fn rec_picture(id: String, state: tauri::State<'_, AppState>) -> tauri::ipc::Response {
     let feeds = lock(&state.rec.feeds);
     let jpeg = feeds
@@ -589,34 +612,39 @@ pub async fn rec_close(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Begin a take; its number.
 #[tauri::command]
-pub async fn rec_start(task: String, app: tauri::AppHandle) -> Result<u64, String> {
+pub async fn rec_start(dataset: u64, task: String, app: tauri::AppHandle) -> Result<u64, String> {
     crate::hw::blocking(app, move |st| {
-        crate::logged("rec_start", with(st, |r| r.start(&task)))
+        crate::logged("rec_start", with(st, dataset, |r| r.start(&task)))
     })
     .await
 }
 
 /// End the take, and say what it is worth.
 #[tauri::command]
-pub async fn rec_stop(app: tauri::AppHandle) -> Result<Take, String> {
-    crate::hw::blocking(app, |st| {
-        crate::logged("rec_stop", with(st, Recorder::stop))
+pub async fn rec_stop(dataset: u64, app: tauri::AppHandle) -> Result<Take, String> {
+    crate::hw::blocking(app, move |st| {
+        crate::logged("rec_stop", with(st, dataset, Recorder::stop))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn rec_keep(id: u64, even_if_bad: bool, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn rec_keep(
+    dataset: u64,
+    id: u64,
+    even_if_bad: bool,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
     crate::hw::blocking(app, move |st| {
-        crate::logged("rec_keep", with(st, |r| r.keep(id, even_if_bad)))
+        crate::logged("rec_keep", with(st, dataset, |r| r.keep(id, even_if_bad)))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn rec_discard(id: u64, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn rec_discard(dataset: u64, id: u64, app: tauri::AppHandle) -> Result<(), String> {
     crate::hw::blocking(app, move |st| {
-        crate::logged("rec_discard", with(st, |r| r.discard(id)))
+        crate::logged("rec_discard", with(st, dataset, |r| r.discard(id)))
     })
     .await
 }
@@ -627,5 +655,130 @@ pub(crate) fn shut_down(app: &tauri::AppHandle) {
     if let Err(e) = close_dataset(&st) {
         log::error!(target: "studio::rec", "closing the dataset: {e}");
     }
-    lock(&st.rec.feeds).clear();
+    let feeds = std::mem::take(&mut *lock(&st.rec.feeds));
+    drop(feeds); // (waits for their threads, with the lock let go)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caliper::hal::{calibrate_virtual, RobotBackend, VirtualArm};
+    use caliper_camera::{VirtualCamera, VirtualFault};
+    use std::time::Instant;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("caliper-rec-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let begun = Instant::now();
+        while !done() {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // `action` is what the servos got, `caliper.requested` what was asked for,
+    // both in degrees; an arm let go of has no action.
+    #[test]
+    fn a_goal_is_recorded_as_it_was_sent_and_as_it_was_asked() {
+        let root = folder("units").join("set");
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let mut b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let r = Recorder::open(Config {
+            root: root.clone(),
+            fps: 30,
+            robot_type: "so101_follower".into(),
+            joints: SO101_MOTORS.iter().map(|m| format!("{m}.pos")).collect(),
+            cameras: vec![],
+            same: json!({}),
+            notes: json!({}),
+            limits: Limits {
+                reading: 500_000_000,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        watch_arm(&mut b, r.arm());
+        b.enable().unwrap();
+        let home = b.read_state().unwrap().q;
+        let turned = |deg: f64| {
+            let mut q = home.clone();
+            q[0] += deg.to_radians();
+            q
+        };
+        b.command_limited(&turned(10.0), &turned(20.0)).unwrap();
+        let go_on = |b: &mut FeetechBackend, times: usize| {
+            for _ in 0..times {
+                b.step(0.01).unwrap();
+                b.read_state().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let run = |b: &mut FeetechBackend, r: &Recorder| {
+            until("the arm to be heard", || {
+                b.read_state().unwrap();
+                r.health().silent().next().is_none() && r.health().commanded
+            });
+            r.start("turn").unwrap();
+            go_on(b, 40);
+        };
+        run(&mut b, &r);
+        // (the arm goes on being read while the take ends)
+        let take = std::thread::scope(|s| {
+            let end = s.spawn(|| r.stop().unwrap());
+            go_on(&mut b, 40);
+            end.join().unwrap()
+        });
+        assert_eq!(take.faults, vec![]);
+        r.keep(take.id, false).unwrap();
+        until("the episode", || r.episodes() == 1);
+
+        run(&mut b, &r);
+        b.release_torque().unwrap();
+        b.read_state().unwrap();
+        let limp = r.stop().unwrap();
+        assert!(limp.faults[0].what.contains("switched off"), "{limp:?}");
+        r.close().unwrap();
+
+        let set = caliper_dataset::DatasetReader::open(&root).unwrap();
+        let ep = set.read_episode(0).unwrap();
+        let first = |name: &str| ep.features[name][0][0];
+        let state = ep.features["observation.state"].last().unwrap()[0];
+        // (a step of the servo is 0.09 degrees)
+        let asked = first("caliper.requested") - first("action");
+        assert!((asked - 10.0).abs() < 0.2, "{asked}");
+        assert!((state - first("action")).abs() < 1.0, "{state}");
+
+        // what the doctor has to say is told, not its small talk
+        let all = caliper_dataset::analyze(&root, AnalyzeOptions::default()).unwrap();
+        let loud = |s: &Severity| *s != Severity::Info;
+        assert!(all.findings.iter().any(|f| loud(&f.severity)));
+        let told: Vec<String> = notes_on(&root).into_iter().map(|n| n.code).collect();
+        for f in &all.findings {
+            let outlier = f.code == "D018" || f.code == "D019";
+            let tell = loud(&f.severity) || outlier;
+            assert_eq!(told.contains(&f.code), tell, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn a_camera_that_was_unplugged_is_opened_again() {
+        let info = caliper_camera::list_virtual().remove(0);
+        let format = info.formats[0];
+        let faults = [VirtualFault::DieAfter { frames: 3 }];
+        let first = VirtualCamera::open(&info.id, format, &faults).unwrap();
+        let shared = Arc::new(Shared::default());
+        let theirs = shared.clone();
+        let t = std::thread::spawn(move || read(&info.id, format, Box::new(first), &theirs));
+        // (the first one gives three)
+        until("pictures again", || lock(&shared.picture).0 > 6);
+        assert_eq!(*lock(&shared.error), None);
+        shared.stop.store(true, Relaxed);
+        t.join().unwrap();
+    }
 }

@@ -112,6 +112,19 @@ describe("the leader in the Arm card", () => {
     expect(S.hwFollowToggle).toHaveBeenCalledTimes(2);
     press("f", host.querySelector("input[type=range]")!);
     expect(S.hwFollowToggle).toHaveBeenCalledTimes(3);
+    // behind a palette, F still switches it off, never on
+    const palette = document.createElement("div");
+    palette.className = "cmdk-backdrop";
+    host.append(palette);
+    press("f");
+    expect(S.hwFollowToggle).toHaveBeenCalledTimes(4);
+    S.hwFollowOn = false;
+    render();
+    press("f");
+    expect(S.hwFollowToggle).toHaveBeenCalledTimes(4);
+    palette.remove();
+    press("f");
+    expect(S.hwFollowToggle).toHaveBeenCalledTimes(5);
   });
 
   it("offers no Follow while the leader cannot be moved, and says why", () => {

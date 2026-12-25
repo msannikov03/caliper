@@ -622,10 +622,7 @@ function flush(get: Get, set: Set): void {
         ...(get().hwArmPlanning && !ev!.jog ? { hwArmPlanning: null } : {}),
         _reqId: get()._reqId + 1,
       });
-      if (ended) {
-        void get().hwRunReportFetch(rp.id);
-        void get().recRunEnded();
-      }
+      if (ended) void get().hwRunReportFetch(rp.id);
       const now = performance.now();
       if (now - lastAnalyze >= ANALYZE_EVERY_MS) {
         lastAnalyze = now;
@@ -1035,19 +1032,20 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         // without one the arm does not move
         if (get().recRuns && recordedHold !== hold) {
           recordedHold = hold;
-          if (!(await get().recRunBegins())) {
-            note(get().recError ?? "the take could not begin");
-            return false;
-          }
+          const take = await get().recRunBegins(hold);
+          if (take === "refused") note(get().recError ?? "the take could not begin");
+          if (take !== "go") return false;
         }
         const on = await invoke<boolean>("hw_run", { sessionId: sid, hold, id: plan.id });
         if (on === true) note(null);
+        else void get().recRunEnded(hold); // let go of before the arm heard of it
         return still(get, sid) && on === true;
       } catch (e) {
         // a reply for a plan since replaced, or an older hold, is not said
         // (nothing would clear it)
         if (!older() && still(get, sid) && get().hwRunPlan?.id === plan.id) set({ hwError: String(e) });
         note(String(e));
+        void get().recRunEnded(hold);
         return false;
       }
     },
@@ -1081,6 +1079,8 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     },
 
     hwJogRelease(hold) {
+      // however a hold ends, it ends here: with it, the take it began
+      void get().recRunEnded(hold);
       const sid = get().hw?.sessionId;
       if (sid === undefined) return;
       // a release lost on the way is covered by the heartbeat: the press dies

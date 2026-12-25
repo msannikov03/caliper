@@ -251,7 +251,7 @@ impl Recorder {
     ///
     /// Takes left over from last time (kept but not yet saved, never decided
     /// on, or cut off by a crash) are in [`takes`](Self::takes) again.
-    pub fn open(config: Config) -> Result<Self, Error> {
+    pub fn open(mut config: Config) -> Result<Self, Error> {
         config.check()?;
         let takes_dir = takes_dir(&config.root)?;
         fs::create_dir_all(&takes_dir)?;
@@ -261,9 +261,7 @@ impl Recorder {
             return Err(Error::Busy(config.root.clone()));
         }
 
-        let session = Session::begin(&config.cameras, &config.same, &config.notes);
         let sessions = session::read(&config.root)?;
-        session::refuse_other(&sessions, &session)?;
         let mut found = Vec::new();
         for entry in fs::read_dir(&takes_dir)? {
             let dir = entry?.path();
@@ -272,6 +270,15 @@ impl Recorder {
                 found.push((id, take::read_info(&dir), dir));
             }
         }
+        // the same cameras named in another order are the same cameras
+        let takes = found.iter().filter_map(|(_, info, _)| info.as_ref().ok());
+        let before = sessions.last().or(takes.map(|i| &i.session).next());
+        if let Some(was) = before {
+            let place = |c: &CameraSpec| was.cameras.iter().position(|w| w.name == c.name);
+            config.cameras.sort_by_key(place);
+        }
+        let session = Session::begin(&config.cameras, &config.same, &config.notes);
+        session::refuse_other(&sessions, &session)?;
         let saving = |(_, info, _): &(u64, Result<TakeInfo, Error>, PathBuf)| {
             info.as_ref().is_ok_and(|i| i.stage == Stage::Saving)
         };
@@ -298,7 +305,10 @@ impl Recorder {
             takes.insert(id, leftover(&config, &dir, info, id));
         }
         let shared = Arc::new(Mutex::new(Shared {
-            next: takes.keys().next_back().map_or(1, |id| id + 1),
+            next: takes
+                .keys()
+                .next_back()
+                .map_or(1, |id| id.saturating_add(1)),
             takes,
             health: Health::default(),
             episodes,
@@ -320,6 +330,7 @@ impl Recorder {
                 config: config.clone(),
                 takes_dir: takes_dir.clone(),
                 shared: shared.clone(),
+                videos: Vec::new(),
             };
             std::thread::Builder::new()
                 .name("caliper-save".into())
@@ -481,6 +492,7 @@ impl Recorder {
     /// Make a take an episode, in the background; see its [`State`]. A bad one
     /// is refused unless `even_if_bad`; one without a single row always is.
     pub fn keep(&self, id: u64, even_if_bad: bool) -> Result<(), Error> {
+        self.settle();
         let mut shared = lock(&self.shared);
         let take = decided(&mut shared, id)?;
         if take.rows == 0 {
@@ -504,6 +516,7 @@ impl Recorder {
 
     /// Throw a take away, for good.
     pub fn discard(&self, id: u64) -> Result<(), Error> {
+        self.settle();
         let mut shared = lock(&self.shared);
         decided(&mut shared, id)?;
         fs::remove_dir_all(take_dir(&self.takes_dir, id))?;
@@ -682,7 +695,7 @@ fn is_episode(
     };
     let data = DatasetReader::open(root)?.read_episode(episode)?;
     let first = data.features.get(TIMING).and_then(|t| t.first());
-    Ok(first.is_some_and(|t| t[..2] == [session as f32, id as f32]))
+    Ok(first.is_some_and(|t| t.starts_with(&[session as f32, id as f32])))
 }
 
 /// The dataset to go on with, or `None`: a new one is made with its first
@@ -731,8 +744,9 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
         .collect();
     let mut rates = Rates::new();
     let mut take: Option<Box<TakeWriter>> = None;
-    // when the take is to end, once everything from before that is here
-    let mut stop: Option<Stamp> = None;
+    // when the take is to end, once everything from before that is here, and how
+    // long to wait for that
+    let mut stop: Option<(Stamp, Stamp)> = None;
     // per source, how far it has got
     let mut seen = vec![0; 1 + cameras.len()];
     let mut lost = line.lost();
@@ -784,7 +798,11 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
                 take = Some(w);
                 stop = None;
             }
-            Ok(Message::Order(Order::Stop { at })) => stop = stop.or(Some(at)),
+            Ok(Message::Order(Order::Stop { at })) => {
+                // (from now: if the disk stalled, the last words are still in
+                // the queue behind this)
+                stop = stop.or(Some((at, now + LAST_WORDS)));
+            }
             Err(RecvTimeoutError::Disconnected) => left = 0,
             Err(RecvTimeoutError::Timeout) => {
                 if ending {
@@ -805,8 +823,8 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
             }
             return;
         }
-        if let Some(at) = stop
-            && (seen.iter().all(|t| *t >= at) || now > at + LAST_WORDS)
+        if let Some((at, until)) = stop
+            && (seen.iter().all(|t| *t >= at) || now > until)
             && let Some(mut w) = take.take()
         {
             stop = None;
@@ -915,6 +933,8 @@ struct Saver {
     config: Config,
     takes_dir: PathBuf,
     shared: Arc<Mutex<Shared>>,
+    /// The videos of the episode being saved.
+    videos: Vec<PathBuf>,
 }
 
 impl Saver {
@@ -925,6 +945,11 @@ impl Saver {
                 Err(e) => {
                     if let Some(w) = &mut self.writer {
                         w.discard_buffered();
+                    }
+                    // no episode points at them, and the take still has all of it
+                    for video in &self.videos {
+                        let _ = fs::remove_file(video);
+                        let _ = fs::remove_file(encode::unfinished(video));
                     }
                     State::Failed { why: e.to_string() }
                 }
@@ -950,6 +975,7 @@ impl Saver {
     /// One take into the dataset. Whatever is killed on the way, the take is
     /// still whole in its folder until the episode is on disk.
     fn save(&mut self, id: u64) -> Result<usize, Error> {
+        self.videos.clear();
         let dir = take_dir(&self.takes_dir, id);
         let mut info = take::read_info(&dir)?;
         let (events, aligned) = rows_of(&self.config, &dir, &info)?;
@@ -982,6 +1008,7 @@ impl Saver {
                 chunk,
                 file,
             )?);
+            self.videos.push(path.clone());
             let mut pictures = Pictures::open(&dir, &camera.name)?;
             let jpegs = aligned
                 .rows
@@ -1092,6 +1119,28 @@ mod tests {
             r.discard(next).unwrap();
             assert_eq!(r.start("pick").unwrap(), next + 1);
             assert!(r.takes().iter().all(|t| t.id != next));
+        });
+    }
+
+    #[test]
+    fn a_disk_that_stalls_as_the_take_ends_does_not_spoil_it() {
+        let r = Recorder::open(config(&folder("stall").join("set"))).unwrap();
+        with_arm(&r, || {
+            r.start("pick").unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            // the logger waits here as it would for a disk, longer than the
+            // sources are given for their last words
+            let held = lock(&r.shared);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(r.line.order(Order::Stop { at: r.line.now() }));
+            std::thread::sleep(Duration::from_nanos(LAST_WORDS + LAST_WORDS / 4));
+            drop(held);
+            let begun = Instant::now();
+            while r.takes()[0].state != State::Waiting {
+                assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", r.takes());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(r.takes()[0].faults, vec![]);
         });
     }
 

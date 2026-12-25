@@ -301,9 +301,12 @@ impl PartialEq for FactsOut {
     }
 }
 
-/// The recorder's end of the arm.
+/// The recorder's end of the arm, and the calibration its dataset is tied to.
 #[derive(Clone)]
-pub(crate) struct Tap(pub(crate) caliper_record::ArmTap);
+pub(crate) struct Tap(
+    pub(crate) caliper_record::ArmTap,
+    pub(crate) serde_json::Value,
+);
 
 impl PartialEq for Tap {
     // as [`PoseOut`]
@@ -728,7 +731,6 @@ fn run<E: HwEmitter>(
                     // a motor known to have let go (an overload trip): no goal
                     // drives it on again
                     link.jog_tick(now.duration_since(jog_at).as_secs_f64(), q, all_hold(&off));
-                    link.spoil_on_latch();
                     jog_at = now;
                 }
                 let hz = rate.tick(Instant::now());
@@ -2712,8 +2714,11 @@ mod tests {
             }],
         };
         crate::rec::open_dataset(&state, req()).unwrap();
-        assert!(crate::rec::open_dataset(&state, req()).is_err());
+        let e = crate::rec::open_dataset(&state, req()).unwrap_err();
+        assert!(e.contains("close it first"), "{e}");
         assert!(crate::rec::start_camera(&state, camera.id.clone(), format).is_err());
+        assert!(crate::rec::stop_camera(&state, &camera.id).is_err());
+        let first = crate::rec::status(&state.rec).dataset.unwrap().id;
         let wait = |what: &str, f: &dyn Fn(&crate::rec::RecStatusDto) -> bool| {
             let begun = Instant::now();
             while !f(&crate::rec::status(&state.rec)) {
@@ -2731,7 +2736,8 @@ mod tests {
             &caliper_record::Recorder,
         )
             -> Result<Option<caliper_record::Take>, caliper_record::Error>| {
-            crate::rec::with(&state, f)
+            let id = crate::rec::status(&state.rec).dataset.unwrap().id;
+            crate::rec::with(&state, id, f)
         };
 
         // limp, there is no action to record; the calibration stays as it is
@@ -2739,6 +2745,13 @@ mod tests {
         assert!(e.contains("holds no goal"), "{e}");
         let e = ask(&state, Some(sid), HwRequest::CalibrateStart).unwrap_err();
         assert!(e.contains("close the dataset first"), "{e}");
+        // nor is another one's tap taken: what is written would not be this arm's
+        let mut other = arm_facts_of(&state, sid).unwrap().calibration;
+        other["shoulder_pan"]["homing_offset"] = serde_json::json!(1234);
+        let arm = crate::rec::with(&state, first, |r| Ok(r.arm())).unwrap();
+        let tap = Some(Tap(arm, other));
+        let e = ask(&state, Some(sid), HwRequest::Record { tap }).unwrap_err();
+        assert!(e.contains("calibrated meanwhile"), "{e}");
 
         ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
         out.until("a jog ready", |s| s.enabled && s.jog.is_some());
@@ -2772,9 +2785,60 @@ mod tests {
         assert!(rec(&|r| r.keep(bad.id, false).map(|()| None)).is_err());
         let takes = rec(&|r| Ok(r.takes().into_iter().next())).unwrap().unwrap();
         assert_eq!(takes.state, State::Saved { episode: 0 });
-        crate::rec::close_dataset(&state).unwrap();
-        // closed, the arm is free to be calibrated again
+
+        // nor is a joint that ran into something
         ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |s| s.enabled && s.jog.is_some());
+        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        let arm = state.hw_virtual.lock().unwrap().as_ref().unwrap().0.clone();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        let pan = HwRequest::Jog {
+            hold: 20,
+            joint: 0,
+            dir: 1,
+        };
+        let begun = Instant::now();
+        while ask(&state, Some(sid), pan.clone()).is_ok() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "never latched");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let bad = rec(&|r| r.stop().map(Some)).unwrap().unwrap();
+        let what = &bad.faults[0].what;
+        assert!(what.contains("held where it was: joint 1"), "{bad:?}");
+        // kept all the same, and closed at once: whoever closes it (the button,
+        // quitting) goes on only when it is saved
+        rec(&|r| r.keep(bad.id, true).map(|()| None)).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| crate::rec::close_dataset(&state).unwrap());
+            std::thread::sleep(Duration::from_millis(30));
+            crate::rec::close_dataset(&state).unwrap();
+            let set = caliper_dataset::DatasetReader::open(&root).unwrap();
+            assert_eq!(set.info().total_episodes, 2);
+        });
+
+        // gone on with: what is in it is not news, and another camera under the
+        // same name is another dataset
+        crate::rec::open_dataset(&state, req()).unwrap();
+        let v = json(&crate::rec::status(&state.rec));
+        assert_eq!(
+            (&v["dataset"]["checked"], &v["dataset"]["episodes"]),
+            (&2.into(), &2.into())
+        );
+        // what was meant for the opening before does nothing to this one
+        let e = crate::rec::with(&state, first, |r| r.start("wave")).unwrap_err();
+        assert!(e.contains("not open any more"), "{e}");
+        crate::rec::close_dataset(&state).unwrap();
+        let another = caliper_camera::list_virtual().remove(1);
+        crate::rec::start_camera(&state, another.id.clone(), another.formats[0]).unwrap();
+        let mut other = req();
+        other.cameras[0].id = another.id;
+        let e = crate::rec::open_dataset(&state, other).unwrap_err();
+        assert!(e.contains("cameras.front"), "{e}");
+        // no dataset is open, so nothing is tied to this calibration
+        ask(&state, Some(sid), HwRequest::TorqueOff).unwrap();
+        ask(&state, Some(sid), HwRequest::CalibrateStart).unwrap();
+        ask(&state, Some(sid), HwRequest::CalibrateCancel).unwrap();
 
         let set = caliper_dataset::DatasetReader::open(&root).unwrap();
         let ep = set.read_episode(0).unwrap();
@@ -2850,7 +2914,7 @@ mod tests {
         };
         crate::rec::open_dataset(&state, req).unwrap();
         let rec = |f: &dyn Fn(&caliper_record::Recorder) -> Result<(), caliper_record::Error>| {
-            crate::rec::with(&state, f).unwrap()
+            in_set(&state, f).unwrap()
         };
         let done = AtomicBool::new(false);
         let take = std::thread::scope(|scope| {
@@ -2883,7 +2947,7 @@ mod tests {
                 rec(&|r| r.start("follow").map(drop));
                 leader.pose([40.0, 0.0, 0.0, 0.0, 0.0, 20.0]);
                 std::thread::sleep(Duration::from_millis(2200));
-                crate::rec::with(state, |r| r.stop())
+                in_set(state, |r| r.stop())
             };
             let take = steps();
             done.store(true, Ordering::Relaxed);
@@ -2961,7 +3025,7 @@ mod tests {
         };
         crate::rec::open_dataset(&state, req).unwrap();
         out.until("the recorder to hear the arm", |_| {
-            crate::rec::with(&state, |r| Ok(r.health().commanded)).unwrap()
+            in_set(&state, |r| Ok(r.health().commanded)).unwrap()
         });
         let press = || {
             let press = HwRequest::Follow {
@@ -2972,7 +3036,7 @@ mod tests {
             ask(&state, Some(sid), press)
         };
         press().unwrap();
-        crate::rec::with(&state, |r| r.start("follow").map(drop)).unwrap();
+        in_set(&state, |r| r.start("follow").map(drop)).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         press().unwrap();
         leader.arm.set_plugged(0, false);
@@ -2986,10 +3050,19 @@ mod tests {
         });
         let why = ended.leader.unwrap().ended.unwrap();
         assert!(why.starts_with("leader: nothing came from it"), "{why}");
-        let take = crate::rec::with(&state, |r| r.stop()).unwrap();
+        let take = in_set(&state, |r| r.stop()).unwrap();
         assert!(take.faults.iter().any(|f| f.what == why), "{take:?}");
         crate::rec::close_dataset(&state).unwrap();
         disconnect(&state).unwrap();
+    }
+
+    /// Something done in the open dataset.
+    fn in_set<T>(
+        state: &AppState,
+        f: impl FnOnce(&caliper_record::Recorder) -> Result<T, caliper_record::Error>,
+    ) -> Result<T, String> {
+        let id = crate::rec::status(&state.rec).dataset.unwrap().id;
+        crate::rec::with(state, id, f)
     }
 
     #[test]

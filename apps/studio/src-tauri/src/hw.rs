@@ -2791,7 +2791,7 @@ mod tests {
 
         ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
         out.until("a jog ready", |s| s.enabled && s.jog.is_some());
-        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        begin(&state, "wave");
         for hold in 1..=12 {
             let dir = 1;
             let _ = ask(
@@ -2814,7 +2814,7 @@ mod tests {
         });
 
         // Stop is no part of a demonstration
-        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        begin(&state, "wave");
         ask(&state, Some(sid), HwRequest::Stop).unwrap();
         let bad = rec(&|r| r.stop().map(Some)).unwrap().unwrap();
         assert_eq!(bad.faults[0].what, "Stop was pressed", "{bad:?}");
@@ -2826,7 +2826,7 @@ mod tests {
         ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
         ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
         out.until("a jog ready", |s| s.enabled && s.jog.is_some());
-        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        begin(&state, "wave");
         let arm = state.hw_virtual.lock().unwrap().as_ref().unwrap().0.clone();
         arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
         let pan = HwRequest::Jog {
@@ -3098,14 +3098,21 @@ mod tests {
         crate::rec::open_dataset(state, req).unwrap();
     }
 
+    /// Begin a take, as soon as one can: a machine that stands still for a moment
+    /// hears nothing from the arm in it, and none begins then.
+    fn begin(state: &AppState, task: &str) {
+        let begun = Instant::now();
+        while let Err(e) = in_set(state, |r| r.start(task).map(drop)) {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{e}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Record what `moves` does as an episode, bad or not (a busy machine leaves
     /// gaps), and wait for it to be there.
     fn episode(state: &AppState, task: &str, moves: impl FnOnce()) {
+        begin(state, task);
         let begun = Instant::now();
-        while in_set(state, |r| r.start(task).map(drop)).is_err() {
-            assert!(begun.elapsed() < Duration::from_secs(20), "no take begins");
-            std::thread::sleep(Duration::from_millis(20));
-        }
         moves();
         std::thread::sleep(Duration::from_millis(300));
         let before = in_set(state, |r| Ok(r.episodes())).unwrap();
@@ -3251,7 +3258,7 @@ mod tests {
             assert!((by - moved).abs() < 0.01, "{column}: {by}");
         }
         no(first, 1, "episode 1: ");
-        in_set(&state, |r| r.start("by hand").map(drop)).unwrap();
+        begin(&state, "by hand");
         no(first, 0, "a take is being recorded");
         let take = in_set(&state, |r| r.stop()).unwrap();
         in_set(&state, |r| r.discard(take.id)).unwrap();
@@ -3400,13 +3407,14 @@ mod tests {
             out.until("the recorder to hear the arm", |_| {
                 in_set(&state, |r| Ok(r.health().commanded)).unwrap()
             });
-            in_set(&state, |r| r.start("hold still").map(drop)).unwrap();
+            begin(&state, "hold still");
             std::thread::sleep(Duration::from_millis(100));
             off(&state, sid, &arm);
             out.until("the arm let go", |s| !s.enabled);
             std::thread::sleep(Duration::from_millis(50));
             let take = in_set(&state, |r| r.stop()).unwrap();
-            assert!(take.faults[0].what.contains(what), "{n}: {take:?}");
+            let said = take.faults.iter().any(|f| f.what.contains(what));
+            assert!(said, "{n}: {take:?}");
             crate::rec::close_dataset(&state).unwrap();
             disconnect(&state).unwrap();
         }

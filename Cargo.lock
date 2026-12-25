@@ -872,6 +872,7 @@ dependencies = [
  "caliper-collision",
  "caliper-dataset",
  "caliper-doctor",
+ "caliper-policy",
  "caliper-robotics",
  "caliper-sim-mujoco",
  "clap",
@@ -1023,6 +1024,16 @@ dependencies = [
  "caliper-spatial",
  "criterion",
  "nalgebra",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "caliper-policy"
+version = "0.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.18",
 ]
 
@@ -5342,6 +5353,7 @@ dependencies = [
  "caliper-collision",
  "caliper-dataset",
  "caliper-doctor",
+ "caliper-policy",
  "caliper-record",
  "caliper-robotics",
  "caliper-sim-mujoco",

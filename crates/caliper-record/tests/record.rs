@@ -3,8 +3,8 @@
 
 use caliper_camera::{Camera, Format, VirtualCamera, VirtualFault, read_number};
 use caliper_dataset::{AnalyzeOptions, DatasetReader, Severity, analyze};
-use caliper_record::{CameraSpec, Config, Error, Limits, Recorder, State, Take};
-use serde_json::json;
+use caliper_record::{CameraSpec, Config, Error, Limits, Recorder, State, Take, drivers};
+use serde_json::{Value, json};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -377,6 +377,58 @@ fn an_arm_that_only_holds_records_the_goal_it_had_before_the_take() {
     let ep = DatasetReader::open(&root).unwrap().read_episode(0).unwrap();
     assert!(ep.len() > 5);
     assert!(ep.features["action"].iter().all(|a| *a == [7.0, 8.0]));
+}
+
+#[test]
+fn every_row_says_who_asked_for_its_action() {
+    let root = folder("drivers").join("set");
+    let r = Recorder::open(config(&root, &[])).unwrap();
+    let rig = Rig::new(&r, &[]);
+    rig.goals_on.store(false, Relaxed);
+    std::thread::sleep(Duration::from_millis(50));
+    let arm = r.arm();
+    // each driver's goals are its own number
+    let drive = |who: &Value, n: f32| {
+        for _ in 0..20 {
+            arm.driver(who);
+            arm.goal(Instant::now(), &[n; 2], &[n; 2]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let (policy, leader) = (
+        json!({"by": "policy", "print": "ab12"}),
+        json!({"by": "leader"}),
+    );
+    // nobody said: nothing is written
+    let plain = record(&r, "pick", 0.3);
+    drive(&policy, 1.0);
+    // it drove before the take began, and is taken over in it, twice
+    let id = r.start("pick").unwrap();
+    drive(&policy, 1.0);
+    drive(&leader, 2.0);
+    drive(&policy, 1.0);
+    drive(&leader, 2.0);
+    let take = r.stop().unwrap();
+    assert_eq!((take.id, &take.faults), (id, &vec![]));
+    for t in [plain.id, id] {
+        r.keep(t, false).unwrap();
+        saved(&r, t);
+    }
+    let all = drivers::read(&root).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    let ep = DatasetReader::open(&root).unwrap().read_episode(1).unwrap();
+    let timing = &ep.features["caliper.timing"][0];
+    let named = (all[0].session as f32, all[0].take as f32);
+    assert_eq!(named, (timing[0], timing[1]));
+    let said = &all[0].drivers;
+    let who: Vec<&Value> = said.iter().map(|f| &f.driver).collect();
+    assert_eq!(who, [&policy, &leader, &policy, &leader]);
+    assert_eq!(said[0].row, 0);
+    for (row, action) in ep.features["action"].iter().enumerate() {
+        let from = said.iter().rfind(|f| f.row <= row).unwrap();
+        let is = if from.driver == policy { 1.0 } else { 2.0 };
+        assert_eq!(action[0], is, "row {row} of {said:?}");
+    }
 }
 
 #[test]

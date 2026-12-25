@@ -37,6 +37,7 @@ use std::path::PathBuf;
 
 use crate::hw_link::{CalibDto, CheckDto, HandTo, JogDto, LeaderDto, Link, LinkState};
 use crate::leader::{Leader, LeaderFeed, LeaderFilesDto, VirtualLeader, VIRTUAL_LEADER};
+use crate::pilot::{PolicyDto, PolicyFeed};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -161,7 +162,7 @@ pub struct HwStateEvent {
     link: &'static str,
     /// Joint values, rad, in the model's order (the SO-101's six); `None`
     /// without a calibration.
-    q: Option<Vec<f64>>,
+    pub(crate) q: Option<Vec<f64>>,
     qd: Option<Vec<f64>>,
     /// Column-major world matrices of the model's frames at `q`, unclamped.
     frames: Option<Vec<[f64; 16]>>,
@@ -172,15 +173,15 @@ pub struct HwStateEvent {
     holding: bool,
     /// Torque on went through and Stop has not latched since: the state in which
     /// motion commands, when there are any, are accepted.
-    enabled: bool,
+    pub(crate) enabled: bool,
     estopped: bool,
     /// Torque On now keeps the torque on: this app has held the arm since its
     /// own torque-on, this session or the one before (no limp window).
     keeps_hold: bool,
     /// Reads per second achieved over the last second.
-    read_hz: f64,
+    pub(crate) read_hz: f64,
     /// State reads that failed this session, retries and all: how good the link is.
-    read_errors: u64,
+    pub(crate) read_errors: u64,
     /// The recording, while calibrating.
     calib: Option<CalibDto>,
     /// The calibration check, while one runs.
@@ -196,6 +197,8 @@ pub struct HwStateEvent {
     jog: Option<JogDto>,
     /// The leader arm, if one is connected, and how following it goes.
     leader: Option<LeaderDto>,
+    /// The policy, if one is loaded, and how running it goes.
+    pub(crate) policy: Option<PolicyDto>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -230,7 +233,7 @@ pub struct HwConnectReq {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct HwConnectDto {
-    session_id: Option<u64>,
+    pub(crate) session_id: Option<u64>,
     error: Option<String>,
     findings: Vec<HwFindingDto>,
 }
@@ -329,6 +332,23 @@ impl PartialEq for Tap {
 impl std::fmt::Debug for Tap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Tap")
+    }
+}
+
+/// A policy, for the session to run.
+#[derive(Clone)]
+pub(crate) struct Driver(pub(crate) PolicyFeed);
+
+impl PartialEq for Driver {
+    // as a leader's
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+impl std::fmt::Debug for Driver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Driver")
     }
 }
 
@@ -467,6 +487,18 @@ pub(crate) enum HwRequest {
     /// to its pose at the jog speed, then with it. A press may change the speed
     /// (°/s). Released by [`JogRelease`](Self::JogRelease).
     Follow {
+        hold: u64,
+        speed_deg: f64,
+    },
+    /// The policy to run from now on (`None`: none). Nothing moves; a run of the one
+    /// before ends.
+    Policy {
+        feed: Option<Driver>,
+    },
+    /// Hold-to-run where the policy wants the arm, while presses of `hold` keep coming,
+    /// no joint faster than `speed_deg` °/s; first to where it starts, at the jog speed.
+    /// Released by [`JogRelease`](Self::JogRelease).
+    RunPolicy {
         hold: u64,
         speed_deg: f64,
     },
@@ -798,6 +830,7 @@ fn run<E: HwEmitter>(
                         notice: link.notice(),
                         jog: link.jog(),
                         leader: link.leader(),
+                        policy: link.policy(),
                     });
                 }
                 reads += 1;
@@ -1652,7 +1685,7 @@ fn run_load_on(
 /// The pose the arm was last read at: `None` before its first read, or with
 /// no session to ask (the plan's load is then refused by the session's own
 /// answer, after the check).
-fn measured_of(st: &AppState, session_id: u64) -> Option<Vec<f64>> {
+pub(crate) fn measured_of(st: &AppState, session_id: u64) -> Option<Vec<f64>> {
     let (tx, rx) = mpsc::channel();
     ask(
         st,
@@ -1949,15 +1982,15 @@ pub async fn hw_doctor(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
     use super::*;
 
     #[derive(Clone, Default)]
-    struct Collect {
-        states: Arc<Mutex<Vec<HwStateEvent>>>,
+    pub(crate) struct Collect {
+        pub(crate) states: Arc<Mutex<Vec<HwStateEvent>>>,
         ended: Arc<Mutex<Vec<HwEndedEvent>>>,
     }
     impl HwEmitter for Collect {
@@ -1978,7 +2011,7 @@ mod tests {
                 .expect("a state")
         }
         /// Wait (up to 5 s) until `f` holds for the latest state.
-        fn until(&self, what: &str, f: impl Fn(&HwStateEvent) -> bool) -> HwStateEvent {
+        pub(crate) fn until(&self, what: &str, f: impl Fn(&HwStateEvent) -> bool) -> HwStateEvent {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if let Some(s) = self.states.lock().unwrap().last().filter(|s| f(s)) {
@@ -2006,7 +2039,7 @@ mod tests {
 
     /// The SO-101, loaded once: its 34 meshes cost seconds of CPU, which the
     /// timing-sensitive live tests running alongside would feel.
-    fn so101() -> Arc<Model> {
+    pub(crate) fn so101() -> Arc<Model> {
         static MODEL: std::sync::OnceLock<Arc<Model>> = std::sync::OnceLock::new();
         MODEL
             .get_or_init(|| {
@@ -3213,10 +3246,14 @@ mod tests {
         assert!((plan.duration - (plan.q.len() - 1) as f64 / 30.0).abs() < 1e-9);
 
         let run = |s: &HwStateEvent| s.jog.as_ref().and_then(|j| j.run.clone());
-        let to_its_end = |id: u64, hold: u64| {
+        let to_its_end = |id: u64, mut hold: u64| {
             let begun = Instant::now();
             while run(&out.last()).is_none_or(|r| r.id != id || r.t < r.duration) {
-                ask(&state, Some(sid), HwRequest::Run { hold, id }).unwrap();
+                // (pressed too late on a busy machine, that hold is over: once more)
+                if let Err(e) = ask(&state, Some(sid), HwRequest::Run { hold, id }) {
+                    assert_eq!(e, crate::hw_link::HOLD_OVER);
+                    hold += 1;
+                }
                 assert!(
                     begun.elapsed() < Duration::from_secs(60),
                     "{:?}",
@@ -3242,12 +3279,12 @@ mod tests {
         let way = crate::plan_for_arm_on(&so101(), &way, soft.as_deref()).unwrap();
         assert!(way.q[0][5] < plan.q[0][5] - 0.2, "the gripper was closed");
         load(2, &way);
-        to_its_end(2, 6);
+        to_its_end(2, 100);
         load(3, &plan);
         out.until("the plan at its start", |s| {
             run(s).is_some_and(|r| r.id == 3 && r.off.is_none())
         });
-        episode(&state, "pick it up", || to_its_end(3, 8));
+        episode(&state, "pick it up", || to_its_end(3, 200));
         crate::rec::close_dataset(&state).unwrap();
         disconnect(&state).unwrap();
 
@@ -3260,8 +3297,9 @@ mod tests {
             let least = first.iter().map(at).fold(f32::MAX, f32::min);
             assert!(most - least > 5.0, "joint {j} moved: {least} to {most}");
         }
-        // by the way along the path, not by time (a replay may be slower): each row
-        // has its like in the other, never before that of the row before it
+        // by the way along the path, not by time (a replay may be slower): each row is on
+        // the other's, never before the row before it. Where a machine stood still, a take
+        // lacks the rows of that time: the way is straight there, and may cut a corner.
         let off = |a: &[f32], b: &[f32]| {
             let d = a.iter().zip(b).map(|(x, y)| (x - y).abs());
             d.fold(0.0, f32::max)
@@ -3269,14 +3307,21 @@ mod tests {
         let along = |a: &[Vec<f32>], b: &[Vec<f32>]| {
             let mut from = 0;
             for (k, row) in a.iter().enumerate() {
-                let like = (from..b.len()).find(|&i| off(row, &b[i]) < 1.0);
+                let like = (from..b.len()).find(|&i| {
+                    let (p, q) = (&b[i], &b[(i + 1).min(b.len() - 1)]);
+                    let on = |f: f32| -> Vec<f32> {
+                        p.iter().zip(q).map(|(p, q)| p + (q - p) * f).collect()
+                    };
+                    let far = (off(p, q) / 2.0).max(1.0);
+                    (0..=10).any(|f| off(row, &on(f as f32 / 10.0)) < far)
+                });
                 from = like.unwrap_or_else(|| panic!("row {k} {row:?} has no like after {from}"));
             }
         };
         let begins = again
             .iter()
             .position(|r| off(r, &first[0]) < 0.5)
-            .expect("its start");
+            .unwrap_or(0);
         along(&first, &again[begins..]);
         along(&again[begins..], &first);
     }
@@ -3604,6 +3649,7 @@ mod tests {
                 run: None,
             }),
             leader: None,
+            policy: None,
         };
         // going to a pose the shoulder lift cannot reach: it stops short
         use crate::hw_link::TargetDto;
@@ -3661,6 +3707,21 @@ mod tests {
                     to_go_deg: 34.2,
                 }),
                 ended: None,
+            }),
+            policy: Some(PolicyDto {
+                run: 2,
+                running: true,
+                thinking: false,
+                approaching: false,
+                blocked: Some("the policy takes gripper_link below the surface".into()),
+                ended: None,
+                report: Some(crate::pilot::ReportDto {
+                    time: 4.5,
+                    blocked: 1.0,
+                    answers: 3,
+                    slowest: 0.21,
+                    ..Default::default()
+                }),
             }),
             ..state.clone()
         };

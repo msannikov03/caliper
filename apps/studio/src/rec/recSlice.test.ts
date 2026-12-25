@@ -340,6 +340,33 @@ describe("every run a take", () => {
       await over;
     }
   });
+  it("a policy's take has its own task, whatever plan is there", async () => {
+    S.recSetRuns(true);
+    S.recTask = "wipe";
+    S.hwRunPlan = { traj: { kind: "replay", episode: { index: 2, task: "pick" }, then: {} } } as never;
+    for (const [task, is] of [["put it in the bowl ", "put it in the bowl"], ["", "wipe"]]) {
+      calls.length = 0;
+      await S.recRunBegins(1, { task });
+      expect(calls[0]).toMatchObject({ cmd: "rec_start", args: { task: is } });
+      const over = S.recRunEnded(1);
+      await vi.advanceTimersByTimeAsync(300);
+      await over;
+    }
+  });
+  it("a policy's take goes on while a person follows it up at the leader", async () => {
+    S.recSetRuns(true);
+    await S.recRunBegins(1, { task: "" });
+    S.hwFollowOn = true; // Follow took over: the hold of Run is over
+    const over = [S.recRunEnded(1), S.recRunEnded(1)];
+    await vi.advanceTimersByTimeAsync(300);
+    await Promise.all(over);
+    expect(did()).toEqual(["rec_start"]);
+    S.hwFollowOn = false;
+    const ended = S.recRunEnded(2); // Follow's hold
+    await vi.advanceTimersByTimeAsync(300);
+    await ended;
+    expect(did()).toEqual(["rec_start", "rec_stop"]);
+  });
   it("leaves a take begun by hand to the hand", async () => {
     S.recSetRuns(true);
     await S.recStart();

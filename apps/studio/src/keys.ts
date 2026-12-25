@@ -12,7 +12,7 @@ export const MOD: string = IS_MAC ? "⌘" : "Ctrl+";
 
 /** The key of a one-key shortcut (lower case), or null: not while typing, not
  *  with a modifier, not a held key's repeats, not one somebody else took. A
- *  slider is not typed in. */
+ *  slider or a checkbox is not typed in. */
 export function plainKey(e: {
   key: string;
   repeat: boolean;
@@ -26,7 +26,7 @@ export function plainKey(e: {
   if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return null;
   if (e.defaultPrevented || e.isComposing) return null;
   const at = e.target as Partial<Element> | null;
-  if (at?.closest?.("input:not([type=range]), textarea, select, [contenteditable]")) return null;
+  if (at?.closest?.("input:not([type=range], [type=checkbox]), textarea, select, [contenteditable]")) return null;
   return e.key.toLowerCase();
 }
 

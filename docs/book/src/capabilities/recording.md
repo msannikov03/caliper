@@ -22,8 +22,9 @@ card; in Rust it is the crate `caliper-record`.
 5. The card says whether the take is good. **Keep** (`K`) makes it an episode;
    **Throw away** (`X`) deletes it.
 
-*Every run of a plan is a take* records each Run in Motion from its start until
-the arm is at rest.
+*Every run is a take* records each Run in Motion, of a plan or of a
+[policy](policies.md), from its start until the arm is at rest. When you take over from a
+policy at the leader, the take goes on until Follow is off.
 
 **Replay** runs an episode of the open dataset again: the newest, or the number you
 type. It moves nothing by itself. The episode becomes a plan for the arm, shown in
@@ -39,7 +40,7 @@ episode that goes more than 1° past a soft limit is refused (a gripper that clo
 past its limit only stops there), and so is one whose path does not pass the check. The
 path is checked with the gripper held open by a thing as well: if that holds it further
 open than the way on is clear with, the run stops there, still holding it, and says so.
-With *Every run of a plan is a take* on, a replay is
+With *Every run is a take* on, a replay is
 recorded, under the episode's own task: the same motion with other things on the
 table.
 
@@ -94,6 +95,41 @@ was running is there the next time, marked as cut off.
 calibration, the servos' settings, the cameras and their sizes. Going on with a
 dataset under another calibration or camera size is refused, and the message says
 what differs: such data would teach a policy two different arms.
+
+### Who drove
+
+`meta/caliper_drivers.json` says for each take who asked for its actions, and from which
+row on: `"leader"`, `"jog"`, `"plan"`, or `"policy"` with its name, its fingerprint and how
+it was run. It is a file of its own, not a column, so a dataset looks to LeRobot as it
+always did, and one begun without it can be gone on with. To find the rows a person
+corrected:
+
+<!-- snippet-setup
+import json, tempfile
+from pathlib import Path
+root = Path(tempfile.mkdtemp())
+(root / "meta").mkdir()
+(root / "meta/caliper_drivers.json").write_text(json.dumps([{"session": 0, "take": 7, "drivers": [
+    {"row": 0, "driver": None}, {"row": 2, "driver": {"by": "policy", "name": "act"}},
+    {"row": 122, "driver": {"by": "leader"}}]}]))
+frame = {"caliper.timing": [0.0, 7.0, 3.1, 5.0], "frame_index": 130}
+-->
+```python
+import json
+from pathlib import Path
+
+takes = json.loads((Path(root) / "meta/caliper_drivers.json").read_text())
+drivers = {(t["session"], t["take"]): t["drivers"] for t in takes}
+
+def who_drove(frame):
+    """Of a frame as LeRobotDataset gives it: "leader", "policy", …, or None for nobody."""
+    session, take = (int(n) for n in frame["caliper.timing"][:2])
+    row = int(frame["frame_index"])
+    driver = [d["driver"] for d in drivers[session, take] if d["row"] <= row][-1]
+    return driver and driver["by"]
+
+assert who_drove(frame) == "leader"
+```
 
 Video is AV1, LeRobot's default. Encoding runs after the take, on a few threads:
 about 60 to 90 pictures a second at 640×480 on an M-series Mac, two to three times

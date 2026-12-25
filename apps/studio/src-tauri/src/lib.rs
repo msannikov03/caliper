@@ -47,6 +47,8 @@ mod hw_link;
 mod jog;
 mod leader;
 mod live;
+mod pilot;
+mod pilot_cmd;
 mod policy;
 mod rec;
 mod replay;
@@ -110,6 +112,8 @@ struct AppState {
     hw_run_asked: Mutex<(u64, u64)>,
     /// The cameras being read and the dataset being recorded. See [`rec`].
     rec: rec::Rec,
+    /// The trained policy loaded. See [`pilot_cmd`].
+    pilot: pilot_cmd::PilotState,
     /// A Stop not yet cleared, whatever session latched it: the next connect
     /// starts stopped (decision 19.3). The virtual arm's apart: clearing a Stop
     /// there does not clear one latched on a real arm.
@@ -2687,14 +2691,21 @@ pub(crate) struct ArmRules {
     wide: CollisionModel,
     /// The pairs looked up with [`cannot_touch_kept`], as found.
     apart: Mutex<std::collections::HashMap<(usize, usize), bool>>,
+    /// What moves the arm, for the messages.
+    who: &'static str,
 }
 
 impl ArmRules {
     /// Refused for a robot whose collision shapes did not all load (or that
     /// has none): nothing could be checked.
     pub(crate) fn new(model: &Model) -> Result<Self, String> {
+        Self::with(model, 0.0, "plan")
+    }
+
+    /// For what a `who` asks for, which may go as far down as `floor`, m.
+    pub(crate) fn with(model: &Model, floor: f64, who: &'static str) -> Result<Self, String> {
         let model = Arc::new(model.clone());
-        let cm = CollisionModel::new(model.clone(), WorldScene::new().with_ground(0.0), 0.0);
+        let cm = CollisionModel::new(model.clone(), WorldScene::new().with_ground(floor), 0.0);
         if cm.num_colliders() == 0 {
             return Err(
                 "the robot has no collision shapes, so a plan's path cannot be checked".into(),
@@ -2712,11 +2723,20 @@ impl ArmRules {
             cm,
             wide,
             apart: Mutex::default(),
+            who,
         })
     }
 
     fn name(&self, f: usize) -> String {
         self.model.frame_name(f).to_string()
+    }
+
+    fn again(&self) -> &'static str {
+        if self.who == "plan" {
+            "plan"
+        } else {
+            "try"
+        }
     }
 
     /// Links `a` and `b` cannot touch at all (see [`cannot_touch`]).
@@ -2745,15 +2765,19 @@ impl ArmRules {
         let start = self.cm.query(q).map_err(|e| e.to_string())?;
         if let Some(&(a, b)) = start.self_pairs.first() {
             return Err(format!(
-                "the arm reads as touching itself where the plan starts ({} and {}): jog it clear, then plan again",
+                "the arm reads as touching itself where the {0} starts ({1} and {2}): jog it clear, then {3} again",
+                self.who,
                 self.name(a),
-                self.name(b)
+                self.name(b),
+                self.again()
             ));
         }
         if let Some(&f) = start.world_hits.iter().find(|&&f| self.moving(f)) {
             return Err(format!(
-                "the arm reads as below the surface it stands on where the plan starts ({}): jog it up, then plan again",
-                self.name(f)
+                "the arm reads as below the surface it stands on where the {0} starts ({1}): jog it up, then {2} again",
+                self.who,
+                self.name(f),
+                self.again()
             ));
         }
         let near = self.wide.query(q).map_err(|e| e.to_string())?;
@@ -2768,20 +2792,7 @@ impl ArmRules {
         close: &mut HashSet<(usize, usize)>,
         at: &str,
     ) -> Result<(), String> {
-        let rep = self.cm.query(q).map_err(|e| e.to_string())?;
-        if let Some(&(a, b)) = rep.self_pairs.first() {
-            return Err(format!(
-                "the plan takes the arm into itself ({} and {}, {at})",
-                self.name(a),
-                self.name(b)
-            ));
-        }
-        if let Some(&f) = rep.world_hits.iter().find(|&&f| self.moving(f)) {
-            return Err(format!(
-                "the plan takes {} below the surface the arm stands on ({at})",
-                self.name(f)
-            ));
-        }
+        self.touches(q, at)?;
         let near = self.wide.query(q).map_err(|e| e.to_string())?;
         close.retain(|p| near.self_pairs.contains(p));
         // pairs that cannot touch, as worked out over the joints' limits:
@@ -2793,13 +2804,35 @@ impl ArmRules {
         };
         match near.self_pairs.iter().find(|p| !held(p)) {
             Some(&(a, b)) => Err(format!(
-                "the plan takes {} within {:.0} mm of {} ({at})",
+                "the {} takes {} within {:.0} mm of {} ({at})",
+                self.who,
                 self.name(a),
                 SELF_MARGIN_M * 1000.0,
                 self.name(b)
             )),
             None => Ok(()),
         }
+    }
+
+    /// Pose `q` (said as `at`) against contact alone, with the arm itself and the surface.
+    pub(crate) fn touches(&self, q: &[f64], at: &str) -> Result<(), String> {
+        let rep = self.cm.query(q).map_err(|e| e.to_string())?;
+        if let Some(&(a, b)) = rep.self_pairs.first() {
+            return Err(format!(
+                "the {} takes the arm into itself ({} and {}, {at})",
+                self.who,
+                self.name(a),
+                self.name(b)
+            ));
+        }
+        if let Some(&f) = rep.world_hits.iter().find(|&&f| self.moving(f)) {
+            return Err(format!(
+                "the {} takes {} below the surface the arm stands on ({at})",
+                self.who,
+                self.name(f)
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -3552,7 +3585,15 @@ fn episode_to_trajectory(
     q: Vec<Vec<f64>>,
     fps: u32,
 ) -> TrajectoryDto {
-    let dt = 1.0 / f64::from(fps);
+    TrajectoryDto {
+        episode: Some(EpisodeDto { index, task }),
+        ..rows_to_trajectory(model, "replay", q, f64::from(fps))
+    }
+}
+
+/// One pose per row at `fps`, as a trajectory of `kind`.
+fn rows_to_trajectory(model: &Model, kind: &str, q: Vec<Vec<f64>>, fps: f64) -> TrajectoryDto {
+    let dt = 1.0 / fps;
     let mut qd: Vec<Vec<f64>> = q
         .windows(2)
         .map(|w| w[0].iter().zip(&w[1]).map(|(a, b)| (b - a) / dt).collect())
@@ -3564,9 +3605,8 @@ fn episode_to_trajectory(
         qds: qd,
     };
     TrajectoryDto {
-        kind: "replay".into(),
+        kind: kind.into(),
         dt,
-        episode: Some(EpisodeDto { index, task }),
         ..clip_to_trajectory(model, &clip)
     }
 }
@@ -4969,6 +5009,15 @@ pub fn run() {
             hw::hw_leader_connect,
             hw::hw_leader_disconnect,
             hw::hw_follow,
+            pilot_cmd::pilot_look,
+            pilot_cmd::pilot_then,
+            pilot_cmd::pilot_check,
+            pilot_cmd::pilot_pythons,
+            pilot_cmd::pilot_load,
+            pilot_cmd::pilot_unload,
+            pilot_cmd::pilot_terms,
+            pilot_cmd::pilot_preview,
+            pilot_cmd::hw_run_policy,
             rec::rec_cameras,
             rec::rec_camera_start,
             rec::rec_camera_stop,

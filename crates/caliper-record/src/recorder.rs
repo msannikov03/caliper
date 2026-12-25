@@ -8,6 +8,7 @@
 
 use crate::Error;
 use crate::align::{Aligned, Events, Fault, Limits, SECOND, Source, Stamp, align};
+use crate::drivers;
 use crate::encode::{self, encode};
 use crate::live::{ArmTap, Beginning, CameraTap, Health, Line, Message, QUEUE, Rates};
 use crate::session::{self, Session};
@@ -771,6 +772,11 @@ fn log(line: &Line, events: &Receiver<Message>, shared: &Mutex<Shared>, config: 
                     wrote = w.goal(&g);
                 }
             }
+            Ok(Message::Driver(who)) => {
+                if let Some(w) = &mut take {
+                    wrote = w.driver(&who);
+                }
+            }
             Ok(Message::Released) => {
                 if let Some(w) = &mut take {
                     w.fault(arm(w.info().start, now, "it was switched off".into()));
@@ -998,6 +1004,9 @@ impl Saver {
             }
         };
         let session = session::number(root, &info.session)?;
+        // (before the episode is one: a kill between them leaves a line about a
+        // take that is saved again, not an episode nobody drove)
+        drivers::write(root, session, id, drivers::of_rows(&events, &aligned))?;
         let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 6));
         for (c, camera) in self.config.cameras.iter().enumerate() {
             let key = Config::key(&camera.name);

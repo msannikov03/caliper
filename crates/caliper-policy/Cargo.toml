@@ -1,0 +1,23 @@
+[package]
+name = "caliper-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Trained LeRobot policies: does one fit this arm, and what does it want to do"
+keywords = ["robotics", "policy", "lerobot", "imitation-learning"]
+categories = ["science::robotics"]
+
+[features]
+# Made-up checkpoints, for tests elsewhere.
+fixture = []
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The fingerprint. (0.10: the one the workspace has already.)
+sha2 = "0.10"

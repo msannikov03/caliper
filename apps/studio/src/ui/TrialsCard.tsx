@@ -61,7 +61,7 @@ function Rate({ s }: { s: Series }) {
 function Tries({ s, picked, pick }: { s: Series; picked: number | null; pick: (i: number | null) => void }) {
   const judge = useStore((st) => st.trialsJudge);
   const n = s.tries.length;
-  if (n === 0) return <p className="hint">no try yet: hold Run, and each run of a plan is one</p>;
+  if (n === 0) return <p className="hint">no try yet: hold Run, and each run of a plan, or of a policy, is one</p>;
   const i = Math.min(picked ?? n - 1, n - 1);
   const t = s.tries[i];
   const say = (verdict: Verdict, text: string, title: string) => (
@@ -127,8 +127,10 @@ function Again() {
     const v = hwRunView(s);
     return !s.hwRunPlan?.traj.then && (v.state === "done" || v.state === "dropped" || (v.state === "ready" && v.pct > 0));
   });
+  // (the last one was a policy's: its Run is held again, there is nothing to load)
+  const policy = useStore((s) => s.trials?.find((t) => t.id === s.trialsShown)?.tries.slice(-1)[0]?.with.how !== undefined);
   const again = useStore((s) => s.loadPlanAgain);
-  if (!over) return null;
+  if (!over || policy) return null;
   return (
     <button className="btn small" title="load the same plan again; nothing moves until Run is held" onClick={() => void again()}>
       <Icon name="reload" size={12} />

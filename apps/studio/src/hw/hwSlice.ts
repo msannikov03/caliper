@@ -19,6 +19,7 @@ import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
 import { cartSpeed, cartTicker, type Axis, type Dir, type Ticker } from "./cartJog";
 import { baseName } from "../commands";
 import { FOLLOWING, isFollowing } from "./leader";
+import { isPiloted, PILOTED } from "../pilot/pilot";
 import { dropFollow, leaderSlice, type LeaderSlice } from "./leaderSlice";
 import { calStamp, handTargets, type HandTo } from "./calflow";
 import {
@@ -296,6 +297,7 @@ export function hwCanJog(hw: HwInfo | null): boolean {
     !!hw.jog &&
     !hw.jog.latched &&
     !isFollowing(hw) &&
+    !isPiloted(hw) &&
     // a motor that let go by itself (an overload trip): the session refuses a
     // press until the torque is turned on again
     !hw.motors.some((m) => m.torqueOn === false)
@@ -315,6 +317,7 @@ export function hwMoveBlocked(hw: HwInfo | null): string | null {
   if (hw.link !== "arm") return "calibrate the arm first";
   if (hw.jog?.latched) return `${hw.jog.latched}: Clear it in Jog first`;
   if (isFollowing(hw)) return FOLLOWING;
+  if (isPiloted(hw)) return PILOTED;
   if (!hw.holding) return "turn the torque on to move the arm";
   // it holds, but the torque was not turned on since a Stop (or this connect):
   // held as this app left it, Torque on takes it over (the Arm card offers it)

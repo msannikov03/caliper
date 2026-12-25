@@ -32,6 +32,7 @@ import { GRIPPER } from "./hw/tipDrag";
 import type { HwSlice } from "./hw/hwSlice";
 import { recSlice, type RecSlice } from "./rec/recSlice";
 import { trialsSlice, type TrialsSlice } from "./trials/trialsSlice";
+import { pilotSlice, type PilotSlice } from "./pilot/pilotSlice";
 import {
   classifyLiveState,
   classifyPolicyEvent,
@@ -297,7 +298,7 @@ export const REC_FPS_CHOICES = [25, 50, 100] as const;
 /** Default of those (and of `live_record_start` itself). */
 export const DEFAULT_REC_FPS = 50;
 
-export interface StudioState extends HwSlice, RecSlice, TrialsSlice {
+export interface StudioState extends HwSlice, RecSlice, TrialsSlice, PilotSlice {
   // robot + configuration
   robot: RobotInfo | null;
   q: number[]; // length ndof — the single source of truth for configuration
@@ -677,6 +678,7 @@ export const useStore = create<StudioState>((set, get) => ({
   ...hwSlice(set, get),
   ...recSlice(set, get),
   ...trialsSlice(set, get),
+  ...pilotSlice(set, get),
   robot: null,
   q: [],
   frames: [],

@@ -303,6 +303,7 @@ re-exports the engine; the three faces build on it.
 | `caliper-dataset` | LeRobotDataset v3.0: read, write, append, edit, and the dataset doctor |
 | `caliper-camera` | Cameras for recording: V4L2, AVFoundation, and a virtual one |
 | `caliper-record` | Records demonstrations: one clock, honest actions, crash-safe takes |
+| `caliper-policy` | Trained LeRobot policies: does one fit this arm, and what does it want to do |
 | `caliper-graph` | Phase-8 dataflow IR + deterministic graph executor |
 | `caliper` | Umbrella facade re-exporting the engine modules |
 | `caliper-cli` | Command-line face |

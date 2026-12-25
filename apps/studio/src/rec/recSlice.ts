@@ -81,7 +81,7 @@ export interface RecSlice {
   /** A run is about to begin: with `recRuns`, so is a take. "refused": it could
    *  not, and the arm should not move for nothing. "over": the button was let
    *  go of meanwhile. */
-  recRunBegins: (hold: number) => Promise<"go" | "refused" | "over">;
+  recRunBegins: (hold: number, policy?: { task: string }) => Promise<"go" | "refused" | "over">;
   recRunEnded: (hold: number) => Promise<void>;
   /** Ask once, now. */
   recPoll: () => Promise<void>;
@@ -121,7 +121,10 @@ export function recSlice(set: Set, get: Get): RecSlice {
   /** Requests that are out. */
   let out = 0;
   /** The take a run began, and the hold of the Run button it belongs to. */
-  let auto: { hold: number; dataset: number; take: number } | null = null;
+  let auto: { hold: number; dataset: number; take: number; policy: boolean } | null = null;
+  /** A person at the leader has taken over from the policy whose take it is: it goes on
+   *  until Follow is off, as their corrections are what is worth training on. */
+  let takenOver = false;
   /** The hold whose take is to begin, and whether it is over already. */
   let begun = { hold: 0, over: false };
   /** The runs' takes begin and end one after another. */
@@ -332,7 +335,7 @@ export function recSlice(set: Set, get: Get): RecSlice {
       if (d) await request("rec_discard", { dataset: d.id, id: take.id });
     },
 
-    recRunBegins(hold) {
+    recRunBegins(hold, policy) {
       const me = { hold, over: false };
       begun = me;
       // (after the end of the run before, if the arm is still coming to rest)
@@ -341,13 +344,15 @@ export function recSlice(set: Set, get: Get): RecSlice {
         const d = openHere(get());
         // (a take begun by hand goes on through the run, and is ended by hand)
         if (!get().recRuns || !d || recordingTake(d)) return "go";
+        const plan = policy ? null : get().hwRunPlan;
         // (the way to a plan's start is no part of it)
-        if (get().hwRunPlan?.traj.then) return "go";
-        // (an episode run again shows what it showed)
-        const take = await get().recStart(get().hwRunPlan?.traj.episode?.task);
+        if (plan?.traj.then) return "go";
+        // (an episode run again shows what it showed, a policy that reads a task does that)
+        const take = await get().recStart(policy ? policy.task.trim() || undefined : plan?.traj.episode?.task);
         if (take === null) return "refused";
         if (!me.over) {
-          auto = { hold, dataset: d.id, take };
+          auto = { hold, dataset: d.id, take, policy: !!policy };
+          takenOver = false;
           return "go";
         }
         await get().recStop();
@@ -358,9 +363,14 @@ export function recSlice(set: Set, get: Get): RecSlice {
     recRunEnded(hold) {
       if (begun.hold === hold) begun.over = true;
       return inTurn(async () => {
-        if (auto?.hold !== hold) return;
+        if (!auto || (auto.hold !== hold && !takenOver)) return;
+        if (auto.policy && get().hwFollowOn) {
+          takenOver = true;
+          return;
+        }
         const mine = auto;
         auto = null;
+        takenOver = false;
         await new Promise((r) => setTimeout(r, REST_MS));
         // only the take this run began: it may have been ended by hand, and
         // another begun

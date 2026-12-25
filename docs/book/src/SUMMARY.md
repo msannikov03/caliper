@@ -16,6 +16,7 @@
   - [Calibration](./capabilities/calibration.md)
   - [Following a leader arm](./capabilities/leader.md)
   - [Recording demonstrations](./capabilities/recording.md)
+  - [Running a trained policy](./capabilities/policies.md)
   - [Trials: how often does it work?](./capabilities/trials.md)
   - [Doctors & trajectory lint](./capabilities/doctors.md)
   - [Studio dataflow graph](./capabilities/studio-graph.md)

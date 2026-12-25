@@ -5,6 +5,7 @@
 // ============================================================
 
 import { SO101_JOINTS, VIRTUAL_PORT, type HwInfo, type HwPort, type HwTone } from "./hw";
+import { isPiloted } from "../pilot/pilot";
 
 /** The port name that stands for the virtual leader. */
 export const VIRTUAL_LEADER = "virtual-leader";
@@ -76,7 +77,8 @@ export const isFollowing = (hw: HwInfo | null): boolean => !!hw?.leader?.follow;
 /** Why Follow cannot be switched on now, or null. `moveBlocked`: why the arm
  *  cannot be moved at all. */
 export function followBlocked(hw: HwInfo | null, moveBlocked: string | null): string | null {
-  if (moveBlocked) return moveBlocked;
+  // (from a policy that runs, the leader takes the arm over)
+  if (moveBlocked && !isPiloted(hw)) return moveBlocked;
   if (!hw?.leader) return "connect the leader first";
   if (hw.leader.problem) return `leader: ${hw.leader.problem}`;
   const j = hw.jog;

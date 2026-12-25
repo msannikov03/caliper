@@ -1,7 +1,7 @@
 # Trials: how often does it work?
 
 "It worked when I tried it" is one try. In Studio the **Trials** card counts: each
-Run of a plan on the arm is a try, you say whether it worked, and the card says
+Run of a plan, or of a [policy](policies.md), on the arm is a try, you say whether it worked, and the card says
 what so many tries can tell.
 
 > Tried with the virtual arm. What it counts on a real one is up to your eyes.
@@ -11,6 +11,8 @@ what so many tries can tell.
 2. Hold **Run**. The try begins with the first motion of a plan, and ends when the
    plan is done, or with what stopped it: Stop, a latch, the arm unplugged, the
    plan put away. Letting go of Run and going on is the same try.
+   A policy does not know when it is done, so each hold of its Run is a try of its own,
+   from when it moves the arm.
 3. Say how it went: **Worked** (`Y`), **Did not** (`N`), or **Leave out** for one
    that was not fair (the cube was not in its place). What is left out stays in
    the list, and how many there are is said. Any try can be judged again later.
@@ -38,8 +40,8 @@ The test knows nothing of what else changed. Tries of one kind in the morning an
 of the other in the evening also compare the light. Go back and forth between the
 two instead.
 
-The card says so when the tries of a series were *not all alike*: another path, or
-another speed. Such a rate is one of a mixture.
+The card says so when the tries of a series were *not all alike*: another path, another
+policy, another way to run it, or another speed. Such a rate is one of a mixture.
 
 ## Where they are kept
 

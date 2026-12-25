@@ -12,9 +12,12 @@ export type Verdict = "worked" | "failed" | "void" | null;
 
 /** What a try was run with. */
 export interface Conditions {
-  /** What the plan was called, and its fingerprint: the same path and timing. */
+  /** What the plan was called, and its fingerprint: the same path and timing. Of a
+   *  policy: its name, and the fingerprint of its files. */
   plan: string;
   print: string;
+  /** How a policy was run: its rate, its steps, its task… */
+  how?: string;
   /** The speed, °/s; more than one if it was changed on the way. */
   speeds: number[];
 }
@@ -40,8 +43,10 @@ export const DONE = "done";
 
 // ===== what is a try =====
 
-/** The try the arm is on: the plan loaded (each load has its own number). */
+/** The try the arm is on: the plan loaded (each load has its own number), or the hold
+ *  of a policy's Run. */
 export interface OnArm {
+  policy: boolean;
   run: number;
   began: number;
 }
@@ -65,6 +70,24 @@ export function step(on: OnArm | null, spent: number, hw: HwInfo | null, shown: 
   if (run.t >= run.duration) return { is: "ends", end: DONE };
   // (nothing on screen goes on with it: another plan, or another mode)
   return shown !== on.run && !run.running ? { is: "ends", end: "it was left before it was done" } : null;
+}
+
+/** The same for a policy: each hold of its Run is a try, from when it moves the arm. Only
+ *  a person knows when a policy is done, so letting go is how a try ends well.
+ *  `spent`: the last hold that had its try. */
+export function policyStep(on: OnArm | null, spent: number, hw: HwInfo | null): Step {
+  const p = hw?.policy ?? null;
+  if (!on) {
+    const moved = p !== null && (p.report?.time ?? 0) > 0;
+    return moved && p.run !== spent ? { is: "begins", run: p.run } : null;
+  }
+  if (!hw) return { is: "ends", end: "the arm was disconnected" };
+  if (hw.estopped) return { is: "ends", end: "Stop was pressed" };
+  if (hw.jog?.latched) return { is: "ends", end: hw.jog.latched };
+  if (!p) return { is: "ends", end: "the policy was taken off" };
+  if (p.running && p.run === on.run) return null;
+  if (hw.leader?.follow) return { is: "ends", end: "taken over at the leader" };
+  return { is: "ends", end: (p.run === on.run ? p.ended : null) ?? "Run was let go of" };
 }
 
 /** The same path at the same timing has the same print, whatever a joint it does not
@@ -196,9 +219,12 @@ export function compareLine(a: Series, b: Series): string {
 export function mixed(s: Series): string | null {
   const used = s.tries.filter((t) => t.verdict !== "void").map((t) => t.with);
   const plans = new Set(used.map((c) => c.print)).size;
+  const ways = new Set(used.flatMap((c) => c.how ?? [])).size;
+  const policies = used.some((c) => c.how !== undefined);
   const speeds = [...new Set(used.flatMap((c) => c.speeds))].sort((a, b) => a - b);
   const parts = [];
-  if (plans > 1) parts.push(`${plans} different paths`);
+  if (plans > 1) parts.push(policies ? `${plans} different policies or plans` : `${plans} different paths`);
+  if (ways > 1) parts.push(`a policy run in ${ways} different ways`);
   if (speeds.length > 1) parts.push(`speeds of ${speeds.join(", ")}°/s`);
   return parts.length > 0 ? `not all alike: ${parts.join(" and ")}` : null;
 }
@@ -216,9 +242,9 @@ export function csv(s: Series): string {
     return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
   };
   const rows = s.tries.map((t, i) =>
-    [i + 1, t.at, t.seconds, t.verdict ?? "", t.end, t.with.plan, t.with.print, t.with.speeds.join(" then ")].map(cell).join(","),
+    [i + 1, t.at, t.seconds, t.verdict ?? "", t.end, t.with.plan, t.with.print, t.with.speeds.join(" then "), t.with.how ?? ""].map(cell).join(","),
   );
-  return ["try,began,seconds,verdict,end,plan,plan_print,speeds_deg_per_s", ...rows, ""].join("\n");
+  return ["try,began,seconds,verdict,end,plan,plan_print,speeds_deg_per_s,how", ...rows, ""].join("\n");
 }
 
 const isTry = (t: Partial<Try> | null): t is Try =>
@@ -228,6 +254,7 @@ const isTry = (t: Partial<Try> | null): t is Try =>
   (t.seconds === null || typeof t.seconds === "number") &&
   typeof t.with?.plan === "string" &&
   typeof t.with.print === "string" &&
+  (t.with.how === undefined || typeof t.with.how === "string") &&
   Array.isArray(t.with.speeds) &&
   t.with.speeds.every((v) => typeof v === "number");
 

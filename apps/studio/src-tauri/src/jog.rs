@@ -959,7 +959,12 @@ impl Jog {
 
     /// Hold `hold` is over: it ended, or was let go of.
     pub fn is_over(&self, hold: u64) -> bool {
-        hold <= self.over && self.press.as_ref().is_none_or(|p| p.hold != hold)
+        match &self.press {
+            Some(p) if p.hold == hold => false,
+            // (a newer one has taken its place)
+            Some(p) if hold < p.hold => true,
+            _ => hold <= self.over,
+        }
     }
 
     /// The highest hold that is over.
@@ -970,6 +975,12 @@ impl Jog {
     /// Whether a press is held (a joint, a target or a run): goals go out.
     pub fn pressed(&self) -> bool {
         self.press.is_some()
+    }
+
+    /// Whether what is held is a plan's run.
+    pub fn running(&self) -> bool {
+        let run = |p: &Press| matches!(p.motion, Motion::Run(_));
+        self.press.as_ref().is_some_and(run)
     }
 
     /// The joint and direction held, if any.
@@ -1035,7 +1046,7 @@ impl Jog {
     }
 
     /// `dt` as a step counts it: a stalled loop does not turn into a jump.
-    fn counted(&self, dt: f64) -> f64 {
+    pub fn counted(&self, dt: f64) -> f64 {
         if dt.is_finite() {
             dt.clamp(0.0, self.params.max_dt)
         } else {

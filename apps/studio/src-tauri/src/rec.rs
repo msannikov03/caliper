@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::Manager;
 
 /// How long a camera's thread waits for a picture before it looks whether it is
@@ -74,6 +74,8 @@ struct Shared {
     stop: AtomicBool,
     /// Its newest picture and that picture's count since the feed began.
     picture: Mutex<(u64, Option<Arc<[u8]>>)>,
+    /// When that one was taken.
+    taken: Mutex<Option<Instant>>,
     error: Mutex<Option<String>>,
     /// Where its pictures go while a dataset is open.
     tap: Mutex<Option<CameraTap>>,
@@ -114,6 +116,40 @@ impl Drop for Feed {
     }
 }
 
+/// What a policy sees of a camera that is being read.
+#[derive(Clone)]
+pub(crate) struct Eye {
+    pub(crate) format: Format,
+    shared: Arc<Shared>,
+}
+
+impl Eye {
+    /// The camera `id`, if it is being read.
+    pub(crate) fn of(rec: &Rec, id: &str) -> Option<Self> {
+        let feeds = lock(&rec.feeds);
+        let f = feeds.get(id)?;
+        Some(Self {
+            format: f.format,
+            shared: f.shared.clone(),
+        })
+    }
+
+    /// Its newest picture, taken no longer than `old` ago; or why there is none.
+    pub(crate) fn look(&self, old: Duration) -> Result<Arc<[u8]>, String> {
+        if self.shared.stop.load(Relaxed) {
+            return Err("it was switched off".into());
+        }
+        let shown = lock(&self.shared.picture);
+        let taken = *lock(&self.shared.taken);
+        match (&shown.1, taken.map(|t| t.elapsed())) {
+            (Some(jpeg), Some(age)) if age <= old => Ok(jpeg.clone()),
+            _ => Err(lock(&self.shared.error)
+                .clone()
+                .unwrap_or_else(|| format!("no picture for {:.1} s", old.as_secs_f64()))),
+        }
+    }
+}
+
 /// A camera's thread: read it, hand each picture on; if it goes, try to get it
 /// back: into an open dataset only from the socket it was in, `socket`.
 fn read(id: &str, socket: Option<&str>, format: Format, first: Box<dyn Camera>, shared: &Shared) {
@@ -145,6 +181,7 @@ fn read(id: &str, socket: Option<&str>, format: Format, first: Box<dyn Camera>, 
                 }
                 let mut shown = lock(&shared.picture);
                 *shown = (shown.0 + 1, Some(p.jpeg));
+                *lock(&shared.taken) = Some(p.taken);
                 drop(shown);
                 *lock(&shared.error) = None;
             }

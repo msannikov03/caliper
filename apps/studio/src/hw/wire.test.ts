@@ -24,6 +24,7 @@ import {
   type HwPort,
   type HwStateEvent,
 } from "./hw";
+import type { HwPolicy, PilotReport } from "../pilot/pilot";
 
 // wire.fixture.json is what the backend's DTOs serialize to (pinned by the Rust
 // test the_wire_shapes_are_the_ones_the_ui_reads in src-tauri/src/hw.rs). These
@@ -51,8 +52,11 @@ const STATE = {
   notice: 1,
   jog: 1,
   leader: 1,
+  policy: 1,
 } satisfies Record<keyof HwStateEvent, 1>;
 const LEADER = { port: 1, readHz: 1, problem: 1, follow: 1, ended: 1 } satisfies Record<keyof HwLeader, 1>;
+const POLICY = { run: 1, running: 1, thinking: 1, approaching: 1, blocked: 1, ended: 1, report: 1 } satisfies Record<keyof HwPolicy, 1>;
+const PILOT_REPORT = { time: 1, waited: 1, blocked: 1, slowed: 1, answers: 1, slowest: 1, heldBack: 1, outside: 1, still: 1 } satisfies Record<keyof PilotReport, 1>;
 const FOLLOW = { matched: 1, joint: 1, toGoDeg: 1 } satisfies Record<keyof HwFollow, 1>;
 const FILES = { folder: 1, files: 1 } satisfies Record<keyof HwLeaderFiles, 1>;
 const JOG = { speedDeg: 1, latched: 1, held: 1, joint: 1, target: 1, run: 1 } satisfies Record<keyof HwJog, 1>;
@@ -90,6 +94,8 @@ describe("the backend's wire shapes", () => {
     const states = [wire.state, wire.calibrating, wire.checking, wire.uncalibrated, wire.following];
     expect(keys(wire.following.leader)).toEqual(keys(LEADER));
     expect(keys(wire.following.leader.follow)).toEqual(keys(FOLLOW));
+    expect(keys(wire.following.policy)).toEqual(keys(POLICY));
+    expect(keys(wire.following.policy.report)).toEqual(keys(PILOT_REPORT));
     expect(keys(wire.leaderFiles)).toEqual(keys(FILES));
     for (const st of states) expect(keys(st)).toEqual(keys(STATE));
     expect(keys(wire.calibrating.calib!)).toEqual(keys(CALIB));

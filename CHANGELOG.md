@@ -12,6 +12,31 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ## [Unreleased]
 
 ### Added
+- Studio: **Policy**, for a connected and calibrated SO-101. A trained LeRobot policy
+  drives the arm while Run is held, through the same limits, latch and Stop as every
+  other motion. See [the book](docs/book/src/capabilities/policies.md). Tried with the
+  virtual arm and public ACT, SmolVLA and Diffusion checkpoints.
+  - What speaks against a checkpoint is said before anything is loaded: another robot,
+    a camera that is missing (LeRobot issue #5118), a joint that never moved in training
+    (#5289), or did not follow what it was sent, actions past this arm's limits, joints in other units.
+  - *What would it do?* shows an answer as the see-through arm. Nothing moves.
+  - If its dataset is on this computer, the rate is taken from there, and an arm that was
+    calibrated anew since is told of, by joint (#3758).
+  - Training's first picture can be laid over what each camera sees now: a camera that was
+    moved shows double.
+  - Each answer is checked as a path (the arm against itself and the table) before any
+    of it is sent (#5372), and the next one is asked for while it is played.
+  - After a run: how often and for how long the arm waited, was stopped or slowed down,
+    and which joints were where they never were in training. An arm that hardly moved,
+    against what it did in training, is told of: a policy that collapsed to one pose
+    fails quietly (#5082).
+  - Pressing Follow at a leader arm takes over from it. A take that is recorded goes on.
+  - Trials count each hold as a try, with a fingerprint of the policy's files (#4617).
+- New crate `caliper-policy`: reads a LeRobot checkpoint without Python, says whether it
+  fits the arm (`F001`–`F019`), runs it in a process of the LeRobot that is installed, and
+  plays its answers on a clock. `caliper policy check DIR` prints the first two.
+- `caliper-record`: `meta/caliper_drivers.json` says for each take who asked for its
+  actions, a leader, a plan, a jog or a policy, and from which row on.
 - Studio: **Trials**. Each Run of a plan on the arm is a try, a person says
   whether it worked, and the card says what so many tries can tell: the range the
   true rate is in (Wilson), and whether two series really differ or only by chance

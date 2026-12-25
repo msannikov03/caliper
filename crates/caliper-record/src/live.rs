@@ -9,6 +9,7 @@
 use crate::align::{Goal, Limits, Reading, SECOND, Stamp};
 use crate::recorder::Order;
 use serde::Serialize;
+use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,6 +22,8 @@ pub(crate) const QUEUE: usize = 1024;
 pub(crate) enum Message {
     Reading(Reading),
     Goal(Goal),
+    /// Who asks for the goals from here on.
+    Driver(Value),
     /// The arm was switched off.
     Released,
     /// Something happened to the arm that no demonstration should have in it.
@@ -53,9 +56,18 @@ pub(crate) struct Line {
     pulses: Vec<Pulse>,
     /// The goal the arm holds now. Apart from the queue, which may drop one:
     /// a take must never begin with a goal the arm no longer has.
-    held: Mutex<Option<Goal>>,
+    held: Mutex<Held>,
     /// The recorder is closing. Not an order: those can fail to get through.
     ending: AtomicBool,
+}
+
+/// What a take begins with.
+#[derive(Clone, Default)]
+pub(crate) struct Held {
+    /// The goal the arm holds.
+    pub(crate) goal: Option<Goal>,
+    /// Who asks for the arm's goals; null: nobody said.
+    pub(crate) driver: Value,
 }
 
 impl Line {
@@ -65,7 +77,7 @@ impl Line {
             epoch: Instant::now(),
             queue,
             pulses: (0..=cameras).map(|_| Pulse::default()).collect(),
-            held: Mutex::new(None),
+            held: Mutex::default(),
             ending: AtomicBool::new(false),
         };
         (Arc::new(line), out)
@@ -94,13 +106,13 @@ impl Line {
         }
     }
 
-    fn holding(&self) -> MutexGuard<'_, Option<Goal>> {
+    fn holding(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The arm holds a goal.
     pub(crate) fn commanded(&self) -> bool {
-        self.holding().is_some()
+        self.holding().goal.is_some()
     }
 
     /// The arm has a new goal, or none.
@@ -108,8 +120,17 @@ impl Line {
         // together, so that every goal is either the one a take begins with or
         // in the queue behind its beginning
         let mut held = self.holding();
-        held.clone_from(&goal);
+        held.goal.clone_from(&goal);
         self.push(0, goal.map_or(Message::Released, Message::Goal));
+    }
+
+    /// `who` asks for the goals from here on.
+    fn driver(&self, who: &Value) {
+        let mut held = self.holding();
+        if held.driver != *who {
+            held.driver.clone_from(who);
+            self.push(0, Message::Driver(who.clone()));
+        }
     }
 
     /// Give an order. It waits its turn in the queue, but not for ever. A
@@ -162,8 +183,7 @@ impl Line {
 #[derive(Default)]
 pub(crate) struct Beginning {
     pub(crate) at: Stamp,
-    /// The goal the arm held.
-    pub(crate) held: Option<Goal>,
+    pub(crate) held: Held,
     /// Events lost before, per source: no loss of this take's.
     pub(crate) lost: Vec<u64>,
 }
@@ -292,6 +312,13 @@ impl ArmTap {
         self.0.hold(Some(goal));
     }
 
+    /// `who` asks for every goal from the next one on: a person at a leader, a
+    /// policy, whoever the caller can tell apart. Only a change costs anything.
+    /// It ends up in [`crate::drivers`].
+    pub fn driver(&self, who: &Value) {
+        self.0.driver(who);
+    }
+
     /// The arm was switched off (or gave up): it holds no goal any more.
     pub fn released(&self) {
         self.0.hold(None);
@@ -387,7 +414,7 @@ mod tests {
         assert_eq!(line.lost(), [2], "the last reading, and the goal");
         out.try_iter().for_each(drop);
         let b = begin(writer("begin-goal"));
-        assert_eq!(b.held.unwrap().action, [2.0]);
+        assert_eq!(b.held.goal.unwrap().action, [2.0]);
         assert_eq!(b.lost, [2], "what was lost before is not the take's loss");
         for _ in 0..QUEUE {
             arm.reading(t, t, &[0.0]);
@@ -395,7 +422,7 @@ mod tests {
         arm.released();
         assert!(!line.commanded());
         out.try_iter().for_each(drop);
-        assert_eq!(begin(writer("begin-limp")).held, None);
+        assert_eq!(begin(writer("begin-limp")).held.goal, None);
     }
 
     #[test]

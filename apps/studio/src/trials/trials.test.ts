@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HwInfo } from "../hw/hw";
+import type { HwPolicy } from "../pilot/pilot";
 import {
   chance,
   compareLine,
@@ -8,6 +9,7 @@ import {
   fingerprint,
   fromFile,
   mixed,
+  policyStep,
   range,
   rateLines,
   step,
@@ -38,7 +40,7 @@ describe("what a try is", () => {
   const hw = (run: object | null, p: object = {}) =>
     ({ estopped: false, jog: { latched: null, run, ...p }, ...p }) as unknown as HwInfo;
   const run = (p: object = {}) => ({ id: 3, t: 0, duration: 2, running: true, peak: 1, ...p });
-  const on = { run: 3, began: 0 };
+  const on = { policy: false, run: 3, began: 0 };
   it("begins with the first motion of a plan, once for each time it is loaded", () => {
     expect(step(null, -1, null, 3)).toBeNull();
     expect(step(null, -1, hw(null), 3)).toBeNull();
@@ -150,6 +152,53 @@ describe("what tries can say", () => {
   });
 });
 
+describe("a try of a policy", () => {
+  const p = (over: Partial<HwPolicy> = {}): HwPolicy => ({
+    run: 2,
+    running: true,
+    thinking: false,
+    approaching: false,
+    blocked: null,
+    ended: null,
+    report: { time: 1, waited: 0, blocked: 0, slowed: 0, answers: 1, slowest: 0.1, heldBack: [], outside: [], still: false },
+    ...over,
+  });
+  const at = (policy: HwPolicy | null, over: object = {}) =>
+    ({ estopped: false, jog: { latched: null, run: null }, leader: null, policy, ...over }) as unknown as HwInfo;
+  const on = { policy: true, run: 2, began: 0 };
+  it("begins when a hold of Run moves the arm, once", () => {
+    expect(policyStep(null, 0, at(null))).toBeNull();
+    // still thinking: let go of now, nothing was tried
+    expect(policyStep(null, 0, at(p({ thinking: true, report: null })))).toBeNull();
+    expect(policyStep(null, 0, at(p()))).toEqual({ is: "begins", run: 2 });
+    expect(policyStep(null, 0, at(p({ running: false })))).toEqual({ is: "begins", run: 2 });
+    expect(policyStep(null, 2, at(p()))).toBeNull();
+  });
+  it("ends when Run is let go of, or with what ended it", () => {
+    const end = (h: HwInfo | null) => (policyStep(on, 0, h) as { end: string } | null)?.end;
+    expect(end(at(p()))).toBeUndefined();
+    expect(end(at(p({ blocked: "the policy takes gripper_link below the surface" })))).toBeUndefined();
+    const over = { running: false };
+    expect(end(at(p(over)))).toBe("Run was let go of");
+    expect(end(at(p({ ...over, ended: "policy: its front camera: no picture" })))).toContain("front camera");
+    expect(end(at(p(over), { leader: { follow: { matched: false } } }))).toBe("taken over at the leader");
+    // the next hold has begun already: why that one ended is not this one's
+    expect(end(at(p({ run: 3, ended: "x" })))).toBe("Run was let go of");
+    expect(end(at(null))).toContain("taken off");
+    expect(end(null)).toContain("disconnected");
+    expect(end(at(p(), { estopped: true }))).toContain("Stop");
+  });
+  it("of another policy, or run in another way, is not of one kind", () => {
+    const s = series("worked", "worked");
+    const plan = s.tries.map((t) => t.with);
+    s.tries[0].with = { ...plan[0], how: "30 actions/s" };
+    s.tries[1].with = { ...plan[1], how: "20 actions/s" };
+    expect(mixed(s)).toContain("2 different ways");
+    s.tries[1].with = { ...plan[1], how: "30 actions/s", print: "bb" };
+    expect(mixed(s)).toContain("2 different policies");
+  });
+});
+
 describe("the file", () => {
   it("comes back as it was; a try that still ran ended with the app", () => {
     const s = { ...of(1, 2), tries: [...of(1, 2).tries, made({ end: null, seconds: null, verdict: null })] };
@@ -166,11 +215,11 @@ describe("the file", () => {
   it("is a table for a spreadsheet, and no formula", () => {
     const s = series("worked", null);
     s.tries[0].with.plan = 'a "b", c';
-    s.tries[1].with.plan = "=1+1";
+    s.tries[1].with = { ...s.tries[1].with, plan: "=1+1", how: "30 actions/s, pick" };
     expect(csv(s).split("\n")).toEqual([
-      "try,began,seconds,verdict,end,plan,plan_print,speeds_deg_per_s",
-      '1,2026-12-24T21:00:00.000Z,4.2,worked,done,"a ""b"", c",aa,30',
-      "2,2026-12-24T21:00:00.000Z,4.2,,done,'=1+1,aa,30",
+      "try,began,seconds,verdict,end,plan,plan_print,speeds_deg_per_s,how",
+      '1,2026-12-24T21:00:00.000Z,4.2,worked,done,"a ""b"", c",aa,30,',
+      "2,2026-12-24T21:00:00.000Z,4.2,,done,'=1+1,aa,30,\"30 actions/s, pick\"",
       "",
     ]);
   });

@@ -25,6 +25,7 @@ use caliper::hal::{
 use serde::{Deserialize, Serialize};
 
 use crate::follow::{FollowParams, Lead};
+use crate::grip::Grip;
 use crate::hw::{findings_dto, HwFindingDto, HwRequest, Reply};
 use crate::jog::{Jog, JogParams, JogStep};
 use crate::leader::LeaderFeed;
@@ -69,6 +70,8 @@ pub(crate) const FOLLOW_SPEED_DEG: std::ops::RangeInclusive<f64> = 30.0..=240.0;
 /// not. A small lead also slows the closing: a gripper 0.15 s late behind its goal
 /// closes at 33°/s with 5°.
 pub(crate) const GRIP_DEG: std::ops::RangeInclusive<f64> = 3.0..=30.0;
+/// The slider's default: what a plan loaded and not yet run is judged by.
+const GRIP_DEFAULT_DEG: f64 = 5.0;
 
 /// What the latch did to the arm.
 #[derive(Debug, Clone, PartialEq)]
@@ -162,7 +165,7 @@ fn alarm_latch(readings: &[ServoReading]) -> Option<String> {
 }
 /// The gripper's joint: a "go to" leaves it as it is (decision pending: it
 /// would close the gripper on whatever it holds).
-const GRIPPER: usize = 5;
+pub(crate) const GRIPPER: usize = 5;
 /// A pose's joint held this far or more inside its soft limits stops short of
 /// it, rad (0.1°).
 const SHORT_RAD: f64 = 0.1 * std::f64::consts::PI / 180.0;
@@ -251,9 +254,14 @@ impl ArmGate {
             max_dt: JOG_MAX_DT_S,
             lag_limit: vec![Some(JOG_LAG_LIMIT_DEG.to_radians()); 6],
         };
+        let mut jog = Jog::new(params, hard.to_vec(), speed)?;
+        jog.set_grip(Grip {
+            joint: GRIPPER,
+            lead: GRIP_DEFAULT_DEG.to_radians(),
+        })?;
         Ok(ArmGate {
             monitor,
-            jog: Jog::new(params, hard.to_vec(), speed)?,
+            jog,
             armed: false,
             hold: LatchHold::No,
             soft: soft.to_vec(),
@@ -1439,13 +1447,21 @@ impl LinkState {
                 dt,
                 drive,
             } => self.run_load(id, samples, dt, drive),
-            HwRequest::Run { hold, id } => self.run_press(hold, id, holding),
+            HwRequest::Run { hold, id, grip_deg } => self.run_press(hold, id, grip_deg, holding),
             HwRequest::Measured { out } => {
                 let q = self.gate.as_ref().map(|g| g.measured.clone());
                 // the asker may have given up: nothing to send to then
                 let _ = out.0.send(q.filter(|q| !q.is_empty()));
                 Ok(Vec::new())
             }
+            HwRequest::Calibration { out } => match self.link() {
+                Link::Arm(b) => {
+                    // the asker may have given up: nothing to send to then
+                    let _ = out.0.send(*b.calibration());
+                    Ok(Vec::new())
+                }
+                _ => Err("calibrate the arm first".into()),
+            },
             HwRequest::SoftLimits { out } => {
                 let soft = self.gate.as_ref().map(|g| g.soft.clone());
                 // the asker may have given up: nothing to send to then
@@ -1595,8 +1611,14 @@ impl LinkState {
     }
 
     /// The run of plan `id` pressed: refused as any press, and off the plan.
-    fn run_press(&mut self, hold: u64, id: u64, holding: bool) -> Reply {
-        if let Some(why) = self.press_refused(holding) {
+    /// `grip`: how far past the measured gripper a plan that drives it may send
+    /// it to close, degrees.
+    fn run_press(&mut self, hold: u64, id: u64, grip: f64, holding: bool) -> Reply {
+        let refused = self.press_refused(holding).or_else(|| {
+            let (lo, hi) = (GRIP_DEG.start(), GRIP_DEG.end());
+            (!GRIP_DEG.contains(&grip)).then(|| format!("a grip is {lo} to {hi}°"))
+        });
+        if let Some(why) = refused {
             self.end_hold(hold);
             return Err(why);
         }
@@ -1604,7 +1626,12 @@ impl LinkState {
             unreachable!("refused without a gate");
         };
         let start = g.run_from().to_vec();
-        let pressed = g.jog.press_run(hold, id, &start, &g.measured);
+        let lead = grip.to_radians();
+        let set = g.jog.set_grip(Grip {
+            joint: GRIPPER,
+            lead,
+        });
+        let pressed = set.and_then(|()| g.jog.press_run(hold, id, &start, &g.measured));
         self.pressed(hold, pressed)
     }
 
@@ -2382,6 +2409,12 @@ mod tests {
         l.serve(req, true)
     }
 
+    /// When a leader put by hand was heard from: just now, however slowly the
+    /// test runs (a busy machine is no silence).
+    fn heard() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(3_600)
+    }
+
     /// Hold Follow for `secs`, the leader at `at(t)` in LeRobot's units.
     fn follow_for(
         l: &mut LinkState,
@@ -2390,7 +2423,7 @@ mod tests {
         at: impl Fn(f64) -> [f64; 6],
     ) -> Reply {
         for k in 0..(secs / 0.01).round() as usize {
-            feed.put(std::time::Instant::now(), leads(at(k as f64 * 0.01)));
+            feed.put(heard(), leads(at(k as f64 * 0.01)));
             if k % 10 == 0 {
                 follow(l, 1)?;
             }
@@ -2571,7 +2604,7 @@ mod tests {
                 "{said}"
             );
             // back again: a late press of the old hold starts nothing
-            feed.put(std::time::Instant::now(), leads([30.0; 6]));
+            feed.put(heard(), leads([30.0; 6]));
             assert_eq!(follow(&mut l, 1).unwrap_err(), HOLD_OVER);
             tick(&mut l, 20);
             assert_eq!(arm.snapshot(0).goal, goal, "{what}: its last goal");
@@ -2586,18 +2619,17 @@ mod tests {
         let (_, mut l, feed) = follow_link();
         let e = follow(&mut l, 1).unwrap_err();
         assert!(e.contains("nothing has come from it"), "{e}");
-        let now = || std::time::Instant::now();
         let mut held = leads([0.0; 6]);
         held.torque_on[2] = true;
-        feed.put(now(), held);
+        feed.put(heard(), held);
         let e = follow(&mut l, 2).unwrap_err();
         assert!(e.contains("torque is on (elbow_flex)"), "{e}");
         for (speed, grip) in [(20.0, 10.0), (250.0, 10.0), (120.0, 2.0), (f64::NAN, 10.0)] {
-            feed.put(now(), leads([0.0; 6]));
+            feed.put(heard(), leads([0.0; 6]));
             assert!(follow_at(&mut l, 3, speed, grip).is_err(), "{speed} {grip}");
         }
         // Stop
-        feed.put(now(), leads([0.0; 6]));
+        feed.put(heard(), leads([0.0; 6]));
         follow(&mut l, 4).unwrap();
         tick(&mut l, 5);
         ok(&mut l, HwRequest::Stop);
@@ -2615,7 +2647,7 @@ mod tests {
         // the window gone: no press for more than the heartbeat
         follow(&mut l, 7).unwrap();
         for _ in 0..32 {
-            feed.put(now(), leads([0.0; 6]));
+            feed.put(heard(), leads([0.0; 6]));
             tick(&mut l, 1);
         }
         assert!(!l.following());
@@ -3489,7 +3521,8 @@ mod tests {
     }
 
     fn run(l: &mut LinkState, hold: u64, id: u64) -> Reply {
-        l.serve(HwRequest::Run { hold, id }, true)
+        let grip_deg = 5.0;
+        l.serve(HwRequest::Run { hold, id, grip_deg }, true)
     }
 
     /// Hold run `id` for `secs`, pressed again every 0.1 s; the first refusal
@@ -3751,6 +3784,138 @@ mod tests {
             (q[0] - end[0]).abs() < 2f64.to_radians(),
             "{q:?} vs {end:?}"
         );
+    }
+
+    /// Load a plan that drives every joint: from where the arm is, the gripper
+    /// closes by `close_deg` over 1 s, then the elbow goes up by `elbow_deg`.
+    fn load_pick(l: &mut LinkState, id: u64, close_deg: f64, elbow_deg: f64) {
+        let q0 = q_now(l);
+        let at = |grip: f64, elbow: f64| {
+            let mut q = q0.clone();
+            q[GRIPPER] -= (close_deg * grip).to_radians();
+            q[2] -= (elbow_deg * elbow).to_radians();
+            q
+        };
+        let mut samples: Vec<_> = (0..=50).map(|k| at(f64::from(k) / 50.0, 0.0)).collect();
+        samples.extend((1..=50).map(|k| at(1.0, f64::from(k) / 50.0)));
+        let drive = vec![true; 6];
+        let dt = 0.02;
+        ok(
+            l,
+            HwRequest::RunLoad {
+                id,
+                samples,
+                dt,
+                drive,
+            },
+        );
+    }
+
+    // On the arm: a run closes the gripper on a thing, goes on to its end, is let
+    // go of on the way and held again; it holds the thing for a minute after,
+    // with no alarm and no latch, its goal never past the lead.
+    #[test]
+    fn a_run_picks_a_thing_up_on_the_arm() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        load_pick(&mut l, 1, 35.0, 30.0);
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        let run_t = |l: &LinkState| l.jog().unwrap().run.unwrap();
+        let (mut hold, mut k) = (2, 0);
+        while run_t(&l).t < run_t(&l).duration {
+            if k == 200 {
+                // let go of on the way up, for a while
+                assert!(run_t(&l).t > 1.0, "{:?}", run_t(&l));
+                ok(&mut l, HwRequest::JogRelease { hold });
+                hold = 3;
+                tick(&mut l, 300);
+                assert_eq!(run_t(&l).off, None);
+            }
+            if k % 10 == 0 {
+                run(&mut l, hold, 1).unwrap();
+            }
+            let read = q_now(&mut l)[GRIPPER];
+            tick(&mut l, 1);
+            let past = read - l.gate.as_ref().unwrap().monitor.last()[GRIPPER];
+            assert!(past <= 5.1f64.to_radians(), "{}", past.to_degrees());
+            k += 1;
+            assert!(k < 3_000, "{:?} {:?}", l.jog(), arm.snapshot(GRIPPER));
+        }
+        ok(&mut l, HwRequest::JogRelease { hold });
+        tick(&mut l, 6_000);
+        let s = arm.snapshot(GRIPPER);
+        assert!(!s.overloaded && s.load.abs() > 150.0, "it holds it: {s:?}");
+        assert_eq!(l.jog().unwrap().latched, None);
+        let log = l.gate.as_ref().unwrap().jog.run_log(1).unwrap();
+        assert_eq!(log.gripped, Some(GRIPPER));
+    }
+
+    // The same run with the elbow blocked on the way up: it latches, by name.
+    #[test]
+    fn a_blocked_elbow_latches_a_run_that_grips() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        load_pick(&mut l, 1, 35.0, 30.0);
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        arm.set_stops(2, arm.joint_deg(2) - 5.0, 97.0);
+        run_plan_for(&mut l, 2, 1, 10.0).unwrap_err();
+        let why = l.jog().unwrap().latched.unwrap();
+        assert!(why.contains("joint 3"), "{why}");
+    }
+
+    // How hard it squeezes is what the press says, also from one press to the next.
+    #[test]
+    fn a_run_squeezes_as_hard_as_the_press_says() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        load_pick(&mut l, 1, 35.0, 30.0);
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        for (grip_deg, ticks) in [(3.0, 180), (8.0, 60)] {
+            for k in 0..ticks {
+                if k % 10 == 0 {
+                    let press = HwRequest::Run {
+                        hold: 2,
+                        id: 1,
+                        grip_deg,
+                    };
+                    l.serve(press, true).unwrap();
+                }
+                tick(&mut l, 1);
+            }
+            let read = q_now(&mut l)[GRIPPER];
+            let past = read - l.gate.as_ref().unwrap().monitor.last()[GRIPPER];
+            assert!(
+                (past.to_degrees() - grip_deg).abs() < 0.3,
+                "{grip_deg}: {past}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_takes_the_grips_the_slider_has() {
+        let (_, mut l) = jog_link();
+        load_pick(&mut l, 1, 5.0, 5.0);
+        for (hold, grip_deg) in [(1, 2.9), (2, 31.0), (3, f64::NAN)] {
+            let run = HwRequest::Run {
+                hold,
+                id: 1,
+                grip_deg,
+            };
+            let e = l.serve(run, true).unwrap_err();
+            assert_eq!(e, "a grip is 3 to 30°");
+        }
+        let run = HwRequest::Run {
+            hold: 4,
+            id: 1,
+            grip_deg: 30.0,
+        };
+        l.serve(run, true).unwrap();
     }
 
     // A program that starts elsewhere (a graph's, from its own start): off

@@ -290,6 +290,17 @@ impl PartialEq for LimitsOut {
     }
 }
 
+/// Where the session sends its arm's calibration.
+#[derive(Clone, Debug)]
+pub(crate) struct CalibrationOut(pub(crate) mpsc::Sender<caliper::hal::So101Calibration>);
+
+impl PartialEq for CalibrationOut {
+    // as [`PoseOut`]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Where the session sends what a dataset has to know of its arm.
 #[derive(Clone, Debug)]
 pub(crate) struct FactsOut(pub(crate) mpsc::Sender<crate::rec::ArmFacts>);
@@ -423,6 +434,11 @@ pub(crate) enum HwRequest {
     Measured {
         out: PoseOut,
     },
+    /// The arm's calibration as the session has it, sent to `out`: nothing is
+    /// read from the arm.
+    Calibration {
+        out: CalibrationOut,
+    },
     /// Each joint's soft limits, rad, sent to `out`: where a plan's load holds
     /// the joints it drives.
     SoftLimits {
@@ -434,10 +450,13 @@ pub(crate) enum HwRequest {
         out: LogOut,
     },
     /// Hold-to-run along the plan loaded as `id`, while presses of `hold` keep
-    /// coming. Released by [`JogRelease`](Self::JogRelease).
+    /// coming. A plan that drives the gripper may close it on things, at most
+    /// `grip_deg` (degrees) past where it is; a press may change it. Released by
+    /// [`JogRelease`](Self::JogRelease).
     Run {
         hold: u64,
         id: u64,
+        grip_deg: f64,
     },
     /// The leader arm to follow from now on (`None`: none). Nothing moves; a
     /// following under way ends.
@@ -1645,6 +1664,18 @@ pub(crate) fn arm_facts_of(st: &AppState, session_id: u64) -> Result<crate::rec:
     rx.try_recv().map_err(|_| "the arm gave no answer".into())
 }
 
+/// The calibration of the arm of session `session_id`.
+pub(crate) fn calibration_of(
+    st: &AppState,
+    session_id: u64,
+) -> Result<caliper::hal::So101Calibration, String> {
+    let (tx, rx) = mpsc::channel();
+    let out = CalibrationOut(tx);
+    ask(st, Some(session_id), HwRequest::Calibration { out })?;
+    // sent before the reply: here by now, or never
+    rx.try_recv().map_err(|_| "the arm gave no answer".into())
+}
+
 /// The soft limits of session `session_id` (where its plans' driven joints
 /// are held), or `None` with no such session or none it can jog with.
 pub(crate) fn soft_limits_of(st: &AppState, session_id: u64) -> Option<Vec<(f64, f64)>> {
@@ -1782,10 +1813,11 @@ pub async fn hw_run(
     session_id: u64,
     hold: u64,
     id: u64,
+    grip_deg: f64,
     app: tauri::AppHandle,
 ) -> Result<bool, String> {
     blocking(app, move |st| {
-        let r = ask(st, Some(session_id), HwRequest::Run { hold, id });
+        let r = ask(st, Some(session_id), HwRequest::Run { hold, id, grip_deg });
         match r {
             Ok(_) => Ok(true),
             Err(e) if e == crate::hw_link::HOLD_OVER => Ok(false),
@@ -2477,7 +2509,16 @@ mod tests {
         );
         let near = 1.5f64.to_radians();
         run_load_on(&state, sid, 3, plan(&|_| q0[5] + near), 0.02, drive).unwrap();
-        ask(&state, Some(sid), HwRequest::Run { hold: 1, id: 3 }).unwrap();
+        ask(
+            &state,
+            Some(sid),
+            HwRequest::Run {
+                hold: 1,
+                id: 3,
+                grip_deg: 5.0,
+            },
+        )
+        .unwrap();
         ask(&state, Some(sid), HwRequest::JogRelease { hold: 1 }).unwrap();
         disconnect(&state).unwrap();
     }
@@ -2545,10 +2586,27 @@ mod tests {
         // is held again, as the UI's next press would
         let mut hold = 1;
         for _ in 0..125 {
-            if let Err(e) = ask(&state, Some(sid), HwRequest::Run { hold, id: 7 }) {
+            if let Err(e) = ask(
+                &state,
+                Some(sid),
+                HwRequest::Run {
+                    hold,
+                    id: 7,
+                    grip_deg: 5.0,
+                },
+            ) {
                 assert_eq!(e, "that hold is over");
                 hold += 1;
-                ask(&state, Some(sid), HwRequest::Run { hold, id: 7 }).unwrap();
+                ask(
+                    &state,
+                    Some(sid),
+                    HwRequest::Run {
+                        hold,
+                        id: 7,
+                        grip_deg: 5.0,
+                    },
+                )
+                .unwrap();
             }
             std::thread::sleep(Duration::from_millis(40));
             if out.states.lock().unwrap().last().is_some_and(at_end) {
@@ -3009,6 +3067,226 @@ mod tests {
         disconnect(&state).unwrap();
     }
 
+    /// Keep pressing `press` for `secs`, then let go of `hold`.
+    fn hold_down(state: &AppState, sid: u64, hold: u64, secs: f64, press: HwRequest) {
+        let begun = Instant::now();
+        while begun.elapsed().as_secs_f64() < secs {
+            ask(state, Some(sid), press.clone()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        ask(state, Some(sid), HwRequest::JogRelease { hold }).unwrap();
+    }
+
+    /// A virtual arm holding itself, with a new dataset open.
+    fn recording(name: &str) -> (AppState, u64, Collect, std::path::PathBuf) {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let r = connect_on(&state, virt(), out.clone()).unwrap();
+        let sid = r.session_id.unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |s| s.enabled && s.jog.is_some());
+        let dir = std::env::temp_dir().join(format!("caliper-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("set");
+        open_again(&state, sid, &root);
+        (state, sid, out, root)
+    }
+
+    fn open_again(state: &AppState, session_id: u64, root: &std::path::Path) {
+        let req = crate::rec::RecOpenReq {
+            session_id,
+            root: root.to_path_buf(),
+            fps: 30,
+            cameras: vec![],
+        };
+        crate::rec::open_dataset(state, req).unwrap();
+    }
+
+    /// Record what `moves` does as an episode, bad or not (a busy machine leaves
+    /// gaps), and wait for it to be there.
+    fn episode(state: &AppState, task: &str, moves: impl FnOnce()) {
+        let begun = Instant::now();
+        while in_set(state, |r| r.start(task).map(drop)).is_err() {
+            assert!(begun.elapsed() < Duration::from_secs(20), "no take begins");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        moves();
+        std::thread::sleep(Duration::from_millis(300));
+        let before = in_set(state, |r| Ok(r.episodes())).unwrap();
+        let take = in_set(state, |r| r.stop()).unwrap();
+        in_set(state, |r| r.keep(take.id, true)).unwrap();
+        while in_set(state, |r| Ok(r.episodes())).unwrap() == before {
+            assert!(begun.elapsed() < Duration::from_secs(60), "not saved");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // There and back: an episode recorded on the virtual arm, its start gone to, and
+    // run from the plan made of it while that is recorded too. What the servos were
+    // sent the second time is what they were sent the first, joint by joint, all the
+    // way along.
+    #[test]
+    fn an_episode_replayed_sends_the_servos_what_was_recorded() {
+        let (state, sid, out, root) = recording("replay");
+        let jog = |hold, joint, dir| HwRequest::Jog { hold, joint, dir };
+        hold_down(&state, sid, 1, 1.0, jog(1, 5, 1)); // open
+        episode(&state, "pick it up", || {
+            hold_down(&state, sid, 2, 0.6, jog(2, 0, 1));
+            hold_down(&state, sid, 3, 0.7, jog(3, 5, -1));
+            hold_down(&state, sid, 4, 0.5, jog(4, 2, -1));
+            hold_down(&state, sid, 5, 0.3, jog(5, 0, -1));
+        });
+        let id = crate::rec::status(&state.rec).dataset.unwrap().id;
+        let plan = crate::rec::replay(&state, id, 0).unwrap();
+        let said = serde_json::to_value(&plan).unwrap();
+        assert_eq!(said["kind"], "replay");
+        assert_eq!(
+            said["episode"],
+            serde_json::json!({"index": 0, "task": "pick it up"})
+        );
+        assert_eq!(plan.frames.len(), plan.q.len());
+        assert_eq!(plan.times.len(), plan.q.len());
+        assert!((plan.duration - (plan.q.len() - 1) as f64 / 30.0).abs() < 1e-9);
+
+        // to its start: the arm by Go to, the gripper (which that leaves) by jog, to
+        // more open than it began
+        let target = plan.q[0].clone();
+        hold_down(&state, sid, 6, 2.0, HwRequest::MoveTo { hold: 6, target });
+        hold_down(&state, sid, 7, 0.9, jog(7, 5, 1));
+        run_load_on(&state, sid, 1, plan.q.clone(), plan.dt, vec![true; 6]).unwrap();
+        out.until("the plan at its start", |s| {
+            let run = s.jog.as_ref().and_then(|j| j.run.as_ref());
+            run.is_some_and(|r| r.id == 1 && r.off.is_none())
+        });
+        let run = |s: &HwStateEvent| s.jog.as_ref().and_then(|j| j.run.clone());
+        episode(&state, "pick it up", || {
+            let begun = Instant::now();
+            while run(&out.last()).is_none_or(|r| r.t < r.duration) {
+                let grip_deg = 5.0;
+                let press = HwRequest::Run {
+                    hold: 8,
+                    id: 1,
+                    grip_deg,
+                };
+                ask(&state, Some(sid), press).unwrap();
+                assert!(
+                    begun.elapsed() < Duration::from_secs(60),
+                    "{:?}",
+                    out.last().jog
+                );
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            ask(&state, Some(sid), HwRequest::JogRelease { hold: 8 }).unwrap();
+        });
+        crate::rec::close_dataset(&state).unwrap();
+        disconnect(&state).unwrap();
+
+        let set = caliper_dataset::DatasetReader::open(&root).unwrap();
+        let sent = |k: usize| set.read_episode(k).unwrap().features["action"].clone();
+        let (first, again) = (sent(0), sent(1));
+        for j in [0, 2, 5] {
+            let at = |r: &Vec<f32>| r[j];
+            let most = first.iter().map(at).fold(f32::MIN, f32::max);
+            let least = first.iter().map(at).fold(f32::MAX, f32::min);
+            assert!(most - least > 5.0, "joint {j} moved: {least} to {most}");
+        }
+        // by the way along the path, not by time (a replay may be slower): each row
+        // has its like in the other, never before that of the row before it
+        let off = |a: &[f32], b: &[f32]| {
+            let d = a.iter().zip(b).map(|(x, y)| (x - y).abs());
+            d.fold(0.0, f32::max)
+        };
+        let along = |a: &[Vec<f32>], b: &[Vec<f32>]| {
+            let mut from = 0;
+            for (k, row) in a.iter().enumerate() {
+                let like = (from..b.len()).find(|&i| off(row, &b[i]) < 1.0);
+                from = like.unwrap_or_else(|| panic!("row {k} {row:?} has no like after {from}"));
+            }
+        };
+        // (the gripper began more open, and closed to where the episode has it)
+        let begins = again
+            .iter()
+            .position(|r| off(r, &first[0]) < 0.5)
+            .expect("its start");
+        along(&first, &again[begins..]);
+        along(&again[begins..], &first);
+    }
+
+    // What is asked of a dataset that has gone, or of an episode that is not there or
+    // cannot be read, is refused by name; so is one while a take is being recorded.
+    #[test]
+    fn only_an_episode_of_the_open_dataset_is_replayed() {
+        let (state, sid, _, root) = recording("replay-no");
+        let id = |state: &AppState| crate::rec::status(&state.rec).dataset.unwrap().id;
+        let first = id(&state);
+        let no = |dataset: u64, episode: usize, why: &str| {
+            let e = crate::rec::replay(&state, dataset, episode)
+                .err()
+                .expect(why);
+            assert!(e.contains(why), "{e}");
+        };
+        episode(&state, "wave", || {
+            let press = HwRequest::Jog {
+                hold: 1,
+                joint: 0,
+                dir: 1,
+            };
+            hold_down(&state, sid, 1, 0.4, press);
+        });
+        let plan = crate::rec::replay(&state, first, 0).unwrap();
+        // it is what the arm was sent, not where it was (the two are near each other)
+        let other = |root: &std::path::Path, column: &str| {
+            let (mut ep, set) = crate::rec::read_episode(root, 0)?;
+            ep.features
+                .get_mut(column)
+                .unwrap()
+                .iter_mut()
+                .for_each(|r| r[2] += 9.0);
+            Ok((ep, set))
+        };
+        for (column, moved) in [("observation.state", 0.0), ("action", 9.0)] {
+            let p = crate::rec::replay_read(&state, first, 0, |r| other(r, column)).unwrap();
+            let by = (p.q[0][2] - plan.q[0][2]).to_degrees();
+            assert!((by - moved).abs() < 0.01, "{column}: {by}");
+        }
+        no(first, 1, "episode 1: ");
+        in_set(&state, |r| r.start("by hand").map(drop)).unwrap();
+        no(first, 0, "a take is being recorded");
+        let take = in_set(&state, |r| r.stop()).unwrap();
+        in_set(&state, |r| r.discard(take.id)).unwrap();
+
+        crate::rec::close_dataset(&state).unwrap();
+        no(first, 0, "not open any more");
+        // the same folder opened again is another opening
+        open_again(&state, sid, &root);
+        no(first, 0, "not open any more");
+        let second = id(&state);
+        crate::rec::replay(&state, second, 0).unwrap();
+        // closed while it is read (which its lock does not keep from), or closed and
+        // opened again: what was read is not wanted any more
+        for again in [true, false] {
+            let now = id(&state);
+            let read = crate::rec::replay_read(&state, now, 0, |root| {
+                crate::rec::close_dataset(&state).unwrap();
+                if again {
+                    open_again(&state, sid, root);
+                }
+                crate::rec::read_episode(root, 0)
+            });
+            let e = read.err().expect("not open any more");
+            assert!(e.contains("not open any more"), "{again}: {e}");
+        }
+        open_again(&state, sid, &root);
+        let second = id(&state);
+        // the arm gone, its limits and its calibration are not known
+        ask(&state, Some(sid), HwRequest::TorqueOff).unwrap();
+        disconnect(&state).unwrap();
+        assert!(crate::rec::replay(&state, second, 0).is_err());
+        crate::rec::close_dataset(&state).unwrap();
+    }
+
     // A take goes bad, by the leader's name, when the leader does.
     #[test]
     fn a_leader_unplugged_spoils_the_take() {
@@ -3368,7 +3646,7 @@ mod tests {
             "dt": 0.02,
             "drive": [true, true, true, true, true, false],
         });
-        let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2 });
+        let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2, "gripDeg": 5 });
         // what the UI's connectLeader and hwFollowPress send, as their tests check
         let leader_connect_req =
             serde_json::json!({ "port": "/dev/ttyACM1", "calibration": "/c/leader.json" });
@@ -3388,6 +3666,7 @@ mod tests {
             measured: vec![0.0, 1.0, 0.25, 1.0],
             truncated: false,
             drive: vec![true, false],
+            gripped: None,
         };
         let run_report = crate::run_report::report(2, &run_log, REPORT_POINTS);
         let run_export_req =

@@ -9,7 +9,6 @@ import { behindDialog, plainKey } from "../keys";
 import { portLabel } from "../hw/hw";
 import { hwMoveBlocked } from "../hw/hwSlice";
 import {
-  FOLLOW_GRIP,
   FOLLOW_SPEED,
   followBlocked,
   followLine,
@@ -18,6 +17,7 @@ import {
   VIRTUAL_LEADER,
   type HwLeader,
 } from "../hw/leader";
+import { GripSlider } from "./GripSlider";
 import { Icon } from "./icons";
 
 function LeaderForm() {
@@ -95,10 +95,8 @@ function Follow({ leader }: { leader: HwLeader }) {
   const blocked = useStore((s) => followBlocked(s.hw, hwMoveBlocked(s.hw)));
   const busy = useStore((s) => s.hwBusy);
   const speed = useStore((s) => s.hwFollowSpeed);
-  const grip = useStore((s) => s.hwFollowGrip);
   const toggle = useStore((s) => s.hwFollowToggle);
   const setSpeed = useStore((s) => s.hwSetFollowSpeed);
-  const setGrip = useStore((s) => s.hwSetFollowGrip);
   const disconnect = useStore((s) => s.disconnectHwLeader);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -147,22 +145,7 @@ function Follow({ leader }: { leader: HwLeader }) {
         />
         <span className="mono">{speed}°/s</span>
       </label>
-      <label
-        className="deck-speed"
-        title="how hard the gripper squeezes: how far past where it is it may be sent to close. Too much, and its motor's overload alarm stops the arm"
-      >
-        <span className="deck-label">Grip</span>
-        <input
-          type="range"
-          min={FOLLOW_GRIP.min}
-          max={FOLLOW_GRIP.max}
-          step={FOLLOW_GRIP.step}
-          value={grip}
-          aria-label="grip, degrees"
-          onChange={(e) => setGrip(Number(e.target.value))}
-        />
-        <span className="mono">{grip}°</span>
-      </label>
+      <GripSlider title="how hard the gripper squeezes: how far past where it is it may be sent to close. Too much, and its motor's overload alarm stops the arm" />
       <button className="btn small ghost" disabled={busy} onClick={() => void disconnect()}>
         Disconnect leader
       </button>

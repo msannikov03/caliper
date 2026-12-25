@@ -673,6 +673,75 @@ describe("a plan run on the arm", () => {
     answers();
   });
 
+  // an episode of the open dataset: read once, shown in Motion, loaded once
+  const episode = () => ({ ...traj(), kind: "replay", episode: { index: 4, task: "pick" } }) as TrajectoryDto;
+  it("an episode is read, shown as a plan in Motion and loaded, once", async () => {
+    const E = episode();
+    answers({ rec_replay: () => E });
+    useStore.getState().setMode("jog");
+    const both = [useStore.getState().loadEpisode(5, 4), useStore.getState().loadEpisode(5, 4)];
+    await Promise.all(both);
+    const s = useStore.getState();
+    expect(invoked("rec_replay").map(([, a]) => a)).toEqual([{ dataset: 5, episode: 4 }]);
+    expect(s.mode).toBe("motion");
+    expect(s.hwArmPlanning).toBeNull();
+    expect(s.traj?.episode).toEqual({ index: 4, task: "pick" });
+    expect(s.playing).toBe(true);
+    expect(s.q).toEqual(READ); // the 3D arm stays the reading
+    expect(loads()).toHaveLength(1);
+    expect(loads()[0]).toMatchObject({ samples: E.q, dt: E.dt, drive: [true, true, true, true, true, false] });
+    expect(s.hwRunPlan).toMatchObject({ traj: s.traj, status: "ready" });
+  });
+
+  it("an episode's gripper is driven if it moved; one that stood still stays where the arm's is", async () => {
+    const moved = episode();
+    moved.q = moved.q.map((q, k) => q.map((v, i) => (i === 5 ? v - 0.1 * k : v)));
+    answers({ rec_replay: () => moved });
+    await useStore.getState().loadEpisode(5, 4);
+    expect(loads()[0].drive).toEqual([true, true, true, true, true, true]);
+    const still = episode();
+    still.q = still.q.map((q) => q.map((v, i) => (i === 5 ? 1.1 : v)));
+    const frames = [[[1]], [[2]], [[3]]];
+    answers({ rec_replay: () => still, trajectory_frames: () => frames });
+    await useStore.getState().loadEpisode(5, 3);
+    expect(loads()[1].drive[5]).toBe(false);
+    expect(loads()[1].samples.map((q) => q[5])).toEqual([READ[5], READ[5], READ[5]]);
+    expect(useStore.getState().traj?.frames).toEqual(frames);
+    expect(useStore.getState().traj?.episode?.index).toBe(4);
+  });
+
+  it("an episode that is refused says so on the card and loads nothing; the plan there stays", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    const before = useStore.getState().hwRunPlan;
+    answers({
+      rec_replay: () => {
+        throw "episode 4: it takes joint 2 (shoulder_lift) to 105.0°";
+      },
+    });
+    await useStore.getState().loadEpisode(5, 4);
+    const s = useStore.getState();
+    expect(s.recError).toBe("episode 4: it takes joint 2 (shoulder_lift) to 105.0°");
+    expect(s.hwArmPlanning).toBeNull();
+    expect(s.hwRunPlan).toBe(before);
+    expect(loads()).toHaveLength(1);
+  });
+
+  it("an episode is not loaded on an arm that has gone, or no longer in Motion", async () => {
+    for (const leave of [() => useStore.getState().setMode("jog"), () => onArm(null) ?? useStore.setState({ hw: null })]) {
+      let give!: (t: TrajectoryDto) => void;
+      answers({ rec_replay: () => new Promise((r) => (give = r)) });
+      useStore.getState().setMode("motion");
+      const loading = useStore.getState().loadEpisode(5, 4);
+      await Promise.resolve();
+      leave();
+      give(episode());
+      await loading;
+      expect(loads()).toHaveLength(0);
+      expect(useStore.getState().hwArmPlanning).toBeNull();
+      expect(useStore.getState().traj?.episode).toBeUndefined();
+    }
+  });
+
   // a graph's program: previewed and loaded from its own start; the gripper
   // driven only when the program moves it (the session refuses a plan moving
   // a joint it does not drive)
@@ -807,7 +876,7 @@ describe("a plan run on the arm", () => {
     expect(view().state).toBe("ready");
     expect(useStore.getState().hwRunPlan!.seen).toBe(true);
     expect(await useStore.getState().hwRunPress(5)).toBe(true);
-    expect(invoked("hw_run")[0][1]).toEqual({ sessionId: 7, hold: 5, id: load.id });
+    expect(invoked("hw_run")[0][1]).toEqual({ sessionId: 7, hold: 5, id: load.id, gripDeg: 5 });
     // the preview goes where the plan goes; the 3D arm stays the reading
     useStore.getState().seek(0.04);
     s = useStore.getState();

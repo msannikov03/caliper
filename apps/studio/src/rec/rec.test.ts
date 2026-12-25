@@ -8,6 +8,8 @@ import {
   nextName,
   openBlocker,
   recKey,
+  replayBlocker,
+  replayPace,
   startBlocker,
   takeLabel,
   takeTone,
@@ -163,5 +165,23 @@ describe("the keys", () => {
       expect(key("k", { target: within(what) })).toBeNull();
     // a slider just moved keeps the focus, and is not typed in
     expect(key("k", { target: within("button") })).toBe("keep");
+  });
+});
+
+describe("replaying an episode", () => {
+  const d = (takes: RecTake[] = []) => ({ takes }) as unknown as RecDataset;
+  const ok = { d: d(), arm: true, following: false, running: false };
+  it("is off while the arm or the recorder is busy, and says with what", () => {
+    expect(replayBlocker(ok)).toBeNull();
+    expect(replayBlocker({ ...ok, d: d([take({ state: { is: "recording" } })]) })).toMatch(/take is being recorded/);
+    expect(replayBlocker({ ...ok, d: d([take()]) })).toBeNull();
+    expect(replayBlocker({ ...ok, following: true })).toMatch(/Follow is on/);
+    expect(replayBlocker({ ...ok, running: true })).toMatch(/let go of Run/);
+    expect(replayBlocker({ ...ok, arm: false })).toMatch(/not read yet/);
+  });
+  it("says how much slower than it was recorded", () => {
+    expect(replayPace(4.21, 0.4)).toBe("4.2 s, at 40% of its speed");
+    expect(replayPace(4.21, 1)).toBe("4.2 s, as fast as it was recorded");
+    expect(replayPace(400, 0.001)).toBe("400.0 s, at 1% of its speed");
   });
 });

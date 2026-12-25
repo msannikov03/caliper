@@ -28,6 +28,7 @@ type Set = (p: Partial<StudioState>) => void;
 
 const PORT_KEY = "caliper.hw.leader.port";
 const CAL_KEY = "caliper.hw.leader.calibration";
+const GRIP_KEY = "caliper.hw.grip";
 
 export interface LeaderSlice {
   /** the leader's port picked (remembered across launches) */
@@ -40,7 +41,8 @@ export interface LeaderSlice {
   hwFollowOn: boolean;
   /** the most a joint turns while following, °/s */
   hwFollowSpeed: number;
-  /** how far past the measured gripper it may be sent to close, degrees */
+  /** how far past the measured gripper it may be sent to close, degrees:
+   *  following, and running a plan that drives it (remembered across launches) */
   hwFollowGrip: number;
   /** Look for ports again, and for the leader's calibration where LeRobot
    *  keeps it: the only one there is taken, if none was chosen. */
@@ -84,7 +86,7 @@ export function leaderSlice(set: Set, get: Get, io: SessionIo): LeaderSlice {
     hwLeaderFolder: null,
     hwFollowOn: false,
     hwFollowSpeed: FOLLOW_SPEED.default,
-    hwFollowGrip: FOLLOW_GRIP.default,
+    hwFollowGrip: onSlider(FOLLOW_GRIP, Number(io.remembered(GRIP_KEY) ?? NaN)),
 
     async refreshHwLeader() {
       const sid = get().hw?.sessionId;
@@ -176,7 +178,9 @@ export function leaderSlice(set: Set, get: Get, io: SessionIo): LeaderSlice {
     },
 
     hwSetFollowGrip(v) {
-      set({ hwFollowGrip: onSlider(FOLLOW_GRIP, v) });
+      const grip = onSlider(FOLLOW_GRIP, v);
+      io.remember(GRIP_KEY, String(grip));
+      set({ hwFollowGrip: grip });
     },
   };
 }

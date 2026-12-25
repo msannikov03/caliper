@@ -184,6 +184,8 @@ export interface TrajectoryDto {
   maxJerkRatio: number;
   /** absent on sim rollouts; null on graph clips (no motion-limit context). */
   report?: TrajReport | null;
+  /** the recorded episode this replays (kind "replay"), and the task it showed */
+  episode?: { index: number; task: string };
 }
 export interface SimTrajectoryDto extends TrajectoryDto {
   energy: number[];
@@ -374,6 +376,9 @@ export interface StudioState extends HwSlice, RecSlice, TrialsSlice {
   /** Motion, the arm connected: the graph's program (graphProgramFor) shown
    *  as the plan and loaded to run, driving the gripper only if it moves it. */
   loadGraphProgram: () => Promise<void>;
+  /** Show episode `episode` of the open dataset `dataset` as a plan, in Motion,
+   *  and load it on the arm: from there it is run like any other. */
+  loadEpisode: (dataset: number, episode: number) => Promise<void>;
   clearTraj: () => void;
   play: () => void;
   pause: () => void;
@@ -1065,31 +1070,23 @@ export const useStore = create<StudioState>((set, get) => ({
     const seq = ++armPlanSeq; // a plan asked for before this one is not shown over it
     // Run is off until this one is loaded (its frames may be made first)
     set({ hwArmPlanning: { seq, sessionId: sid } });
-    const done = () => {
-      if (get().hwArmPlanning?.seq === seq) set({ hwArmPlanning: null });
-    };
-    const drive = planDrive(p.traj);
-    // a gripper it does not drive stays where it is (the session gives it no
-    // goal): its value in the program is the arm's, or the start check would
-    // refuse a gripper the program never moves, and Go to leaves it; the
-    // preview's frames are made again for it, so the ghost's jaw is the arm's
-    const g = s.q[GRIPPER];
-    let traj = p.traj;
-    if (drive[GRIPPER] === false && p.traj.q.some((q) => q[GRIPPER] !== g)) {
-      traj = withJoint(p.traj, GRIPPER, g);
-      try {
-        traj = { ...traj, frames: await invoke<TrajectoryDto["frames"]>("trajectory_frames", { qs: traj.q }) };
-      } catch {
-        // kept: only the jaw's frames differ, and the samples loaded are right
-      }
-      // a plan or program asked for meanwhile, a calibration begun, or the
-      // arm gone (or another session's): not this one
-      if (get().hwArmPlanning?.seq !== seq || get().hw?.sessionId !== sid || !hwArmPlans(get())) return done();
+    await loadOnArm(get, set, { seq, sid }, p.traj);
+  },
+  async loadEpisode(dataset, episode) {
+    if (get().hwArmPlanning) return;
+    // (its plan is shown, gone to and run in Motion)
+    if (get().mode !== "motion") get().setMode("motion");
+    if (!hwArmPlans(get())) return;
+    const sid = get().hw!.sessionId;
+    const seq = ++armPlanSeq;
+    set({ hwArmPlanning: { seq, sessionId: sid }, recError: null });
+    try {
+      const traj = await invoke<TrajectoryDto>("rec_replay", { dataset, episode });
+      await loadOnArm(get, set, { seq, sid }, traj);
+    } catch (e) {
+      // (not asked for any more, its refusal is nobody's)
+      if (get().hwArmPlanning?.seq === seq) set({ hwArmPlanning: null, recError: String(e) });
     }
-    stopClock();
-    set({ traj, simTraj: null, playhead: 0, playing: false, hwArmPlanning: null });
-    get().play();
-    await get().hwRunLoad(traj, drive);
   },
   async planMoveToPose(name) {
     const { q, robot } = get();
@@ -2819,6 +2816,43 @@ let armPlanSeq = 0;
 /** `traj` with joint `j` at `v` in every sample (its frames as they were). */
 function withJoint(traj: TrajectoryDto, j: number, v: number): TrajectoryDto {
   return { ...traj, q: traj.q.map((q) => q.map((x, i) => (i === j ? v : x))) };
+}
+
+/** Show `from`, a path that starts where it says and not where the arm is, and load
+ *  it on the arm of session `sid`, unless another plan than `seq` was asked for. */
+async function loadOnArm(
+  get: () => StudioState,
+  set: (p: Partial<StudioState>) => void,
+  { seq, sid }: { seq: number; sid: number },
+  from: TrajectoryDto,
+) {
+  // a plan or program asked for meanwhile, a calibration begun, or the arm gone
+  // (or another session's): not this one
+  const mine = () => get().hwArmPlanning?.seq === seq && get().hw?.sessionId === sid && hwArmPlans(get());
+  const drop = () => {
+    if (get().hwArmPlanning?.seq === seq) set({ hwArmPlanning: null });
+  };
+  if (!mine()) return drop();
+  const drive = planDrive(from);
+  // a gripper it does not drive stays where it is (the session gives it no
+  // goal): its value in the program is the arm's, or the start check would
+  // refuse a gripper the program never moves, and Go to leaves it; the
+  // preview's frames are made again for it, so the ghost's jaw is the arm's
+  const g = get().q[GRIPPER];
+  let traj = from;
+  if (drive[GRIPPER] === false && from.q.some((q) => q[GRIPPER] !== g)) {
+    traj = withJoint(from, GRIPPER, g);
+    try {
+      traj = { ...traj, frames: await invoke<TrajectoryDto["frames"]>("trajectory_frames", { qs: traj.q }) };
+    } catch {
+      // kept: only the jaw's frames differ, and the samples loaded are right
+    }
+    if (!mine()) return drop();
+  }
+  stopClock();
+  set({ traj, simTraj: null, playhead: 0, playing: false, hwArmPlanning: null });
+  get().play();
+  await get().hwRunLoad(traj, drive);
 }
 
 async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>) => void, goal: number[]) {

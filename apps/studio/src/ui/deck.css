@@ -470,9 +470,27 @@
 .run-bar .deck-speed {
   margin-top: 8px;
 }
+.run-sliders {
+  display: flex;
+  gap: 12px;
+}
+.run-sliders .deck-speed {
+  flex: 1;
+  min-width: 0;
+}
+.run-sliders .deck-speed:first-child:not(:only-child) {
+  flex: 1.4;
+}
 .run-bar .deck-speed input {
   flex: 1;
   width: auto;
+  min-width: 0;
+}
+.run-sliders .deck-speed:not(:only-child) {
+  gap: 6px;
+}
+.run-sliders .deck-speed:not(:only-child) .mono {
+  min-width: 0;
 }
 .run-track {
   margin-top: 8px;

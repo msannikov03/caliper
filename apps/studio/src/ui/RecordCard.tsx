@@ -10,6 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../store";
 import { baseName } from "../commands";
 import { armMode } from "../hw/hwSlice";
+import { behindDialog } from "../keys";
 import {
   faultLines,
   formatKey,
@@ -386,8 +387,7 @@ export function RecordCard() {
     if (!shown || !d) return;
     const onKey = (e: KeyboardEvent) => {
       const key = recKey(e);
-      // (nothing behind a palette or the tour)
-      if (!key || document.querySelector(".cmdk-backdrop, [role=dialog]")) return;
+      if (!key || behindDialog()) return;
       e.preventDefault();
       recPress(useStore.getState, key);
     };

@@ -11,6 +11,7 @@
 
 import type { HwJointCheck } from "./calcheck";
 import type { HwRangeRow } from "./calrecord";
+import type { HwLeader } from "./leader";
 
 /** The port name that stands for the virtual SO-101. */
 export const VIRTUAL_PORT = "virtual";
@@ -117,6 +118,8 @@ export interface HwStateEvent {
   notice: string | null;
   /** the jog, once a calibrated arm has been read */
   jog: HwJog | null;
+  /** the leader arm it can follow, if one is connected (absent = none) */
+  leader?: HwLeader | null;
 }
 
 /** Camel-case mirror of `JogDto`. */
@@ -235,6 +238,7 @@ export interface HwInfo {
   unsaved: boolean;
   notice: string | null;
   jog: HwJog | null;
+  leader?: HwLeader | null;
 }
 
 export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
@@ -256,6 +260,7 @@ export function hwInfoFromConnect(sessionId: number, port: string): HwInfo {
     unsaved: false,
     notice: null,
     jog: null,
+    leader: null,
   };
 }
 
@@ -310,6 +315,7 @@ export function hwStatePatch(
       unsaved: ev.unsaved,
       notice: ev.notice,
       jog: ev.jog,
+      leader: ev.leader ?? null,
     },
   };
 }

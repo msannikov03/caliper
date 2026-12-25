@@ -159,8 +159,9 @@ describe("the keys", () => {
     expect(key("x", { defaultPrevented: true })).toBeNull();
     expect(key("x", { isComposing: true })).toBeNull();
     const within = (what: string) => ({ closest: (css: string) => (css.includes(what) ? {} : null) });
-    for (const what of ["input", "textarea", "select", "[contenteditable]"])
+    for (const what of ["input:not([type=range])", "textarea", "select", "[contenteditable]"])
       expect(key("k", { target: within(what) })).toBeNull();
+    // a slider just moved keeps the focus, and is not typed in
     expect(key("k", { target: within("button") })).toBe("keep");
   });
 });

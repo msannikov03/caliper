@@ -30,6 +30,15 @@
 //!   the path; held again, it goes on from there. A hold starts (or goes on) only
 //!   within [`RUN_TOL`] of the plan, on every joint: anything that moved the arm
 //!   off it in between (a jog, a hand while limp, a latch) means planning again.
+//! - Following a leader arm ([`crate::follow`]) is a hold too, and no other press
+//!   replaces it: they are refused until it ends. A joint that moves fast lags
+//!   more while healthy, so its limit grows with what its goal just moved; the
+//!   gripper, which closes on things, is not watched.
+
+use crate::follow::{Follow, FollowParams, FollowState, Lead, Trail};
+
+/// What a press gets while the arm follows a leader.
+pub const FOLLOWING: &str = "the arm follows the leader: switch Follow off first";
 
 /// The tuning of a [`Jog`].
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +59,8 @@ pub enum JogStep {
     Idle,
     /// Send this goal, through the gate.
     Goal(Vec<f64>),
+    /// Send `goal`, through the gate: a step towards `asked`, the leader's pose.
+    Lead { goal: Vec<f64>, asked: Vec<f64> },
     /// Hold the arm where it is (goal = present), and say why. Reported once:
     /// the jog stays latched until [`clear`](Jog::clear).
     Latch(String),
@@ -80,6 +91,8 @@ enum Motion {
     Target(Vec<Option<f64>>),
     /// Along the plan loaded with this id.
     Run(u64),
+    /// After a leader arm.
+    Follow(Follow),
 }
 
 /// A plan loaded to run on the arm.
@@ -302,6 +315,17 @@ struct Press {
     seg: Option<f64>,
 }
 
+/// The gripper as a following hold left it: squeezing something, maybe. It goes
+/// on squeezing (the arm keeps its last goal), so its lag is still no error.
+#[derive(Debug)]
+struct Squeeze {
+    gripper: usize,
+    /// How far past the reading its goal may be, rad.
+    grip: f64,
+    /// Its goal when the hold ended; `None` until the first tick after.
+    goal: Option<f64>,
+}
+
 #[derive(Debug)]
 pub struct Jog {
     params: JogParams,
@@ -316,6 +340,11 @@ pub struct Jog {
     run: Option<Run>,
     /// Rows a run's log keeps ([`RUN_LOG_ROWS`]).
     log_cap: usize,
+    /// The leader's newest pose, while following.
+    lead: Option<Lead>,
+    /// The goals of following, a moment back: also just after it ended.
+    trail: Trail,
+    squeeze: Option<Squeeze>,
 }
 
 impl Jog {
@@ -351,6 +380,9 @@ impl Jog {
             latched: None,
             run: None,
             log_cap: RUN_LOG_ROWS,
+            lead: None,
+            trail: Trail::default(),
+            squeeze: None,
         };
         jog.set_speed(speed)?;
         Ok(jog)
@@ -370,6 +402,7 @@ impl Jog {
     /// hold that is over, or older than the one held, is ignored: `Ok(false)`.
     /// Refused while latched.
     pub fn press(&mut self, hold: u64, joint: usize, dir: i8) -> Result<bool, String> {
+        self.not_following(hold)?;
         if !self.admit(hold)? {
             return Ok(false);
         }
@@ -387,6 +420,7 @@ impl Jog {
     /// joint with a target heads for it, the others keep their last goals. A
     /// renewed press may change the target. As [`press`](Jog::press) otherwise.
     pub fn press_target(&mut self, hold: u64, target: Vec<Option<f64>>) -> Result<bool, String> {
+        self.not_following(hold)?;
         if !self.admit(hold)? {
             return Ok(false);
         }
@@ -411,7 +445,7 @@ impl Jog {
                     let w = p.since.min(self.params.heartbeat) * PACE_SLACK;
                     (0.0, Some(w), None)
                 }
-                Motion::Joint { .. } | Motion::Run(_) => (0.0, None, None),
+                Motion::Joint { .. } | Motion::Run(_) | Motion::Follow(_) => (0.0, None, None),
             },
             _ => (0.0, None, None),
         };
@@ -544,6 +578,7 @@ impl Jog {
         start: &[f64],
         measured: &[f64],
     ) -> Result<bool, String> {
+        self.not_following(hold)?;
         if !self.admit(hold)? {
             return Ok(false);
         }
@@ -624,6 +659,10 @@ impl Jog {
     /// Whether a press of `hold` may go on: `Ok(false)` for a hold that is
     /// over or older than the one held; refused while latched.
     fn admit(&mut self, hold: u64) -> Result<bool, String> {
+        // (a press refused meanwhile does not end the one held: see `release`)
+        if self.press.as_ref().is_some_and(|p| p.hold == hold) {
+            return Ok(true);
+        }
         if hold <= self.over || self.press.as_ref().is_some_and(|p| hold < p.hold) {
             return Ok(false);
         }
@@ -647,24 +686,148 @@ impl Jog {
         });
     }
 
-    /// Hold `hold` let go: it, and every hold before it, is over.
+    /// Hold `hold` let go: it, and every hold before it, is over. But for one
+    /// that follows: the presses refused meanwhile are let go of too, and only
+    /// its own release ends it.
     pub fn release(&mut self, hold: u64) {
         self.over = self.over.max(hold);
-        if self.press.as_ref().is_some_and(|p| p.hold <= hold) {
-            self.press = None;
+        if self.press.as_ref().is_some_and(|p| {
+            p.hold == hold || (p.hold < hold && !matches!(p.motion, Motion::Follow(_)))
+        }) {
+            self.end_press();
         }
     }
 
-    /// Any press dies: Stop, torque off, a link change.
+    /// Any press dies: Stop, torque off, a link change. The arm is held where
+    /// it is, or let go: nothing is left of a goal it was still on its way to.
     pub fn stop(&mut self) {
         self.end_press();
+        self.settle();
+    }
+
+    /// The arm's goal is where it is (or about to be): no lag to allow for.
+    fn settle(&mut self) {
+        self.trail.clear();
+        self.squeeze = None;
+    }
+
+    /// Refused while following, and hold `hold` over.
+    fn not_following(&mut self, hold: u64) -> Result<(), String> {
+        if self.following() {
+            self.over = self.over.max(hold);
+            return Err(FOLLOWING.into());
+        }
+        Ok(())
+    }
+
+    /// Press (or keep pressing) Follow as part of hold `hold`: the arm goes
+    /// after the pose last given to [`lead`](Jog::lead). A renewed press may
+    /// change `params`. Refused while another control is held; as
+    /// [`press`](Jog::press) otherwise.
+    pub fn press_follow(&mut self, hold: u64, params: FollowParams) -> Result<bool, String> {
+        if !self.admit(hold)? {
+            return Ok(false);
+        }
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        if !positive(params.speed) || !positive(params.grip) || params.gripper >= self.hard.len() {
+            return Err(format!("not a way to follow: {params:?}"));
+        }
+        let follow = match self.press.take() {
+            Some(Press {
+                hold: h,
+                motion: Motion::Follow(mut f),
+                ..
+            }) if h == hold => {
+                f.params = params;
+                f
+            }
+            None
+            | Some(Press {
+                motion: Motion::Follow(_),
+                ..
+            }) => Follow::new(params),
+            Some(other) => {
+                self.press = Some(other);
+                return Err("let go of the arm's buttons first".into());
+            }
+        };
+        self.hold(hold, Motion::Follow(follow));
+        Ok(true)
+    }
+
+    /// The leader's newest pose, before each tick of a hold that follows.
+    pub fn lead(&mut self, lead: Lead) -> Result<(), String> {
+        let n = self.hard.len();
+        if lead.asked.len() != n
+            || lead.aim.len() != n
+            || !lead.asked.iter().chain(&lead.aim).all(|x| x.is_finite())
+        {
+            return Err(format!("not a pose of the leader: {lead:?}"));
+        }
+        self.lead = Some(lead);
+        Ok(())
+    }
+
+    /// There is no leader to follow any more: the hold is over, and the arm
+    /// keeps its last goal.
+    pub fn end_follow(&mut self) {
+        if self.following() {
+            self.end_press();
+        }
+    }
+
+    pub fn following(&self) -> bool {
+        self.follow().is_some()
+    }
+
+    fn follow(&self) -> Option<&Follow> {
+        match &self.press.as_ref()?.motion {
+            Motion::Follow(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// How far following has come; `None` when not following.
+    pub fn follow_state(&self) -> Option<FollowState> {
+        self.follow()?.state
+    }
+
+    /// The speed goals may go at, rad/s, when that is not the jog speed: the
+    /// follow speed, once matched.
+    pub fn follow_speed(&self) -> Option<f64> {
+        self.follow()
+            .filter(|f| f.matched())
+            .map(|f| f.params.speed)
+    }
+
+    /// No joint may still be on its way to a goal sent at the follow speed.
+    pub fn settled(&self) -> bool {
+        self.trail.is_empty()
+    }
+
+    /// How fast a held button turns its joint, rad/s.
+    pub fn speed(&self) -> f64 {
+        self.speed
     }
 
     /// The press held, if any, ends, and its hold is over.
     fn end_press(&mut self) {
         if let Some(p) = self.press.take() {
             self.over = self.over.max(p.hold);
+            if let Motion::Follow(f) = p.motion {
+                self.lead = None;
+                self.squeeze = Some(Squeeze {
+                    gripper: f.params.gripper,
+                    grip: f.params.grip,
+                    goal: None,
+                });
+            }
         }
+    }
+
+    /// Hold `hold` is over: it ended, or was let go of.
+    pub fn is_over(&self, hold: u64) -> bool {
+        hold <= self.over && self.press.as_ref().is_none_or(|p| p.hold != hold)
     }
 
     /// The highest hold that is over.
@@ -681,7 +844,7 @@ impl Jog {
     pub fn jogging(&self) -> Option<(usize, i8)> {
         match self.press.as_ref()?.motion {
             Motion::Joint { joint, dir } => Some((joint, dir)),
-            Motion::Target(_) | Motion::Run(_) => None,
+            Motion::Target(_) | Motion::Run(_) | Motion::Follow(_) => None,
         }
     }
 
@@ -689,7 +852,7 @@ impl Jog {
     pub fn target(&self) -> Option<&[Option<f64>]> {
         match &self.press.as_ref()?.motion {
             Motion::Target(t) => Some(t),
-            Motion::Joint { .. } | Motion::Run(_) => None,
+            Motion::Joint { .. } | Motion::Run(_) | Motion::Follow(_) => None,
         }
     }
 
@@ -714,6 +877,7 @@ impl Jog {
     /// written): the press ends, and nothing moves until cleared.
     pub fn fault(&mut self, why: String) {
         self.end_press();
+        self.settle();
         self.latched = Some(why);
     }
 
@@ -723,13 +887,6 @@ impl Jog {
         if self.latched.is_some() {
             return JogStep::Idle;
         }
-        if let Some(why) = self.following_error(last, measured) {
-            // a run's report keeps the row that latched it (its largest gap)
-            self.log_run_row(dt, last, measured);
-            self.end_press();
-            self.latched = Some(why.clone());
-            return JogStep::Latch(why);
-        }
         // the heartbeat runs on the time that really passed (one that is not a
         // time ends the press); the step on at most max_dt of it, so a stalled
         // loop does not turn into a jump
@@ -738,6 +895,15 @@ impl Jog {
         } else {
             f64::INFINITY
         };
+        self.note_following(elapsed, last, measured);
+        if let Some(why) = self.following_error(last, measured) {
+            // a run's report keeps the row that latched it (its largest gap)
+            self.log_run_row(dt, last, measured);
+            self.end_press();
+            self.settle();
+            self.latched = Some(why.clone());
+            return JogStep::Latch(why);
+        }
         let step = if dt.is_finite() {
             dt.clamp(0.0, self.params.max_dt)
         } else {
@@ -751,6 +917,15 @@ impl Jog {
         if p.age > self.params.heartbeat {
             self.end_press();
             return JogStep::Idle;
+        }
+        if let Motion::Follow(f) = &mut p.motion {
+            let Some(lead) = &self.lead else {
+                return JogStep::Idle;
+            };
+            let goal = f.step(lead, step, self.speed, last, measured);
+            // sent every tick, the same goal too: what was asked for has moved
+            let asked = lead.asked.clone();
+            return JogStep::Lead { goal, asked };
         }
         let mut goal = last.to_vec();
         if let Motion::Run(id) = p.motion {
@@ -829,12 +1004,45 @@ impl Jog {
                     }
                 }
             }
-            Motion::Run(_) => unreachable!("a run is ticked above"),
+            Motion::Run(_) | Motion::Follow(_) => unreachable!("ticked above"),
         }
         JogStep::Goal(goal)
     }
 
-    /// Why the arm is not where it was sent, if it is not.
+    /// What the lag limits of a following arm go by: its last goals, and the
+    /// gripper it leaves behind.
+    fn note_following(&mut self, elapsed: f64, last: &[f64], measured: &[f64]) {
+        self.trail.age(elapsed);
+        if self.following() {
+            self.squeeze = None;
+            if last.len() == self.hard.len() {
+                self.trail.mark(last);
+            }
+        } else if let Some(s) = &mut self.squeeze {
+            let i = s.gripper;
+            let (Some(&goal), Some(&at), Some(limit)) =
+                (last.get(i), measured.get(i), self.params.lag_limit[i])
+            else {
+                return;
+            };
+            // moved by something else since, and back within the usual limit:
+            // the gripper is watched as ever
+            let moved = *s.goal.get_or_insert(goal) != goal;
+            if moved && (goal - at).abs() <= limit {
+                self.squeeze = None;
+            }
+        }
+    }
+
+    /// How much more than its usual limit joint `i` may lag, rad.
+    fn more_lag(&self, i: usize) -> f64 {
+        if self.follow().is_some_and(|f| f.params.gripper == i) {
+            return f64::INFINITY;
+        }
+        let squeeze = self.squeeze.as_ref().filter(|s| s.gripper == i);
+        self.trail.moved(i) + squeeze.map_or(0.0, |s| s.grip)
+    }
+
     /// One row of `run`'s log for hold `hold`, `elapsed` after the last.
     fn write_row(
         run: &mut Run,
@@ -866,6 +1074,7 @@ impl Jog {
         }
     }
 
+    /// Why the arm is not where it was sent, if it is not.
     fn following_error(&self, last: &[f64], measured: &[f64]) -> Option<String> {
         let n = self.hard.len();
         if last.len() != n || measured.len() != n {
@@ -882,7 +1091,7 @@ impl Jog {
             let (lo, hi) = self.hard[i];
             let lag = (last[i].clamp(lo, hi) - measured[i]).abs();
             // a NaN reading or goal compares false: caught here, not passed
-            if lag.is_nan() || lag > limit {
+            if lag.is_nan() || lag > limit + self.more_lag(i) {
                 return Some(format!(
                     "joint {} is {:.1}° from where it was sent",
                     i + 1,
@@ -986,7 +1195,7 @@ mod tests {
                     sent.push(g);
                 }
                 JogStep::Idle => return sent,
-                JogStep::Latch(why) => panic!("latched: {why}"),
+                other => panic!("{other:?}"),
             }
         }
         panic!("never arrived");
@@ -1023,7 +1232,7 @@ mod tests {
                     last = g;
                 }
                 JogStep::Idle => assert!(k < 100, "the goal stopped at tick {k}"),
-                JogStep::Latch(why) => panic!("latched: {why}"),
+                other => panic!("{other:?}"),
             }
         }
         let (lo, hi) = speeds
@@ -1468,7 +1677,7 @@ mod tests {
                     sent.push(g);
                 }
                 JogStep::Idle => return sent,
-                JogStep::Latch(why) => panic!("latched: {why}"),
+                other => panic!("{other:?}"),
             }
         }
         panic!("never ended");

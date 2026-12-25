@@ -17,6 +17,8 @@
 //! - [`Calibration`], [`So101Calibration`], [`Calibrator`]: LeRobot-compatible
 //!   calibration files, LeRobot's units, the SO-101 model's joint angles
 //!   (provisional until checked on a real arm), and the calibration procedure.
+//! - [`So101Leader`]: a second SO-101 moved by hand, for the first to follow. Only
+//!   ever read.
 //! - [`VirtualArm`] / [`VirtualPort`]: a virtual SO-101, six emulated STS3215
 //!   servos that answer on the wire as real ones do, for development, CI and trying
 //!   the app without hardware.
@@ -25,6 +27,7 @@ mod backend;
 mod bus;
 mod calibration;
 mod doctor;
+mod leader;
 mod setup;
 mod virtual_arm;
 mod watch;
@@ -39,6 +42,7 @@ pub use calibration::{
     StopCheck, calibrate_virtual,
 };
 pub use doctor::{HwFinding, HwReport, HwSeverity, diagnose, diagnose_port, hw_codes};
+pub use leader::{LeaderReading, So101Leader};
 pub use setup::{MotorSetup, configure, setup_motor};
 pub use virtual_arm::{ServoSnapshot, VirtualArm, VirtualPort, WireStats};
 pub use watch::ArmEvent;

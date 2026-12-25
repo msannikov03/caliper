@@ -184,6 +184,8 @@ struct Servo {
     last_homed: i64,
     /// A hand holding the joint (torque off): target `theta` and speed in steps/s.
     hand: Option<(f64, f64)>,
+    /// Something in the joint's way: `theta` goes no lower.
+    thing: Option<f64>,
     /// Signed load, per mille of the maximum torque.
     load: f64,
     temperature: f64,
@@ -214,6 +216,7 @@ impl Servo {
             revs: 0,
             last_homed: 0,
             hand: None,
+            thing: None,
             load: 0.0,
             temperature: 25.0,
             voltage_dv: 74,
@@ -570,7 +573,15 @@ impl Servo {
                 self.load = push * cap;
             }
         }
-        self.theta = theta;
+        // a thing in its way: it stops there too, but pushes as hard as the way to
+        // its goal says (P alone, no I: LeRobot's settings)
+        self.theta = match self.thing {
+            Some(at) if theta < at => {
+                self.omega = 0.0;
+                at.min(hi)
+            }
+            _ => theta,
+        };
         self.track_turns();
         // overload: at the cap for longer than the protection time (10 ms units)
         if driven && self.load.abs() >= 0.95 * cap && cap > 0.0 {
@@ -792,14 +803,33 @@ impl VirtualArm {
     /// zero, as happens on real arms. Slot order is id order: shoulder_pan,
     /// shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper.
     pub fn so101() -> Self {
-        let joints = [
+        Self::so101_with([
             (2100.0, -115.0, 115.0),
             (3900.0, -105.0, 105.0),
             (1500.0, -100.0, 100.0),
             (2600.0, -100.0, 100.0),
             (2048.0, -170.0, 170.0),
             (1800.0, -55.0, 55.0),
-        ];
+        ])
+    }
+
+    /// Another SO-101, to lead [`so101`](Self::so101): built with its horns and
+    /// stops elsewhere, and a trigger that turns less than a gripper, as a real
+    /// leader's. Neither its encoders nor its angles are the other arm's: only
+    /// through both calibrations does one's pose become the other's.
+    pub fn so101_leader() -> Self {
+        Self::so101_with([
+            (1700.0, -110.0, 100.0),
+            (400.0, -96.0, 108.0),
+            (2500.0, -92.0, 104.0),
+            (900.0, -104.0, 94.0),
+            (1200.0, -170.0, 170.0),
+            (2900.0, -20.0, 32.0),
+        ])
+    }
+
+    /// Joints in id order: the horn's count at the middle, and the stops, degrees.
+    fn so101_with(joints: [(f64, f64, f64); 6]) -> Self {
         let servos = joints
             .iter()
             .enumerate()
@@ -895,6 +925,18 @@ impl VirtualArm {
         let j = &mut w.servos[slot].joint;
         j.lo_deg = lo_deg;
         j.hi_deg = hi_deg;
+    }
+
+    /// Put something in the way of joint `slot`: it goes no lower than `deg` from
+    /// its middle (`None`: taken away). For a gripper, a thing between the jaws.
+    /// Unlike at a mechanical stop, where the servo is taken to push at its cap
+    /// (the worst case), it pushes in proportion to the way left to its goal, as
+    /// one with no integral term should. How hard a real one pushes for how much
+    /// way has not been measured.
+    pub fn put_in_the_way(&self, slot: usize, deg: Option<f64>) {
+        let mut w = lock(&self.world);
+        let s = &mut w.servos[slot];
+        s.thing = deg.map(|d| s.joint.enc_mid + d * STEPS_PER_DEG);
     }
 
     /// Ground truth: joint `slot`'s angle from its mechanical middle, degrees.
@@ -1197,6 +1239,30 @@ mod tests {
             port.read_exact(&mut rx).unwrap();
         }
         rx
+    }
+
+    // A thing held is pushed on by how far the goal is past it; a mechanical stop
+    // at the cap, and that trips the overload alarm.
+    #[test]
+    fn a_thing_is_pushed_on_by_the_way_to_the_goal() {
+        let run = |thing: bool| {
+            let arm = VirtualArm::so101();
+            let mut bus = crate::backends::feetech::FeetechBus::virtual_so101(&arm);
+            bus.set_torque(true).unwrap();
+            let at = arm.snapshot(5).present;
+            if thing {
+                arm.put_in_the_way(5, Some(arm.joint_deg(5)));
+            } else {
+                arm.set_stops(5, arm.joint_deg(5), 60.0);
+            }
+            bus.write_register(6, "goal_position", at - 50).unwrap();
+            arm.step(5.0);
+            arm.snapshot(5)
+        };
+        let held = run(true);
+        assert!((-204.0..=-196.0).contains(&held.load), "{held:?}");
+        assert!(!held.overloaded);
+        assert!(run(false).overloaded);
     }
 
     // Anchors captured on a physical STS3215 (LeRobot issue #5324's packet journal,

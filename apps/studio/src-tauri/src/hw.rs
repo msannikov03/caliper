@@ -35,7 +35,8 @@ use caliper::hal::{
 use caliper::model::Model;
 use std::path::PathBuf;
 
-use crate::hw_link::{CalibDto, CheckDto, HandTo, JogDto, Link, LinkState};
+use crate::hw_link::{CalibDto, CheckDto, HandTo, JogDto, LeaderDto, Link, LinkState};
+use crate::leader::{Leader, LeaderFeed, LeaderFilesDto, VirtualLeader, VIRTUAL_LEADER};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -193,6 +194,8 @@ pub struct HwStateEvent {
     notice: Option<String>,
     /// The jog, once a calibrated arm has been read.
     jog: Option<JogDto>,
+    /// The leader arm, if one is connected, and how following it goes.
+    leader: Option<LeaderDto>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -318,6 +321,23 @@ impl std::fmt::Debug for Tap {
     }
 }
 
+/// The leader's newest reading, for the session to follow.
+#[derive(Clone)]
+pub(crate) struct Lead(pub(crate) LeaderFeed);
+
+impl PartialEq for Lead {
+    // a request is compared by tests, never by its feed
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+impl std::fmt::Debug for Lead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lead({})", self.0.port)
+    }
+}
+
 /// What a command asks of the session thread.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HwRequest {
@@ -419,6 +439,19 @@ pub(crate) enum HwRequest {
         hold: u64,
         id: u64,
     },
+    /// The leader arm to follow from now on (`None`: none). Nothing moves; a
+    /// following under way ends.
+    Leader {
+        feed: Option<Lead>,
+    },
+    /// Hold-to-run after the leader, while presses of `hold` keep coming: first
+    /// to its pose at the jog speed, then with it. A press may change the speed
+    /// (°/s) and the grip (degrees). Released by [`JogRelease`](Self::JogRelease).
+    Follow {
+        hold: u64,
+        speed_deg: f64,
+        grip_deg: f64,
+    },
     /// Hold `hold` let go of: never refused.
     JogRelease {
         hold: u64,
@@ -466,6 +499,8 @@ pub(crate) struct HwSession {
     /// [`stop_memo_for`]): set by the Stop command itself, before the request
     /// is queued, so a Stop the session's last drain misses is still kept.
     stop_memo: Option<Arc<AtomicBool>>,
+    /// The port it was connected on; empty in tests that made it by hand.
+    port: String,
     mailbox: Mailbox,
     stop: Arc<AtomicBool>,
     superseded: Arc<AtomicBool>,
@@ -513,6 +548,7 @@ impl HwSession {
         Ok(HwSession {
             id,
             stop_memo: None,
+            port: String::new(),
             mailbox,
             stop,
             superseded,
@@ -601,10 +637,11 @@ fn check_model(model: &Model) -> Result<(), String> {
 }
 
 /// Reads per second over a sliding second.
-struct RateMeter(std::collections::VecDeque<Instant>);
+#[derive(Default)]
+pub(crate) struct RateMeter(std::collections::VecDeque<Instant>);
 
 impl RateMeter {
-    fn tick(&mut self, now: Instant) -> f64 {
+    pub(crate) fn tick(&mut self, now: Instant) -> f64 {
         self.0.push_back(now);
         while self
             .0
@@ -631,7 +668,7 @@ fn run<E: HwEmitter>(
 ) {
     let origin = Instant::now();
     let mut last = origin;
-    let mut rate = RateMeter(Default::default());
+    let mut rate = RateMeter::default();
     let mut reads = 0u64;
     let mut failed = 0u32;
     let mut read_errors = 0u64;
@@ -734,6 +771,7 @@ fn run<E: HwEmitter>(
                         unsaved: link.unsaved(),
                         notice: link.notice(),
                         jog: link.jog(),
+                        leader: link.leader(),
                     });
                 }
                 reads += 1;
@@ -1033,6 +1071,7 @@ pub(crate) fn connect_on<E: HwEmitter>(
         if let Some(old) = old {
             old.end(true);
         }
+        end_leader(state)?;
     }
     // called off already: the port is not opened at all
     if state.hw_epoch.load(Ordering::Acquire) != epoch {
@@ -1051,6 +1090,7 @@ pub(crate) fn connect_on<E: HwEmitter>(
     let watch = (state.model_gen.clone(), robot_gen);
     let mut session = HwSession::start_watched(link, model, Some(watch), emitter)?;
     session.stop_memo = Some(stop_memo_for(state, &req.port));
+    session.port = req.port.clone();
     let id = session.id;
     // installed holding both slots, in the order live_start takes them, so a live
     // simulation cannot have started unseen while this one connected
@@ -1122,7 +1162,90 @@ pub(crate) fn disconnect(state: &AppState) -> Result<(), String> {
     if let Some(s) = old {
         s.end(false);
     }
+    end_leader(state)
+}
+
+// ===== the leader =====
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderConnectReq {
+    /// A serial port's path, or "virtual-leader".
+    port: String,
+    /// Its LeRobot calibration file (ignored for the virtual one).
+    calibration: Option<String>,
+}
+
+/// The leader's thread, if there is one, ends, and its port is free.
+fn end_leader(state: &AppState) -> Result<(), String> {
+    let old = state
+        .hw_leader
+        .lock()
+        .map_err(|_| "state lock poisoned")?
+        .take();
+    drop(old); // (joins it, no lock held)
     Ok(())
+}
+
+/// Connect the leader arm for the session `session_id` to follow, in place of
+/// the one before. Nothing moves. The leader is only read.
+pub(crate) fn connect_leader(
+    state: &AppState,
+    session_id: u64,
+    req: LeaderConnectReq,
+) -> Result<(), String> {
+    let _gate = state
+        .hw_leader_gate
+        .lock()
+        .map_err(|_| "state lock poisoned")?;
+    let own = {
+        let slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
+        slot.as_ref()
+            .filter(|s| s.id == session_id && s.is_alive())
+            .map(|s| s.port.clone())
+            .ok_or_else(not_connected)?
+    };
+    if req.port == own || req.port == VIRTUAL {
+        return Err("that is the arm that follows: the leader is another one".into());
+    }
+    let is_virtual = req.port == VIRTUAL_LEADER;
+    if is_virtual && own != VIRTUAL {
+        return Err("the virtual leader leads the virtual arm only".into());
+    }
+    let cal = match req.calibration.as_deref() {
+        _ if is_virtual => None,
+        Some(path) => Some(load_calibration(path)?),
+        None => return Err("choose the leader's calibration file first".into()),
+    };
+    // the one before lets go of its port first
+    disconnect_leader(state, session_id)?;
+    let (leader, feed) = match cal {
+        Some(cal) => Leader::open(&req.port, cal)?,
+        None => Leader::open_virtual(&virtual_leader(state)?)?,
+    };
+    let feed = Some(Lead(feed));
+    // (refused, the leader is dropped, and lets go of its port)
+    ask(state, Some(session_id), HwRequest::Leader { feed })?;
+    *state.hw_leader.lock().map_err(|_| "state lock poisoned")? = Some(leader);
+    Ok(())
+}
+
+pub(crate) fn disconnect_leader(state: &AppState, session_id: u64) -> Result<(), String> {
+    // the arm stops following before there is nothing to follow
+    ask(state, Some(session_id), HwRequest::Leader { feed: None })?;
+    end_leader(state)
+}
+
+/// The virtual leader, made on first use and kept.
+fn virtual_leader(state: &AppState) -> Result<VirtualLeader, String> {
+    let mut slot = state
+        .hw_virtual_leader
+        .lock()
+        .map_err(|_| "state lock poisoned")?;
+    if slot.is_none() {
+        *slot = Some(VirtualLeader::new()?);
+    }
+    Ok(slot.clone().expect("made above"))
 }
 
 // ===== commands =====
@@ -1669,6 +1792,66 @@ pub async fn hw_run(
     .await
 }
 
+/// Where LeRobot keeps the calibrations of leader arms, and which there are.
+#[tauri::command]
+pub async fn hw_leader_files(app: tauri::AppHandle) -> Result<LeaderFilesDto, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    blocking(app, move |_| {
+        let env = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Ok(crate::leader::calibration_files(&home, env))
+    })
+    .await
+}
+
+/// Connect the leader arm: it is only read, and nothing moves.
+#[tauri::command]
+pub async fn hw_leader_connect(
+    session_id: u64,
+    req: LeaderConnectReq,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    blocking(app, move |st| {
+        crate::logged("hw_leader_connect", connect_leader(st, session_id, req))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn hw_leader_disconnect(session_id: u64, app: tauri::AppHandle) -> Result<(), String> {
+    blocking(app, move |st| {
+        crate::logged("hw_leader_disconnect", disconnect_leader(st, session_id))
+    })
+    .await
+}
+
+/// A press of Follow, sent again every 0.1 s while it is on; as [`hw_jog`].
+#[tauri::command]
+pub async fn hw_follow(
+    session_id: u64,
+    hold: u64,
+    speed_deg: f64,
+    grip_deg: f64,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
+    blocking(app, move |st| {
+        let req = HwRequest::Follow {
+            hold,
+            speed_deg,
+            grip_deg,
+        };
+        match ask(st, Some(session_id), req) {
+            Ok(_) => Ok(true),
+            Err(e) if e == crate::hw_link::HOLD_OVER => Ok(false),
+            Err(e) => crate::logged("hw_follow", Err(e)),
+        }
+    })
+    .await
+}
+
 /// A hold let go of.
 #[tauri::command]
 pub async fn hw_jog_release(
@@ -2087,7 +2270,7 @@ mod tests {
     #[test]
     fn the_rate_meter_counts_the_last_second() {
         let t0 = Instant::now();
-        let mut m = RateMeter(Default::default());
+        let mut m = RateMeter::default();
         let mut hz = 0.0;
         for k in 0..=150 {
             hz = m.tick(t0 + Duration::from_millis(10 * k));
@@ -2684,6 +2867,255 @@ mod tests {
         s.end(false);
     }
 
+    /// The app with the virtual arm connected and under torque, and a leader a
+    /// test holds.
+    fn led() -> (AppState, u64, Collect, VirtualLeader) {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let sid = connect_on(&state, virt(), out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |s| s.enabled && s.jog.is_some());
+        let leader = VirtualLeader::new().unwrap();
+        leader.pose([0.0; 6]);
+        *state.hw_virtual_leader.lock().unwrap() = Some(leader.clone());
+        (state, sid, out, leader)
+    }
+
+    fn lead_req(port: &str) -> LeaderConnectReq {
+        LeaderConnectReq {
+            port: port.into(),
+            calibration: None,
+        }
+    }
+
+    // The whole way: the arm follows the leader and the take says so. The state
+    // is the arm's, the action what it was sent, what was asked for the
+    // leader's own numbers; and the leader is written down with the dataset.
+    #[test]
+    fn a_take_of_a_following_arm_says_what_leader_and_arm_did() {
+        let (state, sid, out, leader) = led();
+        connect_leader(&state, sid, lead_req(VIRTUAL_LEADER)).unwrap();
+        out.until("the leader", |s| {
+            s.leader.as_ref().is_some_and(|l| l.problem.is_none())
+        });
+        let root = std::env::temp_dir().join(format!("caliper-led-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.join("set");
+        let req = crate::rec::RecOpenReq {
+            session_id: sid,
+            root: root.clone(),
+            fps: 30,
+            cameras: vec![],
+        };
+        crate::rec::open_dataset(&state, req).unwrap();
+        let rec = |f: &dyn Fn(&caliper_record::Recorder) -> Result<(), caliper_record::Error>| {
+            in_set(&state, f).unwrap()
+        };
+        let done = AtomicBool::new(false);
+        let take = std::thread::scope(|scope| {
+            // Follow held, at a speed the leader's hand (60°/s) is faster than
+            let state = &state;
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let press = HwRequest::Follow {
+                        hold: 1,
+                        speed_deg: 30.0,
+                        grip_deg: 10.0,
+                    };
+                    let _ = ask(state, Some(sid), press);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            // (said, not asserted, until the presses have ended)
+            let steps = || -> Result<caliper_record::Take, String> {
+                let matched = |s: &HwStateEvent| {
+                    let f = s.leader.as_ref().and_then(|l| l.follow.as_ref());
+                    f.is_some_and(|f| f.matched && f.to_go_deg < 0.5)
+                };
+                let begun = Instant::now();
+                while !matched(&out.last()) {
+                    if begun.elapsed() > Duration::from_secs(10) {
+                        return Err(format!("no match: {:?}", out.last().leader));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                rec(&|r| r.start("follow").map(drop));
+                leader.pose([40.0, 0.0, 0.0, 0.0, 0.0, 20.0]);
+                std::thread::sleep(Duration::from_millis(2200));
+                in_set(state, |r| r.stop())
+            };
+            let take = steps();
+            done.store(true, Ordering::Relaxed);
+            take
+        })
+        .unwrap();
+        assert_eq!(take.faults, vec![]);
+        rec(&|r| r.keep(take.id, false));
+        ask(&state, Some(sid), HwRequest::JogRelease { hold: 1 }).unwrap();
+        crate::rec::close_dataset(&state).unwrap();
+
+        let ep = caliper_dataset::DatasetReader::open(&root)
+            .unwrap()
+            .read_episode(0)
+            .unwrap();
+        let col = |name: &str| ep.features[name].clone();
+        let (q, sent, asked) = (
+            col("observation.state"),
+            col("action"),
+            col("caliper.requested"),
+        );
+        assert!(ep.len() > 55, "{}", ep.len());
+        // the leader's own numbers, by its own calibration
+        let mut there = caliper::hal::So101Leader::virtual_so101(&leader.arm, leader.cal).unwrap();
+        let end = there.read().unwrap().units;
+        assert!(
+            (end[0] - 45.0).abs() < 1.0,
+            "its middle is not its zero: {end:?}"
+        );
+        let last = ep.len() - 1;
+        for j in 0..6 {
+            let row = (q[last][j], sent[last][j], asked[last][j]);
+            assert!(
+                (f64::from(row.2) - end[j]).abs() < 0.3,
+                "{j}: {row:?} {end:?}"
+            );
+            assert!((row.0 - row.2).abs() < 0.6, "{j}: {row:?}");
+        }
+        // on the way, the arm is sent less than is asked: 30°/s, a third of a
+        // row's 30 Hz and a step's rounding at the most
+        let mut behind = 0.0f32;
+        for k in 1..ep.len() {
+            assert!((sent[k][0] - sent[k - 1][0]).abs() < 2.0, "row {k}");
+            assert!(asked[k][0] >= sent[k][0] - 0.1, "row {k}");
+            // the state is the arm's: a servo's lag behind what it was sent
+            assert!((q[k][0] - sent[k][0]).abs() < 2.5, "row {k}");
+            behind = behind.max(asked[k][0] - sent[k][0]);
+        }
+        assert!(behind > 10.0, "{behind}");
+        let said = std::fs::read_to_string(root.join("meta/caliper_sessions.json")).unwrap();
+        let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+        let text = said.to_string();
+        assert!(text.contains("\"leader\""), "{text}");
+        let offset = leader.cal.motors()[1].homing_offset;
+        assert!(text.contains(&offset.to_string()), "{offset}: {text}");
+        disconnect(&state).unwrap();
+    }
+
+    // A take goes bad, by the leader's name, when the leader does.
+    #[test]
+    fn a_leader_unplugged_spoils_the_take() {
+        let (state, sid, out, leader) = led();
+        connect_leader(&state, sid, lead_req(VIRTUAL_LEADER)).unwrap();
+        out.until("the leader", |s| {
+            s.leader.as_ref().is_some_and(|l| l.problem.is_none())
+        });
+        let root = std::env::temp_dir().join(format!("caliper-unled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let req = crate::rec::RecOpenReq {
+            session_id: sid,
+            root: root.join("set"),
+            fps: 30,
+            cameras: vec![],
+        };
+        crate::rec::open_dataset(&state, req).unwrap();
+        out.until("the recorder to hear the arm", |_| {
+            in_set(&state, |r| Ok(r.health().commanded)).unwrap()
+        });
+        let press = || {
+            let press = HwRequest::Follow {
+                hold: 1,
+                speed_deg: 120.0,
+                grip_deg: 10.0,
+            };
+            ask(&state, Some(sid), press)
+        };
+        press().unwrap();
+        in_set(&state, |r| r.start("follow").map(drop)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        press().unwrap();
+        leader.arm.set_plugged(0, false);
+        let begun = Instant::now();
+        while press().is_ok() {
+            assert!(begun.elapsed() < Duration::from_secs(5), "it goes on");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ended = out.until("the reason", |s| {
+            s.leader.as_ref().is_some_and(|l| l.ended.is_some())
+        });
+        let why = ended.leader.unwrap().ended.unwrap();
+        assert!(why.starts_with("leader: nothing came from it"), "{why}");
+        let take = in_set(&state, |r| r.stop()).unwrap();
+        assert!(take.faults.iter().any(|f| f.what == why), "{take:?}");
+        crate::rec::close_dataset(&state).unwrap();
+        disconnect(&state).unwrap();
+    }
+
+    /// Something done in the open dataset.
+    fn in_set<T>(
+        state: &AppState,
+        f: impl FnOnce(&caliper_record::Recorder) -> Result<T, caliper_record::Error>,
+    ) -> Result<T, String> {
+        let id = crate::rec::status(&state.rec).dataset.unwrap().id;
+        crate::rec::with(state, id, f)
+    }
+
+    #[test]
+    fn a_leader_is_another_arm_and_goes_with_the_session() {
+        let (state, sid, out, leader) = led();
+        let refused = |req| connect_leader(&state, sid, req).unwrap_err();
+        assert!(refused(lead_req(VIRTUAL)).contains("another one"));
+        assert!(refused(lead_req("/dev/none")).contains("calibration file"));
+        let e = connect_leader(&state, sid + 1000, lead_req(VIRTUAL_LEADER)).unwrap_err();
+        assert!(e.contains("not connected"), "{e}");
+        // a real arm is not led by a made-up hand
+        state.hw.lock().unwrap().as_mut().unwrap().port = "/dev/arm".into();
+        assert!(refused(lead_req(VIRTUAL_LEADER)).contains("virtual arm only"));
+        assert!(refused(lead_req("/dev/arm")).contains("another one"));
+        state.hw.lock().unwrap().as_mut().unwrap().port = VIRTUAL.into();
+
+        // its motors hold another calibration than the one given: refused
+        let mut wrong = leader.clone();
+        wrong.cal = calibrate_virtual(&VirtualArm::so101()).unwrap();
+        *state.hw_virtual_leader.lock().unwrap() = Some(wrong);
+        assert!(refused(lead_req(VIRTUAL_LEADER)).contains("different calibration"));
+        *state.hw_virtual_leader.lock().unwrap() = Some(leader.clone());
+
+        connect_leader(&state, sid, lead_req(VIRTUAL_LEADER)).unwrap();
+        out.until("the leader", |s| s.leader.is_some());
+        disconnect_leader(&state, sid).unwrap();
+        out.until("no leader", |s| s.leader.is_none());
+        connect_leader(&state, sid, lead_req(VIRTUAL_LEADER)).unwrap();
+        disconnect(&state).unwrap();
+        assert!(
+            state.hw_leader.lock().unwrap().is_none(),
+            "its port is free"
+        );
+    }
+
+    // A leader that hangs holds up nothing: the session reads the arm and takes
+    // a Stop as ever while the leader's thread is stuck in a read.
+    #[test]
+    fn a_leader_that_hangs_does_not_hold_up_the_arm() {
+        let (arm, s, out) = session();
+        let feed = LeaderFeed::by_hand();
+        let feed = Some(Lead(feed));
+        s.requester().ask(HwRequest::Leader { feed }).unwrap();
+        s.requester().ask(HwRequest::TorqueOn).unwrap();
+        let before = out.until("the leader", |s| s.leader.is_some()).tick;
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(out.last().tick > before + 5, "the arm is read on");
+        s.requester().ask(HwRequest::Stop).unwrap();
+        assert!(out.until("the stop", |s| s.estopped).holding);
+        assert!(arm.snapshot(0).torque_on);
+        s.end(false);
+    }
+
     /// The wire shapes the UI reads, pinned. `src/hw/wire.fixture.json` is what
     /// these serialize to, and the UI's tests run that same file through its
     /// handlers, so a renamed field fails on one side or the other. The connect
@@ -2746,6 +3178,7 @@ mod tests {
                 target: None,
                 run: None,
             }),
+            leader: None,
         };
         // going to a pose the shoulder lift cannot reach: it stops short
         use crate::hw_link::TargetDto;
@@ -2779,6 +3212,30 @@ mod tests {
                     peak: 2.0,
                     off: None,
                 }),
+            }),
+            ..state.clone()
+        };
+        // on its way to a leader's pose
+        use crate::hw_link::FollowDto;
+        let following = HwStateEvent {
+            jog: Some(JogDto {
+                speed_deg: 30.0,
+                latched: None,
+                held: true,
+                joint: None,
+                target: None,
+                run: None,
+            }),
+            leader: Some(LeaderDto {
+                port: VIRTUAL_LEADER.into(),
+                read_hz: 99.0,
+                problem: None,
+                follow: Some(FollowDto {
+                    matched: false,
+                    joint: 2,
+                    to_go_deg: 34.2,
+                }),
+                ended: None,
             }),
             ..state.clone()
         };
@@ -2909,6 +3366,15 @@ mod tests {
             "drive": [true, true, true, true, true, false],
         });
         let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2 });
+        // what the UI's connectLeader and hwFollowPress send, as their tests check
+        let leader_connect_req =
+            serde_json::json!({ "port": "/dev/ttyACM1", "calibration": "/c/leader.json" });
+        let follow_req =
+            serde_json::json!({ "sessionId": 7, "hold": 6, "speedDeg": 120, "gripDeg": 10 });
+        let leader_files = LeaderFilesDto {
+            folder: Some("/c".into()),
+            files: vec!["/c/leader.json".into()],
+        };
         // a run's report, from a log of two rows on two joints
         let run_log = crate::jog::RunLog {
             n: 2,
@@ -2927,6 +3393,7 @@ mod tests {
             "state": state,
             "moving": moving,
             "running": running,
+            "following": following,
             "calibrating": calibrating,
             "checking": checking,
             "uncalibrated": uncalibrated,
@@ -2942,6 +3409,9 @@ mod tests {
             "moveReq": move_req,
             "runLoadReq": run_load_req,
             "runReq": run_req,
+            "leaderConnectReq": leader_connect_req,
+            "leaderFiles": leader_files,
+            "followReq": follow_req,
             "runReport": run_report,
             "runExportReq": run_export_req,
         });
@@ -2957,6 +3427,9 @@ mod tests {
         let req: HwConnectReq = serde_json::from_value(connect_req).unwrap();
         assert_eq!(req.port, "/dev/ttyACM0");
         assert_eq!(req.calibration.as_deref(), Some("/c/arm.json"));
+        let lead: LeaderConnectReq = serde_json::from_value(leader_connect_req).unwrap();
+        assert_eq!(lead.port, "/dev/ttyACM1");
+        assert_eq!(lead.calibration.as_deref(), Some("/c/leader.json"));
         let to: crate::hw_link::HandTo = serde_json::from_value(hand_req["to"].clone()).unwrap();
         assert_eq!(to, crate::hw_link::HandTo::Low);
         for to in ["low", "middle", "high"] {

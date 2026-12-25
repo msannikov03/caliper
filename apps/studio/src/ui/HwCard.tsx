@@ -22,6 +22,7 @@ import {
 } from "../hw/hw";
 import { armMode } from "../hw/hwSlice";
 import { Icon } from "./icons";
+import { LeaderPart } from "./LeaderPart";
 import "./hw.css";
 
 /** How long a real arm's Torque off waits for its second click. */
@@ -316,6 +317,7 @@ function Connected() {
       </div>
       {hw.notice && <p className="hint warn">{hw.notice}</p>}
       <CalWizard />
+      <LeaderPart />
       <div className="hw-foot">
         <span className="hw-link mono">
           {hw.seen ? `${Math.round(hw.readHz)} reads/s` : "first read…"}

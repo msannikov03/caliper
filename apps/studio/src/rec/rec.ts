@@ -3,6 +3,8 @@
 // decisions the card and the store slice make from them. No I/O here.
 // ============================================================
 
+import { plainKey } from "../keys";
+
 export interface RecFormat {
   width: number;
   height: number;
@@ -229,20 +231,7 @@ export type RecKey = "record" | "keep" | "discard";
 
 /** The recording keys, for hands that are busy with an arm: R begins and ends
  *  a take, K keeps the one that waits, X throws it away. Nothing while typing. */
-export function recKey(e: {
-  key: string;
-  repeat: boolean;
-  metaKey: boolean;
-  ctrlKey: boolean;
-  altKey: boolean;
-  defaultPrevented: boolean;
-  isComposing: boolean;
-  target: unknown;
-}): RecKey | null {
-  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return null;
-  if (e.defaultPrevented || e.isComposing) return null;
-  const at = e.target as Partial<Element> | null;
-  if (at?.closest?.("input, textarea, select, [contenteditable]")) return null;
+export function recKey(e: Parameters<typeof plainKey>[0]): RecKey | null {
   const keys: Record<string, RecKey> = { r: "record", k: "keep", x: "discard" };
-  return keys[e.key.toLowerCase()] ?? null;
+  return keys[plainKey(e) ?? ""] ?? null;
 }

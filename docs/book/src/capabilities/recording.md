@@ -5,8 +5,9 @@ Caliper records an SO-101 and its cameras into a
 in LeRobot as it is, with nothing to convert. In Studio it is the **Record**
 card; in Rust it is the crate `caliper-record`.
 
-> Tried with the virtual arm and virtual cameras. A physical SO-101 has not been
-> recorded with it yet.
+> Tried on Linux with two real USB cameras (640×480, 30 a second each) and a
+> simulated arm, and with the virtual arm in Studio. A physical SO-101 has not
+> been recorded with it yet, nor has a real camera been opened on macOS.
 
 ## In Studio
 
@@ -70,7 +71,8 @@ what differs: such data would teach a policy two different arms.
 
 Video is AV1, LeRobot's default. Encoding runs after the take, on a few threads:
 about 60 to 90 pictures a second at 640×480 on an M-series Mac, two to three times
-as fast as one camera makes them. To measure your own computer:
+as fast as one camera makes them; on an older 12-thread PC a take with two cameras
+took about as long to save as to record. Takes wait their turn meanwhile. To measure your own computer:
 
 ```sh
 cargo run --release -p caliper-record --example encode_speed -- FOLDER_OF_JPEGS 640 480

@@ -75,7 +75,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   with *Keep anyway*. After each episode the dataset doctor's remarks show on the
   card. *Every run of a plan is a take* records each Run in Motion. While a
   dataset is open the calibration cannot be changed. macOS asks once for the
-  camera. **Tried with the virtual arm and virtual cameras.** See
+  camera. **Tried with the virtual arm; the recorder also with two real USB
+  cameras on Linux.** See
   [Recording demonstrations](docs/book/src/capabilities/recording.md).
 - `caliper-hal` (`feetech`): `FeetechBackend::watch` tells a listener of every
   reading and every goal as it was sent; `command_limited` carries what was asked

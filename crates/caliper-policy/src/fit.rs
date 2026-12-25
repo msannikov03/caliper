@@ -1039,6 +1039,7 @@ mod tests {
         assert_eq!(severity, Severity::Error);
         assert!(says.contains("/no/such/base"), "{says}");
         assert_eq!(of(Some("outputs/train/base")).0, Severity::Error);
+        assert_eq!(of(Some("/no-such-base")).0, Severity::Error);
         let here = std::env::temp_dir();
         assert_eq!(of(here.to_str()).0, Severity::Info);
     }

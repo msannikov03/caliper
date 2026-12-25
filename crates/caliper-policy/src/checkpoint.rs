@@ -1093,6 +1093,18 @@ mod tests {
         let c = f.open();
         assert_eq!((&c.state_stats, &c.action_stats), (&None, &None));
         assert!(c.norm.is_empty());
+
+        // the joints in another order than the arm's
+        let mut f = Fixture::act("reorder");
+        let reorder = json!({"registry_name": "joint_reorder_processor", "config": {"observation_indices": null}});
+        f.at(PRE)["steps"]
+            .as_array_mut()
+            .unwrap()
+            .insert(2, reorder);
+        assert!(f.open().state_stats.is_some());
+        step(&mut f, PRE, "joint_reorder_processor")["config"]["observation_indices"] =
+            json!({"observation.state": [5, 4, 3, 2, 1, 0]});
+        assert_eq!(f.open().state_stats, None);
     }
 
     #[test]

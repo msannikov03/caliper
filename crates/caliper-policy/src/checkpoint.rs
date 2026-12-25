@@ -294,9 +294,7 @@ pub fn fingerprint(c: &Checkpoint) -> Result<String, Error> {
             what,
         };
         let mut file = File::open(&path).map_err(io)?;
-        // name and length, so that no two sets of files give the same bytes
-        hash.update(name(&path));
-        hash.update([0]);
+        // its length first, so that a byte cannot go from the end of one to the start of the next
         hash.update(file.metadata().map_err(io)?.len().to_le_bytes());
         loop {
             match file.read(&mut buffer).map_err(io)? {
@@ -882,6 +880,11 @@ mod tests {
             assert!(by_input(&c, "camera3").empty, "{name}");
             assert!(!by_input(&c, "camera1").empty, "{name}");
         }
+        // the old names, and the wrist camera was not there either
+        let mut f = Fixture::smolvla("top-only");
+        f.pictures(&["top"]);
+        let c = f.open();
+        assert!(!by_input(&c, "camera1").empty && by_input(&c, "camera2").empty);
         // one that had all three
         let mut f = Fixture::smolvla("three");
         f.pictures(&["camera1", "camera2", "camera3"]);
@@ -931,6 +934,9 @@ mod tests {
         let inputs = &mut f.at(CONFIG)["input_features"];
         inputs["observation.environment_state"] = json!({"type": "ENV", "shape": [3]});
         inputs["observation.images.top_depth"] = json!({"type": "VISUAL", "shape": [1, 480, 640]});
+        // a depth picture saved as a colour one
+        inputs["observation.images.wrist_depth"] =
+            json!({"type": "VISUAL", "shape": [3, 480, 640]});
         inputs["observation.effort"] = json!({"type": "STATE", "shape": [6]});
         inputs["observation.words"] = json!({"type": "LANGUAGE", "shape": [48]});
         // channels last, from an old dataset
@@ -941,7 +947,8 @@ mod tests {
             [
                 "observation.effort",
                 "observation.environment_state",
-                "observation.images.top_depth"
+                "observation.images.top_depth",
+                "observation.images.wrist_depth"
             ]
         );
         let side = by_input(&c, "side");
@@ -998,6 +1005,10 @@ mod tests {
         config["fps"] = json!(30.0);
         let c = f.open();
         assert_eq!((c.chunk, c.steps, c.history, c.fps), (16, 8, 2, Some(30.0)));
+        f.at(CONFIG)["n_action_steps"] = json!(99);
+        f.at(CONFIG)["fps"] = json!(0);
+        let c = f.open();
+        assert_eq!((c.steps, c.fps), (16, None));
 
         // π0.5's memory
         let config = f.at(CONFIG);
@@ -1045,6 +1056,12 @@ mod tests {
         assert!(c.adapter);
         assert_eq!(c.base.as_deref(), Some("lerobot/smolvla_base"));
         assert_eq!(c.weights, [adapter]);
+
+        let first = fingerprint(&c).unwrap();
+        std::fs::write(dir.join(ADAPTER), r#"{"base_model_name_or_path": ""}"#).unwrap();
+        let c = open(&dir).unwrap();
+        assert_eq!(c.base, None);
+        assert_ne!(fingerprint(&c).unwrap(), first);
     }
 
     #[test]
@@ -1275,6 +1292,14 @@ mod tests {
             let e = raw("made-up", &bytes).err();
             assert!(matches!(e, Some(Error::Damaged { .. })), "{bytes:?}: {e:?}");
         }
+        // a header of 1 GB, in a file that is long enough for it (it takes no room on the disk)
+        let dir = folder("long");
+        let path = dir.join("x.safetensors");
+        std::fs::write(&path, long(1 << 30)).unwrap();
+        let sparse = File::options().write(true).open(&path).unwrap();
+        sparse.set_len(1 << 31).unwrap();
+        let e = Tensors::open(&path).err().unwrap().to_string();
+        assert!(e.contains("not a safetensors file"), "{e}");
         assert!(
             raw(
                 "fine",
@@ -1400,6 +1425,14 @@ mod tests {
             std::fs::write(dir.join(file), bytes).unwrap();
             assert_ne!(of(&dir), first, "{file}");
         }
+        // a space at the end of one file, or at the start of the next
+        let moved = [(CONFIG, " ", ""), (PRE, "", " ")].map(|(file, after, before)| {
+            let dir = f.write();
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            std::fs::write(dir.join(file), format!("{before}{text}{after}")).unwrap();
+            of(&dir)
+        });
+        assert_ne!(moved[0], moved[1]);
         // where it was trained does not change what it does
         let dir = f.write();
         std::fs::write(dir.join(TRAIN), "{}").unwrap();

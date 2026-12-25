@@ -213,9 +213,18 @@ impl Run {
     /// joint is judged by `start` (the gate's goal, left on the path by a run, or
     /// at the plan's start by the way there: a reading lagging, or sagging, behind
     /// it is no reason to refuse), at the plan's start by `measured` too (a plan
-    /// made from there): either will do. The others by `measured`. A driven `gripper` may be more open than the plan, by any
+    /// made from there): either will do, but for a joint still on its way there
+    /// (its goals, `trail`, were elsewhere just now) and the gripper, which does
+    /// not sag: one that has not opened yet is not at the start. The others by
+    /// `measured`. A driven `gripper` may be more open than the plan, by any
     /// amount (it holds something, or closes first), never more closed.
-    fn off(&self, start: &[f64], measured: &[f64], gripper: Option<usize>) -> Option<String> {
+    fn off(
+        &self,
+        start: &[f64],
+        measured: &[f64],
+        gripper: Option<usize>,
+        trail: &Trail,
+    ) -> Option<String> {
         let at = self.at(self.t);
         let resume = self.t > 0.0;
         for j in 0..at.len() {
@@ -227,9 +236,13 @@ impl Run {
                     (at[j] - from).abs()
                 }
             };
+            let rests = || {
+                let there = |g: f64| (g - start[j]).abs() <= RUN_TOL;
+                gripper != Some(j) && measured[j].is_finite() && trail.goals(j).all(there)
+            };
             let off = match (self.drive[j], resume) {
                 (true, true) => gap(start[j]),
-                (true, false) if measured[j].is_finite() => gap(measured[j]).min(gap(start[j])),
+                (true, false) if rests() => gap(measured[j]).min(gap(start[j])),
                 _ => gap(measured[j]),
             };
             // a NaN reading is refused, not passed
@@ -627,7 +640,7 @@ impl Jog {
         if run.t >= run.duration() {
             return self.refuse(hold, "the plan has run to its end: plan again");
         }
-        if let Some(why) = run.off(start, measured, self.grip.map(|g| g.joint)) {
+        if let Some(why) = run.off(start, measured, self.grip.map(|g| g.joint), &self.trail) {
             return self.refuse(hold, why);
         }
         if let Some(run) = &mut self.run {
@@ -651,7 +664,7 @@ impl Jog {
         if held || run.t >= run.duration() || start.len() != n || measured.len() != n {
             return None;
         }
-        run.off(start, measured, self.grip.map(|g| g.joint))
+        run.off(start, measured, self.grip.map(|g| g.joint), &self.trail)
     }
 
     /// The plan loaded, if one is.
@@ -2074,6 +2087,19 @@ mod tests {
         assert_eq!(j.run_off(&p[0], &sag), None);
         assert_eq!(j.press_run(30, 9, &p[0], &sag), Ok(true));
         j.release(30);
+        // but on its way there still (a following that just ended took it there): not
+        // yet, until it has had the time to arrive
+        let mut j = loaded();
+        let mut came = p[0].clone();
+        came[1] -= 15f64.to_radians();
+        j.trail.mark(&came);
+        j.trail.age(0.01);
+        j.trail.mark(&p[0]);
+        assert!(j.run_off(&p[0], &sag).unwrap().contains("joint 2"));
+        assert!(j.press_run(31, 9, &p[0], &sag).is_err());
+        j.trail.age(crate::follow::LAG_S);
+        j.trail.age(crate::follow::LAG_S);
+        assert_eq!(j.run_off(&p[0], &sag), None);
         let mut j = loaded();
         // the goals 2.5° and 3° off, the reading on the plan: it goes
         let mut goals = off.clone();
@@ -2437,8 +2463,11 @@ mod tests {
             .press_run(1, 9, &start, &start)
             .unwrap_err()
             .contains("joint 6"));
+        // however far open it was sent: it has not opened yet
+        let e = j.press_run(2, 9, &pick()[0], &start).unwrap_err();
+        assert!(e.contains("joint 6 is 3.0° off it"), "{e}");
         start[G] += 23f64.to_radians();
-        assert_eq!(j.press_run(2, 9, &start, &start), Ok(true));
+        assert_eq!(j.press_run(3, 9, &start, &start), Ok(true));
     }
 
     // The thing slips out while the arm is on its way: the gripper's goal goes after

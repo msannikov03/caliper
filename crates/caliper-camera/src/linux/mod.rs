@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use sys::{Mapping, Ready, call};
 
 use crate::nodes::{self, Node};
+use crate::times::Times;
 use crate::{Camera, CameraError, CameraInfo, Format, Image, jpeg, whole_rate};
 
 /// Frame buffers asked for: 133 ms at 30 frames per second for a caller that is late.
@@ -20,6 +21,10 @@ const BUFFERS: u32 = 4;
 
 const MJPG: u32 = u32::from_le_bytes(*b"MJPG");
 const YUYV: u32 = u32::from_le_bytes(*b"YUYV");
+/// USB numbers the entries of a camera's lists with one byte. A driver whose list has no end must
+/// not keep [`list`] for ever.
+const LISTED: u32 = 256;
+
 /// Those we can hand on, best first: MJPG needs a tenth of the USB bandwidth and no work here.
 const ENCODINGS: [u32; 2] = [MJPG, YUYV];
 
@@ -106,7 +111,7 @@ fn formats(fd: &OwnedFd) -> io::Result<Vec<(u32, Format)>> {
         return Ok(Vec::new());
     }
     let mut found = Vec::new();
-    for index in 0.. {
+    for index in 0..LISTED {
         let mut encoding = sys::FmtDesc {
             index,
             kind: sys::CAPTURE,
@@ -119,7 +124,7 @@ fn formats(fd: &OwnedFd) -> io::Result<Vec<(u32, Format)>> {
         if !ENCODINGS.contains(&pixel_format) {
             continue;
         }
-        for index in 0.. {
+        for index in 0..LISTED {
             let mut size = sys::FrameSize {
                 index,
                 pixel_format,
@@ -130,7 +135,7 @@ fn formats(fd: &OwnedFd) -> io::Result<Vec<(u32, Format)>> {
                 break;
             }
             let (width, height) = (size.width, size.height);
-            for index in 0.. {
+            for index in 0..LISTED {
                 let mut step = sys::FrameInterval {
                     index,
                     pixel_format,
@@ -231,16 +236,20 @@ struct Stream {
     info: CameraInfo,
     format: Format,
     encoding: u32,
+    /// Of a raw picture.
     stride: usize,
     meaning: jpeg::Meaning,
 }
 
 struct V4l2Camera {
     stream: Stream,
+    times: Times,
     node: Node,
     /// Before `fd`: the mappings go first when this is dropped.
     buffers: Vec<Mapping>,
     streaming: bool,
+    /// Why the last buffer could not go back to the driver.
+    broken: Option<io::Error>,
     /// The camera's own setting, changed by us, to put back.
     dynamic_rate: Option<i32>,
     fd: OwnedFd,
@@ -311,24 +320,31 @@ impl V4l2Camera {
             });
         }
 
+        let stride = match encoding {
+            MJPG => 0,
+            _ => stride(format.width, picture.bytesperline).ok_or_else(|| CameraError::Format {
+                camera: info.name.clone(),
+                asked: format,
+                gives: format!(
+                    "it lists that, but its driver speaks of {} bytes per row, which cannot be",
+                    picture.bytesperline
+                ),
+            })?,
+        };
         let stream = Stream {
             info,
             format,
             encoding,
-            stride: picture.bytesperline as usize,
-            meaning: jpeg::Meaning {
-                bt709: match picture.ycbcr_enc {
-                    sys::YCBCR_ENC_DEFAULT => picture.colorspace == sys::COLORSPACE_REC709,
-                    encoding => encoding == sys::YCBCR_ENC_709,
-                },
-                full_range: picture.quantization == sys::QUANTIZATION_FULL_RANGE,
-            },
+            stride,
+            meaning: meaning(picture.colorspace, picture.ycbcr_enc, picture.quantization),
         };
         let mut camera = Self {
             stream,
+            times: Times::new(sys::monotonic),
             node: node.clone(),
             buffers: Vec::new(),
             streaming: false,
+            broken: None,
             dynamic_rate: None,
             fd,
         };
@@ -362,6 +378,9 @@ impl V4l2Camera {
             ..Default::default()
         };
         call(&self.fd, sys::REQBUFS, &mut request)?;
+        if request.count == 0 {
+            return Err(io::Error::other("the driver has no memory for its frames"));
+        }
         for index in 0..request.count {
             let mut buffer = sys::Buffer {
                 index,
@@ -404,12 +423,12 @@ impl V4l2Camera {
 }
 
 impl Stream {
-    /// One frame out of its buffer. `now`: one moment on both clocks, as for [`taken`].
+    /// One frame out of its buffer. `data` is `None` when the driver speaks of more than fits there.
     fn image(
         &self,
         buffer: &sys::Buffer,
-        data: &[u8],
-        now: (Instant, Duration),
+        data: Option<&[u8]>,
+        taken: Instant,
     ) -> Result<Image, CameraError> {
         let Format { width, height, .. } = self.format;
         let seq = u64::from(buffer.sequence);
@@ -421,6 +440,7 @@ impl Stream {
         if buffer.flags & sys::BUF_FLAG_ERROR != 0 {
             return Err(bad("the driver says its data is damaged".to_owned()));
         }
+        let data = data.ok_or_else(|| bad("it is longer than its buffer".to_owned()))?;
         let jpeg = match self.encoding {
             MJPG => jpeg::whole(data, width, height).map_err(bad)?.into(),
             _ => jpeg::from_yuyv(data, self.stride, width, height, self.meaning)
@@ -428,7 +448,7 @@ impl Stream {
                 .into(),
         };
         Ok(Image {
-            taken: taken(buffer, now),
+            taken,
             seq,
             width,
             height,
@@ -447,34 +467,38 @@ impl Camera for V4l2Camera {
     }
 
     fn next(&mut self, timeout: Duration) -> Result<Image, CameraError> {
-        let asked = Instant::now();
-        loop {
-            let waited = asked.elapsed();
-            match sys::wait(self.fd.as_fd(), timeout.saturating_sub(waited)) {
-                Ok(Ready::Yes) => {}
-                Ok(Ready::HungUp) => return Err(self.stream.info.gone()),
-                Ok(Ready::No) if asked.elapsed() < timeout => continue,
-                Ok(Ready::No) => {
-                    let (camera, waited) = (self.stream.info.name.clone(), asked.elapsed());
-                    return Err(CameraError::Timeout { camera, waited });
-                }
-                Err(error) => return Err(self.ended(error)),
-            }
-            let mut buffer = empty_buffer();
-            match call(&self.fd, sys::DQBUF, &mut buffer) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(error) => return Err(self.ended(error)),
-            }
-            let now = (Instant::now(), sys::monotonic());
-            // SAFETY: the buffer is dequeued, and is queued again only after the last use of `data`.
-            let data =
-                unsafe { self.buffers[buffer.index as usize].bytes(buffer.bytesused as usize) };
-            let image = self.stream.image(&buffer, data, now);
-            // This frame is good even when the camera has just gone; the next call will say so.
-            let _ = self.queue(buffer.index);
-            return image;
+        if let Some(error) = self.broken.take() {
+            return Err(self.ended(error));
         }
+        let frame = fetch(
+            timeout,
+            |left| sys::wait(self.fd.as_fd(), left),
+            || {
+                let mut buffer = empty_buffer();
+                call(&self.fd, sys::DQBUF, &mut buffer).map(|()| buffer)
+            },
+        );
+        let now = Instant::now();
+        let buffer = match frame {
+            Ok(buffer) => buffer,
+            Err(NoFrame::Late(waited)) => {
+                let camera = self.stream.info.name.clone();
+                return Err(CameraError::Timeout { camera, waited });
+            }
+            Err(NoFrame::HungUp) => return Err(self.stream.info.gone()),
+            Err(NoFrame::Broken(error)) => return Err(self.ended(error)),
+        };
+        let Some(memory) = self.buffers.get(buffer.index as usize) else {
+            let what = "its driver speaks of a frame buffer that does not exist";
+            return Err(self.stream.info.other(what));
+        };
+        // SAFETY: the buffer is dequeued, and is queued again only after the last use of `data`.
+        let data = unsafe { memory.bytes(buffer.bytesused as usize) };
+        let taken = self.times.taken(stamp(&buffer), now);
+        let image = self.stream.image(&buffer, data, taken);
+        // This frame is good even when the camera has just gone: the next call says so.
+        self.broken = self.queue(buffer.index).err();
+        image
     }
 }
 
@@ -499,18 +523,84 @@ fn empty_buffer() -> sys::Buffer {
     }
 }
 
-/// The driver's timestamp on [`Instant`]'s clock. `now`: one moment on both clocks.
-fn taken(buffer: &sys::Buffer, now: (Instant, Duration)) -> Instant {
-    let (instant, monotonic) = now;
-    // A driver with another clock, or none: the time we got the frame is the best there is.
-    if buffer.flags & sys::BUF_FLAG_TIMESTAMP_MASK != sys::BUF_FLAG_TIMESTAMP_MONOTONIC {
-        return instant;
+/// Why [`fetch`] has no frame.
+#[derive(Debug)]
+enum NoFrame {
+    /// None came in time; this long it waited.
+    Late(Duration),
+    HungUp,
+    Broken(io::Error),
+}
+
+/// Waits for a frame and takes it, for `timeout` at most. `wait` returns when there may be one, or
+/// after the time given to it; `take` fails with `WouldBlock` when there is none after all.
+fn fetch<T>(
+    timeout: Duration,
+    mut wait: impl FnMut(Duration) -> io::Result<Ready>,
+    mut take: impl FnMut() -> io::Result<T>,
+) -> Result<T, NoFrame> {
+    let asked = Instant::now();
+    let left = || timeout.saturating_sub(asked.elapsed());
+    loop {
+        let ready = wait(left()).map_err(NoFrame::Broken)?;
+        match ready {
+            Ready::No => {}
+            Ready::HungUp => return Err(NoFrame::HungUp),
+            Ready::Yes | Ready::Failed => match take() {
+                Ok(frame) => return Ok(frame),
+                Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+                    return Err(NoFrame::Broken(error));
+                }
+                // It would fail the same way however often it is asked.
+                Err(_) if matches!(ready, Ready::Failed) => {
+                    let what = "the driver has stopped the stream and does not say why";
+                    return Err(NoFrame::Broken(io::Error::other(what)));
+                }
+                // `wait` may come back at once again: do not keep a core busy with that.
+                Err(_) => thread::sleep(left().min(Duration::from_millis(1))),
+            },
+        }
+        let waited = asked.elapsed();
+        if waited >= timeout {
+            return Err(NoFrame::Late(waited));
+        }
     }
-    let stamp = Duration::from_secs(buffer.seconds.max(0) as u64)
-        + Duration::from_micros(buffer.microseconds.max(0) as u64);
-    instant
-        .checked_sub(monotonic.saturating_sub(stamp))
-        .unwrap_or(instant)
+}
+
+/// When the driver got the frame, on the clock of [`sys::monotonic`]; `None` when it uses another
+/// clock, or says nothing.
+fn stamp(buffer: &sys::Buffer) -> Option<Duration> {
+    let monotonic =
+        buffer.flags & sys::BUF_FLAG_TIMESTAMP_MASK == sys::BUF_FLAG_TIMESTAMP_MONOTONIC;
+    let seconds = u64::try_from(buffer.seconds).ok()?;
+    let microseconds = u64::try_from(buffer.microseconds).ok()?;
+    let stamp = Duration::from_secs(seconds).checked_add(Duration::from_micros(microseconds))?;
+    monotonic.then_some(stamp)
+}
+
+/// Bytes from one YUYV row to the next, by what the driver says (0: nothing, so there is no gap).
+/// `None`: a picture this wide cannot have such rows.
+fn stride(width: u32, said: u32) -> Option<usize> {
+    let row = width as usize * 2;
+    let stride = if said == 0 { row } else { said as usize };
+    (width.is_multiple_of(2) && stride >= row).then_some(stride)
+}
+
+/// What the driver's YCbCr numbers mean. Where it leaves that to the colour space, as the kernel's
+/// `V4L2_MAP_YCBCR_ENC_DEFAULT` and `V4L2_MAP_QUANTIZATION_DEFAULT` have it.
+fn meaning(colorspace: u32, encoding: u32, quantization: u32) -> jpeg::Meaning {
+    jpeg::Meaning {
+        bt709: match encoding {
+            sys::YCBCR_ENC_DEFAULT => {
+                matches!(colorspace, sys::COLORSPACE_REC709 | sys::COLORSPACE_DCI_P3)
+            }
+            encoding => encoding == sys::YCBCR_ENC_709,
+        },
+        full_range: match quantization {
+            sys::QUANTIZATION_DEFAULT => colorspace == sys::COLORSPACE_JPEG,
+            quantization => quantization == sys::QUANTIZATION_FULL_RANGE,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -540,7 +630,7 @@ mod tests {
 
     #[test]
     fn frames_are_handed_on_whole_or_not_at_all() {
-        let now = (Instant::now(), Duration::from_secs(100));
+        let now = Instant::now();
         let buffer = sys::Buffer {
             sequence: 7,
             ..empty_buffer()
@@ -552,13 +642,15 @@ mod tests {
         let jpeg = jpeg::from_rgb(&[90; 16 * 16 * 3], 16, 16).unwrap();
         for (encoding, data) in [(MJPG, &jpeg[..]), (YUYV, &[128; 16 * 32][..])] {
             let stream = stream(encoding);
-            let image = stream.image(&buffer, data, now).unwrap();
+            let image = stream.image(&buffer, Some(data), now).unwrap();
             assert_eq!((image.seq, image.width, image.height), (7, 16, 16));
+            assert_eq!(image.taken, now);
             assert!(jpeg::whole(&image.jpeg, 16, 16).is_ok());
             for bad in [
-                stream.image(&damaged, data, now),
-                stream.image(&buffer, &data[..data.len() - 2], now),
-                stream.image(&buffer, &[], now),
+                stream.image(&damaged, Some(data), now),
+                stream.image(&buffer, Some(&data[..data.len() - 2]), now),
+                stream.image(&buffer, Some(&[]), now),
+                stream.image(&buffer, None, now),
             ] {
                 assert!(
                     matches!(bad, Err(CameraError::BadFrame { seq: 7, .. })),
@@ -567,7 +659,8 @@ mod tests {
             }
         }
         // MJPG is not compressed a second time.
-        assert_eq!(*stream(MJPG).image(&buffer, &jpeg, now).unwrap().jpeg, jpeg);
+        let image = stream(MJPG).image(&buffer, Some(&jpeg), now).unwrap();
+        assert_eq!(*image.jpeg, jpeg);
     }
 
     #[test]
@@ -600,23 +693,130 @@ mod tests {
         fs::remove_file(&device).unwrap();
     }
 
+    fn would_block() -> io::Result<u32> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    const TIMEOUT: Duration = Duration::from_millis(30);
+
+    /// The device says "there is a frame" at once, every time, and has none.
     #[test]
-    fn the_drivers_time_is_moved_to_our_clock() {
-        let now = (Instant::now(), Duration::from_secs(100));
+    fn a_frame_that_never_comes_ends_with_the_timeout() {
+        let mut asked = 0;
+        let error = fetch(
+            TIMEOUT,
+            |_| Ok(Ready::Yes),
+            || {
+                asked += 1;
+                // Fails instead of hanging when nothing ends this.
+                assert!(asked < 1000, "it is asked all the time");
+                would_block()
+            },
+        );
+        assert!(
+            matches!(error, Err(NoFrame::Late(waited)) if waited >= TIMEOUT),
+            "{error:?}"
+        );
+        // No time at all to wait: asked once all the same.
+        let there = fetch(Duration::ZERO, |_| Ok(Ready::Yes), || Ok(5));
+        assert!(matches!(there, Ok(5)));
+        let none = fetch(Duration::ZERO, |_| Ok(Ready::No), would_block);
+        assert!(matches!(none, Err(NoFrame::Late(_))));
+    }
+
+    #[test]
+    fn a_wait_that_ends_early_goes_on() {
+        // A signal, then a frame that is not there after all, then one that is.
+        let mut waits = [Ready::No, Ready::Yes, Ready::Yes].into_iter();
+        let mut frames = [would_block(), Ok(7)].into_iter();
+        let minute = Duration::from_secs(60);
+        let frame = fetch(
+            minute,
+            |left| {
+                assert!(left <= minute);
+                Ok(waits.next().unwrap())
+            },
+            || frames.next().unwrap(),
+        );
+        assert!(matches!(frame, Ok(7)), "{frame:?}");
+    }
+
+    #[test]
+    fn a_stream_that_has_ended_is_an_error_at_once() {
+        let minute = Duration::from_secs(60);
+        let mut waits = 0;
+        // The driver reports an error and does not name it.
+        let error = fetch(
+            minute,
+            |_| {
+                waits += 1;
+                assert!(waits < 1000, "it waits for ever");
+                Ok(Ready::Failed)
+            },
+            would_block,
+        );
+        let Err(NoFrame::Broken(error)) = error else {
+            panic!("{error:?}");
+        };
+        assert!(error.to_string().contains("stopped the stream"), "{error}");
+        assert_eq!(waits, 1);
+
+        // It names it; it has one more frame before that; the device is not there any more.
+        let broken = || Err::<u32, _>(io::Error::from_raw_os_error(libc::EIO));
+        let error = fetch(minute, |_| Ok(Ready::Failed), broken);
+        assert!(
+            matches!(&error, Err(NoFrame::Broken(e)) if e.raw_os_error() == Some(libc::EIO)),
+            "{error:?}"
+        );
+        assert!(matches!(
+            fetch(minute, |_| Ok(Ready::Failed), || Ok(1)),
+            Ok(1)
+        ));
+        let gone = fetch(minute, |_| Ok(Ready::HungUp), would_block);
+        assert!(matches!(gone, Err(NoFrame::HungUp)));
+    }
+
+    #[test]
+    fn only_a_time_on_our_clock_is_used() {
         let stamped = |flags, seconds, microseconds| {
-            let buffer = sys::Buffer {
+            stamp(&sys::Buffer {
                 flags,
                 seconds,
                 microseconds,
                 ..empty_buffer()
-            };
-            now.0 - taken(&buffer, now)
+            })
         };
         let monotonic = sys::BUF_FLAG_TIMESTAMP_MONOTONIC;
-        assert_eq!(stamped(monotonic, 99, 950_000), Duration::from_millis(50));
-        // Another clock, and a time that has not come yet: never later than now.
-        assert_eq!(stamped(0, 99, 950_000), Duration::ZERO);
-        assert_eq!(stamped(monotonic, 101, 0), Duration::ZERO);
+        let expected = Some(Duration::from_millis(99_950));
+        assert_eq!(stamped(monotonic, 99, 950_000), expected);
+        assert_eq!(
+            stamped(monotonic | sys::BUF_FLAG_ERROR, 99, 950_000),
+            expected
+        );
+        assert_eq!(stamped(0, 99, 950_000), None);
+        assert_eq!(stamped(monotonic, -1, 0), None);
+    }
+
+    #[test]
+    fn rows_that_cannot_be_are_refused() {
+        assert_eq!(stride(640, 1280), Some(1280));
+        assert_eq!(stride(640, 1344), Some(1344));
+        assert_eq!(stride(640, 0), Some(1280));
+        assert_eq!(stride(640, 640), None);
+        assert_eq!(stride(641, 1282), None);
+        assert_eq!(stride(641, 0), None);
+    }
+
+    /// What the driver says itself; what follows from the colour space is compared with the
+    /// kernel's own header in `sys`.
+    #[test]
+    fn the_driver_may_say_what_its_colours_mean() {
+        let jpeg = sys::COLORSPACE_JPEG;
+        assert!(meaning(jpeg, 0, 0).full_range);
+        assert!(!meaning(jpeg, 0, 2).full_range);
+        assert!(meaning(sys::COLORSPACE_REC709, 0, 1).full_range);
+        assert!(meaning(jpeg, sys::YCBCR_ENC_709, 0).bt709);
+        assert!(!meaning(sys::COLORSPACE_REC709, 1, 0).bt709);
     }
 
     #[test]

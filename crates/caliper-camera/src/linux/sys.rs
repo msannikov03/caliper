@@ -27,8 +27,11 @@ pub(super) const DISCRETE: u32 = 1; // V4L2_FRMSIZE_TYPE_DISCRETE and V4L2_FRMIV
 pub(super) const CID_EXPOSURE_DYNAMIC_FRAMERATE: u32 = 0x009A_0903;
 
 pub(super) const COLORSPACE_REC709: u32 = 3;
+pub(super) const COLORSPACE_JPEG: u32 = 7;
+pub(super) const COLORSPACE_DCI_P3: u32 = 12;
 pub(super) const YCBCR_ENC_DEFAULT: u32 = 0;
 pub(super) const YCBCR_ENC_709: u32 = 2;
+pub(super) const QUANTIZATION_DEFAULT: u32 = 0;
 pub(super) const QUANTIZATION_FULL_RANGE: u32 = 1;
 
 #[repr(C)]
@@ -235,15 +238,17 @@ impl Mapping {
         Ok(Self { start, length })
     }
 
-    /// The first `length` bytes.
+    /// The first `length` bytes; `None` when there are not that many.
     ///
     /// # Safety
     /// The buffer must be ours (dequeued, not queued again) while the slice is alive: the driver
     /// writes to it otherwise.
-    pub(super) unsafe fn bytes(&self, length: usize) -> &[u8] {
-        let length = length.min(self.length);
+    pub(super) unsafe fn bytes(&self, length: usize) -> Option<&[u8]> {
+        if length > self.length {
+            return None;
+        }
         // SAFETY: mapped readable for `self.length` bytes until drop; not written to, see above.
-        unsafe { std::slice::from_raw_parts(self.start.as_ptr().cast(), length) }
+        Some(unsafe { std::slice::from_raw_parts(self.start.as_ptr().cast(), length) })
     }
 }
 
@@ -255,10 +260,13 @@ impl Drop for Mapping {
 }
 
 /// What `poll` saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ready {
-    /// A frame, or an error that the next `DQBUF` will tell.
+    /// A frame.
     Yes,
     No,
+    /// An error and no frame. `DQBUF` may say which error; waiting again would not help.
+    Failed,
     /// The device is not there any more.
     HungUp,
 }
@@ -282,8 +290,18 @@ pub(super) fn wait(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<Ready> {
             error => Err(error),
         },
         0 => Ok(Ready::No),
-        _ if poll.revents & libc::POLLHUP != 0 => Ok(Ready::HungUp),
-        _ => Ok(Ready::Yes),
+        _ => Ok(seen(poll.revents)),
+    }
+}
+
+/// What the events mean that ended a `poll`.
+fn seen(events: libc::c_short) -> Ready {
+    if events & libc::POLLHUP != 0 {
+        Ready::HungUp
+    } else if events & libc::POLLIN != 0 {
+        Ready::Yes
+    } else {
+        Ready::Failed
     }
 }
 
@@ -303,6 +321,30 @@ mod tests {
     use super::*;
     use std::mem::offset_of;
     use std::process::Command;
+
+    #[test]
+    fn an_error_alone_is_not_a_frame() {
+        assert_eq!(seen(libc::POLLIN), Ready::Yes);
+        assert_eq!(seen(libc::POLLIN | libc::POLLERR), Ready::Yes);
+        assert_eq!(seen(libc::POLLERR), Ready::Failed);
+        assert_eq!(seen(libc::POLLNVAL), Ready::Failed);
+        // An unplugged camera.
+        assert_eq!(seen(libc::POLLERR | libc::POLLHUP), Ready::HungUp);
+    }
+
+    #[test]
+    fn no_more_is_read_than_is_mapped() {
+        // A file stands in for the device.
+        let path = std::env::temp_dir().join(format!("caliper-map-{}", std::process::id()));
+        std::fs::write(&path, [7; 100]).unwrap();
+        let file = OwnedFd::from(std::fs::File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let mapping = Mapping::new(&file, 0, 100).unwrap();
+        // SAFETY: nobody writes to the file.
+        let bytes = |length| unsafe { mapping.bytes(length) };
+        assert_eq!(bytes(100), Some(&[7; 100][..]));
+        assert_eq!(bytes(101), None);
+    }
 
     /// Compiles a few lines of C against the system's own header. Skipped where there is no C
     /// compiler or no header.
@@ -397,15 +439,38 @@ mod tests {
                 CID_EXPOSURE_DYNAMIC_FRAMERATE.into(),
             ),
             ("V4L2_COLORSPACE_REC709", COLORSPACE_REC709.into()),
+            ("V4L2_COLORSPACE_JPEG", COLORSPACE_JPEG.into()),
+            ("V4L2_COLORSPACE_DCI_P3", COLORSPACE_DCI_P3.into()),
             ("V4L2_YCBCR_ENC_DEFAULT", YCBCR_ENC_DEFAULT.into()),
             ("V4L2_YCBCR_ENC_709", YCBCR_ENC_709.into()),
+            ("V4L2_QUANTIZATION_DEFAULT", QUANTIZATION_DEFAULT.into()),
             (
                 "V4L2_QUANTIZATION_FULL_RANGE",
                 QUANTIZATION_FULL_RANGE.into(),
             ),
         ];
+        // What a colour space means when the driver says nothing more.
+        let defaults = (0..=COLORSPACE_DCI_P3).flat_map(|colorspace| {
+            let ours = super::super::meaning(colorspace, 0, 0);
+            [
+                (
+                    format!("V4L2_MAP_YCBCR_ENC_DEFAULT({colorspace}) == V4L2_YCBCR_ENC_709"),
+                    ours.bt709.into(),
+                ),
+                (
+                    format!(
+                        "V4L2_MAP_QUANTIZATION_DEFAULT(0, {colorspace}, 0) == \
+                         V4L2_QUANTIZATION_FULL_RANGE"
+                    ),
+                    ours.full_range.into(),
+                ),
+            ]
+        });
+        let expected = expected
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value));
         let checks: String = expected
-            .iter()
+            .chain(defaults)
             .map(|(name, value)| {
                 format!("_Static_assert((unsigned long)({name}) == {value}ul, \"{name}\");\n")
             })

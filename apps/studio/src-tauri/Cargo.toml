@@ -63,3 +63,10 @@ nalgebra = { workspace = true }
 # Linux: dlopen check for libGLESv2 before any webview starts (lib.rs, missing_gles)
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+# Not to be slowed down while an arm is connected (awake.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std", "NSObject", "NSProcessInfo", "NSString",
+] }

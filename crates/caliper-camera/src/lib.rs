@@ -5,10 +5,12 @@
 //! swap places after a replug. So this crate promises little, and keeps it:
 //!
 //! - every [`Image`] is a whole JPEG that decodes on its own; a cut-off frame is an error;
-//! - [`Image::taken`] is when the driver got the frame, on [`Instant`]'s clock, not when it was read;
+//! - [`Image::taken`] is when the driver got the frame, on [`Instant`]'s clock, not when it was read,
+//!   and never earlier than for the frame before;
 //! - [`Image::seq`] counts what the camera sent, so a lost frame shows as a gap;
 //! - the format asked for is the format delivered, or `open` fails and says what there is instead;
-//! - [`Camera::next`] comes back by its timeout, whatever the camera does;
+//! - [`Camera::next`] comes back by its timeout (0.2 s later at most, when the camera has just
+//!   broken off), whatever the camera does;
 //! - every error names the camera.
 //!
 //! Linux (V4L2) and macOS (AVFoundation); elsewhere [`list`] is empty. [`VirtualCamera`] works
@@ -29,6 +31,8 @@ mod jpeg;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nodes;
 mod number;
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+mod times;
 mod virtual_camera;
 
 // One backend for this system. The V4L2 structs in `linux/sys.rs` are written for these processors.
@@ -166,7 +170,8 @@ impl FromStr for Format {
 #[derive(Clone)]
 pub struct Image {
     /// When the driver got the frame, on [`Instant`]'s clock. The light was caught a little
-    /// earlier: by the exposure and the camera's own delay, which no driver reports.
+    /// earlier: by the exposure and the camera's own delay, which no driver reports. Never earlier
+    /// than for the frame before.
     pub taken: Instant,
     /// The driver's counter. It starts anew with each `open`; a jump means frames were lost.
     pub seq: u64,
@@ -200,6 +205,10 @@ pub trait Camera: Send {
     /// The system holds only a few frames for a caller that is late. After that new ones are lost,
     /// which `seq` shows, and the first ones handed out are old, which `taken` shows: read a camera
     /// from a thread that does nothing else.
+    ///
+    /// When the stream breaks off, the answer may come 0.2 s after `timeout`: on an unplug the
+    /// stream fails a moment before the camera is gone, and whether to look at the cable
+    /// ([`CameraError::Gone`]) or elsewhere is worth that wait.
     fn next(&mut self, timeout: Duration) -> Result<Image, CameraError>;
 }
 

@@ -656,7 +656,8 @@ impl DatasetWriter {
     /// to the disk (fsync) and then renamed, `info.json` last. Once
     /// `save_episode` has returned, the episode survives a crash, a kill and a
     /// power cut; at any moment before that, the dataset opens with every
-    /// episode saved earlier and only the take in progress is lost.
+    /// episode saved earlier and only the take in progress is lost. If it
+    /// returns an error, that says which of the two it is.
     ///
     /// The episode's mp4s are part of it: they must be on disk, complete, when
     /// `save_episode` is called (it refuses otherwise, keeping the frames) and
@@ -666,10 +667,11 @@ impl DatasetWriter {
     ///
     /// Costs one data file per episode (still the standard v3.0 layout,
     /// addressed by `data/chunk_index` + `data/file_index`), a rewrite of this
-    /// writer's episode rows, and some ten flushes: about 40 ms per episode on
-    /// a laptop SSD, more on a USB stick, so not something to wait for on a
-    /// control thread. Off by default,
-    /// which keeps the size-rolled layout, and no flushes, for offline writers.
+    /// writer's episode rows, and a dozen flushes: about 45 ms per episode on a
+    /// laptop SSD, more on a USB stick, so not something to wait for on a
+    /// control thread. Off by default, which keeps the size-rolled layout, and
+    /// no flushes, for offline writers. Episodes saved before it is switched on
+    /// are committed with the next one.
     pub fn set_commit_every_episode(&mut self, on: bool) {
         self.commit_every_episode = on;
     }

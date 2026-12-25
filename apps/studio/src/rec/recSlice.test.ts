@@ -76,13 +76,15 @@ describe("setting up", () => {
     await S.recLook();
     expect(calls[1]).toEqual({ cmd: "rec_cameras", args: { virtualToo: true } });
   });
-  it("asked twice at once, it looks once: a camera is not started twice", async () => {
+  it("looking by itself leaves an earlier failure said; asked to look, it does not", async () => {
     answer = (cmd) => (cmd === "rec_status" ? structuredClone(status) : [camera]);
     S.recPicks = [{ id: "usb-1", name: "front", format }];
-    await Promise.all([S.recLook(), S.recLook()]);
+    S.recError = "the last take could not be saved: the disk is full";
+    await S.recLook(true);
     expect(did()).toEqual(["rec_cameras", "rec_camera_start"]);
+    expect(S.recError).toMatch(/could not be saved/);
     await S.recLook();
-    expect(did().filter((c) => c === "rec_cameras")).toHaveLength(2);
+    expect(S.recError).toBeNull();
   });
   it("starts a picked camera at once and remembers it for the next time", async () => {
     await S.recPickCamera(camera, true);
@@ -202,6 +204,19 @@ describe("take after take", () => {
     expect(did()).toEqual(["rec_close"]);
     expect(S.recStatus.cameras).toHaveLength(1);
   });
+  it("lets go of the cameras for an arm that is not calibrated: no card shows them", async () => {
+    status.cameras = [{ id: "usb-1", name: "front", format, seq: 1, error: null }];
+    status.dataset = null;
+    S.hw = { sessionId: 8, link: "uncalibrated", port: "/dev/ttyACM0" } as never;
+    answer = (cmd, args) => {
+      if (cmd === "rec_camera_stop") status.cameras = status.cameras.filter((c) => c.id !== args.id);
+      return structuredClone(status);
+    };
+    await S.recPoll();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(did()).toEqual(["rec_camera_stop"]);
+    expect(S.recBusy).toBe(false);
+  });
 });
 
 describe("what is asked of a dataset", () => {
@@ -261,6 +276,13 @@ describe("every run a take", () => {
     };
   });
   it("does nothing unless asked to", async () => {
+    expect(await S.recRunBegins(1)).toBe("go");
+    await S.recRunEnded(1);
+    expect(did()).toEqual([]);
+  });
+  it("records no way to a plan's start", async () => {
+    S.recSetRuns(true);
+    S.hwRunPlan = { traj: { then: {} } } as never;
     expect(await S.recRunBegins(1)).toBe("go");
     await S.recRunEnded(1);
     expect(did()).toEqual([]);

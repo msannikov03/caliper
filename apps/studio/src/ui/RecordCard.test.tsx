@@ -91,30 +91,30 @@ describe("RecordCard", () => {
     expect(host.textContent).toBe("");
   });
 
-  it("open while the arm was gone, it turns the ticked cameras on again once it is back", () => {
-    const feed = { id: "usb-1", name: "front", format, seq: 1, error: null };
-    S.recPicks = [{ id: "usb-1", name: "front", format }];
-    S.recStatus = { cameras: [feed], dataset: null };
+  it("looks for cameras once for each arm, when what went on for the one before is done", () => {
     draw();
     press(button("record demonstrations"));
-    expect(S.recLook).toHaveBeenCalledOnce();
-    Object.assign(S, { hw: null, recStatus: { cameras: [], dataset: null } });
     draw();
-    // the dataset of the session before is closed first
+    expect(S.recLook).toHaveBeenCalledOnce();
+    expect(S.recLook).toHaveBeenCalledWith(true);
+    Object.assign(S, { hw: null });
+    draw();
+    // its dataset is being closed, then its cameras are let go of
     Object.assign(S, {
       hw: { sessionId: 2, link: "arm", port: "/dev/ttyACM0" },
       recStatus: { cameras: [], dataset: dataset() },
     });
     draw();
+    Object.assign(S, { recBusy: true, recStatus: { cameras: [], dataset: null } });
+    draw();
     expect(S.recLook).toHaveBeenCalledOnce();
-    S.recStatus = { cameras: [], dataset: null };
+    S.recBusy = false;
     draw();
     expect(S.recLook).toHaveBeenCalledTimes(2);
-    // on already: left alone
-    Object.assign(S, {
-      hw: { sessionId: 3, link: "arm", port: "/dev/ttyACM0" },
-      recStatus: { cameras: [feed], dataset: null },
-    });
+    // that is over (a camera that would not start is not tried again and again)
+    S.recBusy = true;
+    draw();
+    S.recBusy = false;
     draw();
     expect(S.recLook).toHaveBeenCalledTimes(2);
   });
@@ -327,7 +327,7 @@ describe("RecordCard", () => {
       expect(host.textContent).toContain("episode 1 is on the arm: 3.8 s, at 52% of its speed · hold Run to replay it");
       S.hw = arm({ jog: { run: { ...run, off: "the arm is not at the plan's start" } } });
       draw();
-      expect(host.textContent).toContain("take the arm to its start, then hold Run");
+      expect(host.textContent).toContain("plan the way to its start, then hold Run");
       S.hwRunPlan = { ...plan, status: "refused", why: "the arm would hit the table at its end" };
       draw();
       expect(host.textContent).toContain("episode 1: the arm would hit the table at its end");

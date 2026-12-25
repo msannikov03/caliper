@@ -3144,22 +3144,11 @@ mod tests {
         assert_eq!(plan.times.len(), plan.q.len());
         assert!((plan.duration - (plan.q.len() - 1) as f64 / 30.0).abs() < 1e-9);
 
-        // to its start: the arm by Go to, the gripper (which that leaves) by jog, to
-        // more open than it began
-        let target = plan.q[0].clone();
-        hold_down(&state, sid, 6, 2.0, HwRequest::MoveTo { hold: 6, target });
-        hold_down(&state, sid, 7, 0.9, jog(7, 5, 1));
-        run_load_on(&state, sid, 1, plan.q.clone(), plan.dt, vec![true; 6]).unwrap();
-        out.until("the plan at its start", |s| {
-            let run = s.jog.as_ref().and_then(|j| j.run.as_ref());
-            run.is_some_and(|r| r.id == 1 && r.off.is_none())
-        });
         let run = |s: &HwStateEvent| s.jog.as_ref().and_then(|j| j.run.clone());
-        episode(&state, "pick it up", || {
+        let to_its_end = |id: u64, hold: u64| {
             let begun = Instant::now();
-            while run(&out.last()).is_none_or(|r| r.t < r.duration) {
-                let press = HwRequest::Run { hold: 8, id: 1 };
-                ask(&state, Some(sid), press).unwrap();
+            while run(&out.last()).is_none_or(|r| r.id != id || r.t < r.duration) {
+                ask(&state, Some(sid), HwRequest::Run { hold, id }).unwrap();
                 assert!(
                     begun.elapsed() < Duration::from_secs(60),
                     "{:?}",
@@ -3167,8 +3156,30 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(30));
             }
-            ask(&state, Some(sid), HwRequest::JogRelease { hold: 8 }).unwrap();
+            ask(&state, Some(sid), HwRequest::JogRelease { hold }).unwrap();
+        };
+        let load = |id: u64, plan: &crate::TrajectoryDto| {
+            run_load_on(&state, sid, id, plan.q.clone(), plan.dt, vec![true; 6]).unwrap();
+        };
+        // off its start: the way there is a plan too, which opens the gripper again
+        load(1, &plan);
+        let there = |s: &HwStateEvent| run(s).is_some_and(|r| r.id == 1);
+        let off = out.until("the plan loaded", there);
+        assert!(run(&off).unwrap().off.is_some());
+        let req = serde_json::json!({
+            "qStart": out.last().q, "qGoal": plan.q[0], "drive": vec![true; 6], "sessionId": sid,
         });
+        let soft = soft_limits_of(&state, sid);
+        let way = serde_json::from_value(req).unwrap();
+        let way = crate::plan_for_arm_on(&so101(), &way, soft.as_deref()).unwrap();
+        assert!(way.q[0][5] < plan.q[0][5] - 0.2, "the gripper was closed");
+        load(2, &way);
+        to_its_end(2, 6);
+        load(3, &plan);
+        out.until("the plan at its start", |s| {
+            run(s).is_some_and(|r| r.id == 3 && r.off.is_none())
+        });
+        episode(&state, "pick it up", || to_its_end(3, 8));
         crate::rec::close_dataset(&state).unwrap();
         disconnect(&state).unwrap();
 
@@ -3194,7 +3205,6 @@ mod tests {
                 from = like.unwrap_or_else(|| panic!("row {k} {row:?} has no like after {from}"));
             }
         };
-        // (the gripper began more open, and closed to where the episode has it)
         let begins = again
             .iter()
             .position(|r| off(r, &first[0]) < 0.5)
@@ -4299,15 +4309,18 @@ mod tests {
         // a stop just past the joint: pressed on, as the UI does, until the
         // joint cannot follow
         arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
-        let jog = HwRequest::Jog {
-            hold: 1,
+        // (a stall past the heartbeat ends the hold, as it must: held again, as the
+        // UI's next press would)
+        let press = |hold| HwRequest::Jog {
+            hold,
             joint: 0,
             dir: 1,
         };
-        let mut k = 0;
+        let (mut k, mut hold) = (0, 1);
         let e = loop {
-            match ask(&state, Some(sid), jog.clone()) {
+            match ask(&state, Some(sid), press(hold)) {
                 Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) if e == crate::hw_link::HOLD_OVER => hold += 1,
                 Err(e) => break e,
             }
             k += 1;
@@ -4330,7 +4343,7 @@ mod tests {
         let e = ask(&state, Some(sid), HwRequest::JogClear).unwrap_err();
         assert!(e.contains("Stop is latched"), "{e}");
         ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
-        let e = ask(&state, Some(sid), jog.clone()).unwrap_err();
+        let e = ask(&state, Some(sid), press(1)).unwrap_err();
         assert!(e.ends_with("clear it first"), "{e}");
         ask(&state, Some(sid), HwRequest::JogClear).unwrap();
         let st = out.until("unlatched", |s| s.jog.is_some() && latched(s).is_none());

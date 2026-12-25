@@ -965,21 +965,18 @@ function RunChart({ report: r, joint }: { report: HwRunReport; joint: number }) 
 /** The session's words for a plan whose start the arm is not at, and the
  *  hint they end with (for a plan made from where the arm is). */
 const NOT_AT_START = "the arm is not at the plan's start";
+const NO_WAY = "no way to its start: ";
 const PLAN_FROM_HERE = ": plan from where it is";
 const PAST_AT_START = /^joint (\d+) reads (\S+), past its soft limit at (\S+): jog it inward \(or Go to a pose\), then plan again$/;
 
 /** The session's words for a plan made from where the arm is, said for a
  *  graph program (which starts where the graph says), or for an episode
- *  replayed (`again`: how it is loaded once more): its start is its own, so
- *  the way out is that start, not a new plan. The words are the session's
- *  (jog.rs `Run::off`, `Jog::load`; hw_link tests pin them). A gripper that is
- *  off is more closed than the start: more open, it closes to it. */
-export function programWords(text: string, again = "Load"): string {
+ *  replayed: its start is its own, so the way out is that start, not a new
+ *  plan. The words are the session's (jog.rs `Run::off`, `Jog::load`; hw_link
+ *  tests pin them). */
+export function programWords(text: string): string {
   if (text.startsWith(NOT_AT_START) && text.endsWith(PLAN_FROM_HERE)) {
-    const way = text.includes(`(joint ${GRIPPER + 1} `)
-      ? `: open the gripper that far in Jog, then ${again} it again`
-      : ": go to its start first";
-    return text.slice(0, -PLAN_FROM_HERE.length) + way;
+    return `${text.slice(0, -PLAN_FROM_HERE.length)}: plan to its start first`;
   }
   const m = PAST_AT_START.exec(text);
   if (m) {
@@ -1001,20 +998,21 @@ function RunBar() {
   if (v.state === "none") return null;
   // a graph program starts where the graph says, not where the arm is: the
   // session's words for a plan made from the arm, said for it
+  const then = hwRunPlan?.traj.then;
   const episode = hwRunPlan?.traj.episode;
   const program = hwRunPlan?.traj.kind === "graph" || !!episode;
-  const words = (t: string) => (program ? programWords(t, episode ? "Replay" : "Load") : t);
+  const words = (t: string) => (program ? programWords(t) : t);
   // a hold the session would refuse from where the arm is: said before a press
   const off = v.state === "ready" ? v.off : null;
   const blocked = hwMoveBlocked(hw) ?? (off === null ? null : words(off));
-  // off its start, the arm goes there, held (Go to leaves the gripper: one
-  // off at the gripper is moved in Jog)
-  const start = program && off !== null ? hwRunPlan!.traj.q[0] : null;
-  const toStart =
-    start !== null &&
-    hwMoveBlocked(hw) === null &&
-    !!off?.startsWith(NOT_AT_START) &&
-    !off.includes(`(joint ${GRIPPER + 1} `);
+  // off its start, the way there is planned as any is: straight there, the arm
+  // may go through what the plan went around
+  const toStart = hwMoveBlocked(hw) === null && !!off?.startsWith(NOT_AT_START);
+  // the plan the one shown leads to
+  const next = then && (then.episode ? `episode ${then.episode.index}` : then.kind === "graph" ? "the program" : "the plan");
+  // (what it holds is let go of: said before)
+  const way = next ? hwRunPlan!.traj.q.map((q) => q[GRIPPER]) : [0];
+  const opens = way[way.length - 1] - way[0] > 0.005 ? ", the gripper opening on the way" : "";
   // run no faster than its own timing: a slow plan peaks below the speed
   const peak = Math.min(hwJogSpeed, ((hw?.jog?.run?.peak ?? Infinity) * 180) / Math.PI);
   let note: string;
@@ -1025,7 +1023,7 @@ function RunBar() {
       note = "checking its path for collisions…";
       break;
     case "refused":
-      note = (episode ? `episode ${episode.index}: ` : "") + words(v.why);
+      note = (next ? `the way to the start of ${next}: ` : episode ? `episode ${episode.index}: ` : "") + words(v.why);
       bad = true;
       break;
     case "dropped":
@@ -1035,15 +1033,19 @@ function RunBar() {
     default: {
       pct = v.pct;
       const at = Math.round(pct * 100);
-      if (v.state === "done") note = `done · ${episode ? "Replay it" : "plan"} again for another run`;
+      if (v.state === "done")
+        note = next ? `there · loading ${next}` : `done · ${episode ? "Replay it" : "plan"} again for another run`;
       else if (v.state === "running") note = `${at}% · ${v.secs.toFixed(1)} s left`;
-      else if (v.refusal) {
+      // (said of a way to its start: not once the arm is there)
+      else if (v.refusal && !(off === null && v.refusal.startsWith(NO_WAY))) {
         note = words(v.refusal);
         bad = true;
-      }
-      // Run is off: why, not "hold Run"
-      else if (blocked !== null) note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
-      else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
+      } else if (blocked !== null) {
+        // Run is off: why, not "hold Run"
+        note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
+        if (toStart && !program) note += ", or plan to its start";
+      } else if (at > 0) note = `stopped at ${at}% · hold Run to go on${opens}`;
+      else if (next) note = `about ${v.secs.toFixed(1)} s to the start of ${next}${opens} · hold Run, let go to stop`;
       else if (episode) note = `episode ${episode.index}: ${replayPace(v.secs, v.rate)} · hold Run, let go to stop`;
       // the fastest joint peaks at the speed: a smooth move averages less
       else note = `about ${v.secs.toFixed(1)} s, its fastest joint peaking at ${Number(peak.toFixed(1))}°/s · hold Run, let go to stop`;
@@ -1053,7 +1055,26 @@ function RunBar() {
   return (
     <div className="run-bar">
       <div className="run-head">
-        <span className="deck-label">Run on the arm</span>
+        <span className="deck-label">{toStart || next ? "On the arm" : "Run on the arm"}</span>
+        {/* (before Run, which stays where it is when they come and go: it is held) */}
+        {toStart && (
+          <button
+            className="btn small"
+            title="plan a move there, checked for collisions, to Run; then this one is loaded again"
+            onClick={() => void useStore.getState().planToStart()}
+          >
+            Plan to its start
+          </button>
+        )}
+        {next && v.state !== "running" && v.state !== "checking" && (
+          <button
+            className="btn small ghost"
+            title={`load ${next} again: nothing moves`}
+            onClick={() => void useStore.getState().loadPlanAgain()}
+          >
+            Back to {next}
+          </button>
+        )}
         <HoldButton
           className="btn primary small"
           label="run the plan"
@@ -1065,16 +1086,6 @@ function RunBar() {
           <Icon name="play" size={13} />
           Run
         </HoldButton>
-        {toStart && start && (
-          <HoldButton
-            className="btn small"
-            label={`go to the ${episode ? "episode" : "program"}'s start`}
-            press={(h) => useStore.getState().hwMovePress(h, start)}
-          >
-            <Icon name="motion" size={13} />
-            Go to its start
-          </HoldButton>
-        )}
       </div>
       {/* the run's speed, here too: going to Jog for it would drop the plan */}
       {/* no tooltip: it covered the estimate the slider changes (the note says what the speed is) */}

@@ -57,7 +57,9 @@ export interface RecSlice {
   recClosing: boolean;
   /** every run of a plan on the arm is a take */
   recRuns: boolean;
-  recLook: () => Promise<void>;
+  /** Which cameras there are, and the ticked ones on. `keep`: not asked for by hand,
+   *  so what the card says of an earlier failure stays. */
+  recLook: (keep?: boolean) => Promise<void>;
   recPickCamera: (camera: RecCamera, on: boolean) => Promise<void>;
   recSetFormat: (id: string, format: RecFormat) => Promise<void>;
   recSetName: (id: string, name: string) => void;
@@ -168,44 +170,25 @@ export function recSlice(set: Set, get: Get): RecSlice {
     remember(PICKS_KEY, recPicks);
     set({ recPicks });
   };
+  /** An arm the card is shown for (a calibrated one). */
+  const armHere = () => get().hw?.link === "arm";
   /** The arm has gone: close the dataset, and let go of the cameras unless there is
-   *  an arm again (a new session's card shows them). */
+   *  one again (its card shows them). */
   async function letGo(): Promise<void> {
     lettingGo = true; // (every request asks for the status, which leads here)
+    out += 1; // (busy until all of it is done)
     try {
       const { dataset, cameras } = get().recStatus;
       if (dataset) await close();
       const failed = get().recError;
-      for (const c of cameras) if (!get().hw) await request("rec_camera_stop", { id: c.id });
+      for (const c of cameras) if (!armHere()) await request("rec_camera_stop", { id: c.id });
       const said = "the arm's session ended, so the dataset was closed: nothing kept is lost";
       if (dataset) set({ recError: failed ?? said });
     } finally {
       lettingGo = false;
+      out -= 1;
+      set({ recBusy: out > 0 });
     }
-  }
-  let looking: Promise<void> | null = null;
-  async function lookOnce(): Promise<void> {
-    const virtualToo = get().hw?.port === VIRTUAL_PORT;
-    const found = await request<RecCamera[]>("rec_cameras", { virtualToo });
-    if (!found) return;
-    set({ recCameras: found });
-    // the ones used last time are used again, if they are there; one that has
-    // gone could not be let go of any more
-    const there = get().recPicks.filter((p) => found.some((c) => c.id === p.id));
-    setPicks(there);
-    const { cameras, dataset } = get().recStatus;
-    let failed: string | null = null;
-    if (!dataset) {
-      for (const c of cameras) {
-        if (!found.some((f) => f.id === c.id)) await request("rec_camera_stop", { id: c.id });
-      }
-    }
-    for (const p of there) {
-      if (cameras.some((c) => c.id === p.id)) continue;
-      await run(p);
-      failed ??= get().recError;
-    }
-    if (failed) set({ recError: failed });
   }
 
   return {
@@ -219,12 +202,31 @@ export function recSlice(set: Set, get: Get): RecSlice {
     recClosing: false,
     recRuns: false,
 
-    recLook() {
-      // (one at a time: two would each start a camera)
-      looking ??= lookOnce().finally(() => {
-        looking = null;
-      });
-      return looking;
+    async recLook(keep = false) {
+      const said = keep ? get().recError : null;
+      const virtualToo = get().hw?.port === VIRTUAL_PORT;
+      const found = await request<RecCamera[]>("rec_cameras", { virtualToo });
+      if (found) {
+        set({ recCameras: found });
+        // the ones used last time are used again, if they are there; one that has
+        // gone could not be let go of any more
+        const there = get().recPicks.filter((p) => found.some((c) => c.id === p.id));
+        setPicks(there);
+        const { cameras, dataset } = get().recStatus;
+        let failed: string | null = null;
+        if (!dataset) {
+          for (const c of cameras) {
+            if (!found.some((f) => f.id === c.id)) await request("rec_camera_stop", { id: c.id });
+          }
+        }
+        for (const p of there) {
+          if (cameras.some((c) => c.id === p.id)) continue;
+          await run(p);
+          failed ??= get().recError;
+        }
+        if (failed) set({ recError: failed });
+      }
+      if (said) set({ recError: said });
     },
 
     async recPickCamera(camera, on) {
@@ -338,6 +340,8 @@ export function recSlice(set: Set, get: Get): RecSlice {
         const d = openHere(get());
         // (a take begun by hand goes on through the run, and is ended by hand)
         if (!get().recRuns || !d || recordingTake(d)) return "go";
+        // (the way to a plan's start is no part of it)
+        if (get().hwRunPlan?.traj.then) return "go";
         // (an episode run again shows what it showed)
         const take = await get().recStart(get().hwRunPlan?.traj.episode?.task);
         if (take === null) return "refused";
@@ -376,7 +380,7 @@ export function recSlice(set: Set, get: Get): RecSlice {
           set({ recStatus: s });
           const orphaned = s.dataset
             ? s.dataset.sessionId !== hw?.sessionId
-            : s.cameras.length > 0 && !hw && !hwConnecting;
+            : s.cameras.length > 0 && !armHere() && !hwConnecting;
           if (orphaned && !lettingGo && !get().recBusy) await letGo();
         } catch (e) {
           if (mine !== asked) return newest;

@@ -4062,11 +4062,10 @@ mod tests {
     }
 
     // A program that starts elsewhere (a graph's, from its own start): off
-    // it, the session says so before a press; held Go to its start (the
-    // program's first pose) takes the arm there on the virtual arm, after
-    // which the start is no longer off and the program runs to its end.
+    // it, the session says so before a press; the arm taken there (held, on
+    // the virtual arm), the start is no longer off and the program runs to its end.
     #[test]
-    fn a_program_off_its_start_runs_after_go_to_its_start() {
+    fn a_program_off_its_start_runs_once_the_arm_is_there() {
         let (_, mut l) = jog_link();
         let q0 = q_now(&mut l);
         let mut start = q0.clone();

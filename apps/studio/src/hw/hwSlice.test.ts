@@ -713,6 +713,81 @@ describe("a plan run on the arm", () => {
     expect(useStore.getState().traj?.episode?.index).toBe(4);
   });
 
+  // a program or an episode starts where it starts: the way there is a plan
+  describe("the way to a plan's start", () => {
+    const START = READ.map((v, i) => (i < 5 ? v - 0.3 : v));
+    const way = () => ({ ...traj(), q: [READ, START] }) as TrajectoryDto;
+    const st = () => useStore.getState();
+    const plans = () => invoked("plan_for_arm").map(([, a]) => (a as { req: { qStart: number[]; qGoal: number[] } }).req);
+    const run = (more: object) => onArm({ id: st().hwRunPlan!.id, t: 0, duration: 0.04, running: false, peak: 1, off: null, ...more });
+    beforeEach(async () => {
+      const E = { ...episode(), q: [START, READ, READ] };
+      answers({ rec_replay: () => E, plan_for_arm: way });
+      await st().loadEpisode(5, 4);
+    });
+    it("is planned from the arm, and the plan it leads to loads itself once there and let go of", async () => {
+      const program = st().traj!;
+      await st().planToStart();
+      expect(plans()).toMatchObject([{ qStart: READ, qGoal: START }]);
+      expect(loads()).toHaveLength(2);
+      expect(st().hwRunPlan!.traj.then).toBe(program);
+      // on its way, stopped, there but still held: not yet
+      run({ t: 0.02, running: true });
+      run({ t: 0.02 });
+      run({ t: 0.04, running: true });
+      expect(loads()).toHaveLength(2);
+      run({ t: 0.04 });
+      run({ t: 0.04 });
+      await vi.waitFor(() => expect(loads()).toHaveLength(3));
+      expect(loads()[2].samples).toEqual(program.q);
+      expect(st().traj).toBe(program);
+      expect(st().hwRunPlan).toMatchObject({ status: "ready" });
+      expect(st().hwRunPlan!.traj.then).toBeUndefined();
+    });
+    it("moves the gripper too if the plan does, and leaves it if not", async () => {
+      const drives = () => invoked("plan_for_arm").map(([, a]) => (a as { req: { drive: boolean[] } }).req.drive[5]);
+      await st().planToStart();
+      const open = [...START.slice(0, 5), 1.2];
+      const E = { ...episode(), q: [open, READ, READ] };
+      answers({ rec_replay: () => E, plan_for_arm: () => ({ ...way(), q: [READ, open] }) });
+      await st().loadEpisode(5, 4);
+      await st().planToStart();
+      expect(plans()[1].qGoal).toEqual(open);
+      expect(drives()).toEqual([false, true]);
+      expect(loads().map((l) => l.drive[5])).toEqual([false, false, true, true]);
+    });
+    it("planned again on the way leads to the same plan, and Back loads that one", async () => {
+      const program = st().traj!;
+      await st().planToStart();
+      run({ t: 0.02 });
+      await st().planToStart();
+      expect(plans()).toHaveLength(2);
+      expect(plans()[1].qGoal).toEqual(START);
+      expect(st().hwRunPlan!.traj.then).toBe(program);
+      await st().loadPlanAgain();
+      expect(st().traj).toBe(program);
+    });
+    it("that cannot be made is said on the plan, which stays on the arm", async () => {
+      const before = st().hwRunPlan!;
+      answers({
+        plan_for_arm: () => {
+          throw "no way round the table";
+        },
+      });
+      await st().planToStart();
+      expect(st().hwRunPlan).toEqual({ ...before, refusal: "no way to its start: no way round the table" });
+      expect([st().hwArmPlanning, loads().length]).toEqual([null, 1]);
+    });
+    it("of a run that is over: the same plan loaded once more", async () => {
+      const program = st().traj!;
+      run({ t: 0.04 });
+      expect(loads()).toHaveLength(1);
+      await st().loadPlanAgain();
+      expect(loads()).toHaveLength(2);
+      expect(loads()[1].samples).toEqual(program.q);
+    });
+  });
+
   it("an episode that is refused says so on the card and loads nothing; the plan there stays", async () => {
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
     const before = useStore.getState().hwRunPlan;

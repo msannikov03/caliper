@@ -27,10 +27,11 @@ import { frameAt, hasContactEngine, withProp } from "./sim/props";
 import type { PropKind, PropTrack, SimProp } from "./sim/props";
 import { taskInfoFromDto, taskLiveStartFields } from "./sim/task";
 import type { TaskInfo, TaskSpecDto } from "./sim/task";
-import { armMode, endHwNow, hwArmPlans, hwOwnsPose, hwSlice, planDrive } from "./hw/hwSlice";
+import { armMode, endHwNow, hwArmPlans, hwOwnsPose, hwRunView, hwSlice, planDrive } from "./hw/hwSlice";
 import { GRIPPER } from "./hw/tipDrag";
 import type { HwSlice } from "./hw/hwSlice";
 import { recSlice, type RecSlice } from "./rec/recSlice";
+import { trialsSlice, type TrialsSlice } from "./trials/trialsSlice";
 import {
   classifyLiveState,
   classifyPolicyEvent,
@@ -185,6 +186,9 @@ export interface TrajectoryDto {
   report?: TrajReport | null;
   /** the recorded episode this replays (kind "replay"), and the task it showed */
   episode?: { index: number; task: string };
+  /** this is the way to the start of that one, which is loaded again once the arm
+   *  is there (the UI's own: the backend does not know it) */
+  then?: TrajectoryDto;
 }
 export interface SimTrajectoryDto extends TrajectoryDto {
   energy: number[];
@@ -292,7 +296,7 @@ export const REC_FPS_CHOICES = [25, 50, 100] as const;
 /** Default of those (and of `live_record_start` itself). */
 export const DEFAULT_REC_FPS = 50;
 
-export interface StudioState extends HwSlice, RecSlice {
+export interface StudioState extends HwSlice, RecSlice, TrialsSlice {
   // robot + configuration
   robot: RobotInfo | null;
   q: number[]; // length ndof — the single source of truth for configuration
@@ -378,6 +382,12 @@ export interface StudioState extends HwSlice, RecSlice {
   /** Show episode `episode` of the open dataset `dataset` as a plan, in Motion,
    *  and load it on the arm: from there it is run like any other. */
   loadEpisode: (dataset: number, episode: number) => Promise<void>;
+  /** Plan the way from where the arm is to the start of the plan on it, checked
+   *  as any plan is, to Run; that plan is loaded again once the arm is there. */
+  planToStart: () => Promise<void>;
+  /** Load the plan on the arm once more (of the way to one: that one). Nothing
+   *  moves. */
+  loadPlanAgain: () => Promise<void>;
   clearTraj: () => void;
   play: () => void;
   pause: () => void;
@@ -665,6 +675,7 @@ export function freeSpot(
 export const useStore = create<StudioState>((set, get) => ({
   ...hwSlice(set, get),
   ...recSlice(set, get),
+  ...trialsSlice(set, get),
   robot: null,
   q: [],
   frames: [],
@@ -1069,6 +1080,19 @@ export const useStore = create<StudioState>((set, get) => ({
     // Run is off until this one is loaded (its frames may be made first)
     set({ hwArmPlanning: { seq, sessionId: sid } });
     await loadOnArm(get, set, { seq, sid }, p.traj);
+  },
+  async planToStart() {
+    const plan = get().hwRunPlan;
+    const to = plan?.traj.then ?? plan?.traj;
+    if (to?.q[0]) await planForArm(get, set, to.q[0], to);
+  },
+  async loadPlanAgain() {
+    const plan = get().hwRunPlan;
+    const sid = get().hw?.sessionId;
+    if (!plan || sid === undefined || get().hwArmPlanning || !hwArmPlans(get())) return;
+    const seq = ++armPlanSeq;
+    set({ hwArmPlanning: { seq, sessionId: sid } });
+    await loadOnArm(get, set, { seq, sid }, plan.traj.then ?? plan.traj);
   },
   async loadEpisode(dataset, episode) {
     if (get().hwArmPlanning) return;
@@ -2073,6 +2097,15 @@ export const useStore = create<StudioState>((set, get) => ({
   },
 }));
 
+// (what the arm does, whatever is on screen)
+useStore.subscribe((s, was) => {
+  if (s.hw === was.hw && s.hwRunPlan === was.hwRunPlan && s.traj === was.traj) return;
+  s.trialsWatch();
+  // at the start of the plan it was on its way to: that plan (a hold that is over
+  // starts nothing, however long the button stays down)
+  if (s.hwRunPlan?.traj.then && hwRunView(s).state === "done" && !s.hw?.jog?.run?.running) void s.loadPlanAgain();
+});
+
 /// The store's verdict slice is the detected document PLUS where it came from.
 /// Written as a switch rather than a spread so the kind↔doc correlation of the
 /// discriminated union survives (a spread widens both halves independently).
@@ -2848,15 +2881,21 @@ async function loadOnArm(
   await get().hwRunLoad(traj, drive);
 }
 
-async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>) => void, goal: number[]) {
+async function planForArm(
+  get: () => StudioState,
+  set: (p: Partial<StudioState>) => void,
+  goal: number[],
+  then?: TrajectoryDto,
+) {
   const s = get();
   if (!hwArmPlans(s) || goal.length !== s.q.length) return;
   const sid = s.hw!.sessionId;
   const seq = ++armPlanSeq;
   const qStart = s.q.slice();
-  const qGoal = goal.map((v, i) => (i === GRIPPER ? qStart[i] : v));
-  // the arm joints; the gripper stays, as with Go to
-  const drive = qStart.map((_, i) => i !== GRIPPER);
+  // the arm joints; the gripper stays, as with Go to, but on the way to the start of
+  // a plan that uses it (it may end closed, and begin open)
+  const drive = then ? planDrive(then) : qStart.map((_, i) => i !== GRIPPER);
+  const qGoal = goal.map((v, i) => (drive[i] ? v : qStart[i]));
   // the plan on screen is not the one asked for now: Run is off while this
   // one is made (a way around takes seconds; a run under way stops), and
   // this one's refusal is said on it
@@ -2870,16 +2909,24 @@ async function planForArm(get: () => StudioState, set: (p: Partial<StudioState>)
   };
   try {
     // the straight move, or a way around under the rules its load checks
-    const traj = await invoke<TrajectoryDto>("plan_for_arm", { req: { qStart, qGoal, drive, sessionId: sid } });
+    const made = await invoke<TrajectoryDto>("plan_for_arm", { req: { qStart, qGoal, drive, sessionId: sid } });
     if (!mine() || !hwArmPlans(get())) return drop();
+    const traj = then ? { ...made, then } : made;
     stopClock();
     // a refusal said for an earlier one goes with it
     set({ traj, simTraj: null, playhead: 0, playing: false, hwArmPlanning: null, error: null });
     get().play();
-    await get().hwRunLoad(traj, drive);
+    await get().hwRunLoad(traj, planDrive(traj));
   } catch (e) {
     if (!mine() || !hwArmPlans(get())) return drop();
     const cur = get().hwRunPlan;
+    if (then && cur) {
+      // the plan it leads to is still on the arm, and still off its start
+      // (Deck's NO_WAY)
+      const refusal = `no way to its start: ${String(e)}`;
+      set({ hwArmPlanning: null, hwRunPlan: { ...cur, refusal } });
+      return;
+    }
     set({
       hwArmPlanning: null,
       error: String(e),

@@ -12,6 +12,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ## [Unreleased]
 
 ### Added
+- Studio: **Trials**. Each Run of a plan on the arm is a try, a person says
+  whether it worked, and the card says what so many tries can tell: the range the
+  true rate is in (Wilson), and whether two series really differ or only by chance
+  (how often, at most, equal ones end up as far apart). A plan that is done can be loaded again as it is. See
+  [the book](docs/book/src/capabilities/trials.md). Tried with the virtual arm.
 - New crate `caliper-record`: records demonstrations into LeRobotDataset v3.0.
   - One clock for the arm, its goals and every camera. A row shows what there
     was at its time: the newest reading and pictures, and the first goal *sent*
@@ -213,7 +218,10 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   to run, as any plan), while the graph is still the one it ran from and has
   exactly one View (otherwise the card says why: "needs one View", "changed:
   run it again"). A program drives the gripper only if it moves it. Off its
-  start, the Run bar says so and holds **Go to its start**. A run's report
+  start, the Run bar says so and offers **Plan to its start**: the way there is
+  a plan like any other, checked for collisions and held with Run (a straight
+  move could meet what the program went around); there, the program loads
+  itself. A run's report
   says which joints were held from the run itself (a program can drive the
   gripper). **Tested against the virtual arm only.**
 - Studio: the gripper may close on things, whatever closes it: Follow, a run of a
@@ -231,12 +239,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
     says which gripper was gripping, and does not call it the joint that lagged
     most.
 - Studio: **Replay**, in the Record card: an episode of the open dataset as a plan
-  for the arm, to go to its start and Run like any other. Tried on the virtual arm
+  for the arm, to plan to its start and Run like any other. Tried on the virtual arm
   only.
   - It runs `action`, what the servos were sent, to within 0.25°, at the jog speed
     at most; the card says how much slower than it was recorded that is.
   - Refused, saying why: joints that are not this arm's, more than 1° past a soft
     limit, a path the collision check refuses, a dataset closed meanwhile.
+  - A plan, an episode's or any other, may start where the arm was sent to its start
+    and rests a few degrees below it, as a real arm does.
   - With *Every run of a plan is a take* on, the take is of the episode's task.
 - Studio run report: Export says "saved <file>" beside the button once the
   session has written it (nothing showed it went through, 12 Dec drive).

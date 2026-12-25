@@ -51,6 +51,7 @@ mod policy;
 mod rec;
 mod replay;
 mod run_report;
+mod trials;
 
 /// Loaded robot, shared across commands. `None` until `robot_info` succeeds.
 #[derive(Default)]
@@ -1432,6 +1433,10 @@ fn plan_for_arm_on(
         for j in 0..n {
             planner = if !req.drive[j] {
                 planner.holding_joint(j, req.q_start[j])
+            } else if j == hw_link::GRIPPER {
+                // no detour of its own: it may hold something
+                let (a, b) = (req.q_start[j], req.q_goal[j]);
+                planner.bounding_joint(j, a.min(b), a.max(b))
             } else if let Some((lo, hi)) = kept(j) {
                 planner.bounding_joint(j, lo, hi)
             } else {
@@ -4805,6 +4810,9 @@ pub fn run() {
             graph_run,
             graph_validate,
             save_graph,
+            trials::trials_load,
+            trials::trials_save,
+            trials::trials_export,
             load_graph,
             list_graphs,
             delete_graph,
@@ -5964,6 +5972,18 @@ mod tests {
         );
         assert_eq!(path_collision(&m, &d.q), Ok(()));
         assert!(d.q.iter().all(|q| q[5] == a[5]));
+        // driven too, the gripper goes nowhere but from here to there: it stays
+        // when it is there, and opens no further
+        for open in [0.3, 0.8] {
+            let grip = |q: &[f64], v: f64| [&q[..5], &[v]].concat();
+            let mut req = arm_req(&grip(&a, 0.3), &grip(&b, open));
+            req.drive[5] = true;
+            let d = plan_for_arm_on(&m, &req, None).unwrap();
+            assert_ne!(path_collision(&m, &straight.q), Ok(()));
+            let past = |q: &Vec<f64>| q[5] < 0.3 - 1e-9 || q[5] > open + 1e-9;
+            assert!(!d.q.iter().any(past), "to {open}");
+            assert!((d.q.last().unwrap()[5] - open).abs() < 1e-9);
+        }
         for j in 0..5 {
             let (lo, hi) = keep_inside(&m, j).unwrap();
             assert!(d.q.iter().all(|q| (lo..=hi).contains(&q[j])), "joint {j}");

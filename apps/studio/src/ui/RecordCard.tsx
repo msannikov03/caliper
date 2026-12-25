@@ -167,13 +167,15 @@ function SetUp() {
   // (one left by the session before is closed first)
   const left = useStore((s) => s.recStatus.dataset !== null);
   const why = openBlocker({ arm: hw?.link === "arm", root, picks, feeds });
-  // the cameras ticked are on whenever this is shown: also once an arm that had gone,
-  // which lets go of them, is back
+  // for each arm anew: which cameras there are, and the ticked ones on (one that has
+  // gone lets go of them), once what goes on for the arm before is done
+  const session = hw?.sessionId;
+  const looked = useRef<number | undefined>(undefined);
   useEffect(() => {
-    const s = useStore.getState();
-    const dark = s.recPicks.some((p) => !s.recStatus.cameras.some((c) => c.id === p.id));
-    if (dark && !left) void s.recLook();
-  }, [hw?.sessionId, left]);
+    if (busy || left || looked.current === session) return;
+    looked.current = session;
+    void useStore.getState().recLook(true);
+  }, [busy, left, session]);
   return (
     <>
       <Cameras />
@@ -415,7 +417,7 @@ function Replay({ d }: { d: RecDataset }) {
   else if (shown && v.state === "refused") said = `episode ${shown.index}: ${v.why}`;
   else if (shown && v.state === "ready") {
     // (which joint is off, and what else is in the way, the Run bar says)
-    const next = v.off === null ? "hold Run to replay it" : "take the arm to its start, then hold Run";
+    const next = v.off === null ? "hold Run to replay it" : "plan the way to its start, then hold Run";
     said = `episode ${shown.index} is on the arm: ${replayPace(v.secs, v.rate)} · ${next}`;
   }
   return (
@@ -455,7 +457,6 @@ export function RecordCard() {
   const hw = useStore((s) => s.hw);
   const d = useStore(openHere);
   const error = useStore((s) => s.recError);
-  const look = useStore((s) => s.recLook);
   const [open, setOpen] = useState(false);
   const shown = armMode(mode) && hw?.link === "arm";
   useEffect(() => {
@@ -489,10 +490,7 @@ export function RecordCard() {
             aria-expanded={open}
             aria-label={open ? "hide recording" : "record demonstrations"}
             title={open ? "hide recording" : "record demonstrations"}
-            onClick={() => {
-              if (!open) void look();
-              setOpen(!open);
-            }}
+            onClick={() => setOpen(!open)}
           >
             <Icon name="chevron" size={13} />
           </button>

@@ -38,8 +38,8 @@
 //!   stays within the grip of where it is, and it may be that much further open
 //!   than any joint may lag. Opening, it is watched as every joint is.
 
-use crate::follow::{Follow, FollowState, Lead, Trail};
-use crate::grip::{Grip, Hand};
+use crate::follow::{Follow, FollowState, Lead, Trail, LAG_S};
+use crate::grip::{Grip, Hand, HOLDS};
 
 /// What a press gets while the arm follows a leader.
 pub const FOLLOWING: &str = "the arm follows the leader: switch Follow off first";
@@ -73,6 +73,10 @@ pub enum JogStep {
 
 /// Within this of its target a joint has arrived, rad.
 const ARRIVED: f64 = 1e-9;
+
+/// Said to a run held while the arm is still on its way to the plan's start, or
+/// through it.
+const COMING: &str = "the arm is still coming to rest: let go, and hold Run again";
 
 /// Within this of the plan, on every joint, a run may start or go on, rad (2°).
 pub const RUN_TOL: f64 = 2.0 * std::f64::consts::PI / 180.0;
@@ -118,6 +122,15 @@ struct Run {
     log: RunLog,
     /// The gripper of the hold on it, if it drives it.
     hand: Hand,
+    /// How far open the gripper may be held by something at each pose, rad: the
+    /// path from there was checked with it so ([`Jog::set_room`]). Empty: any.
+    room: Vec<f64>,
+    /// A thing held it further open than that: the hold ended there.
+    stuck: bool,
+    /// What the gripper held when the run began: the goal it squeezes with, and where
+    /// the plan starts it. Kept until the plan opens it, or it would let go of the
+    /// thing only to be where the plan starts.
+    keep: Option<(f64, f64)>,
     /// The hold its log last wrote a row for.
     logged: Option<u64>,
 }
@@ -213,36 +226,50 @@ impl Run {
     /// joint is judged by `start` (the gate's goal, left on the path by a run, or
     /// at the plan's start by the way there: a reading lagging, or sagging, behind
     /// it is no reason to refuse), at the plan's start by `measured` too (a plan
-    /// made from there): either will do, but for a joint still on its way there
-    /// (its goals, `trail`, were elsewhere just now) and the gripper, which does
-    /// not sag: one that has not opened yet is not at the start. The others by
-    /// `measured`. A driven `gripper` may be more open than the plan, by any
-    /// amount (it holds something, or closes first), never more closed.
+    /// made from there): either will do, once the arm has `settled`. The others by
+    /// `measured`, and the gripper at the start: it does not sag, and one that has
+    /// not opened yet is not there. A driven `gripper` may be more open than the
+    /// plan, by any amount (it closes first, or holds something, no wider than the
+    /// way on was checked with), never more closed.
     fn off(
         &self,
         start: &[f64],
         measured: &[f64],
         gripper: Option<usize>,
-        trail: &Trail,
+        settled: bool,
     ) -> Option<String> {
         let at = self.at(self.t);
         let resume = self.t > 0.0;
+        if let Some(j) = gripper.filter(|_| self.stuck) {
+            if measured[j] - start[j] > HOLDS {
+                if let Some(why) = self.too_open(j, measured[j]) {
+                    return Some(why);
+                }
+            }
+        }
         for j in 0..at.len() {
+            let grips = self.drive[j] && gripper == Some(j);
+            // (squeezing what it held at the start: that much more closed)
+            let at = match self.keep {
+                Some((goal, _)) if grips && resume => at[j].min(goal),
+                _ => at[j],
+            };
             let gap = |from: f64| {
-                let closes = self.drive[j] && gripper == Some(j) && from >= at[j];
-                if closes {
+                if grips && from >= at {
                     0.0
                 } else {
-                    (at[j] - from).abs()
+                    (at - from).abs()
                 }
-            };
-            let rests = || {
-                let there = |g: f64| (g - start[j]).abs() <= RUN_TOL;
-                gripper != Some(j) && measured[j].is_finite() && trail.goals(j).all(there)
             };
             let off = match (self.drive[j], resume) {
                 (true, true) => gap(start[j]),
-                (true, false) if rests() => gap(measured[j]).min(gap(start[j])),
+                (true, false) if !grips && measured[j].is_finite() => {
+                    let (goal, read) = (gap(start[j]), gap(measured[j]));
+                    if !settled && goal.min(read) <= RUN_TOL && goal.max(read) > RUN_TOL {
+                        return Some(COMING.into());
+                    }
+                    goal.min(read)
+                }
                 _ => gap(measured[j]),
             };
             // a NaN reading is refused, not passed
@@ -305,6 +332,54 @@ impl Run {
         }
     }
 
+    /// How far open the gripper may be held at `t`, rad.
+    fn room(&self, t: f64) -> f64 {
+        let k = (t / self.dt).floor().max(0.0) as usize;
+        let at = |k: usize| self.room.get(k).or(self.room.last()).copied();
+        match (at(k), at(k + 1)) {
+            (Some(a), Some(b)) => a.min(b),
+            _ => f64::INFINITY,
+        }
+    }
+
+    /// The least open the gripper `j`, read at `measured`, may have to be from here
+    /// until the plan opens it that far itself, rad.
+    fn room_ahead(&self, j: usize, measured: f64) -> f64 {
+        let k = (self.t / self.dt).floor().max(0.0) as usize;
+        let on = self.samples.iter().zip(&self.room).skip(k);
+        on.take_while(|(q, _)| q[j] < measured)
+            .map(|(_, r)| *r)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Why the run does not go on with a thing in the gripper `j`, read at `measured`:
+    /// it holds it further open than the way on was checked with.
+    fn too_open(&self, j: usize, measured: f64) -> Option<String> {
+        let room = self.room_ahead(j, measured);
+        (measured > room + RUN_TOL).then(|| {
+            format!(
+                "something holds the gripper {:.0}° open, and the way on is clear only up to \
+                 {:.0}°: take it out, or plan again",
+                measured.to_degrees(),
+                room.to_degrees()
+            )
+        })
+    }
+
+    /// Where the gripper `j` is wanted at `t`: where the plan has it, or as closed as
+    /// what it held from the start needs it.
+    fn grip_aim(&mut self, j: usize, t: f64) -> Option<f64> {
+        let a = self.aim(t)[j]?;
+        match self.keep {
+            Some((_, from)) if a > from + ARRIVED => {
+                self.keep = None;
+                Some(a)
+            }
+            Some((goal, _)) => Some(a.min(goal)),
+            None => Some(a),
+        }
+    }
+
     /// The driven joints' poses at `t`; `None` for the others.
     fn aim(&self, t: f64) -> Vec<Option<f64>> {
         self.at(t)
@@ -363,6 +438,12 @@ pub struct Jog {
     lead: Option<Lead>,
     /// The goals of following, a moment back: also just after it ended.
     trail: Trail,
+    /// The goals last seen, and how long they have been those, s (but the gripper's:
+    /// held back by a thing, its goal moves with the reading).
+    was: Vec<f64>,
+    still: f64,
+    /// The grip was lowered: what the gripper squeezes with comes down to it.
+    ease: bool,
     /// How the gripper closes on things, whatever closes it; `None`: as any
     /// joint, and stopped by one it latches.
     grip: Option<Grip>,
@@ -406,6 +487,9 @@ impl Jog {
             log_cap: RUN_LOG_ROWS,
             lead: None,
             trail: Trail::default(),
+            was: Vec::new(),
+            still: f64::INFINITY,
+            ease: false,
             grip: None,
             squeeze: 0.0,
         };
@@ -427,6 +511,7 @@ impl Jog {
         if !(grip.lead.is_finite() && grip.lead > 0.0) || grip.joint >= self.hard.len() {
             return Err(format!("not a way to grip: {grip:?}"));
         }
+        self.ease |= self.grip.is_some_and(|g| grip.lead < g.lead);
         self.grip = Some(grip);
         Ok(())
     }
@@ -594,8 +679,19 @@ impl Jog {
             drive,
             logged: None,
             hand: Hand::default(),
+            room: Vec::new(),
+            stuck: false,
+            keep: None,
         });
         Ok(())
+    }
+
+    /// How far open the gripper of plan `id` may be held by something at each of its
+    /// poses, rad. Held further open, a run stops, still squeezing, and says so.
+    pub fn set_room(&mut self, id: u64, room: Vec<f64>) {
+        if let Some(run) = self.run.as_mut().filter(|r| r.id == id) {
+            run.room = room;
+        }
     }
 
     /// Press (or keep pressing) the run button of the plan `id` as part of
@@ -640,11 +736,19 @@ impl Jog {
         if run.t >= run.duration() {
             return self.refuse(hold, "the plan has run to its end: plan again");
         }
-        if let Some(why) = run.off(start, measured, self.grip.map(|g| g.joint), &self.trail) {
+        let gripper = self.grip.map(|g| g.joint);
+        if let Some(why) = run.off(start, measured, gripper, self.still >= LAG_S) {
             return self.refuse(hold, why);
         }
         if let Some(run) = &mut self.run {
             run.hand = Hand::default();
+            if run.t == 0.0 {
+                run.keep = gripper.filter(|&j| run.drive[j]).and_then(|j| {
+                    let from = run.samples[0][j];
+                    let holds = measured[j] - start[j] > HOLDS && start[j] < from;
+                    holds.then_some((start[j], from))
+                });
+            }
         }
         self.hold(hold, Motion::Run(id));
         Ok(true)
@@ -653,7 +757,8 @@ impl Jog {
     /// Why a new hold of the plan loaded would be refused from here, in the
     /// words [`press_run`](Jog::press_run) refuses it with (the same check):
     /// `None` when it would start or go on, and with no plan, one held, or one
-    /// run to its end. The UI says it before a press.
+    /// run to its end. (Not that the arm is still coming to rest: that is over in a
+    /// moment.) The UI says it before a press.
     pub fn run_off(&self, start: &[f64], measured: &[f64]) -> Option<String> {
         let run = self.run.as_ref()?;
         let n = self.hard.len();
@@ -664,7 +769,7 @@ impl Jog {
         if held || run.t >= run.duration() || start.len() != n || measured.len() != n {
             return None;
         }
-        run.off(start, measured, self.grip.map(|g| g.joint), &self.trail)
+        run.off(start, measured, self.grip.map(|g| g.joint), true)
     }
 
     /// The plan loaded, if one is.
@@ -961,6 +1066,19 @@ impl Jog {
         }
         let step = self.counted(dt);
         let Some(p) = self.press.as_mut() else {
+            let ease = std::mem::take(&mut self.ease);
+            // at rest, a grip lowered is taken at its word: the goal comes nearer the
+            // gripper, as far as the grip has it
+            if let Some(g) = self.grip.filter(|_| ease) {
+                let j = g.joint;
+                let eased = g.hold(last[j], last[j], measured[j], self.speed * step);
+                if eased != last[j] {
+                    self.ease = true;
+                    let mut goal = last.to_vec();
+                    goal[j] = eased;
+                    return JogStep::Goal(goal);
+                }
+            }
             return JogStep::Idle;
         };
         p.age += elapsed;
@@ -992,7 +1110,10 @@ impl Jog {
             Self::write_row(run, p.hold, elapsed, self.log_cap, last, measured);
             let reach = self.speed * step;
             let grip = grip.filter(|g| run.drive[g.joint]);
-            let aim = run.aim(run.t);
+            let mut aim = run.aim(run.t);
+            if let Some(g) = grip {
+                aim[g.joint] = run.grip_aim(g.joint, run.t);
+            }
             // where the joints may be sent of it, and how far off the path they
             // are: a gripper that something stopped is not off it. (One still
             // closing is: the arm waits, or it would lift a thing before it is
@@ -1005,8 +1126,23 @@ impl Jog {
                 if run.hand.stopped() {
                     judged[j] = None;
                 }
-                if run.hand.holds(last[j], measured[j]) {
+                let holds = run.hand.holds(last[j], measured[j]);
+                if holds {
                     run.log.gripped = Some(j);
+                }
+                // held further open than the way on was checked with: the hold ends once
+                // it is a thing that does; the clock waits while it may be closing yet
+                if holds && run.too_open(j, measured[j]).is_some() {
+                    run.stuck = true;
+                    self.end_press();
+                    return JogStep::Idle;
+                }
+                if measured[j] > run.room(run.t) + RUN_TOL {
+                    if let Some(a) = to[j] {
+                        let off = a - last[j];
+                        goal[j] = last[j] + off.clamp(-reach, reach);
+                    }
+                    return held_back(goal, Some(g), &aim);
                 }
             }
             if far(&judged, last) > ARRIVED {
@@ -1029,13 +1165,15 @@ impl Jog {
             let done = run.t >= end;
             // on the path: the clock goes at the rate that takes the fastest
             // joint at the speed (the plan's own timing at most)
-            let mut aim = aim;
             if !done {
                 let rate = (self.speed / run.peak).min(1.0);
                 // the arm goes straight from this goal to the next: across a
                 // bend of the plan, only to it
                 run.t = run.reach(run.t, (run.t + step * rate).min(end));
                 aim = run.aim(run.t);
+                if let Some(g) = grip {
+                    aim[g.joint] = run.grip_aim(g.joint, run.t);
+                }
                 for (g, a) in goal.iter_mut().zip(&aim) {
                     if let Some(a) = *a {
                         *g = a;
@@ -1098,6 +1236,16 @@ impl Jog {
     /// following arm, and how hard the gripper may be squeezing.
     fn note_following(&mut self, elapsed: f64, last: &[f64], measured: &[f64]) {
         self.trail.age(elapsed);
+        let gripper = self.grip.map(|g| g.joint);
+        let moved =
+            |(i, (a, b)): (usize, (&f64, &f64))| Some(i) != gripper && (a - b).abs() > ARRIVED;
+        if self.was.len() != last.len() || last.iter().zip(&self.was).enumerate().any(moved) {
+            // (the first seen: nothing is known to have moved)
+            self.still = if self.was.is_empty() { self.still } else { 0.0 };
+            self.was = last.to_vec();
+        } else {
+            self.still += elapsed;
+        }
         if self.following() && last.len() == self.hard.len() {
             self.trail.mark(last);
         }
@@ -2081,25 +2229,31 @@ mod tests {
             .press_run(2, 9, &p[0], &grip)
             .unwrap_err()
             .contains("joint 6"));
-        // sent there, and resting 6° below: it goes
+        // sent there, and resting 4° below: it goes
         let mut sag = p[0].clone();
-        sag[1] -= 6f64.to_radians();
+        sag[1] -= 4f64.to_radians();
         assert_eq!(j.run_off(&p[0], &sag), None);
         assert_eq!(j.press_run(30, 9, &p[0], &sag), Ok(true));
         j.release(30);
-        // but on its way there still (a following that just ended took it there): not
-        // yet, until it has had the time to arrive
-        let mut j = loaded();
-        let mut came = p[0].clone();
-        came[1] -= 15f64.to_radians();
-        j.trail.mark(&came);
-        j.trail.age(0.01);
-        j.trail.mark(&p[0]);
-        assert!(j.run_off(&p[0], &sag).unwrap().contains("joint 2"));
-        assert!(j.press_run(31, 9, &p[0], &sag).is_err());
-        j.trail.age(crate::follow::LAG_S);
-        j.trail.age(crate::follow::LAG_S);
-        assert_eq!(j.run_off(&p[0], &sag), None);
+        // but on its way there still, whatever took it there: not yet, until it has
+        // had the time to arrive. Nor through the start, on its way elsewhere
+        let mut away = p[0].clone();
+        away[1] += 4f64.to_radians();
+        for (hold, sent, read) in [(1, &p[0], &sag), (3, &away, &p[0])] {
+            let mut j = loaded();
+            let mut came = sent.clone();
+            came[1] -= 1f64.to_radians();
+            j.tick(0.01, &came, read);
+            j.tick(0.01, sent, read);
+            assert_eq!(j.press_run(hold, 9, sent, read), Err(COMING.into()));
+            // (there already, by goal and reading: at once)
+            assert_eq!(j.press_run(hold + 1, 9, &p[0], &p[0]), Ok(true));
+            j.release(hold + 1);
+            for _ in 0..=(LAG_S / 0.01) as usize {
+                j.tick(0.01, sent, read);
+            }
+            assert_eq!(j.press_run(hold + 2, 9, sent, read), Ok(true));
+        }
         let mut j = loaded();
         // the goals 2.5° and 3° off, the reading on the plan: it goes
         let mut goals = off.clone();
@@ -2468,6 +2622,80 @@ mod tests {
         assert!(e.contains("joint 6 is 3.0° off it"), "{e}");
         start[G] += 23f64.to_radians();
         assert_eq!(j.press_run(3, 9, &start, &start), Ok(true));
+    }
+
+    // The way on was checked with the gripper as open as `room` has it: held further
+    // open by a thing, the arm does not go on. The hold ends, the gripper squeezing,
+    // and what a press is told says why. With room enough, it goes on.
+    #[test]
+    fn a_gripper_held_too_far_open_for_the_way_on_stops_the_run() {
+        for (lead, room, goes) in [(5.0, 0.2, false), (30.0, 0.2, false), (5.0, 0.36, true)] {
+            let mut j = picking(lead);
+            j.set_room(9, pick().iter().map(|q| q[G].max(room)).collect());
+            let mut a = Rig::at(&pick()[0], 2.0, 0.35);
+            let mut held = true;
+            for _ in 0..400 {
+                held = j.press_run(1, 9, &a.sent, &a.read).unwrap();
+                if !held {
+                    break;
+                }
+                a.free(&mut j).unwrap();
+            }
+            assert_eq!(held, goes, "{lead} {room}");
+            if goes {
+                assert!(a.sent[0] > 0.2, "{}", a.sent[0]);
+                continue;
+            }
+            assert_eq!(a.sent[0], 0.0, "the arm did not go on");
+            assert!(a.read[G] - a.sent[G] > HOLDS, "it holds it still");
+            let why = j.run_off(&a.sent, &a.read).unwrap();
+            assert!(why.contains("20° open") && why.contains("11°"), "{why}");
+            assert_eq!(j.press_run(2, 9, &a.sent, &a.read), Err(why));
+            // taken out, the gripper closes and it goes on
+            a.thing = -1.0;
+            for _ in 0..50 {
+                a.free(&mut j).unwrap();
+            }
+            for _ in 0..200 {
+                a.tick(&mut j, 3).unwrap();
+            }
+            assert!(a.sent[0] > 0.1, "{}", a.sent[0]);
+        }
+    }
+
+    // A plan made from where the arm is begins at the gripper's reading: what it
+    // holds is not let go of only to be there. Its squeeze stays until the plan
+    // closes it further, or opens it. Let go of on the way, it goes on from there.
+    #[test]
+    fn a_run_from_a_held_thing_goes_on_holding_it() {
+        let pose = |pan: f64, grip: f64| vec![pan, 0.0, 0.0, 0.0, 0.0, grip];
+        for opens in [false, true] {
+            let to = if opens { 0.9 } else { 0.1 };
+            let plan: Vec<_> = (0..=40)
+                .map(|k| f64::from(k) / 40.0)
+                .map(|f| pose(0.3 * f, 0.5 + (to - 0.5) * f))
+                .collect();
+            let mut j = grips(5.0);
+            j.load(9, plan, DT, vec![true; 6], &[HARD; 6]).unwrap();
+            let mut a = Rig::at(&pose(0.0, 0.5), 2.0, 0.5);
+            let squeezed = 0.5 - 4f64.to_radians();
+            a.sent[G] = squeezed;
+            let mut most = f64::NEG_INFINITY;
+            for k in 0..600 {
+                if k == 20 {
+                    j.release(1);
+                    assert_eq!(j.run_off(&a.sent, &a.read), None);
+                }
+                a.tick(&mut j, if k < 20 { 1 } else { 2 }).unwrap();
+                most = most.max(a.sent[G]);
+                if j.run().unwrap().t >= j.run().unwrap().duration {
+                    break;
+                }
+            }
+            assert!((a.sent[0] - 0.3).abs() < 1e-9, "{opens}: {}", a.sent[0]);
+            let end = if opens { 0.9 } else { squeezed };
+            assert!((most - end).abs() < 1e-9, "{opens}: {most}");
+        }
     }
 
     // The thing slips out while the arm is on its way: the gripper's goal goes after

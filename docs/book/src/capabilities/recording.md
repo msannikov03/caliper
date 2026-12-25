@@ -36,11 +36,20 @@ servo steps is left out). It goes at the jog speed at most, and the card says ho
 slower than it was recorded that is. A gripper that was used in the episode closes on
 things again, with the session's **Grip**; one that was not is left alone. An
 episode that goes more than 1° past a soft limit is refused (a gripper that closes
-past its limit only stops there), and so is one whose path does not pass the check. With *Every run of a plan is a take* on, a replay is
+past its limit only stops there), and so is one whose path does not pass the check. The
+path is checked with the gripper held open by a thing as well: if that holds it further
+open than the way on is clear with, the run stops there, still holding it, and says so.
+With *Every run of a plan is a take* on, a replay is
 recorded, under the episode's own task: the same motion with other things on the
 table.
 
 > Replay has been tried on the virtual arm only.
+
+The card also says when a camera gave too few pictures, so that many rows show the same
+one twice (many cameras slow down in the dark), and, on going on with a dataset, when a
+camera has the name another one had. A camera that is unplugged comes back by itself; into
+an open dataset only from the USB socket it was in (Linux), since cheap cameras of one
+make often share a serial number.
 
 A take is **bad** when the arm or a camera went silent, when Stop or a latch ended
 the motion, or when the disk did not keep up. The card says which, and when. A

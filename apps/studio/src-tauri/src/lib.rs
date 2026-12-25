@@ -2583,6 +2583,99 @@ pub(crate) fn path_collision(model: &Model, samples: &[Vec<f64>]) -> Result<(), 
     Ok(())
 }
 
+/// Travel between two checks of a path with the gripper held open, rad (2°).
+const ROOM_STEP: f64 = 2.0 * std::f64::consts::PI / 180.0;
+
+/// How far open the gripper (joint `j`, closing towards smaller angles) may be held
+/// by something at each pose of a plan, rad: with it no more open than that, the
+/// rest of the path is clear, until the plan opens it as far itself.
+/// [`path_collision`] has it as closed as the plan does, and a gripper that closed
+/// on a thing is not. Tried in steps of 15° at most, up to the widest the plan has it.
+pub(crate) fn gripper_room(
+    model: &Model,
+    samples: &[Vec<f64>],
+    j: usize,
+) -> Result<Vec<f64>, String> {
+    let mut room: Vec<f64> = samples.iter().map(|q| q[j]).collect();
+    let planned = room.clone();
+    let lo = planned.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = planned.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let levels = ((hi - lo) / 15f64.to_radians()).ceil();
+    // (a plan that leaves the gripper where it is)
+    if samples.len() < 2 || levels < 1.0 {
+        return Ok(room);
+    }
+    let rules = ArmRules::new(model)?;
+    // (each pose's room goes up to the last of the openings that are clear in a row)
+    let mut clear = vec![true; samples.len()];
+    for i in 1..=levels as usize {
+        let open = lo + (hi - lo) * i as f64 / levels;
+        let held: Vec<Vec<f64>> = samples
+            .iter()
+            .map(|q| {
+                let mut q = q.clone();
+                q[j] = q[j].max(open);
+                q
+            })
+            .collect();
+        let mut hits = vec![false; samples.len()];
+        // travel since the last check, the pose it was at, and the links near then
+        let (mut since, mut checked, mut close) = (f64::INFINITY, 0, None);
+        for k in 0..samples.len() - 1 {
+            if planned[k] >= open && planned[k + 1] >= open {
+                (since, close) = (f64::INFINITY, None); // as the plan has it: checked
+                continue;
+            }
+            let near = match &mut close {
+                Some(near) => near,
+                None => {
+                    checked = k;
+                    match rules.start(&held[k]) {
+                        Ok(near) => close.insert(near),
+                        Err(_) => {
+                            hits[k] = true;
+                            close.insert(HashSet::new())
+                        }
+                    }
+                }
+            };
+            let travel = farthest(&held[k], &held[k + 1]);
+            let parts = (travel / ROOM_STEP).ceil().max(1.0);
+            for part in 1..=parts as usize {
+                since += travel / parts;
+                let last = k + 2 == samples.len() && part == parts as usize;
+                if since < ROOM_STEP && !last {
+                    continue;
+                }
+                since = 0.0;
+                let f = part as f64 / parts;
+                let q: Vec<f64> = held[k]
+                    .iter()
+                    .zip(&held[k + 1])
+                    .map(|(a, b)| a + (b - a) * f)
+                    .collect();
+                if rules.check(&q, near, "").is_err() {
+                    hits[checked..=k + 1].fill(true);
+                }
+                checked = k;
+            }
+        }
+        let mut ahead = true;
+        for k in (0..samples.len()).rev() {
+            if planned[k] >= open {
+                ahead = !hits[k];
+                continue;
+            }
+            ahead &= !hits[k];
+            clear[k] &= ahead;
+            if clear[k] {
+                room[k] = open;
+            }
+        }
+    }
+    Ok(room)
+}
+
 /// The rules a plan for the arm keeps, pose by pose (see [`path_collision`]):
 /// no contact with itself, every link that moves above the surface it stands
 /// on (z = 0; the base stands on it), and links [`SELF_MARGIN_M`] apart.

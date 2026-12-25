@@ -561,8 +561,9 @@ mod tests {
         assert!((squeeze(&arm) - 20.0).abs() < 1e-9);
     }
 
-    // The grip lowered while it holds something: no latch (the squeeze is still
-    // the old one), and the next thing that moves the arm eases it, at the speed.
+    // The grip lowered while it holds something, the arm at rest: no latch (the squeeze
+    // is still the old one), and what is over it is let go of at the speed, by itself:
+    // the goal comes nearer the gripper, never past it, and nothing else moves.
     #[test]
     fn a_grip_lowered_lets_go_of_the_rest() {
         let (mut j, mut arm) = holding(20.0);
@@ -571,20 +572,25 @@ mod tests {
             lead: rad(4.0),
         })
         .unwrap();
-        for _ in 0..200 {
-            assert_eq!(j.tick(DT, arm.last(), &arm.measured()), JogStep::Idle);
-        }
+        let (sent, read) = (arm.last().to_vec(), arm.measured()[G]);
         for k in 0..60 {
-            let (pan, was) = (arm.last()[0], arm.last()[G]);
-            button(&mut j, &mut arm, 2, (0, 1), 1);
-            assert!(
-                (arm.last()[0] - pan - rad(0.3)).abs() < 1e-9,
-                "{k}: the pan"
-            );
+            let was = arm.last()[G];
+            match j.tick(DT, arm.last(), &arm.measured()) {
+                JogStep::Goal(g) => arm.send(g),
+                JogStep::Idle => {}
+                step => panic!("{k}: {step:?}"),
+            }
             let eased = (arm.last()[G] - was).to_degrees();
             assert!((-1e-9..=0.3 + 1e-9).contains(&eased), "{k}: {eased}");
         }
+        assert_eq!(arm.last()[..G], sent[..G]);
+        assert_eq!(arm.measured()[G], read, "it did not open");
         assert!((squeeze(&arm) - 4.0).abs() < 1e-9, "{}", squeeze(&arm));
+        // done: nothing more is sent, whatever the gripper does after
+        assert_eq!(j.tick(DT, arm.last(), &arm.measured()), JogStep::Idle);
+        let mut pried = arm.measured();
+        pried[G] += rad(3.0);
+        assert_eq!(j.tick(DT, arm.last(), &pried), JogStep::Idle);
         // from here on it is the new one that is allowed for
         arm.stop = Some((G, arm.last()[G] + rad(14.1)));
         let step = j.tick(DT, arm.last(), &arm.measured());

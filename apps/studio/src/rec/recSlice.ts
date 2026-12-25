@@ -226,7 +226,8 @@ export function recSlice(set: Set, get: Get): RecSlice {
         }
         if (failed) set({ recError: failed });
       }
-      if (said) set({ recError: said });
+      // (what fails now is newer: permission refused since it was asked for)
+      if (said && !get().recError) set({ recError: said });
     },
 
     async recPickCamera(camera, on) {

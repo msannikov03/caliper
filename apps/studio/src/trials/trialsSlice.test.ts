@@ -134,6 +134,17 @@ describe("counting", () => {
     expect(tries()[0].with.speeds).toEqual([30, 60, 20]);
   });
 
+  it("another run in its place: the one before has its own speeds, and both count", async () => {
+    await S.trialsRead();
+    S.trialsBegin("cube");
+    arm(3, 0.5);
+    speedDeg = 60;
+    S.hwRunPlan = { ...S.hwRunPlan!, id: 4 };
+    arm(4, 2, { running: false });
+    expect(tries().map((t) => t.with.speeds)).toEqual([[30], [60]]);
+    expect(tries().map((t) => t.end)).toEqual(["its plan was dropped before it was done", "done"]);
+  });
+
   it("ends a try whose plan was put away, and counts no way to a start", async () => {
     await S.trialsRead();
     S.trialsBegin("cube");

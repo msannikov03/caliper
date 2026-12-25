@@ -429,6 +429,9 @@ pub(crate) enum HwRequest {
         samples: Vec<Vec<f64>>,
         dt: f64,
         drive: Vec<bool>,
+        /// How far open the gripper may be held at each pose, rad
+        /// ([`crate::gripper_room`]); empty when the plan does not drive it.
+        room: Vec<f64>,
     },
     /// The pose the arm was last read at, sent to `out`.
     Measured {
@@ -1618,6 +1621,13 @@ fn run_load_on(
         None => {}
     }
     crate::path_collision(&model, &samples)?;
+    let grips = drive.get(crate::hw_link::GRIPPER) == Some(&true);
+    let room = match samples.first() {
+        Some(q) if grips && q.len() > crate::hw_link::GRIPPER => {
+            crate::gripper_room(&model, &samples, crate::hw_link::GRIPPER)?
+        }
+        _ => Vec::new(),
+    };
     // a newer plan was asked for while this one was checked (the session's
     // own check sees only plans that reach it: a newer one refused here never
     // does, and this one would replace the plan on the arm, and its report)
@@ -1633,6 +1643,7 @@ fn run_load_on(
             samples,
             dt,
             drive,
+            room,
         },
     )
     .map(|_| ())
@@ -2089,6 +2100,56 @@ mod tests {
         out.until("limp", |s| !s.holding && !s.enabled);
         assert!(!arm.snapshot(0).torque_on);
         s.end(false);
+    }
+
+    // How far open the gripper may be held on a plan's way: as far as the whole way on
+    // is clear with it so. Checked against the arm's own rules, pose by pose.
+    #[test]
+    fn the_room_for_a_held_gripper_is_what_the_way_on_is_clear_with() {
+        let m = so101();
+        let rules = crate::ArmRules::new(&m).unwrap();
+        let clear = |q: &[f64]| {
+            let mut near = rules.start(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+            rules.start(q).is_ok() && rules.check(q, &mut near, "").is_ok()
+        };
+        // low over the table: clear with the gripper closed, not with it open
+        let (closed, open) = (0.0, 1.5);
+        let pose = |lift: f64, elbow: f64, wrist: f64, roll: f64, grip: f64| {
+            vec![0.0, lift, elbow, wrist, roll, grip]
+        };
+        let (l, e, w, roll) = (0.936, 0.021, -1.095, -2.464);
+        assert!(clear(&pose(l, e, w, roll, closed)) && clear(&pose(l, e, w, roll, 0.5)));
+        assert!(!clear(&pose(l, e, w, roll, open)));
+        let up = |f: f64| (l * f, e * f, w * f, roll * f);
+        let mut plan: Vec<Vec<f64>> = Vec::new();
+        for k in 0..=20 {
+            plan.push(pose(
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                open + (closed - open) * f64::from(k) / 20.0,
+            ));
+        }
+        for k in 1..=40 {
+            let (l, e, w, r) = up(f64::from(k) / 40.0);
+            plan.push(pose(l, e, w, r, closed));
+        }
+        let room = crate::gripper_room(&m, &plan, 5).unwrap();
+        assert_eq!(room.len(), plan.len());
+        // nowhere less than the plan has it, and less than wide open all the way
+        assert!(room.iter().zip(&plan).all(|(r, q)| *r >= q[5]));
+        let (first, last) = (room[20], room[room.len() - 1]);
+        assert!(first < open && last < open, "{first} {last}");
+        assert!(first >= 0.25, "{first}");
+        for (k, q) in plan.iter().enumerate().skip(20) {
+            let mut held = q.clone();
+            held[5] = room[20];
+            assert!(clear(&held), "pose {k} with the gripper at {}", room[20]);
+        }
+        // nothing in the way: as open as the plan has it anywhere
+        let free = crate::gripper_room(&m, &plan[..21], 5).unwrap();
+        assert!(free.iter().all(|r| (r - open).abs() < 1e-9), "{free:?}");
     }
 
     // The torque is read every tick while goals go out, before the goal: a
@@ -2791,7 +2852,7 @@ mod tests {
 
         ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
         out.until("a jog ready", |s| s.enabled && s.jog.is_some());
-        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        begin(&state, "wave");
         for hold in 1..=12 {
             let dir = 1;
             let _ = ask(
@@ -2814,7 +2875,7 @@ mod tests {
         });
 
         // Stop is no part of a demonstration
-        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        begin(&state, "wave");
         ask(&state, Some(sid), HwRequest::Stop).unwrap();
         let bad = rec(&|r| r.stop().map(Some)).unwrap().unwrap();
         assert_eq!(bad.faults[0].what, "Stop was pressed", "{bad:?}");
@@ -2826,7 +2887,7 @@ mod tests {
         ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
         ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
         out.until("a jog ready", |s| s.enabled && s.jog.is_some());
-        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        begin(&state, "wave");
         let arm = state.hw_virtual.lock().unwrap().as_ref().unwrap().0.clone();
         arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
         let pan = HwRequest::Jog {
@@ -3098,14 +3159,21 @@ mod tests {
         crate::rec::open_dataset(state, req).unwrap();
     }
 
+    /// Begin a take, as soon as one can: a machine that stands still for a moment
+    /// hears nothing from the arm in it, and none begins then.
+    fn begin(state: &AppState, task: &str) {
+        let begun = Instant::now();
+        while let Err(e) = in_set(state, |r| r.start(task).map(drop)) {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{e}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Record what `moves` does as an episode, bad or not (a busy machine leaves
     /// gaps), and wait for it to be there.
     fn episode(state: &AppState, task: &str, moves: impl FnOnce()) {
+        begin(state, task);
         let begun = Instant::now();
-        while in_set(state, |r| r.start(task).map(drop)).is_err() {
-            assert!(begun.elapsed() < Duration::from_secs(20), "no take begins");
-            std::thread::sleep(Duration::from_millis(20));
-        }
         moves();
         std::thread::sleep(Duration::from_millis(300));
         let before = in_set(state, |r| Ok(r.episodes())).unwrap();
@@ -3251,7 +3319,7 @@ mod tests {
             assert!((by - moved).abs() < 0.01, "{column}: {by}");
         }
         no(first, 1, "episode 1: ");
-        in_set(&state, |r| r.start("by hand").map(drop)).unwrap();
+        begin(&state, "by hand");
         no(first, 0, "a take is being recorded");
         let take = in_set(&state, |r| r.stop()).unwrap();
         in_set(&state, |r| r.discard(take.id)).unwrap();
@@ -3400,13 +3468,14 @@ mod tests {
             out.until("the recorder to hear the arm", |_| {
                 in_set(&state, |r| Ok(r.health().commanded)).unwrap()
             });
-            in_set(&state, |r| r.start("hold still").map(drop)).unwrap();
+            begin(&state, "hold still");
             std::thread::sleep(Duration::from_millis(100));
             off(&state, sid, &arm);
             out.until("the arm let go", |s| !s.enabled);
             std::thread::sleep(Duration::from_millis(50));
             let take = in_set(&state, |r| r.stop()).unwrap();
-            assert!(take.faults[0].what.contains(what), "{n}: {take:?}");
+            let said = take.faults.iter().any(|f| f.what.contains(what));
+            assert!(said, "{n}: {take:?}");
             crate::rec::close_dataset(&state).unwrap();
             disconnect(&state).unwrap();
         }

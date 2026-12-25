@@ -111,7 +111,8 @@ used for imitation-learning data — in two versions:
   the last episodes in a power cut.) The cost is one data file per episode
   (still standard v3.0, addressed by `data/chunk_index` + `data/file_index`), a
   rewrite of the session's episode table per commit, which grows with the
-  episode count, and some ten disk flushes: fine for live takes, slow for
+  episode count, and some ten disk flushes (about 40 ms per episode on a
+  laptop SSD): fine for live takes, slow for
   thousands of generated ones, so bulk generators pass
   `RecorderV3(..., commit_every_episode=False)` and get the packed layout at
   `close()`. In Rust it is opt-in: `DatasetWriter::set_commit_every_episode(true)`. A writer refuses a

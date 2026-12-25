@@ -639,8 +639,10 @@ fn leftovers_are_not_touched_and_their_numbers_not_reused() {
     );
     assert!(!data.join("file-002.parquet").exists());
     assert!(w.set_aside_orphans().unwrap().is_empty());
+    w.set_commit_every_episode(true);
     record_video(&mut w, &dir, None);
-    assert!(w.set_aside_orphans().unwrap().is_empty());
+    assert!(data.join("file-004.parquet").is_file());
+    assert!(w.set_aside_orphans().unwrap().is_empty(), "its own episode");
     w.finalize().unwrap();
     let r = DatasetReader::open(&dir).unwrap();
     for i in 0..5 {

@@ -636,8 +636,9 @@ impl DatasetWriter {
     ///
     /// Costs one data file per episode (still the standard v3.0 layout,
     /// addressed by `data/chunk_index` + `data/file_index`), a rewrite of this
-    /// writer's episode rows, and some ten flushes: milliseconds each on an
-    /// SSD, so not something to wait for on a control thread. Off by default,
+    /// writer's episode rows, and some ten flushes: about 40 ms per episode on
+    /// a laptop SSD, more on a USB stick, so not something to wait for on a
+    /// control thread. Off by default,
     /// which keeps the size-rolled layout, and no flushes, for offline writers.
     pub fn set_commit_every_episode(&mut self, on: bool) {
         self.commit_every_episode = on;

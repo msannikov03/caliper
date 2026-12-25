@@ -101,10 +101,11 @@ impl Follow {
             let done = is_gripper(j) && self.hand.stopped();
             (!done).then(|| (lead.aim[j] - last[j]).abs())
         });
-        // the goals are there: is the arm? (the gripper may have closed on a thing)
+        // the goals are there: is the arm? (a gripper closing may have met a thing)
         let (behind, by) = farthest(&|j| {
+            let closing = is_gripper(j) && measured[j] > lead.aim[j];
             let off = (lead.aim[j] - measured[j]).abs();
-            (!is_gripper(j) && off > self.near[j]?).then_some(off)
+            (!closing && off > self.near[j]?).then_some(off)
         });
         let matched = self.matched() || (to_go <= MATCH_TOL && by == 0.0);
         if !matched && to_go <= MATCH_TOL {
@@ -334,6 +335,26 @@ mod tests {
         arm.stop = Some((0, rad(3.0)));
         tick(&mut j, &mut arm, (120.0, 5.0), leader).unwrap();
         assert!(j.follow_state().unwrap().matched);
+    }
+
+    // Nor is a gripper held shut that the leader has open: what it has not met yet is
+    // in its way only when it closes.
+    #[test]
+    fn a_gripper_held_shut_is_not_matched() {
+        let mut f = Follow::new(rad(120.0), vec![Some(rad(10.0)); 6]);
+        let grip = Some(Grip {
+            joint: G,
+            lead: rad(5.0),
+        });
+        let open = lead([0.0, 0.0, 0.0, 0.0, 0.0, 30.0]);
+        let (read, mut last) = (vec![0.0; 6], vec![0.0; 6]);
+        for _ in 0..200 {
+            last = f.step(&open, DT, rad(30.0), grip, &last, &read);
+        }
+        assert_eq!(last, open.aim);
+        assert!(!f.matched() && f.state.unwrap().joint == G);
+        f.step(&open, DT, rad(30.0), grip, &last, &last);
+        assert!(f.matched());
     }
 
     // A follow speed under the jog speed holds while matching too.

@@ -5,10 +5,12 @@
 //! swap places after a replug. So this crate promises little, and keeps it:
 //!
 //! - every [`Image`] is a whole JPEG that decodes on its own; a cut-off frame is an error;
-//! - [`Image::taken`] is when the driver got the frame, on [`Instant`]'s clock, not when it was read;
+//! - [`Image::taken`] is when the driver got the frame, on [`Instant`]'s clock, not when it was read,
+//!   and never earlier than for the frame before;
 //! - [`Image::seq`] counts what the camera sent, so a lost frame shows as a gap;
 //! - the format asked for is the format delivered, or `open` fails and says what there is instead;
-//! - [`Camera::next`] comes back by its timeout, whatever the camera does;
+//! - [`Camera::next`] comes back by its timeout (0.2 s later at most, when the camera has just
+//!   broken off), whatever the camera does;
 //! - every error names the camera.
 //!
 //! Linux (V4L2) and macOS (AVFoundation); elsewhere [`list`] is empty. [`VirtualCamera`] works
@@ -25,8 +27,34 @@
 
 mod error;
 mod jpeg;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod nodes;
 mod number;
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+mod times;
 mod virtual_camera;
+
+// One backend for this system. The V4L2 structs in `linux/sys.rs` are written for these processors.
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    path = "linux/mod.rs"
+)]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )),
+    path = "elsewhere.rs"
+)]
+mod system;
 
 use std::fmt;
 use std::str::FromStr;
@@ -97,6 +125,15 @@ impl CameraInfo {
     }
 }
 
+/// Frames per second when `rate` is a whole number. 30000/1001 (NTSC's 29.97) counts as 30: over a
+/// minute that is two frames.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn whole_rate(rate: f64) -> Option<u32> {
+    let whole = rate.round();
+    ((1.0..10_000.0).contains(&whole) && (rate - whole).abs() / whole < 0.002)
+        .then_some(whole as u32)
+}
+
 /// Picture size and rate. Written and parsed as `640x480@30`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Format {
@@ -133,7 +170,8 @@ impl FromStr for Format {
 #[derive(Clone)]
 pub struct Image {
     /// When the driver got the frame, on [`Instant`]'s clock. The light was caught a little
-    /// earlier: by the exposure and the camera's own delay, which no driver reports.
+    /// earlier: by the exposure and the camera's own delay, which no driver reports. Never earlier
+    /// than for the frame before.
     pub taken: Instant,
     /// The driver's counter. It starts anew with each `open`; a jump means frames were lost.
     pub seq: u64,
@@ -167,6 +205,10 @@ pub trait Camera: Send {
     /// The system holds only a few frames for a caller that is late. After that new ones are lost,
     /// which `seq` shows, and the first ones handed out are old, which `taken` shows: read a camera
     /// from a thread that does nothing else.
+    ///
+    /// When the stream breaks off, the answer may come 0.2 s after `timeout`: on an unplug the
+    /// stream fails a moment before the camera is gone, and whether to look at the cable
+    /// ([`CameraError::Gone`]) or elsewhere is worth that wait.
     fn next(&mut self, timeout: Duration) -> Result<Image, CameraError>;
 }
 
@@ -175,7 +217,7 @@ pub trait Camera: Send {
 /// One entry per camera that gives colour pictures: metadata, depth and infrared nodes are left
 /// out. A camera in use by another program is listed too.
 pub fn list() -> Result<Vec<CameraInfo>, CameraError> {
-    Ok(Vec::new())
+    system::list()
 }
 
 /// Opens a camera by the id from [`list`] or [`list_virtual`] and starts it.
@@ -183,7 +225,5 @@ pub fn open(id: &str, format: Format) -> Result<Box<dyn Camera>, CameraError> {
     if virtual_camera::is_virtual(id) {
         return Ok(Box::new(VirtualCamera::open(id, format, &[])?));
     }
-    Err(CameraError::Gone {
-        camera: id.to_owned(),
-    })
+    system::open(id, format)
 }

@@ -33,18 +33,27 @@ pub(crate) fn whole(bytes: &[u8], width: u32, height: u32) -> Result<Cow<'_, [u8
         }
         let code = bytes[at];
         at += 1;
-        if code == 0xD9 {
-            break;
+        let damaged = || format!("it is damaged at byte {marker}");
+        match code {
+            0xD9 => break,
+            // Codes without a meaning, and those that stand only within a scan or at the start.
+            0x00..=0xBF | 0xD0..=0xD8 => return Err(damaged()),
+            _ => {}
         }
+        // The length counts its own two bytes. Less than that leads back to them, where no marker is.
         let length = bytes.get(at..at + 2).ok_or(CUT)?;
         let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
         let segment = bytes.get(at..at + length).ok_or(CUT)?;
         match code {
             0xC4 => has_tables = true,
             0xC0 => {
-                let &[_, _, _, h1, h0, w1, w0, ..] = segment else {
-                    return Err(format!("it is damaged at byte {at}"));
+                // 8 bits per value, then three bytes for each of the picture's components.
+                let &[_, _, 8, h1, h0, w1, w0, components, ..] = segment else {
+                    return Err(damaged());
                 };
+                if components == 0 || length != 8 + 3 * usize::from(components) {
+                    return Err(damaged());
+                }
                 size = Some((
                     u32::from(u16::from_be_bytes([w1, w0])),
                     u32::from(u16::from_be_bytes([h1, h0])),
@@ -53,6 +62,11 @@ pub(crate) fn whole(bytes: &[u8], width: u32, height: u32) -> Result<Cow<'_, [u8
             // Other ways to compress (progressive, lossless, arithmetic). 0xC8 and 0xCC are not
             // among them, and no camera sends those.
             0xC1..=0xCF => return Err("it is not a baseline JPEG".into()),
+            // Two bytes for each of the components in this scan.
+            0xDA if !matches!(segment.get(2), Some(&n @ 1..=4) if length == 6 + 2 * usize::from(n)) =>
+            {
+                return Err(damaged());
+            }
             _ => {}
         }
         at += length;
@@ -119,7 +133,7 @@ pub(crate) fn from_yuyv(
             "{width}x{height} with {stride} bytes per row is not YUYV"
         ));
     }
-    if h == 0 || data.len() < stride * (h - 1) + w * 2 {
+    if least(stride, w * 2, h).is_none_or(|least| data.len() < least) {
         return Err(format!("it is cut off after {} bytes", data.len()));
     }
     let mut jpeg = Vec::with_capacity(w * h / 4);
@@ -146,6 +160,38 @@ fn packed(data: &[u8], width: u32, height: u32, color: ColorType) -> Result<Vec<
         .encode(data, size(width)?, size(height)?, color)
         .map_err(|e| e.to_string())?;
     Ok(jpeg)
+}
+
+/// From 8-bit BGRA, `stride` bytes per row. The alpha is ignored.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn from_bgra(
+    data: &[u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let (w, h) = (width as usize * 4, height as usize);
+    if stride < w || least(stride, w, h).is_none_or(|least| data.len() < least) {
+        return Err(format!(
+            "{} bytes are not enough for {width}x{height}",
+            data.len()
+        ));
+    }
+    if stride == w {
+        return packed(&data[..w * h], width, height, ColorType::Bgra);
+    }
+    let rows: Vec<u8> = data
+        .chunks(stride)
+        .take(h)
+        .flat_map(|row| &row[..w])
+        .copied()
+        .collect();
+    packed(&rows, width, height, ColorType::Bgra)
+}
+
+/// How many bytes `rows` rows of `row` bytes take at least: the last may end without its gap.
+fn least(stride: usize, row: usize, rows: usize) -> Option<usize> {
+    stride.checked_mul(rows.checked_sub(1)?)?.checked_add(row)
 }
 
 fn encoder(to: &mut Vec<u8>) -> Encoder<&mut Vec<u8>> {
@@ -352,6 +398,8 @@ mod tests {
     fn a_whole_frame_passes_unchanged() {
         let full = from_rgb(&rgb(), W, H).unwrap();
         assert_eq!(whole(&full, W, H).unwrap(), full);
+        // Except for what is behind its end.
+        assert_eq!(whole(&[&full[..], &[0, 9]].concat(), W, H).unwrap(), full);
     }
 
     #[test]
@@ -381,6 +429,64 @@ mod tests {
             "it is not a baseline JPEG"
         );
         assert!(whole(&[0xFF, 0xD8, 0xFF, 0xD9], W, H).is_err());
+    }
+
+    /// What no decoder would accept, though every segment is there to its end.
+    #[test]
+    fn damaged_headers_are_refused() {
+        let full = from_rgb(&rgb(), W, H).unwrap();
+        let (segments, rest) = split(&full);
+        let refused = |jpeg: &[u8], what: &str| {
+            let error = whole(jpeg, W, H).expect_err(what);
+            assert!(
+                error.starts_with("it is damaged at byte "),
+                "{what}: {error}"
+            );
+        };
+
+        // A segment that claims to be shorter than its own length, and codes that begin none.
+        for length in [0, 1] {
+            let sent = [&full[..2], &[0xFF, 0xE1, 0, length], &full[2..]].concat();
+            refused(&sent, "length 0 or 1");
+            let scan = [&[0xFF, 0xDA, 0, length], &rest[4..]].concat();
+            refused(&join(&segments, &scan), "scan header of length 0 or 1");
+        }
+        for code in [0x00, 0x01, 0xD0, 0xD8] {
+            // The length would lead right to the next segment.
+            let sent = [&full[..2], &[0xFF, code, 0, 2], &full[2..]].concat();
+            refused(&sent, &format!("code {code:#x}"));
+        }
+
+        // The frame header and the scan header, one byte shorter than what they announce.
+        let mut short = segments.clone();
+        let frame = short.iter_mut().find(|(code, _)| *code == 0xC0).unwrap();
+        frame.1.pop();
+        refused(&join(&short, &rest), "short frame header");
+        for content in [
+            &[][..],
+            &[3],
+            &[3, 1, 0, 2, 0x11, 3, 0x11, 0, 63],
+            &[0, 0, 63, 0],
+        ] {
+            let mut scan = vec![0xFF, 0xDA, 0, content.len() as u8 + 2];
+            scan.extend(content);
+            // (its true header is two bytes of marker, then as long as it says)
+            scan.extend(&rest[2 + usize::from(rest[3])..]);
+            refused(&join(&segments, &scan), &format!("scan header {content:?}"));
+        }
+        // One without any components, as long as it should be.
+        let mut none = segments.clone();
+        let frame = none.iter_mut().find(|(code, _)| *code == 0xC0).unwrap();
+        frame.1.truncate(6);
+        frame.1[5] = 0;
+        refused(&join(&none, &rest), "no components");
+        // A frame header with 12 bits per value, and one that announces more than it has.
+        for (at, value) in [(0, 12), (5, 4)] {
+            let mut wrong = segments.clone();
+            let frame = wrong.iter_mut().find(|(code, _)| *code == 0xC0).unwrap();
+            frame.1[at] = value;
+            refused(&join(&wrong, &rest), &format!("frame header byte {at}"));
+        }
     }
 
     /// Restart markers and stuffed 0xFF bytes are inside a scan, not its end.
@@ -453,6 +559,44 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bgra_rows_may_have_a_gap_between_them() {
+        let bgra = |gap: usize| {
+            let row = |y: usize| {
+                let pixel = if y < 8 {
+                    [200, 30, 60, 9]
+                } else {
+                    [20, 180, 90, 9]
+                };
+                [pixel.repeat(16), vec![7; gap]].concat()
+            };
+            (0..16).flat_map(row).collect::<Vec<u8>>()
+        };
+        let packed = from_bgra(&bgra(0), 64, 16, 16).unwrap();
+        assert_eq!(from_bgra(&bgra(10), 74, 16, 16).unwrap(), packed);
+        // The last row may end without its gap.
+        assert_eq!(
+            from_bgra(&bgra(10)[..74 * 15 + 64], 74, 16, 16).unwrap(),
+            packed
+        );
+        assert!(from_bgra(&bgra(10)[..74 * 15 + 63], 74, 16, 16).is_err());
+        // Numbers that make no sense are an error too, not a panic.
+        assert!(from_bgra(&bgra(0), usize::MAX, 16, 16).is_err());
+        assert!(from_bgra(&bgra(0), 64, 16, 0).is_err());
+        let rgb = decode(&packed);
+        for (got, want) in [
+            (&rgb[..3], [60, 30, 200]),
+            (&rgb[rgb.len() - 3..], [90, 180, 20]),
+        ] {
+            assert!(
+                got.iter()
+                    .zip(want)
+                    .all(|(&g, w)| (i32::from(g) - w).abs() <= 3),
+                "{got:?}"
+            );
         }
     }
 

@@ -16,13 +16,14 @@ import {
   namedFeeds,
   PILOT_SPEED,
   pilotLine,
+  pythonName,
   reportLines,
   wholeNumber,
   type PilotFinding,
   type PilotLook,
   type PilotUnits,
 } from "../pilot/pilot";
-import { pilotBlocked, pilotCameras } from "../pilot/pilotSlice";
+import { pilotBlocked, pilotCameras, pilotTerms, setUpLine } from "../pilot/pilotSlice";
 import { HoldButton } from "./HoldButton";
 import { Icon } from "./icons";
 import "./policy.css";
@@ -41,8 +42,9 @@ function Findings({ findings }: { findings: PilotFinding[] }) {
         </p>
       ))}
       {infos.length > 0 && (
-        <button className="btn small ghost" aria-expanded={all} onClick={() => setAll(!all)}>
-          {all ? "less" : `${infos.length} more to know`}
+        <button className="pilot-setup" aria-expanded={all} onClick={() => setAll(!all)}>
+          <span>{all ? "less" : `${infos.length} more to know`}</span>
+          <Icon name="chevron" size={12} />
         </button>
       )}
     </>
@@ -60,10 +62,10 @@ function Cameras({ look, disabled }: { look: PilotLook; disabled: boolean }) {
   if (look.cameras.length === 0) return <p className="hint">It uses no camera: only the arm's joints.</p>;
   return (
     <>
-      <span className="policy-label">Its cameras</span>
+      <span className="pilot-label">Its cameras</span>
       {look.cameras.map((c) => (
-        <label key={c.key} className="policy-row" title={`${c.key}, ${c.width}×${c.height}`}>
-          <span className="policy-name">{c.robot}</span>
+        <label key={c.key} className="pilot-row" title={`${c.key}, ${c.width}×${c.height}`}>
+          <span className="pilot-name">{c.robot}</span>
           <select
             aria-label={`the camera that is its ${c.robot}`}
             disabled={disabled}
@@ -92,8 +94,8 @@ function Whole(p: { label: string; title: string; value: number | null; lo: numb
     if (p.value !== null) setText(String(p.value));
   }, [p.value]);
   return (
-    <label className="policy-row" title={p.title}>
-      <span className="policy-name">{p.label}</span>
+    <label className="pilot-row" title={p.title}>
+      <span className="pilot-name">{p.label}</span>
       <input
         inputMode="numeric"
         className="mono"
@@ -138,7 +140,6 @@ function HowToRun({ look, running }: { look: PilotLook; running: boolean }) {
   const steps = useStore((s) => s.pilotSteps);
   const task = useStore((s) => s.pilotTask);
   const floorMm = useStore((s) => s.pilotFloorMm);
-  const speed = useStore((s) => s.pilotSpeed);
   const set = useStore((s) => s.pilotSet);
   return (
     <>
@@ -152,8 +153,8 @@ function HowToRun({ look, running }: { look: PilotLook; running: boolean }) {
         />
       )}
       {!look.unitsSure && (
-        <label className="policy-row" title="how the arm it was trained on counted its joints">
-          <span className="policy-name">Joints in</span>
+        <label className="pilot-row" title="how the arm it was trained on counted its joints">
+          <span className="pilot-name">Joints in</span>
           <select
             aria-label="how it counts its joints"
             disabled={running}
@@ -185,14 +186,6 @@ function HowToRun({ look, running }: { look: PilotLook; running: boolean }) {
         set={(v) => set({ pilotSteps: v })}
       />
       <Slider
-        label="Speed"
-        title="the most a joint turns; a policy that asks for more goes the same way, slower"
-        unit="°/s"
-        at={PILOT_SPEED}
-        value={speed}
-        set={(v) => set({ pilotSpeed: v })}
-      />
-      <Slider
         label="Surface"
         title="how far below the surface it may send the arm: pressing on it is part of many tasks"
         unit=" mm"
@@ -217,8 +210,8 @@ function Loading({ look }: { look: PilotLook }) {
   const all = python && !pythons.includes(python) ? [python, ...pythons] : pythons;
   return (
     <>
-      <div className="policy-row" title="it runs in the Python that has LeRobot">
-        <span className="policy-name">Python</span>
+      <div className="pilot-row" title={python ?? "it runs in the Python that has LeRobot"}>
+        <span className="pilot-name">Python</span>
         <select
           aria-label="the Python that has LeRobot"
           disabled={loading}
@@ -228,7 +221,7 @@ function Loading({ look }: { look: PilotLook }) {
           {!python && <option value="">which one has LeRobot?</option>}
           {all.map((p) => (
             <option key={p} value={p}>
-              {p}
+              {pythonName(p)}
             </option>
           ))}
           <option value={NONE}>another…</option>
@@ -252,20 +245,49 @@ function Loading({ look }: { look: PilotLook }) {
   );
 }
 
-function Run({ look }: { look: PilotLook }) {
-  const hw = useStore((s) => s.hw);
+/** How it is run, on one line that unfolds. Open by itself while something is to be said. */
+function SetUp({ look, running }: { look: PilotLook; running: boolean }) {
   const ready = useStore((s) => s.pilotReady)!;
+  const missing = useStore((s) => typeof pilotTerms(s) === "string");
+  const line = useStore(setUpLine);
+  const [open, setOpen] = useState(false);
+  // (it stays open when the last thing is said: the field is still being typed in)
+  useEffect(() => {
+    if (missing) setOpen(true);
+  }, [missing]);
+  return (
+    <>
+      <button className="pilot-setup" aria-expanded={open} title="its cameras, and how it is run" onClick={() => setOpen(!open)}>
+        <span>{line}</span>
+        <Icon name="chevron" size={12} />
+      </button>
+      {open && (
+        <>
+          <Cameras look={look} disabled={running} />
+          <HowToRun look={look} running={running} />
+          <p className="hint">
+            {lookLine(look)}. On {ready.device}, {(ready.warmMs / 1000).toFixed(2)} s an answer; fingerprint{" "}
+            <span className="mono">{ready.print.slice(0, 12)}</span>
+          </p>
+        </>
+      )}
+    </>
+  );
+}
+
+function Run() {
+  const hw = useStore((s) => s.hw);
   const blocked = useStore(pilotBlocked);
   const asking = useStore((s) => s.pilotAsking);
   const preview = useStore((s) => s.pilotPreview);
   const ask = useStore((s) => s.pilotAsk);
-  const unload = useStore((s) => s.pilotUnload);
+  const speed = useStore((s) => s.pilotSpeed);
+  const set = useStore((s) => s.pilotSet);
   const running = isPiloted(hw);
   const p = hw?.policy;
   const line = pilotLine(p);
   return (
     <>
-      <HowToRun look={look} running={running} />
       <button
         className="btn wide"
         disabled={running || asking || blocked !== null}
@@ -283,7 +305,7 @@ function Run({ look }: { look: PilotLook }) {
         className="btn wide primary"
         label="run the policy"
         disabled={!running && (blocked !== null || asking)}
-        title={blocked ?? "hold: the policy drives the arm. Let go, and it stops where it is"}
+        title={blocked ?? undefined} // (one shown while it is held would cover the line below)
         press={(h) => useStore.getState().pilotPress(h)}
       >
         <Icon name="play" size={13} />
@@ -293,15 +315,14 @@ function Run({ look }: { look: PilotLook }) {
         {blocked ?? line.text}
       </p>
       {!running && p?.report && reportLines(p.report).map((l) => <p key={l} className="hint">{l}</p>)}
-      <div className="btn-row">
-        <span className="hint mono" title={`fingerprint ${ready.print}: another one, another policy`}>
-          {ready.device} · {(ready.warmMs / 1000).toFixed(2)} s · {ready.print.slice(0, 6)}
-        </span>
-        <span className="sp" />
-        <button className="btn small ghost" disabled={running} onClick={() => void unload()}>
-          Take off
-        </button>
-      </div>
+      <Slider
+        label="Speed"
+        title="the most a joint turns; a policy that asks for more goes the same way, slower"
+        unit="°/s"
+        at={PILOT_SPEED}
+        value={speed}
+        set={(v) => set({ pilotSpeed: v })}
+      />
     </>
   );
 }
@@ -313,6 +334,7 @@ function Policy() {
   const loading = useStore((s) => s.pilotLoading);
   const choose = useStore((s) => s.pilotChoose);
   const check = useStore((s) => s.pilotCheck);
+  const unload = useStore((s) => s.pilotUnload);
   const running = useStore((s) => isPiloted(s.hw));
   const session = useStore((s) => s.hw?.sessionId);
   // the cameras as they are read now: another one, or another size, and it is judged anew
@@ -327,25 +349,47 @@ function Policy() {
     // the cameras ticked in Record are what it sees with
     if (!s.recStatus.dataset && s.recStatus.cameras.length === 0) void s.recLook(true);
   }, []);
-  useEffect(() => void check(), [check, eyes, session]);
+  // and so is where the arm stands, which is always changing: looked at now and then
+  useEffect(() => {
+    void check();
+    if (running || loading || session === undefined) return;
+    const again = setInterval(() => void check(), 2000);
+    return () => clearInterval(again);
+  }, [check, eyes, session, running, loading]);
   return (
     <>
-      <div className="policy-row">
-        <span className="policy-dir mono" title={look?.dir}>
-          {look ? look.name : "a folder with a trained LeRobot policy"}
+      <div className="pilot-row">
+        <span className={`pilot-dir${look ? " mono" : ""}`} title={look?.dir}>
+          {look ? look.name : "a trained LeRobot policy"}
         </span>
-        <button className="btn small" disabled={loading || ready !== null} title={ready ? "take this one off first" : undefined} onClick={() => void choose()}>
-          Choose…
-        </button>
+        {ready ? (
+          <button className="btn small ghost" disabled={running} onClick={() => void unload()}>
+            Take off
+          </button>
+        ) : (
+          <button className="btn small" disabled={loading} onClick={() => void choose()}>
+            Choose…
+          </button>
+        )}
       </div>
       {look && (
         <>
-          <p className="hint">
-            <b>{kindLabel(look.kind)}</b> · {lookLine(look)}
-          </p>
-          <Findings findings={findings} />
-          <Cameras look={look} disabled={running} />
-          {ready ? <Run look={look} /> : <Loading look={look} />}
+          {!ready && (
+            <p className="hint">
+              <b>{kindLabel(look.kind)}</b> · {lookLine(look)}
+            </p>
+          )}
+          {/* (under Run, once there is one: it must not jump away from the pointer) */}
+          {ready && <Run />}
+          <Findings findings={running ? findings.filter((f) => f.code !== "F012") : findings} />
+          {ready ? (
+            <SetUp look={look} running={running} />
+          ) : (
+            <>
+              <Cameras look={look} disabled={false} />
+              <Loading look={look} />
+            </>
+          )}
         </>
       )}
     </>

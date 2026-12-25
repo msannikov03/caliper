@@ -7,6 +7,7 @@ import {
   matchCameras,
   namedFeeds,
   pilotLine,
+  pythonName,
   reportLines,
   runBlocker,
   termsOf,
@@ -129,6 +130,14 @@ describe("what is said of it", () => {
     expect(bad).toHaveLength(5);
     expect(bad[4]).toBe("shoulder_lift was held at its limit for 1.5 s");
     expect(reportLines({ ...r, answers: 0 })).toEqual([]);
+  });
+
+  it("calls a Python by its environment", () => {
+    expect(pythonName("/home/me/lerobot/.venv/bin/python")).toBe("lerobot/.venv");
+    expect(pythonName("/opt/miniforge3/envs/lerobot/bin/python3.12")).toBe("envs/lerobot");
+    expect(pythonName("C:\\lerobot\\.venv\\Scripts\\python.exe")).toBe("lerobot/.venv");
+    expect(pythonName("/usr/bin/python3")).toBe("usr");
+    expect(pythonName("python3")).toBe("python3");
   });
 
   it("drives the arm only while Run is held", () => {

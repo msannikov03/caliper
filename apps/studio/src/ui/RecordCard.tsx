@@ -353,9 +353,9 @@ function Takes({ d }: { d: RecDataset }) {
       {!now && waiting.length > 1 && (
         <p className="hint">{waiting.length - 1} more waiting to be kept or thrown away</p>
       )}
-      <label className="rec-check" title="Motion's Run: a take begins and ends with each run">
+      <label className="rec-check" title="Run, of a plan or of a policy: a take begins and ends with it">
         <input type="checkbox" checked={runs} onChange={(e) => setRuns(e.target.checked)} />
-        Every run of a plan is a take
+        Every run is a take
       </label>
       <div className="rec-line">
         <span className="hint" title={d.root}>

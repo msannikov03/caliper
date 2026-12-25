@@ -13,35 +13,68 @@
 .policy-card[data-running] {
   border-color: var(--accent);
 }
-.policy-row {
+.pilot-row {
   display: grid;
   grid-template-columns: 112px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   font-size: 12px;
 }
-.policy-row:has(> .policy-dir) {
+.pilot-row:has(> .pilot-dir) {
   grid-template-columns: minmax(0, 1fr) auto;
 }
-.policy-row select,
-.policy-row input {
+.pilot-row select,
+.pilot-row input {
   min-width: 0;
   width: 100%;
 }
-.policy-name,
-.policy-dir {
+.pilot-name,
+.pilot-dir {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.policy-label {
+.pilot-label {
   font-size: 11px;
   font-weight: 600;
   color: var(--muted);
+}
+.policy-card .hint {
+  overflow-wrap: anywhere; /* a dataset's name has no spaces */
 }
 .policy-card .hint.error {
   color: var(--danger);
 }
 .policy-card .hint.warning {
   color: var(--warn);
+}
+.pilot-setup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.pilot-setup:hover {
+  color: var(--text);
+}
+.pilot-setup span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pilot-setup svg {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+.pilot-setup[aria-expanded="true"] svg {
+  transform: rotate(180deg);
 }

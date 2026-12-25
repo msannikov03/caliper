@@ -212,15 +212,22 @@ export const isPiloted = (hw: HwInfo | null): boolean => !!hw?.policy?.running;
 
 /** The line under Run. */
 export function pilotLine(p: HwPolicy | null | undefined): { text: string; tone: HwTone } {
-  if (!p) return { text: "", tone: "idle" };
-  if (p.running) {
+  if (p?.running) {
     if (p.blocked) return { text: `stands: ${p.blocked}`, tone: "warn" };
     if (p.thinking) return { text: "it looks, and thinks", tone: "idle" };
     if (p.approaching) return { text: "slowly to where it starts", tone: "warn" };
     return { text: "it drives the arm", tone: "ok" };
   }
-  if (p.ended) return { text: `stopped: ${p.ended}`, tone: "danger" };
+  if (p?.ended) return { text: `stopped: ${p.ended}`, tone: "danger" };
   return { text: "hold Run: the arm goes slowly to where it starts, then does what it says", tone: "idle" };
+}
+
+/** A Python in its list: the environment it is of, not the way there. */
+export function pythonName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  const bin = Math.max(parts.lastIndexOf("bin"), parts.lastIndexOf("Scripts"));
+  const env = bin > 0 ? parts.slice(0, bin) : parts;
+  return env.slice(-2).join("/") || path;
 }
 
 const secs = (s: number) => `${s.toFixed(1)} s`;

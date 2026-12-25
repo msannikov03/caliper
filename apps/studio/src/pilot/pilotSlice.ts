@@ -116,6 +116,15 @@ export function pilotTerms(s: Now): PilotTerms | string {
   });
 }
 
+/** How it is run, on a line: "front, wrist · 30 a second · looks again after 50". */
+export function setUpLine(s: Now): string {
+  const terms = pilotTerms(s);
+  if (typeof terms === "string") return "Set up";
+  const eyes = terms.cameras.flatMap((c) => s.recPicks.find((p) => p.id === c.id)?.name ?? []);
+  const task = s.pilotLook?.takesTask ? [`“${terms.task}”`] : [];
+  return [...task, eyes.join(", ") || "no camera", `${terms.fps} a second`, `looks again after ${terms.steps}`].join(" · ");
+}
+
 export function pilotBlocked(s: Now & Pick<StudioState, "pilotReady" | "pilotFindings" | "hw">): string | null {
   return runBlocker({
     loaded: s.pilotReady !== null,

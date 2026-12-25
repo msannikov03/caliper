@@ -127,8 +127,10 @@ function Again() {
     const v = hwRunView(s);
     return !s.hwRunPlan?.traj.then && (v.state === "done" || v.state === "dropped" || (v.state === "ready" && v.pct > 0));
   });
+  // (the last one was a policy's: its Run is held again, there is nothing to load)
+  const policy = useStore((s) => s.trials?.find((t) => t.id === s.trialsShown)?.tries.slice(-1)[0]?.with.how !== undefined);
   const again = useStore((s) => s.loadPlanAgain);
-  if (!over) return null;
+  if (!over || policy) return null;
   return (
     <button className="btn small" title="load the same plan again; nothing moves until Run is held" onClick={() => void again()}>
       <Icon name="reload" size={12} />

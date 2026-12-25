@@ -22,7 +22,7 @@ card; in Rust it is the crate `caliper-record`.
 5. The card says whether the take is good. **Keep** (`K`) makes it an episode;
    **Throw away** (`X`) deletes it.
 
-*Every run of a plan is a take* records each Run in Motion from its start until
+*Every run is a take* records each Run in Motion from its start until
 the arm is at rest.
 
 **Replay** runs an episode of the open dataset again: the newest, or the number you
@@ -39,7 +39,7 @@ episode that goes more than 1° past a soft limit is refused (a gripper that clo
 past its limit only stops there), and so is one whose path does not pass the check. The
 path is checked with the gripper held open by a thing as well: if that holds it further
 open than the way on is clear with, the run stops there, still holding it, and says so.
-With *Every run of a plan is a take* on, a replay is
+With *Every run is a take* on, a replay is
 recorded, under the episode's own task: the same motion with other things on the
 table.
 

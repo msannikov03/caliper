@@ -312,8 +312,9 @@ export default function App() {
               <HwCard />
             </div>
             <div className="hud-col right">
-              <RecordCard />
+              {/* first: a card above it that grows would move its Run from under the pointer */}
               <PolicyCard />
+              <RecordCard />
               <TrialsCard />
               {!isData && <SingularityHud />}
               {!docked && <SimSideCard />}

@@ -959,7 +959,12 @@ impl Jog {
 
     /// Hold `hold` is over: it ended, or was let go of.
     pub fn is_over(&self, hold: u64) -> bool {
-        hold <= self.over && self.press.as_ref().is_none_or(|p| p.hold != hold)
+        match &self.press {
+            Some(p) if p.hold == hold => false,
+            // (a newer one has taken its place)
+            Some(p) if hold < p.hold => true,
+            _ => hold <= self.over,
+        }
     }
 
     /// The highest hold that is over.

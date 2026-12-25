@@ -251,7 +251,8 @@ fn findings(
     let arm = session.and_then(|sid| {
         let cal = crate::hw::calibration_of(st, sid).ok()?;
         let soft = crate::hw::soft_limits_of(st, sid)?;
-        let mode = units.unwrap_or(UnitsDto::Degrees).mode();
+        let counts = units.unwrap_or(UnitsDto::Degrees);
+        let mode = counts.mode();
         let units = |q: Vec<f64>| Some(cal.joint_rad_to_lerobot(&q.try_into().ok()?, mode));
         let lo = units(soft.iter().map(|l| l.0).collect())?;
         let hi = units(soft.iter().map(|l| l.1).collect())?;
@@ -268,6 +269,10 @@ fn findings(
         });
         Some(Arm {
             joints: SO101_MOTORS.iter().map(|m| format!("{m}.pos")).collect(),
+            units: match counts {
+                UnitsDto::Degrees => fit::Units::Degrees,
+                UnitsDto::Hundred => fit::Units::Hundred,
+            },
             limits: limits.collect(),
             now: crate::hw::measured_of(st, sid)
                 .and_then(units)

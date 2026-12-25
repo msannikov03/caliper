@@ -104,12 +104,25 @@ pub struct Camera {
 pub struct Arm {
     /// "shoulder_pan.pos", …
     pub joints: Vec<String>,
+    /// What its body joints' numbers below are.
+    pub units: Units,
     /// Soft limits.
     pub limits: Vec<(f64, f64)>,
     /// Where it is.
     pub now: Option<Vec<f64>>,
     /// The cameras picked for it.
     pub cameras: Vec<Camera>,
+}
+
+impl Arm {
+    /// A joint's position as it is said to a person.
+    fn says(&self, joint: usize, at: f64) -> String {
+        match (joint < BODY, self.units) {
+            (true, Units::Degrees) => format!("{at:.1}°"),
+            (true, Units::Hundred) => format!("{at:.1}"),
+            (false, _) => format!("{at:.1} %"),
+        }
+    }
 }
 
 /// Tells the units from the training numbers.
@@ -452,7 +465,15 @@ fn numbers(c: &Checkpoint, arm: Option<&Arm>, joints: &[String], out: &mut Out) 
     if !c.relative {
         let sent = range(c.action_stats.as_ref());
         for (joint, (sent, limit)) in sent.iter().zip(&arm.limits).enumerate() {
-            past_limits(joint, *sent, seen.get(joint).copied(), *limit, joints, out);
+            past_limits(
+                joint,
+                *sent,
+                seen.get(joint).copied(),
+                *limit,
+                arm,
+                joints,
+                out,
+            );
         }
     }
     let now = arm.now.as_deref().unwrap_or_default();
@@ -463,9 +484,11 @@ fn numbers(c: &Checkpoint, arm: Option<&Arm>, joints: &[String], out: &mut Out) 
             Severity::Warning,
             Some(joint),
             format!(
-                "{} is at {:.1}, and in training it was always between {min:.1} and {max:.1}: bring it in there first.",
+                "{} is at {}, and in training it was always between {} and {}: bring it in there first.",
                 label(joints, joint),
-                now[joint]
+                arm.says(joint, now[joint]),
+                arm.says(joint, min),
+                arm.says(joint, max),
             ),
         );
     }
@@ -479,6 +502,7 @@ fn past_limits(
     sent: (f64, f64),
     got: Option<(f64, f64)>,
     limit: (f64, f64),
+    arm: &Arm,
     joints: &[String],
     out: &mut Out,
 ) {
@@ -495,11 +519,11 @@ fn past_limits(
             severity = Severity::Warning;
         }
         let got = got.map_or(String::new(), |got| {
-            format!(" and got to {:.1}", sign * got)
+            format!(" and got to {}", arm.says(joint, sign * got))
         });
-        let (sent, limit) = (sign * sent, sign * limit);
+        let (sent, limit) = (arm.says(joint, sign * sent), arm.says(joint, sign * limit));
         past.push(format!(
-            "{way} to {sent:.1}{got}, and this arm stops at {limit:.1}"
+            "{way} to {sent}{got}, and this arm goes no further than {limit}"
         ));
     }
     if !past.is_empty() {
@@ -585,6 +609,7 @@ mod tests {
     fn arm() -> Arm {
         Arm {
             joints: JOINTS.iter().map(|j| format!("{j}.pos")).collect(),
+            units: Units::Degrees,
             limits: vec![
                 (-110.0, 110.0),
                 (-100.5, 100.5),
@@ -897,14 +922,16 @@ mod tests {
         assert_eq!((severity, joint), (Severity::Info, Some(1)));
         assert_eq!(
             says,
-            "In training joint 2 (shoulder_lift) was sent down to -105.9 and got to -104.5, and this arm stops at -100.5."
+            "In training joint 2 (shoulder_lift) was sent down to -105.9° and got to -104.5°, and this arm goes no further than -100.5°."
         );
         // up as well, where the arm did not follow
         f.set("action.max", 1, 104.0);
         let all = on(&f, &arm());
         let (_, _, says) = one(&all, "F011");
         assert!(
-            says.contains("; up to 104.0 and got to 44.3, and this arm stops at 100.5"),
+            says.contains(
+                "; up to 104.0° and got to 44.3°, and this arm goes no further than 100.5°"
+            ),
             "{says}"
         );
         // the arm itself got 10 past, and a little more
@@ -927,7 +954,7 @@ mod tests {
         assert_eq!((severity, joint), (Severity::Info, Some(3)));
         assert_eq!(
             says,
-            "In training joint 4 (wrist_flex) was sent up to 106.0 and got to 80.3, and this arm stops at 95.0."
+            "In training joint 4 (wrist_flex) was sent up to 106.0° and got to 80.3°, and this arm goes no further than 95.0°."
         );
         // where the arm got is not known
         f.stats.remove("observation.state.max");
@@ -944,8 +971,18 @@ mod tests {
         assert_eq!((severity, joint), (Severity::Warning, Some(2)));
         assert_eq!(
             says,
-            "joint 3 (elbow_flex) is at 97.0, and in training it was always between -22.1 and 88.2: bring it in there first."
+            "joint 3 (elbow_flex) is at 97.0°, and in training it was always between -22.1° and 88.2°: bring it in there first."
         );
+        // the gripper's are parts of its opening, and -100 to 100 has no name
+        arm.units = Units::Hundred;
+        arm.now = Some(vec![10.0, -101.0, 97.0, 60.0, 5.0, 90.0]);
+        let all = on(&f, &arm);
+        let says: Vec<_> = with(&all, "F012")
+            .iter()
+            .map(|f| f.message.clone())
+            .collect();
+        assert!(says[0].contains("is at 97.0, and"), "{says:?}");
+        assert!(says[1].contains("(gripper) is at 90.0 %, and"), "{says:?}");
         arm.now = None;
         assert!(with(&on(&f, &arm), "F012").is_empty());
     }

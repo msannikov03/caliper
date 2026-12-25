@@ -2761,6 +2761,9 @@ mod tests {
             follow_dto(&l).matched,
             "a late press of Run changes nothing"
         );
+        let late = policy_dto(&l);
+        assert!(!late.running && late.run == p.run, "{late:?}");
+        assert_eq!(late.report.unwrap().answers, p.report.unwrap().answers);
     }
 
     // What is recorded of a policy that a person takes over from says whose each row is.

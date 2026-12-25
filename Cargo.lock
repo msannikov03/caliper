@@ -5357,6 +5357,7 @@ dependencies = [
  "caliper-record",
  "caliper-robotics",
  "caliper-sim-mujoco",
+ "gtk",
  "libc",
  "log",
  "nalgebra",

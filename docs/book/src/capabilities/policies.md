@@ -58,7 +58,8 @@ Let go, and it stops where it is and holds.
 
 Every answer is checked as a path before any of it is sent: the arm against itself and
 against the table. It is played up to the last pose that is clear, and the card says what
-was in the way. Then the same limits as for a jog hold: soft limits, speed, the latch on
+was in the way. Each goal is checked once more for contact as it is sent, as between two
+answers the arm passes beside both paths. Then the same limits as for a jog hold: soft limits, speed, the latch on
 a joint that cannot follow, **Stop**.
 
 When you let go, the card says how it went, and only what went another way than the

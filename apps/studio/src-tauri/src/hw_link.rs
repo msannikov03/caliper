@@ -2811,6 +2811,46 @@ mod tests {
         assert!((units(&mut l)[1] - stood[1]).abs() < 1.0);
     }
 
+    // Stopped at the surface it can lift off again, whatever its answers take: where it was
+    // stopped is a pose that was cleared.
+    #[test]
+    fn a_policy_stopped_at_the_surface_can_lift_off() {
+        for ms in [6, 16] {
+            let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let goes = down.clone();
+            let (_, mut l, mut asker, _) = policy_link(move |s| {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let by = if goes.load(std::sync::atomic::Ordering::Relaxed) {
+                    2.0
+                } else {
+                    -2.0
+                };
+                let at = |k: f64| {
+                    let mut a: [f64; 6] = s.try_into().unwrap();
+                    a[1] += by * k;
+                    a
+                };
+                Ok((0..=20).map(|k| at(f64::from(k))).collect())
+            });
+            for (hold, let_go) in [(1, false), (2, true)] {
+                down.store(true, std::sync::atomic::Ordering::Relaxed);
+                policy_for(&mut l, &mut asker, hold, 1.5).unwrap();
+                let why = policy_dto(&l).blocked.unwrap_or_default();
+                assert!(why.contains("the policy takes"), "{ms} ms: {why}");
+                let low = units(&mut l)[1];
+                down.store(false, std::sync::atomic::Ordering::Relaxed);
+                if let_go {
+                    ok(&mut l, HwRequest::JogRelease { hold });
+                    tick(&mut l, 20);
+                }
+                policy_for(&mut l, &mut asker, hold + u64::from(let_go), 1.0).unwrap();
+                let p = policy_dto(&l);
+                let up = low - units(&mut l)[1];
+                assert!(up > 10.0, "{ms} ms, let go {let_go}: {up} {p:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_policy_that_fails_ends_the_hold_and_says_why() {
         let (_, mut l, mut asker, _) = policy_link(|_| Err("cuda ran out of memory".into()));

@@ -2792,22 +2792,7 @@ impl ArmRules {
         close: &mut HashSet<(usize, usize)>,
         at: &str,
     ) -> Result<(), String> {
-        let rep = self.cm.query(q).map_err(|e| e.to_string())?;
-        if let Some(&(a, b)) = rep.self_pairs.first() {
-            return Err(format!(
-                "the {} takes the arm into itself ({} and {}, {at})",
-                self.who,
-                self.name(a),
-                self.name(b)
-            ));
-        }
-        if let Some(&f) = rep.world_hits.iter().find(|&&f| self.moving(f)) {
-            return Err(format!(
-                "the {} takes {} below the surface the arm stands on ({at})",
-                self.who,
-                self.name(f)
-            ));
-        }
+        self.touches(q, at)?;
         let near = self.wide.query(q).map_err(|e| e.to_string())?;
         close.retain(|p| near.self_pairs.contains(p));
         // pairs that cannot touch, as worked out over the joints' limits:
@@ -2827,6 +2812,27 @@ impl ArmRules {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Pose `q` (said as `at`) against contact alone, with the arm itself and the surface.
+    pub(crate) fn touches(&self, q: &[f64], at: &str) -> Result<(), String> {
+        let rep = self.cm.query(q).map_err(|e| e.to_string())?;
+        if let Some(&(a, b)) = rep.self_pairs.first() {
+            return Err(format!(
+                "the {} takes the arm into itself ({} and {}, {at})",
+                self.who,
+                self.name(a),
+                self.name(b)
+            ));
+        }
+        if let Some(&f) = rep.world_hits.iter().find(|&&f| self.moving(f)) {
+            return Err(format!(
+                "the {} takes {} below the surface the arm stands on ({at})",
+                self.who,
+                self.name(f)
+            ));
+        }
+        Ok(())
     }
 }
 

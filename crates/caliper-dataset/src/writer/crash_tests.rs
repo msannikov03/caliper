@@ -654,13 +654,17 @@ fn each_step_is_on_the_disk_before_the_next() {
     let base = tmpdir("order");
     let root = base.join("set");
     let renamed = Rc::new(RefCell::new(Vec::new()));
+    let early = Rc::new(RefCell::new(Vec::new()));
     for append in [false, true] {
-        let (names, at) = (renamed.clone(), root.clone());
+        let (names, at, early) = (renamed.clone(), root.clone(), early.clone());
         let mut waiting = BTreeSet::new();
         hook::seen(move |event| match event {
             Event::Renamed(_, to) => {
                 let name = to.strip_prefix(&at).unwrap().display().to_string();
-                assert!(waiting.is_empty(), "{name} before {waiting:?} was flushed");
+                if !waiting.is_empty() {
+                    let what = format!("{name} before {waiting:?} was flushed");
+                    early.borrow_mut().push(what);
+                }
                 waiting.insert(to.parent().unwrap().to_path_buf());
                 names.borrow_mut().push(name);
             }
@@ -680,6 +684,7 @@ fn each_step_is_on_the_disk_before_the_next() {
         w.finalize().unwrap();
         hook::clear();
     }
+    assert_eq!(*early.borrow(), Vec::<String>::new());
     // (it was looking)
     let renamed = renamed.borrow();
     let count = |start: &str| renamed.iter().filter(|n| n.starts_with(start)).count();
@@ -916,6 +921,45 @@ fn giving_up_a_failed_take_leaves_the_dataset_as_it_was() {
         at += 1;
     }
     assert!(at > 20);
+}
+
+/// Nor does its task: the next new one must not end up with the number that
+/// the given-up take's has in a table that is on the disk already.
+#[test]
+fn the_take_after_one_given_up_has_its_own_task() {
+    let base = tmpdir("nexttask");
+    let mut seen = BTreeSet::new();
+    for at in 0.. {
+        let root = base.join(format!("{at:03}"));
+        let what = &format!("operation {at} failed");
+        let mut w = DatasetWriter::create(&root, spec()).unwrap();
+        w.set_commit_every_episode(true);
+        record(&mut w);
+        film(&mut w);
+        fail(Some(at), false);
+        let result = w.save_episode("given up");
+        hook::clear();
+        match result {
+            Ok(()) => break,
+            Err(Error::Unpublished(_)) => {
+                die(w);
+                continue;
+            }
+            Err(_) => w.discard_buffered(),
+        }
+        let mut tasks = DatasetReader::open(&root).unwrap().tasks().to_vec();
+        seen.insert(tasks.len());
+        record_as(&mut w, "another");
+        w.finalize().unwrap();
+        tasks.push("another".into());
+        let r = DatasetReader::open(&root).unwrap();
+        assert_eq!(r.tasks(), tasks, "{what}");
+        let of_frames = column(&parquet_files(&root.join("data")).unwrap(), "task_index");
+        let last = usize::try_from(*of_frames.last().unwrap()).unwrap();
+        assert_eq!(r.tasks()[last], "another", "{what}");
+    }
+    let both = "failures before and after the task table was in place";
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [1, 2], "{both}");
 }
 
 /// The first commit after packed episodes brings those to an end first, so an

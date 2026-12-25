@@ -1490,7 +1490,8 @@ impl LinkState {
                 samples,
                 dt,
                 drive,
-            } => self.run_load(id, samples, dt, drive),
+                room,
+            } => self.run_load(id, samples, dt, drive, room),
             HwRequest::Run { hold, id } => self.run_press(hold, id, holding),
             HwRequest::Measured { out } => {
                 let q = self.gate.as_ref().map(|g| g.measured.clone());
@@ -1651,7 +1652,14 @@ impl LinkState {
 
     /// A plan loaded to run (nothing moves): its driven joints held to the soft
     /// limits. Refused before the arm is read, and while anything is held.
-    fn run_load(&mut self, id: u64, samples: Vec<Vec<f64>>, dt: f64, drive: Vec<bool>) -> Reply {
+    fn run_load(
+        &mut self,
+        id: u64,
+        samples: Vec<Vec<f64>>,
+        dt: f64,
+        drive: Vec<bool>,
+        room: Vec<f64>,
+    ) -> Reply {
         if !matches!(self.link, Some(Link::Arm(_))) {
             return Err("calibrate the arm first".into());
         }
@@ -1662,6 +1670,7 @@ impl LinkState {
                 .unwrap_or_else(|| "the arm is not read yet: try again".into()));
         };
         g.jog.load(id, samples, dt, drive, &g.soft)?;
+        g.jog.set_room(id, room);
         Ok(Vec::new())
     }
 
@@ -3656,6 +3665,7 @@ mod tests {
                 samples,
                 dt: 0.02,
                 drive: ARM_ONLY.to_vec(),
+                room: Vec::new(),
             },
             true,
         )
@@ -3903,6 +3913,7 @@ mod tests {
                     samples: samples.clone(),
                     dt: 0.02,
                     drive,
+                    room: Vec::new(),
                 },
                 true,
             )
@@ -3947,6 +3958,7 @@ mod tests {
                 samples,
                 dt,
                 drive,
+                room: Vec::new(),
             },
         );
     }

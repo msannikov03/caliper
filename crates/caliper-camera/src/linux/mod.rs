@@ -56,6 +56,13 @@ pub(crate) fn list() -> Result<Vec<CameraInfo>, CameraError> {
     }
 }
 
+pub(crate) fn socket(id: &str) -> Option<String> {
+    match nodes::find(&nodes::nodes(Path::new("/sys")), id)[..] {
+        [node] => Some(node.by_port.clone()),
+        _ => None,
+    }
+}
+
 pub(crate) fn open(id: &str, format: Format) -> Result<Box<dyn Camera>, CameraError> {
     let nodes = nodes::nodes(Path::new("/sys"));
     let node = match nodes::find(&nodes, id)[..] {

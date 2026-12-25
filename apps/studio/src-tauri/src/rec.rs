@@ -54,6 +54,8 @@ struct Open {
 /// What the dataset doctor said after the last episodes.
 #[derive(Default)]
 struct Checked {
+    /// What was to be said when it was opened, and stays so.
+    first: Option<NoteDto>,
     /// Episodes the last finished check saw.
     episodes: usize,
     running: bool,
@@ -86,13 +88,14 @@ struct Feed {
 
 impl Feed {
     fn start(id: &str, format: Format) -> Result<Self, String> {
+        let socket = caliper_camera::socket(id);
         // the first open here, so that its error is the answer
         let camera = caliper_camera::open(id, format).map_err(|e| e.to_string())?;
         let shared = Arc::new(Shared::default());
         let (id, theirs) = (id.to_string(), shared.clone());
         let thread = std::thread::Builder::new()
             .name("caliper-camera".into())
-            .spawn(move || read(&id, format, camera, &theirs))
+            .spawn(move || read(&id, socket.as_deref(), format, camera, &theirs))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             format,
@@ -112,11 +115,20 @@ impl Drop for Feed {
 }
 
 /// A camera's thread: read it, hand each picture on; if it goes, try to get it
-/// back.
-fn read(id: &str, format: Format, first: Box<dyn Camera>, shared: &Shared) {
+/// back: into an open dataset only from the socket it was in, `socket`.
+fn read(id: &str, socket: Option<&str>, format: Format, first: Box<dyn Camera>, shared: &Shared) {
     let mut camera = Some(first);
     while !shared.stop.load(Relaxed) {
         let Some(c) = &mut camera else {
+            let again = match lock(&shared.tap).is_some() {
+                true => same_socket(socket, caliper_camera::socket(id).as_deref()),
+                false => Ok(()),
+            };
+            if let Err(why) = again {
+                *lock(&shared.error) = Some(why.into());
+                std::thread::sleep(REOPEN_AFTER);
+                continue;
+            }
             match caliper_camera::open(id, format) {
                 Ok(c) => camera = Some(c),
                 Err(e) => {
@@ -143,6 +155,18 @@ fn read(id: &str, format: Format, first: Box<dyn Camera>, shared: &Shared) {
                 }
             }
         }
+    }
+}
+
+/// A camera with this one's serial number came back, in the socket `now`: its twin has
+/// that number too, and must not go on under its name.
+fn same_socket(was: Option<&str>, now: Option<&str>) -> Result<(), &'static str> {
+    match (was, now) {
+        (Some(was), Some(now)) if was != now => Err(
+            "a camera with its serial number is in another USB socket: put it back where it was, \
+             or close the dataset and pick the camera again",
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -363,7 +387,12 @@ pub(crate) fn status(rec: &Rec) -> RecStatusDto {
                 .collect(),
             takes: o.recorder.takes(),
             checked: checked.episodes,
-            notes: checked.notes.clone(),
+            notes: checked
+                .first
+                .iter()
+                .chain(&checked.notes)
+                .cloned()
+                .collect(),
         }
     });
     RecStatusDto { cameras, dataset }
@@ -382,6 +411,7 @@ fn check_new_episodes(o: &Open, episodes: usize) {
         let notes = notes_on(&root);
         let mut c = lock(&shared);
         *c = Checked {
+            first: c.first.take(),
             episodes,
             running: false,
             notes,
@@ -434,8 +464,8 @@ pub(crate) fn stop_camera(st: &AppState, id: &str) -> Result<(), String> {
         return Err("the cameras are fixed while a dataset is open".into());
     }
     let feed = lock(&st.rec.feeds).remove(id);
+    drop(feed); // (waits for its thread: started again, it finds the camera free)
     drop(open);
-    drop(feed); // (waits for its thread)
     Ok(())
 }
 
@@ -449,6 +479,22 @@ fn limits() -> Limits {
         };
     }
     Limits::default()
+}
+
+/// Two cameras that have each other's names, by what the ids say that the dataset was
+/// last recorded with. Said, not refused: an id may be that of the socket, and then it is
+/// the cables that changed places.
+fn changed_places(was: &Value, now: &Value) -> Option<String> {
+    let (was, now) = (was.as_object()?, now.as_object()?);
+    now.iter().find_map(|(name, id)| {
+        let (other, _) = was.iter().find(|(o, i)| *o != name && *i == id)?;
+        (was.get(name) != Some(id)).then(|| {
+            format!(
+                "{name} is the camera (or the socket) that was {other} when this dataset was \
+                 last recorded: look at the pictures before going on"
+            )
+        })
+    })
 }
 
 /// Open (or go on with) a dataset for the arm session and the cameras picked.
@@ -494,6 +540,10 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         notes["leader"] = leader;
     }
     let calibration = facts.calibration.clone();
+    let before = caliper_record::session::read(Path::new(&req.root)).unwrap_or_default();
+    let changed = before
+        .last()
+        .and_then(|s| changed_places(&s.notes["cameraIds"], &notes["cameraIds"]));
     let recorder = Recorder::open(Config {
         root: req.root,
         fps: req.fps,
@@ -518,6 +568,12 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
     let checked = Checked {
         // what was there before is not news
         episodes: recorder.episodes(),
+        first: changed.map(|message| NoteDto {
+            code: String::new(),
+            severity: "error".into(),
+            episode: None,
+            message,
+        }),
         ..Checked::default()
     };
     static OPENED: AtomicU64 = AtomicU64::new(1);
@@ -863,6 +919,38 @@ mod tests {
     }
 
     #[test]
+    fn cameras_that_changed_places_are_said() {
+        let was = json!({"front": "usb-A", "wrist": "usb-B"});
+        assert_eq!(changed_places(&was, &was), None);
+        // another camera for one of them is no swap; nor a dataset without ids
+        assert_eq!(
+            changed_places(&was, &json!({"front": "usb-A", "wrist": "usb-C"})),
+            None
+        );
+        assert_eq!(changed_places(&Value::Null, &was), None);
+        for now in [
+            json!({"front": "usb-B", "wrist": "usb-A"}),
+            json!({"front": "usb-B", "wrist": "usb-C"}),
+        ] {
+            let said = changed_places(&was, &now).unwrap();
+            assert!(said.starts_with("front is the camera") && said.contains("was wrist"));
+        }
+    }
+
+    #[test]
+    fn a_twin_in_another_socket_does_not_go_on_for_a_camera() {
+        assert!(same_socket(Some("pci-1:2"), Some("pci-1:3")).is_err());
+        for (was, now) in [
+            (Some("pci-1:2"), Some("pci-1:2")),
+            // gone, or nobody can say (a Mac, a virtual one): opening it tells
+            (Some("pci-1:2"), None),
+            (None, None),
+        ] {
+            assert_eq!(same_socket(was, now), Ok(()));
+        }
+    }
+
+    #[test]
     fn a_camera_that_was_unplugged_is_opened_again() {
         let info = caliper_camera::list_virtual().remove(0);
         let format = info.formats[0];
@@ -870,7 +958,7 @@ mod tests {
         let first = VirtualCamera::open(&info.id, format, &faults).unwrap();
         let shared = Arc::new(Shared::default());
         let theirs = shared.clone();
-        let t = std::thread::spawn(move || read(&info.id, format, Box::new(first), &theirs));
+        let t = std::thread::spawn(move || read(&info.id, None, format, Box::new(first), &theirs));
         // (the first one gives three)
         until("pictures again", || lock(&shared.picture).0 > 6);
         assert_eq!(*lock(&shared.error), None);

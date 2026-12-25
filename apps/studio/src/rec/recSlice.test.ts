@@ -76,6 +76,16 @@ describe("setting up", () => {
     await S.recLook();
     expect(calls[1]).toEqual({ cmd: "rec_cameras", args: { virtualToo: true } });
   });
+  it("looking by itself says what fails now, not what failed before", async () => {
+    answer = (cmd) => {
+      if (cmd === "rec_camera_start") throw "turn it on in System Settings";
+      return cmd === "rec_status" ? structuredClone(status) : [camera];
+    };
+    S.recPicks = [{ id: "usb-1", name: "front", format }];
+    S.recError = "macOS is asking you now";
+    await S.recLook(true);
+    expect(S.recError).toBe("turn it on in System Settings");
+  });
   it("looking by itself leaves an earlier failure said; asked to look, it does not", async () => {
     answer = (cmd) => (cmd === "rec_status" ? structuredClone(status) : [camera]);
     S.recPicks = [{ id: "usb-1", name: "front", format }];

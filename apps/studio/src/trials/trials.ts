@@ -121,6 +121,7 @@ export function range(k: number, n: number): [number, number] {
  *  it says "always".) */
 export function chance(a: Pick<Count, "worked" | "judged">, b: Pick<Count, "worked" | "judged">): number {
   const [n, m] = [a.judged, b.judged];
+  if (n === 0 || m === 0) return 1;
   // (equal ones differ in the last digits)
   const gap = Math.abs(a.worked / n - b.worked / m) - 1e-9;
   if (gap <= 0) return 1;

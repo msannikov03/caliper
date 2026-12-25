@@ -175,6 +175,9 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
       const plan = s.hwRunPlan;
       const offered = plan && plan.traj === s.traj && plan.status !== "refused" ? plan.id : null;
       const look = () => step(on, spent, get().hw, offered);
+      // (another run may have taken its place already: that one is looked at next)
+      const over = look();
+      if (over?.is === "ends") end(over.end);
       const what = look();
       if (what?.is === "begins") {
         // a run already under way when counting begins is not a whole try, and the
@@ -204,7 +207,7 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
       const run = s.hw?.jog?.run;
       const moving = !!run && (run.running || run.t > far);
       far = run?.t ?? 0;
-      const last = on ? shown()?.tries.slice(-1)[0] : undefined;
+      const last = on && on.run === run?.id ? shown()?.tries.slice(-1)[0] : undefined;
       if (last && speed !== undefined && moving && last.with.speeds.slice(-1)[0] !== speed) {
         changeLast((t) => ({ ...t, with: { ...t.with, speeds: [...t.with.speeds, speed] } }));
       }

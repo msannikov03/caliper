@@ -99,6 +99,7 @@ describe("what tries can say", () => {
   // against the sum over every outcome, at a thousand rates
   it("says how often, at most, equal ones end up this far apart", () => {
     const p = (a: number, n: number, b: number, m: number) => chance({ worked: a, judged: n }, { worked: b, judged: m });
+    expect([p(0, 0, 1, 1), p(1, 1, 0, 0), p(0, 0, 0, 0)]).toEqual([1, 1, 1]);
     expect(p(14, 20, 18, 20)).toBeCloseTo(0.26819, 4);
     expect(p(18, 20, 14, 20)).toBeCloseTo(0.26819, 4);
     expect(p(5, 20, 15, 20)).toBeCloseTo(0.00222, 4);

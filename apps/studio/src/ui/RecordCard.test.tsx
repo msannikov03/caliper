@@ -256,7 +256,7 @@ describe("RecordCard", () => {
   });
 
   describe("Replay", () => {
-    const E = { duration: 2, episode: { index: 1, task: "pick" } };
+    const E = { duration: 2, episode: { index: 1, task: "pick", dataset: 1 } };
     const run = { id: 3, t: 0, duration: 2, running: false, peak: 1, off: null };
     const arm = (p: object = {}) => ({ sessionId: 1, link: "arm", seen: true, jog: { run: null }, ...p });
     const number = () => host.querySelector<HTMLInputElement>('input[aria-label="episode to replay"]')!;

@@ -73,6 +73,9 @@ caliper            = { package = "caliper-robotics", path = "crates/caliper", ve
 
 # The video encoder is hundreds of times slower unoptimised: too slow even for
 # tests and debug builds.
+# (rav1e is generic over the pixel type, so much of it is compiled in here)
+[profile.dev.package.caliper-record]
+opt-level = 3
 [profile.dev.package.rav1e]
 opt-level = 3
 [profile.dev.package.v_frame]

@@ -194,9 +194,10 @@ pub(crate) fn quantiles_of(rows: &[Vec<f64>], width: usize, wanted: &[Quantile])
 }
 
 /// One quantile over several episodes from its value in each. The exact one
-/// cannot be had from those; LeRobot takes the outermost (the smallest up to
-/// the median, the largest above it), and so does this. `None` for no parts or
-/// parts of different widths.
+/// cannot be had from those. LeRobot 0.7 takes the outermost (the smallest up
+/// to the median, the largest above it), so that the range they span is never
+/// too narrow, and so does this; 0.4 took the mean weighted by frames. `None`
+/// for no parts or parts of different widths.
 pub(crate) fn aggregate_quantiles(q: &Quantile, parts: &[Vec<f64>]) -> Option<Vec<f64>> {
     let mut out = parts.first()?.clone();
     for part in &parts[1..] {

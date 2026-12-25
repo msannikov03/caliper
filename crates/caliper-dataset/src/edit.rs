@@ -18,9 +18,15 @@
 //! step 2 leaves at most a stray `.caliper-edit-tmp` sibling; a crash between
 //! steps 2 and 3 leaves the dataset at `.caliper-edit-old` (rename it back by
 //! hand); a crash between 3 and 4 leaves a stale `.caliper-edit-old` copy.
-//! Ops refuse to run while either sibling exists — the tmp sibling is claimed
-//! with an atomic `create_dir` (the cross-process edit lock), so a crashed
-//! edit is always surfaced and two concurrent edits cannot interleave.
+//! Ops refuse to run while either sibling exists, so a crashed edit is always
+//! surfaced.
+//!
+//! **One at a time**: an op holds the dataset from before it reads it until
+//! after the swap, against other edits and against a
+//! [`DatasetWriter`], in any process; while another has it, it is
+//! [`Error::Busy`]. (The lock is the file `.<name>.caliper-lock` beside the
+//! dataset. It stays there, empty, and means nothing by itself.) Programs that
+//! do not know of it, LeRobot among them, still have to be kept away by hand.
 //!
 //! # What the rewrite preserves — and what it doesn't
 //!
@@ -59,10 +65,14 @@
 //!   re-encoding and is refused. A dataset with one mp4 per episode therefore
 //!   cannot be merged.
 //!
-//! The video entries of `meta/stats.json` are kept as they are: this crate
-//! decodes no video. After a delete they still include the deleted pixels,
-//! which makes them approximate; so are the per-episode video stats of the two
-//! halves of a split and of a merged episode.
+//! No pixel is looked at either, so the numbers about them come from
+//! `meta/episodes`. When it has video stats for every remaining episode, those
+//! of `meta/stats.json` are made from them after a delete, and are exact;
+//! otherwise they stay and still include the deleted pixels. A split or a
+//! merge changes nothing about the pixels of the whole dataset. A merged
+//! episode has the stats of its two parts together; each half of a split has
+//! those of the whole episode, which is approximate, with its share of the
+//! count.
 //!
 //! # Timestamp semantics
 //!
@@ -83,12 +93,14 @@
 //! loads. Edit ops remap tag keys alongside episode renumbering.
 
 use crate::Error;
-use crate::fsops::{create_dirs, link_or_copy, rename, sync_dir, sync_file, with_suffix};
+use crate::fsops::{link_or_copy, publish, rename, sync_dir, sync_file, write_partial};
+use crate::lock::Lock;
 use crate::meta::{Info, format_chunk_file_path, format_video_path};
-use crate::reader::{DatasetReader, VideoSpan};
+use crate::reader::{DatasetReader, EpisodeData, VideoSpan};
+use crate::stats::FeatureStats;
 use crate::writer::{
     DatasetSpec, DatasetWriter, EpisodeTable, FeatureSpec, RESERVED_FEATURES, element_names,
-    height_width_channels, read_json_object, video_fact,
+    height_width_channels, orphan_name, read_json_object, video_fact,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -122,7 +134,9 @@ pub fn read_tags(root: impl AsRef<Path>) -> Result<BTreeMap<u64, Vec<String>>, E
 }
 
 /// Write the tags sidecar (episodes with an empty tag list are omitted).
-/// `root` must already be a dataset (`meta/` must exist).
+/// `root` must already be a dataset (`meta/` must exist). Works while the
+/// dataset is being recorded into; refused ([`Error::Busy`]) while an edit is
+/// rewriting it, which would lose them.
 pub fn write_tags(root: impl AsRef<Path>, tags: &BTreeMap<u64, Vec<String>>) -> Result<(), Error> {
     let meta = root.as_ref().join("meta");
     if !meta.is_dir() {
@@ -131,16 +145,21 @@ pub fn write_tags(root: impl AsRef<Path>, tags: &BTreeMap<u64, Vec<String>>) -> 
             root.as_ref().display()
         )));
     }
+    // The lock alone does not say who has it; an edit has this folder too.
+    let editing = siblings(&dataset_root(root.as_ref())?)?.0.exists();
+    let _lock = if editing {
+        Some(Lock::take(root.as_ref())?)
+    } else {
+        None
+    };
     let map: BTreeMap<String, &Vec<String>> = tags
         .iter()
         .filter(|(_, v)| !v.is_empty())
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-    fs::write(
-        root.as_ref().join(TAGS_FILE),
-        serde_json::to_string_pretty(&map)?,
-    )?;
-    Ok(())
+    let path = root.as_ref().join(TAGS_FILE);
+    write_partial(&path, serde_json::to_string_pretty(&map)?.as_bytes(), false)?;
+    Ok(publish(&path, false)?)
 }
 
 // ===== edit operations =====
@@ -154,6 +173,7 @@ pub fn write_tags(root: impl AsRef<Path>, tags: &BTreeMap<u64, Vec<String>>) -> 
 /// goes too; the [module docs](self) say what happens to videos in detail.
 pub fn delete_episodes(root: impl AsRef<Path>, episodes: &[usize]) -> Result<(), Error> {
     let root = dataset_root(root.as_ref())?;
+    let _lock = Lock::take(&root)?; // before anything is read
     let reader = DatasetReader::open(&root)?;
     let n = reader.total_episodes();
     if episodes.is_empty() {
@@ -194,6 +214,7 @@ pub fn delete_episodes(root: impl AsRef<Path>, episodes: &[usize]) -> Result<(),
 /// halves are two spans of the same mp4. Later episodes shift up by one.
 pub fn split_episode(root: impl AsRef<Path>, episode: usize, frame: usize) -> Result<(), Error> {
     let root = dataset_root(root.as_ref())?;
+    let _lock = Lock::take(&root)?; // before anything is read
     let reader = DatasetReader::open(&root)?;
     let n = reader.total_episodes();
     if episode >= n {
@@ -253,6 +274,7 @@ pub fn split_episode(root: impl AsRef<Path>, episode: usize, frame: usize) -> Re
 /// do); otherwise it is refused, saying which camera is in the way.
 pub fn merge_episodes(root: impl AsRef<Path>, first: usize, second: usize) -> Result<(), Error> {
     let root = dataset_root(root.as_ref())?;
+    let _lock = Lock::take(&root)?; // before anything is read
     let reader = DatasetReader::open(&root)?;
     let n = reader.total_episodes();
     if first >= n || second >= n {
@@ -326,6 +348,9 @@ impl Slice {
     fn new(episode: usize, range: Range<usize>) -> Self {
         Self { episode, range }
     }
+    fn len(&self) -> u64 {
+        self.range.len() as u64
+    }
     fn full(episode: usize, reader: &DatasetReader) -> Self {
         Self {
             episode,
@@ -352,6 +377,19 @@ fn dataset_root(root: &Path) -> Result<PathBuf, Error> {
         )));
     }
     Ok(canon)
+}
+
+/// Where an edit builds the new dataset, and where it puts the old one for the
+/// moment of the swap.
+fn siblings(root: &Path) -> Result<(PathBuf, PathBuf), Error> {
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::Format(format!("bad dataset path {}", root.display())))?;
+    Ok((
+        root.with_file_name(format!("{name}.caliper-edit-tmp")),
+        root.with_file_name(format!("{name}.caliper-edit-old")),
+    ))
 }
 
 /// How far apart, in seconds, two spans may be and still count as touching:
@@ -462,29 +500,22 @@ fn rewrite(
     let info = reader.info();
     let specs = feature_specs(info)?;
     check_videos_present(root, reader)?;
-    let name = root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| Error::Format(format!("bad dataset path {}", root.display())))?;
     let parent = root
         .parent()
         .ok_or_else(|| Error::Format(format!("dataset {} has no parent dir", root.display())))?;
-    let tmp = parent.join(format!("{name}.caliper-edit-tmp"));
-    let old = parent.join(format!("{name}.caliper-edit-old"));
+    let (tmp, old) = siblings(root)?;
     if old.exists() {
         return Err(Error::Edit(format!(
             "{} exists — leftover of a crashed edit; inspect/remove it first",
             old.display()
         )));
     }
-    // Claim the tmp sibling ATOMICALLY: `create_dir` fails if anything is
-    // already there, so this doubles as the cross-process edit lock (a bare
-    // existence probe would TOCTOU-race two concurrent Studio/CLI edits into
-    // building over each other's tmp tree).
+    // `create_dir` fails if anything is already there. Our lock says that it
+    // is nobody's any more, except where the filesystem has no locks: there
+    // this is what keeps two edits apart.
     if let Err(e) = fs::create_dir(&tmp) {
         return Err(Error::Edit(format!(
-            "cannot claim {} — leftover of a crashed edit, or another edit is running \
-             right now; inspect/remove it first ({e})",
+            "cannot claim {} — leftover of a crashed edit; inspect/remove it first ({e})",
             tmp.display()
         )));
     }
@@ -538,13 +569,29 @@ fn build_into(
     spec.chunks_size = info.chunks_size;
     let table = EpisodeTable::load(reader.root(), reader)?;
     let mut writer = DatasetWriter::replay(tmp, spec, reader, &table)?;
+    let video_stats = planned_video_stats(reader, &table, plan);
+    let frames: u64 = plan.iter().flat_map(|p| &p.slices).map(Slice::len).sum();
+    if frames < reader.episodes().iter().map(|e| e.length).sum() {
+        // Some are gone: what is said about all pixels must be about the rest.
+        let sources: Vec<usize> = plan
+            .iter()
+            .flat_map(|p| p.slices.iter().map(|s| s.episode))
+            .collect();
+        for (name, stats) in &video_stats {
+            let all: Vec<&FeatureStats> = stats.iter().collect();
+            writer.replace_video_stats(name, &FeatureStats::merged(&all), |q| {
+                table.quantile(name, q, &sources)
+            });
+        }
+    }
 
     let all_tasks = reader.tasks();
-    for planned in plan {
+    for (n, planned) in plan.iter().enumerate() {
         let mut frame_tasks: Vec<String> = Vec::new();
         // Timestamp of the last frame appended for THIS new episode, used to
         // rebase follow-on slices (merge) to continue at 1/fps cadence.
         let mut last_t: Option<f64> = None;
+        let mut regular = true;
         for (slice_no, slice) in planned.slices.iter().enumerate() {
             let ep = reader.read_episode(slice.episode)?;
             if slice.range.end > ep.len() {
@@ -558,14 +605,24 @@ fn build_into(
             // Rebase rule (see module docs): the first slice keeps its
             // timestamps unless it starts mid-episode (split's second half →
             // start at 0); later slices continue after the previous one.
+            // Where the source is regular, "after" is counted in frames: the
+            // stored times are rounded to f32, and shifting rounded times
+            // rounds twice, which 17 minutes into an episode is more than the
+            // 0.1 ms by which LeRobot lets a video frame be off.
             let base = ep.timestamps[slice.range.start];
+            let moved = (slice_no, slice.range.start) != (0, 0);
+            regular = regular && on_the_beat(&ep, fps);
             let offset = match (slice_no, slice.range.start) {
                 (0, 0) => 0.0,
                 (0, _) => -base,
                 _ => last_t.expect("previous slice appended frames") + 1.0 / f64::from(fps) - base,
             };
             for i in slice.range.clone() {
-                let t = ep.timestamps[i] + offset;
+                let t = if moved && regular {
+                    frame_tasks.len() as f64 / f64::from(fps)
+                } else {
+                    ep.timestamps[i] + offset
+                };
                 let mut values: Vec<(&str, &[f64])> = Vec::with_capacity(vector_names.len());
                 let mut rows: Vec<Vec<f64>> = Vec::with_capacity(vector_names.len());
                 for name in &vector_names {
@@ -616,6 +673,9 @@ fn build_into(
         for (name, span) in planned_videos(reader, planned) {
             writer.register_replay(&name, span);
         }
+        for (name, stats) in &video_stats {
+            writer.set_replay_stats(name, stats[n].clone());
+        }
         writer.save_episode_replay(&planned.tasks, &frame_tasks, planned.slices[0].episode)?;
     }
     writer.finalize()?;
@@ -623,6 +683,54 @@ fn build_into(
     write_info(tmp, reader)?;
     write_tags(tmp, tags)?;
     Ok(())
+}
+
+/// True if every frame of the episode is where its number puts it, `i / fps`,
+/// up to LeRobot's tolerance and the f32 it is stored as.
+fn on_the_beat(ep: &EpisodeData, fps: u32) -> bool {
+    ep.timestamps.iter().enumerate().all(|(i, t)| {
+        let at = i as f64 / f64::from(fps);
+        (t - at).abs() <= TOUCH_S.max(at * f64::from(f32::EPSILON))
+    })
+}
+
+/// Per camera, the pixel stats of each planned episode, made from those the
+/// episode table has for the episodes it comes from. A camera for which one of
+/// them is missing is left out: its rows keep what they have.
+fn planned_video_stats(
+    reader: &DatasetReader,
+    table: &EpisodeTable,
+    plan: &[PlannedEpisode],
+) -> BTreeMap<String, Vec<FeatureStats>> {
+    let mut out = BTreeMap::new();
+    for (name, f) in &reader.info().features {
+        if f.dtype != "video" {
+            continue;
+        }
+        let source = table.stats_by_episode(name);
+        let of_slice = |s: &Slice| {
+            let mut stats = source.get(s.episode)?.clone()?;
+            let whole = reader.episodes()[s.episode].length;
+            if s.len() < whole {
+                for n in &mut stats.count {
+                    let upto = |frame: usize| *n * frame as u64 / whole;
+                    *n = (upto(s.range.end) - upto(s.range.start)).max(1);
+                }
+            }
+            Some(stats)
+        };
+        let of_episode = |p: &PlannedEpisode| {
+            let parts: Vec<FeatureStats> = p.slices.iter().map(of_slice).collect::<Option<_>>()?;
+            Some(match &parts[..] {
+                [one] => one.clone(), // to the last bit
+                _ => FeatureStats::merged(&parts.iter().collect::<Vec<_>>()),
+            })
+        };
+        if let Some(stats) = plan.iter().map(of_episode).collect::<Option<_>>() {
+            out.insert(name.clone(), stats);
+        }
+    }
+    out
 }
 
 /// Per camera, the stretch of video the planned episode covers.
@@ -714,7 +822,7 @@ fn carry_over(
         "episodes",
         "caliper_tags.json",
     ];
-    create_dirs(&tmp.join("meta"), false)?;
+    fs::create_dir_all(tmp.join("meta"))?;
     for entry in fs::read_dir(root.join("meta"))? {
         let entry = entry?;
         let name = entry.file_name();
@@ -740,7 +848,7 @@ fn carry_over(
 /// Copy the files under `src` that are not in `used`. A parquet file among
 /// them would be loaded by LeRobot as part of the dataset, so it is renamed.
 fn copy_leftovers(src: &Path, dst: &Path, used: &HashSet<PathBuf>) -> Result<(), Error> {
-    create_dirs(dst, false)?;
+    fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let (from, to) = (entry.path(), dst.join(entry.file_name()));
@@ -748,7 +856,7 @@ fn copy_leftovers(src: &Path, dst: &Path, used: &HashSet<PathBuf>) -> Result<(),
             copy_leftovers(&from, &to, used)?;
         } else if !used.contains(&from) {
             let to = if from.extension().is_some_and(|e| e == "parquet") {
-                with_suffix(&to, ".orphan")
+                dst.join(orphan_name(&from, &[src, dst]))
             } else {
                 to
             };

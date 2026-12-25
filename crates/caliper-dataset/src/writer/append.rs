@@ -5,7 +5,8 @@ use super::{
     DatasetSpec, DatasetWriter, FeatureKind, FeatureSpec, ImageFrame, Prior, RESERVED_FEATURES,
     VideoTotal, decode_png_stats, flat_json_numbers, fold_image_stats, read_json_object, validate,
 };
-use crate::fsops::{self, with_suffix};
+use crate::fsops;
+use crate::lock::Lock;
 use crate::meta::{
     DEFAULT_EPISODES_PATH, FeatureInfo, format_chunk_file_path, format_video_path, next_chunk_file,
 };
@@ -20,6 +21,7 @@ use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
@@ -39,13 +41,26 @@ impl DatasetWriter {
     /// and files under `meta/` this crate does not know stay. Until the first
     /// episode is saved the folder is left exactly as it was found.
     ///
+    /// One thing it does finish: a run killed after its last episode was in
+    /// place and before `meta/` said so. Readers of this crate count such an
+    /// episode, LeRobot does not. `meta/stats.json` and `meta/info.json` are
+    /// brought up to date, and it and they are on the disk when this returns.
+    ///
     /// Data files and mp4s a killed run left behind stay where they are and
     /// their file numbers are not used again; see
     /// [`set_aside_orphans`](Self::set_aside_orphans) for the one kind LeRobot
     /// trips over.
+    ///
+    /// While something else records into the dataset or edits it, this is
+    /// [`Error::Busy`]; it holds the dataset the same way itself, see
+    /// [`create`](Self::create).
     pub fn append(root: impl AsRef<Path>, spec: DatasetSpec) -> Result<Self, Error> {
         validate(&spec, false)?;
         let root = root.as_ref().to_path_buf();
+        if !root.is_dir() {
+            return Err(Error::Format(format!("there is no {}", root.display())));
+        }
+        let lock = Lock::take(&root)?; // before anything is read
         let reader = DatasetReader::open(&root)?;
         let info_json = read_json_object(&root.join("meta/info.json"))?;
         let differences = differences(&spec, &reader, &info_json);
@@ -58,6 +73,7 @@ impl DatasetWriter {
             )));
         }
         check_numbering(&reader)?;
+        check_templates(&reader)?;
 
         let info = reader.info();
         let spec = DatasetSpec {
@@ -75,11 +91,12 @@ impl DatasetWriter {
             .iter()
             .map(|e| (e.data_chunk_index, e.data_file_index))
             .max();
-        let mut writer = Self::start(root, spec, prior);
+        let episode_file = table.next_file(info.chunks_size)?;
+        let mut writer = Self::start(root, spec, prior, Some(lock));
         (writer.next_chunk, writer.next_file) = last_data.map_or((0, 0), |(chunk, file)| {
             next_chunk_file(chunk, file, info.chunks_size)
         });
-        writer.episode_file = table.next_file(info.chunks_size)?;
+        writer.episode_file = episode_file;
         writer.data_path = info.data_path.clone();
         if let Some(template) = &info.video_path {
             writer.video_path = template.clone();
@@ -92,8 +109,47 @@ impl DatasetWriter {
             .then_some(writer.tasks.len());
         writer.video_totals = video_totals;
         writer.published = Some(info.total_episodes);
-        writer.dirty = false;
+        if (info.total_episodes as usize) < reader.total_episodes() {
+            writer.finish_interrupted(&reader).map_err(|e| {
+                Error::Format(format!(
+                    "the last recording into {} was cut off before its end was noted, and this \
+                     could not be done now: {e}",
+                    writer.root.display()
+                ))
+            })?;
+        }
         Ok(writer)
+    }
+
+    /// `info.json` counts fewer episodes than are there: do what the commit
+    /// that was cut off still had to do, whether or not this writer will save
+    /// anything.
+    fn finish_interrupted(&mut self, reader: &DatasetReader) -> Result<(), Error> {
+        let counted = reader.info().total_episodes as usize;
+        let mut files = Vec::new();
+        for (i, e) in reader.episodes().iter().enumerate().skip(counted) {
+            // It is about to be vouched for.
+            reader
+                .read_episode(i)
+                .map_err(|e| Error::Format(format!("episode {i} does not read: {e}")))?;
+            let (chunk, file) = (e.data_chunk_index, e.data_file_index);
+            files.push(
+                self.root
+                    .join(format_chunk_file_path(&self.data_path, chunk, file)?),
+            );
+            files.extend(self.video_files(&e.videos)?);
+        }
+        files.extend(episode_files(&self.root)?);
+        files.push(self.root.join("meta/tasks.parquet"));
+        for path in files.iter().filter(|p| p.is_file()) {
+            self.sync_path(path)?;
+        }
+        let chosen = std::mem::replace(&mut self.commit_every_episode, true);
+        let done = self
+            .stage_counts()
+            .and_then(|(stats, info)| self.publish_counts(&stats, &info));
+        self.commit_every_episode = chosen;
+        done
     }
 
     /// The first free `(chunk_index, file_index)` for a new mp4 of the video
@@ -150,14 +206,10 @@ impl DatasetWriter {
             if used.contains(&path) {
                 continue;
             }
-            let mut target = with_suffix(&path, ".orphan");
-            let mut n = 2;
-            while fs::symlink_metadata(&target).is_ok() {
-                target = with_suffix(&path, &format!(".orphan-{n}"));
-                n += 1;
-            }
+            let dir = fsops::parent(&path);
+            let target = dir.join(orphan_name(&path, &[dir]));
             fsops::rename(&path, &target)?;
-            fsops::sync_dir(fsops::parent(&target))?;
+            fsops::sync_dir(dir)?;
             moved.push(target);
         }
         Ok(moved)
@@ -175,6 +227,15 @@ impl DatasetWriter {
                 next_chunk_file(self.next_chunk, self.next_file, self.spec.chunks_size);
         }
     }
+}
+
+/// What a data file that no episode points at is called, so that LeRobot does
+/// not load it: `<name>.orphan`, or a number after that where one of `dirs`
+/// has it already.
+pub(crate) fn orphan_name(path: &Path, dirs: &[&Path]) -> OsString {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".orphan");
+    fsops::free_name(&name, dirs)
 }
 
 /// True if `path`, or a file named after it (`file-003.parquet.partial`,
@@ -445,6 +506,37 @@ fn check_numbering(reader: &DatasetReader) -> Result<(), Error> {
     Ok(())
 }
 
+/// New files are numbered after the ones that are there, so the paths in
+/// `info.json` must be different for different numbers, and for each camera.
+fn check_templates(reader: &DatasetReader) -> Result<(), Error> {
+    const NUMBERS: [(u64, u64); 3] = [(0, 0), (0, 1), (1, 0)];
+    let info = reader.info();
+    let check = |key: &str, template: &str, paths: Vec<String>| {
+        let different: BTreeSet<&String> = paths.iter().collect();
+        if different.len() == paths.len() {
+            return Ok(());
+        }
+        Err(Error::Format(format!(
+            "info.json's {key} is '{template}', which names the same file for different chunk and \
+             file numbers or cameras, so there is no place for new episodes"
+        )))
+    };
+    let data = NUMBERS
+        .iter()
+        .map(|&(chunk, file)| format_chunk_file_path(&info.data_path, chunk, file))
+        .collect::<Result<_, _>>()?;
+    check("data_path", &info.data_path, data)?;
+    let cameras = || info.features.iter().filter(|(_, f)| f.dtype == "video");
+    if let Some(template) = &info.video_path {
+        let videos = cameras()
+            .flat_map(|(name, _)| NUMBERS.map(|(chunk, file)| (name, chunk, file)))
+            .map(|(name, chunk, file)| format_video_path(template, name, chunk, file))
+            .collect::<Result<_, _>>()?;
+        check("video_path", template, videos)?;
+    }
+    Ok(())
+}
+
 // ===== what the writer has to know of it =====
 
 /// `meta/episodes`, file by file, without the rows of an unfinished commit.
@@ -525,52 +617,86 @@ impl EpisodeTable {
         Ok(next)
     }
 
+    /// The numbers of column `name` for every episode, in episode order;
+    /// `None` where there are none.
+    fn cells(&self, name: &str) -> Vec<Option<Vec<f64>>> {
+        let mut out = BTreeMap::new();
+        for (_, rows) in &self.files {
+            let Ok(index) = episode_index(rows) else {
+                continue; // `load` has seen to it that there is one
+            };
+            let column = rows.column_by_name(name);
+            for i in 0..rows.num_rows() {
+                out.insert(index.value(i), column.and_then(|c| flat_numbers(c, i)));
+            }
+        }
+        out.into_values().collect()
+    }
+
     /// The numbers of column `name` for every episode, in episode order.
     /// `None` when one of them is not there.
     fn numbers(&self, name: &str) -> Option<Vec<Vec<f64>>> {
-        let mut out = BTreeMap::new();
-        for (_, rows) in &self.files {
-            let index = episode_index(rows).ok()?;
-            let column = rows.column_by_name(name);
-            for i in 0..rows.num_rows() {
-                out.insert(index.value(i), flat_numbers(column?, i)?);
-            }
-        }
-        Some(out.into_values().collect())
+        self.cells(name).into_iter().collect()
     }
 
     /// The `stats/{feature}/*` columns, one entry per episode; `None` unless
     /// every episode has all five.
     fn stats(&self, feature: &str) -> Option<Vec<FeatureStats>> {
-        let get = |stat: &str| self.numbers(&format!("stats/{feature}/{stat}"));
+        let all: Vec<FeatureStats> = self
+            .stats_by_episode(feature)
+            .into_iter()
+            .collect::<Option<_>>()?;
+        (!all.is_empty()).then_some(all)
+    }
+
+    /// The `stats/{feature}/*` columns, one entry per episode; `None` where
+    /// one of the five is missing or makes no sense.
+    pub(crate) fn stats_by_episode(&self, feature: &str) -> Vec<Option<FeatureStats>> {
+        let get = |stat: &str| self.cells(&format!("stats/{feature}/{stat}"));
         let (min, max, mean, std, count) = (
-            get("min")?,
-            get("max")?,
-            get("mean")?,
-            get("std")?,
-            get("count")?,
+            get("min"),
+            get("max"),
+            get("mean"),
+            get("std"),
+            get("count"),
         );
-        let mut out = Vec::with_capacity(min.len());
-        for ((((min, max), mean), std), count) in
-            min.into_iter().zip(max).zip(mean).zip(std).zip(count)
-        {
+        let columns = min.into_iter().zip(max).zip(mean).zip(std).zip(count);
+        let one = |((((min, max), mean), std), count)| {
+            let (min, max, mean, std, count): (Vec<f64>, _, _, _, Vec<f64>) =
+                (min?, max?, mean?, std?, count?);
             let width = min.len();
+            let odd = |v: &Vec<f64>| v.len() != width;
             if width == 0
-                || [&max, &mean, &std].iter().any(|v| v.len() != width)
+                || [&max, &mean, &std].into_iter().any(odd)
                 || count.is_empty()
                 || count.iter().any(|&c| c < 1.0)
             {
                 return None;
             }
-            out.push(FeatureStats {
+            Some(FeatureStats {
                 min,
                 max,
                 mean,
                 std,
                 count: count.into_iter().map(|c| c as u64).collect(),
-            });
-        }
-        (!out.is_empty()).then_some(out)
+            })
+        };
+        columns.map(one).collect()
+    }
+
+    /// One quantile of `feature` over the episodes `which`, if all have it.
+    pub(crate) fn quantile(
+        &self,
+        feature: &str,
+        q: &Quantile,
+        which: &[usize],
+    ) -> Option<Vec<f64>> {
+        let cells = self.cells(&format!("stats/{feature}/{}", q.key));
+        let parts: Vec<Vec<f64>> = which
+            .iter()
+            .map(|&e| cells.get(e)?.clone())
+            .collect::<Option<_>>()?;
+        aggregate_quantiles(q, &parts)
     }
 
     /// All rows as one table in episode order, for an edit to take columns
@@ -643,16 +769,21 @@ pub(super) fn read_stats_json(root: &Path) -> Result<Map<String, Value>, Error> 
     }
 }
 
-/// How many episodes `meta/stats.json` speaks for. It is written after the
-/// episode table, so a kill between the two leaves it one commit behind.
+/// How many episodes `meta/stats.json` speaks for. It is written between the
+/// episode table and `info.json`, so where those two agree it is all of them,
+/// and after a commit that was cut off there it says itself how far it goes.
+/// (Only then: LeRobot's merged datasets give the highest episode number of
+/// one of the parts.)
 fn episodes_in_stats(stats_json: &Map<String, Value>, reader: &DatasetReader) -> usize {
+    let there = reader.total_episodes();
+    let counted = (reader.info().total_episodes as usize).min(there);
     stats_json
         .get("episode_index")
         .and_then(|e| e.get("max"))
         .and_then(flat_json_numbers)
         .and_then(|v| v.first().map(|&last| last as usize + 1))
-        .unwrap_or(reader.info().total_episodes as usize)
-        .min(reader.total_episodes())
+        .unwrap_or(counted)
+        .clamp(counted, there)
 }
 
 fn load_prior(

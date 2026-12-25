@@ -219,7 +219,9 @@ fn lerobot_reads_what_we_append_to_and_edit() {
     w.set_commit_every_episode(true);
     let mut eps = vec![record(&mut w, &root, 6), record(&mut w, &root, 4)];
     std::mem::forget(w); // killed between two episodes
-    sets.keep(&root, "ours-killed", &eps);
+    let killed = sets.keep(&root, "ours-killed", &eps);
+    let root = base.join("ours-resumed"); // (a writer never dropped keeps its own)
+    copy_tree(&killed, &root);
     for session in 0..2 {
         let mut w = DatasetWriter::append(&root, spec()).unwrap();
         w.set_commit_every_episode(session == 0);
@@ -230,7 +232,11 @@ fn lerobot_reads_what_we_append_to_and_edit() {
     }
 
     // ===== edits =====
+    // (what a failed save left has the first file's number, so the new files
+    // begin at another)
+    fs::write(root.join("data/chunk-000/file-000.parquet.partial"), "half").unwrap();
     delete_episodes(&root, &[1]).unwrap();
+    assert!(!root.join("data/chunk-000/file-000.parquet").exists());
     eps.remove(1);
     sets.keep(&root, "ours-deleted", &eps);
     split_episode(&root, 1, 2).unwrap();

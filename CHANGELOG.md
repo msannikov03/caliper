@@ -41,6 +41,14 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   otherwise mix in). Checked by reading every frame and picture back with
   LeRobot 0.4.4 and 0.7.0.
 - `caliper-dataset`: `EpisodeMeta::videos`, where in which mp4 each episode is.
+- `caliper-dataset`: a dataset can be recorded into or edited by one program at a
+  time. While a `DatasetWriter` has it open, or an edit is at work, others are
+  refused (`Error::Busy`) and nothing is changed; before, an edit could swap an
+  older copy in over an episode saved meanwhile. The lock goes when the process
+  does, and leaves an empty file `.<name>.caliper-lock` beside the dataset.
+  Reading is always free, and so is tagging while a recording goes on.
+- `caliper-dataset`: `DatasetWriter::publish` and `Error::Unpublished`, for an
+  episode that is in the dataset while `meta/` could not be brought up to date.
 - Deleting, splitting and merging episodes works on datasets with video, without
   re-encoding and without copying the videos. A merge that would need encoding
   (the episodes are not next to each other in the same mp4) is refused with the
@@ -238,6 +246,13 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   the steps leaves no state that LeRobot misreads. The episode's mp4s must be
   finished when `save_episode` is called; it refuses otherwise and keeps the
   frames.
+- `caliper-dataset`: when `save_episode` fails (a full disk, say), the episode is
+  not in the dataset, will not turn up later, and its frames are still held to
+  save again; or the error is `Error::Unpublished` and it is in. Before, some
+  failures lost the frames, and others brought the episode in with a later save.
+- `caliper-dataset`: closing a dataset is refused when an episode has no pixel
+  stats for a camera and no whole-dataset numbers cover it; it used to be left
+  out of `meta/stats.json` without a word.
 - `caliper-dataset`: reading an episode decodes only the part of the data file it
   lies in.
 - Studio arm: a joint a plan does not drive (e.g. the gripper in a Motion
@@ -420,6 +435,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   older dataset converts it.
 - `caliper-dataset`: editing a dataset no longer drops what a killed recording
   left under `data/`; it used to go with the original folder.
+- `caliper-dataset`: deleting episodes takes their pixels out of the cameras'
+  numbers in `meta/stats.json`, when `meta/episodes` has such numbers for all
+  the others.
+- `caliper-dataset`: merging or splitting an episode more than 17 minutes long
+  could move timestamps by over 0.1 ms, and LeRobot then refuses the frame.
 
 - Studio arm (from a Gemini review of #69–#74):
   - A plan's load with a joint it does not drive is refused when the arm has

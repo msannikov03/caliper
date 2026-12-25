@@ -798,6 +798,48 @@ fn killed_between_the_episode_and_its_clean_up_it_is_not_saved_twice() {
     assert_eq!(left(), (vec![1, 2], 2));
 }
 
+/// `info.json` counts the episodes, and is written last. What happens when that
+/// alone fails is shown with a file that must not be replaced.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_episode_that_is_saved_but_not_yet_counted_is_not_called_failed() {
+    let root = folder("uncounted").join("set");
+    let info = root.join("meta/info.json");
+    let flag = |f: &str| {
+        let done = std::process::Command::new("chflags")
+            .arg(f)
+            .arg(&info)
+            .status();
+        assert!(done.unwrap().success());
+    };
+    let r = Recorder::open(config(&root, &[])).unwrap();
+    {
+        let _rig = Rig::new(&r, &[]);
+        let take = record(&r, "pick", 0.3);
+        r.keep(take.id, false).unwrap();
+        saved(&r, take.id);
+        flag("uchg");
+        let take = record(&r, "pick", 0.3);
+        r.keep(take.id, false).unwrap();
+        wait("the second", || {
+            !r.takes().iter().any(|t| t.state == State::Saving)
+        });
+        flag("nouchg");
+        assert_eq!(r.takes()[1].state, State::Saved { episode: 1 });
+        assert_eq!((r.episodes(), takes_on_disk(&root)), (2, 1));
+    }
+    let behind = std::fs::read(&info).unwrap();
+    r.close().unwrap();
+    check_whole(&root);
+    // the same, but killed there: the next opening counts it, once
+    std::fs::write(&info, behind).unwrap();
+    let r = Recorder::open(config(&root, &[])).unwrap();
+    assert_eq!((r.takes().len(), r.episodes()), (0, 2));
+    assert_eq!(takes_on_disk(&root), 0);
+    r.close().unwrap();
+    check_whole(&root);
+}
+
 /// A volume with next to no room: `CALIPER_SMALL_DISK` names its folder.
 ///
 /// macOS: `hdiutil create -size 4m -fs HFS+ -volname small small.dmg &&

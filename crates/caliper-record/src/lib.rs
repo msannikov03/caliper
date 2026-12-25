@@ -19,6 +19,7 @@
 //! cameras' threads, then `start`, `stop`, `keep` or `discard`.
 
 pub mod align;
+pub mod drivers;
 pub mod encode;
 pub mod live;
 mod mp4;

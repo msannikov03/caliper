@@ -42,6 +42,7 @@ pub(crate) struct PilotState {
 
 struct Open {
     checkpoint: Checkpoint,
+    print: String,
     _pilot: Pilot,
     feed: PolicyFeed,
     /// The arm session that has it.
@@ -107,6 +108,7 @@ pub struct CameraDto {
 #[serde(rename_all = "camelCase")]
 pub struct LookDto {
     dir: String,
+    name: String,
     kind: String,
     chunk: usize,
     steps: usize,
@@ -181,6 +183,33 @@ pub struct TermsReq {
 
 // ===== what they do =====
 
+/// What a checkpoint is called, for people and for datasets: never where it is, which may
+/// tell of its owner. `act_pick/checkpoints/last/pretrained_model` is `act_pick/last`, a
+/// model in the Hub's cache its name there.
+fn name_of(dir: &Path) -> String {
+    let parts: Vec<_> = dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    if let Some(hub) = parts.iter().rev().find_map(|p| p.strip_prefix("models--")) {
+        return hub.replace("--", "/");
+    }
+    let mut parts = &parts[..];
+    if let [rest @ .., last] = parts
+        && last == "pretrained_model"
+    {
+        parts = rest;
+    }
+    match parts {
+        [.., run, at, step] if at == "checkpoints" => format!("{run}/{step}"),
+        [.., last] => last.to_string(),
+        [] => "policy".into(),
+    }
+}
+
 pub(crate) fn look(dir: &Path) -> Result<LookDto, String> {
     let c = checkpoint::open(dir).map_err(|e| e.to_string())?;
     let (units, units_sure) = match fit::units(&c) {
@@ -190,6 +219,7 @@ pub(crate) fn look(dir: &Path) -> Result<LookDto, String> {
     };
     Ok(LookDto {
         dir: dir.display().to_string(),
+        name: name_of(dir),
         kind: c.kind,
         chunk: c.chunk,
         steps: c.steps,
@@ -293,6 +323,7 @@ pub(crate) fn load(st: &AppState, dir: &Path, python: &Path) -> Result<ReadyDto,
     }
     *open = Some(Open {
         checkpoint: c,
+        print: print.clone(),
         _pilot: pilot,
         feed,
         given: None,
@@ -331,10 +362,11 @@ pub(crate) fn set_terms(
         let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
         guard.clone().ok_or("no robot loaded")?
     };
-    let (c, feed, given) = {
+    let (c, print, feed, given) = {
         let open = lock(&st.pilot.open);
         let o = open.as_ref().ok_or("load the policy first")?;
-        (o.checkpoint.clone(), o.feed.clone(), o.given)
+        let (c, print) = (o.checkpoint.clone(), o.print.clone());
+        (c, print, o.feed.clone(), o.given)
     };
     let found = findings(st, &c, Some(session), Some(req.units), &req.cameras);
     if let Some(f) = found.iter().find(|f| f.severity == "error") {
@@ -344,10 +376,19 @@ pub(crate) fn set_terms(
         return Err("that is no rate, or no depth".into());
     }
     let rules = ArmRules::with(&model, -req.floor_mm / 1000.0, "policy")?;
+    let steps = req.steps.clamp(1, c.chunk);
     feed.set_terms(Terms {
         body: req.units.mode(),
         fps: req.fps,
-        steps: req.steps.clamp(1, c.chunk),
+        steps,
+        who: serde_json::json!({
+            "by": "policy",
+            "name": name_of(&c.dir),
+            "fingerprint": print,
+            "units": req.units,
+            "fps": req.fps,
+            "steps": steps,
+        }),
         task: req.task,
         looks: looks(st, &c, &req.cameras)?,
         rules,
@@ -605,6 +646,29 @@ mod tests {
         assert_eq!(at(1), 0.0);
         assert_eq!(at(0), 0.0);
         assert!(preview(1.0, None).cut.is_none());
+    }
+
+    #[test]
+    fn a_checkpoint_is_named_without_saying_where_it_is() {
+        let names = [
+            (
+                "/Users/me/out/act_pick/checkpoints/last/pretrained_model",
+                "act_pick/last",
+            ),
+            (
+                "/Users/me/out/act_pick/checkpoints/020000",
+                "act_pick/020000",
+            ),
+            ("/Users/me/smolvla_base", "smolvla_base"),
+            (
+                "/Users/me/.cache/huggingface/hub/models--lerobot--act_cube/snapshots/0ab1",
+                "lerobot/act_cube",
+            ),
+            ("/", "policy"),
+        ];
+        for (dir, name) in names {
+            assert_eq!(name_of(Path::new(dir)), name);
+        }
     }
 
     #[test]

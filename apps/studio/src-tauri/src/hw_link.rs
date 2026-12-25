@@ -1244,6 +1244,16 @@ impl LinkState {
             0.0
         };
         let (safe, verdict) = g.monitor.propose(&goal, step);
+        if let Some(tap) = &self.recording {
+            // (the goal that follows is this one's)
+            tap.driver(&match self.source {
+                _ if !g.jog.following() => {
+                    serde_json::json!({ "by": if g.jog.running() { "plan" } else { "jog" } })
+                }
+                Source::Leader => serde_json::json!({ "by": "leader" }),
+                Source::Policy => self.policy.as_ref().map_or_else(Default::default, |p| p.who()),
+            });
+        }
         match b.command_limited(&safe, asked.as_ref().unwrap_or(&goal)) {
             Ok(()) => g.monitor.commit(&safe, &verdict),
             Err(e) => {
@@ -2525,6 +2535,7 @@ mod tests {
 
     // ===== a policy =====
 
+    use crate::hw::Tap;
     use crate::pilot::{Asker, Brain, Terms};
     use caliper_policy::host::{Chunk, Picture};
     use std::sync::{Arc, Mutex};
@@ -2576,6 +2587,7 @@ mod tests {
             fps: 30.0,
             steps: usize::MAX,
             task: "pick".into(),
+            who: serde_json::json!({ "by": "policy", "fingerprint": "ab12" }),
             looks: Vec::new(),
             rules,
         };
@@ -2746,6 +2758,68 @@ mod tests {
             follow_dto(&l).matched,
             "a late press of Run changes nothing"
         );
+    }
+
+    // What is recorded of a policy that a person takes over from says whose each row is.
+    #[test]
+    fn a_take_says_where_the_leader_took_over() {
+        let root = std::env::temp_dir().join(format!("caliper-took-over-{}", std::process::id()));
+        let recorder = caliper_record::Recorder::open(caliper_record::Config {
+            root: root.join("set"),
+            fps: 30,
+            robot_type: "arm".into(),
+            joints: (0..6).map(|i| format!("j{i}")).collect(),
+            cameras: Vec::new(),
+            same: serde_json::json!({}),
+            notes: serde_json::json!({}),
+            limits: Default::default(),
+        })
+        .unwrap();
+        let (_, mut l, mut asker, _) = policy_link(|s| Ok(pans(s, 20.0)));
+        let feed = LeaderFeed::by_hand();
+        let lead = Some(crate::hw::Lead(feed.clone()));
+        ok(&mut l, HwRequest::Leader { feed: lead });
+        let Link::Arm(b) = l.link() else {
+            unreachable!()
+        };
+        let tap = Some(Tap(
+            recorder.arm(),
+            crate::rec::calibration_of(b).unwrap(),
+        ));
+        ok(&mut l, HwRequest::Record { tap });
+        // (the recorder's clock is the real one)
+        let mut hold = |l: &mut LinkState, who: u64, leader: bool| {
+            let here = units(l);
+            for k in 0..60 {
+                feed.put(heard(), leads(here));
+                if k % 10 == 0 {
+                    let pressed = if leader {
+                        follow(l, who)
+                    } else {
+                        run_policy(l, who)
+                    };
+                    pressed.unwrap();
+                }
+                tick(l, 1);
+                asker.turn();
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        };
+        hold(&mut l, 1, false);
+        let id = recorder.start("pick").unwrap();
+        hold(&mut l, 1, false);
+        hold(&mut l, 2, true);
+        recorder.stop().unwrap();
+        recorder.keep(id, true).unwrap();
+        recorder.close().unwrap();
+        let said = caliper_record::drivers::read(&root.join("set")).unwrap();
+        let said: Vec<_> = said[0].drivers.iter().collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!((said[0].row, &said[0].driver["fingerprint"]), (0, &"ab12".into()));
+        assert_eq!(said[1].driver, serde_json::json!({ "by": "leader" }));
+        // (half of about a second)
+        assert!((8..25).contains(&said[1].row), "{said:?}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

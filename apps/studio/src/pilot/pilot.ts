@@ -24,6 +24,8 @@ export type PilotUnits = "degrees" | "hundred";
 /** What a checkpoint says of itself. */
 export interface PilotLook {
   dir: string;
+  /** Without saying where it is. */
+  name: string;
   kind: string;
   /** actions in one answer, and how many of them it was made to play */
   chunk: number;

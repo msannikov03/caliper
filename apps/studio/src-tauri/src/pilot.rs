@@ -71,6 +71,8 @@ pub(crate) struct Terms {
     /// How many of a chunk's actions are played before it looks again.
     pub(crate) steps: usize,
     pub(crate) task: String,
+    /// What a dataset recorded with it says of who drove.
+    pub(crate) who: serde_json::Value,
     pub(crate) looks: Vec<Look>,
     /// Where the arm may go.
     pub(crate) rules: ArmRules,
@@ -208,6 +210,13 @@ impl PolicyFeed {
     /// Its actions a second.
     pub(crate) fn fps(&self) -> Option<f64> {
         lock(&self.live).terms.as_ref().map(|t| t.fps)
+    }
+
+    /// For a dataset: what drives the arm now.
+    pub(crate) fn who(&self) -> serde_json::Value {
+        let l = lock(&self.live);
+        let terms = l.hold.as_ref().map(|h| &h.terms).or(l.terms.as_ref());
+        terms.map_or(serde_json::Value::Null, |t| t.who.clone())
     }
 
     pub(crate) fn saw(&self, seen: Seen) {

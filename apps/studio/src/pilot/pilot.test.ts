@@ -20,6 +20,7 @@ import {
 const format = { width: 640, height: 480, fps: 30 };
 const LOOK: PilotLook = {
   dir: "/p/act",
+  name: "act",
   kind: "act",
   chunk: 100,
   steps: 100,

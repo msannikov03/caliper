@@ -333,7 +333,7 @@ function Policy() {
     <>
       <div className="policy-row">
         <span className="policy-dir mono" title={look?.dir}>
-          {look ? baseName(look.dir) : "a folder with a trained LeRobot policy"}
+          {look ? look.name : "a folder with a trained LeRobot policy"}
         </span>
         <button className="btn small" disabled={loading || ready !== null} title={ready ? "take this one off first" : undefined} onClick={() => void choose()}>
           Choose…

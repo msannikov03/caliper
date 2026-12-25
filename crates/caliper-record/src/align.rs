@@ -16,6 +16,7 @@
 //! take bad, by its name.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// A moment, in nanoseconds of the session's clock.
 pub type Stamp = u64;
@@ -59,6 +60,8 @@ pub struct Picture {
 pub struct Events {
     pub readings: Vec<Reading>,
     pub goals: Vec<Goal>,
+    /// From the goal with this index on, who asked for them.
+    pub drivers: Vec<(usize, Value)>,
     /// One list per camera.
     pub pictures: Vec<Vec<Picture>>,
 }

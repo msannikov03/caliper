@@ -972,6 +972,12 @@ impl Jog {
         self.press.is_some()
     }
 
+    /// Whether what is held is a plan's run.
+    pub fn running(&self) -> bool {
+        let run = |p: &Press| matches!(p.motion, Motion::Run(_));
+        self.press.as_ref().is_some_and(run)
+    }
+
     /// The joint and direction held, if any.
     pub fn jogging(&self) -> Option<(usize, i8)> {
         match self.press.as_ref()?.motion {

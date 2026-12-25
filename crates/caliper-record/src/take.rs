@@ -20,6 +20,7 @@ use crate::align::{Events, Fault, Goal, Limits, Picture, Reading, SECOND, Stamp}
 use crate::live::Beginning;
 use crate::session::Session;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -76,6 +77,9 @@ enum Line {
         sent: Stamp,
         action: Vec<f32>,
         requested: Vec<f32>,
+    },
+    Driver {
+        driver: Value,
     },
     Picture {
         cam: usize,
@@ -166,7 +170,10 @@ impl TakeWriter {
     /// It begins now, with the goal the arm holds.
     pub(crate) fn begin(&mut self, b: &Beginning) -> std::io::Result<()> {
         self.info.start = b.at;
-        b.held.as_ref().map_or(Ok(()), |g| self.goal(g))
+        if !b.held.driver.is_null() {
+            self.driver(&b.held.driver)?;
+        }
+        b.held.goal.as_ref().map_or(Ok(()), |g| self.goal(g))
     }
 
     pub(crate) fn fault(&mut self, f: Fault) {
@@ -211,6 +218,12 @@ impl TakeWriter {
             sent: g.sent,
             action: g.action.clone(),
             requested: g.requested.clone(),
+        })
+    }
+
+    pub(crate) fn driver(&mut self, who: &Value) -> std::io::Result<()> {
+        self.line(&Line::Driver {
+            driver: who.clone(),
         })
     }
 
@@ -320,6 +333,7 @@ pub(crate) fn read_events(dir: &Path, info: &TakeInfo) -> Result<Events, Error> 
                     requested,
                 });
             }
+            Line::Driver { driver } => out.drivers.push((out.goals.len(), driver)),
             Line::Picture {
                 cam,
                 taken,

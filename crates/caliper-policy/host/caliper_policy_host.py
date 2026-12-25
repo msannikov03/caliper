@@ -127,7 +127,7 @@ def refuse_what_runs_code(directory):
     for name in ("policy_preprocessor.json", "policy_postprocessor.json"):
         for step in steps_in(directory / name):
             # LeRobot before 0.7.1 imports any class a checkpoint names, and calls it.
-            if "registry_name" not in step and not str(step.get("class")).startswith("lerobot."):
+            if not step.get("registry_name") and not str(step.get("class")).startswith("lerobot."):
                 raise Refused(f"{name} names {step.get('class')!r}, which is not a part of LeRobot")
             if (step.get("config") or {}).get("trust_remote_code"):
                 raise Refused(
@@ -207,6 +207,8 @@ class Runner:
             pretrained_path=str(directory),
             preprocessor_overrides={k: v for k, v in overrides.items() if k in there},
         )
+        if self.state is not None:
+            self.state = numbers_read(self.state, self.pre)
         self.policy = load_policy(get_policy_class(config.type), config, directory)
         self.policy = self.policy.to(device)
         self.policy.eval()
@@ -223,6 +225,8 @@ class Runner:
                 state = shape[0]
             elif kind == "VISUAL" and len(shape) == 3 and shape[0] == 3:
                 cameras[key] = (shape[2], shape[1])
+            elif kind == "VISUAL" and len(shape) == 3 and shape[2] == 3:  # from an old dataset
+                cameras[key] = (shape[1], shape[0])
             elif kind in ("VISUAL", "STATE", "ENV"):
                 raise Refused(f"the policy needs {key} {shape}, which an arm with cameras does not give")
         return state, cameras
@@ -366,6 +370,18 @@ def read_config(base, directory):
         ) from e
 
 
+def numbers_read(said, pre):
+    """How many numbers of state it takes. A fine-tuned policy's config may still say its base model's
+    (32 for pi0, LeRobot #4517); it has training numbers only for those it got."""
+    for step in getattr(pre, "steps", []):
+        stats = getattr(step, "stats", None) or {}
+        for row in (stats.get(STATE) or {}).values():
+            shape = getattr(row, "shape", ())
+            if len(shape) == 1:
+                return min(said, shape[0])
+    return said
+
+
 def steps_back(config):
     """How many earlier observations it wants with the present one, each a step before the next."""
     steps = getattr(config, "n_obs_steps", 1) or 1
@@ -489,7 +505,9 @@ def start(directory, asked):
 
 
 def reply(runner, message, inbox):
-    if any(m["type"] == "ask" for m in list(inbox.queue)):
+    with inbox.mutex:  # the other thread may be putting one in
+        overtaken = any(m["type"] == "ask" for m in inbox.queue)
+    if overtaken:
         # The app gave up on this one while an earlier one was being answered.
         return {"type": "error", "id": message["id"], "message": "a later ask came before this one's turn"}
     try:

@@ -12,8 +12,11 @@ this page summarizes it and points at the caveats.
   confidence; the eleventh (numerical-stress) raised robustness/coverage items,
   not math errors.
 - **Headless stack (engine + CLI + PyO3): machine-verified and trustworthy.**
-- **Studio GUI: built, build-checked, statically reviewed — but never
-  executed.** Runtime behavior is unverified, by deliberate choice.
+- **Studio GUI:** its logic is tested without a screen, in CI. The screens
+  themselves are looked at by hand before a release; nothing in CI does that.
+- **A physical arm: never driven.** All of the SO-101 part (calibration, motion,
+  recording, policies) was built against an emulated one. See
+  [below](#5-the-so-101-part-an-emulated-arm-real-cameras-lerobot-itself).
 
 ## Four independent lines of evidence
 
@@ -58,10 +61,29 @@ harness covers coordinate transforms (`coords.test.ts`), the app store
 (`store.test.ts`), and graph serialize/deserialize (`graph/serialize.test.ts`).
 This tests logic, **not** rendering.
 
+### 5. The SO-101 part: an emulated arm, real cameras, LeRobot itself
+
+What stands between a click and the servos is tested against six emulated STS3215
+servos that answer on the wire like real ones, turn-count quirk included:
+
+- **LeRobot is the reference** wherever it has an answer. Unit conversion is equal to
+  the bit on 468 cases from its formulas. Recorded datasets are read back, every frame
+  and picture, with LeRobot 0.4.4 and 0.7.0. A policy's answers are compared with what
+  LeRobot's own runner predicts from the same observation, for ACT, SmolVLA and
+  Diffusion.
+- **Real cameras** were recorded on Linux. On macOS they were listed, not opened.
+- **Faults put in on purpose.** For the policy player, its checks and its card, sixty
+  lines were broken one at a time to see whether a test notices. Eighteen went unnoticed
+  at first; those tests exist now.
+- **Slow machines.** The tests of running policies were repeated while the process was
+  stopped at random, for up to 90 ms at a time.
+
 ## The honest gaps
 
 These are stated plainly because pretending otherwise would be the real defect:
 
+0. **No physical arm.** An emulated servo has no friction, no backlash and no load.
+   What only a real one can show, nobody has seen yet.
 1. **No automated GUI test.** Studio (all its modes plus the node editor) is
    build-checked, its Tauri backend has Rust unit tests and its frontend logic
    has vitest tests, but nothing drives the running app: rendering and

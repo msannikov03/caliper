@@ -5,9 +5,10 @@ arm, through the same gate as every other motion, and says what kept it from doi
 what it wanted. In Studio it is the **Policy** card; `caliper policy check` looks at a
 checkpoint without an arm.
 
-> Tried with the virtual arm and two public checkpoints: an ACT (on an RTX 5090 and on an
-> M-series Mac) and a SmolVLA trained on an SO-101 (on the Mac). No physical arm has been
-> driven by a policy through Caliper yet: keep a hand on the power switch the first time.
+> Tried with the virtual arm and public checkpoints: ACT (on an RTX 5090, a GTX 1080 Ti and
+> an M-series Mac), a SmolVLA trained on an SO-101 (on the Mac) and Diffusion (on the RTX
+> 5090); the ACT also with two real cameras. No physical arm has been driven by a policy
+> through Caliper yet: keep a hand on the power switch the first time.
 
 ## What you need
 
@@ -45,6 +46,8 @@ is easily overlooked. A camera on the arm sees the same only with the arm where 
 
 It looks at the dataset in the **Record** card, at the folder the checkpoint names, and in
 LeRobot's cache, and believes one only if its training numbers agree with the checkpoint's.
+One of the same name that has grown since, or only could have, is used for the rate, and you
+are asked for the units.
 
 ## Running
 
@@ -64,9 +67,13 @@ Let go, and it stops where it is and holds.
 
 Every answer is checked as a path before any of it is sent: the arm against itself and
 against the table. It is played up to the last pose that is clear, and the card says what
-was in the way. Each goal is checked once more for contact as it is sent, as between two
-answers the arm passes beside both paths. Then the same limits as for a jog hold: soft limits, speed, the latch on
-a joint that cannot follow, **Stop**.
+was in the way. Each goal is checked once more for contact just before it is sent, and so is
+the straight way to it: between two answers the arm passes beside both paths, and a gripper
+that holds a thing is more open than the policy says. Then the same limits as for a jog
+hold: soft limits, speed, the latch on a joint that cannot follow, **Stop**.
+
+If a camera stops giving pictures, the hold ends within about a tenth of a second, also in the
+middle of an answer.
 
 When you let go, the card says how it went, and only what went another way than the
 policy meant:

@@ -26,6 +26,8 @@ use crate::{AppState, ArmRules, TrajectoryDto};
 const LOAD: Duration = Duration::from_secs(15 * 60);
 /// An answer that takes longer is none.
 const ANSWER: Duration = Duration::from_secs(60);
+/// (so that why there is none is heard before the wait for it is over)
+const PREVIEW: Duration = Duration::from_secs(65);
 /// A picture taken longer ago than this shows what was, not what is.
 const PICTURE_OLD: Duration = Duration::from_millis(500);
 /// The way to where a policy starts, in a preview: at the jog's own speed, rad/s.
@@ -39,6 +41,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct PilotState {
     /// The newest load's "do not".
     newest: Mutex<Arc<AtomicBool>>,
+    /// While it is given to an arm, or taken off: one that is taken off meanwhile would
+    /// stay with the arm.
+    giving: Mutex<()>,
     open: Mutex<Option<Open>>,
 }
 
@@ -224,7 +229,8 @@ pub(crate) fn look(dir: &Path, dataset: Option<&Path>) -> Result<LookDto, String
     let (units, units_sure) = match fit::units(&c) {
         // (Caliper records in degrees)
         _ if found.as_ref().is_some_and(|d| d.calibration.is_some()) => {
-            (Some(UnitsDto::Degrees), true)
+            let sure = found.as_ref().is_some_and(|d| d.same);
+            (Some(UnitsDto::Degrees), sure)
         }
         UnitsGuess::Certain(u) => (Some(UnitsDto::of(u)), true),
         UnitsGuess::Likely(u) => (Some(UnitsDto::of(u)), false),
@@ -266,10 +272,11 @@ pub(crate) fn then(
     python: &Path,
 ) -> Result<Vec<u8>, String> {
     let c = checkpoint::open(dir).map_err(|e| e.to_string())?;
+    let key = c.dataset_key(key);
     let (_, found) = with_data(c, dataset);
     let found = found.ok_or("its dataset is not on this computer")?;
     let video = found
-        .video(key)
+        .video(&key)
         .ok_or_else(|| format!("its dataset \"{}\" has no video of it", found.name))?;
     picture::first(python, &video, Duration::from_secs(60))
 }
@@ -385,6 +392,7 @@ pub(crate) fn load(st: &AppState, dir: &Path, python: &Path) -> Result<ReadyDto,
 
 /// The arm lets go of it, then its process ends.
 fn take_off(st: &AppState) {
+    let _giving = lock(&st.pilot.giving);
     let old = lock(&st.pilot.open).take();
     if let Some(sid) = old.as_ref().and_then(|o| o.given) {
         // (that session may be over: then it has let go already)
@@ -409,6 +417,10 @@ pub(crate) fn set_terms(
         let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
         guard.clone().ok_or("no robot loaded")?
     };
+    let _giving = lock(&st.pilot.giving);
+    // (without them it would be judged as with no arm at all)
+    crate::hw::calibration_of(st, session)?;
+    crate::hw::soft_limits_of(st, session).ok_or("the arm has no reading yet: try again")?;
     let (c, print, feed, given) = {
         let open = lock(&st.pilot.open);
         let o = open.as_ref().ok_or("load the policy first")?;
@@ -494,7 +506,7 @@ pub(crate) fn preview(st: &AppState, session: u64) -> Result<PreviewDto, String>
     if given != Some(session) {
         return Err("say how it is to be run first".into());
     }
-    let p = feed.preview(ANSWER)?;
+    let p = feed.preview(PREVIEW)?;
     let fps = feed.fps().ok_or("say how it is to be run first")?;
     Ok(shown(&model, p, fps))
 }
@@ -958,6 +970,27 @@ while line := sys.stdin.buffer.readline():
         let l = look(&dir, Some(&set)).unwrap();
         assert!(l.units == Some(UnitsDto::Degrees) && l.units_sure);
         assert_eq!(says("F018"), None);
+        // one of the same name that only has room for its numbers may be another: degrees are
+        // offered, and it is asked
+        let wide = serde_json::json!({
+            "mean": vec![1.0; 6], "std": std, "min": vec![-1e4; 6], "max": vec![1e4; 6],
+        });
+        let own = std::fs::read(set.join("meta/stats.json")).unwrap();
+        write(
+            "stats.json",
+            serde_json::json!({ "observation.state": wide }),
+        );
+        let l = look(&dir, Some(&set)).unwrap();
+        assert_eq!(l.dataset, None, "it has another name");
+        let train = dir.join("train_config.json");
+        let was = std::fs::read(&train).unwrap();
+        let named = serde_json::json!({ "dataset": { "repo_id": "somebody/pick" } });
+        std::fs::write(&train, named.to_string()).unwrap();
+        let l = look(&dir, Some(&set)).unwrap();
+        assert_eq!(l.dataset.as_deref(), Some("pick"));
+        assert!(l.units == Some(UnitsDto::Degrees) && !l.units_sure);
+        std::fs::write(&train, was).unwrap();
+        std::fs::write(set.join("meta/stats.json"), own).unwrap();
         let offset = &mut cal["shoulder_lift"]["homing_offset"];
         *offset = (offset.as_i64().unwrap() - 114).into();
         recorded_with(&cal);

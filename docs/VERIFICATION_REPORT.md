@@ -1,5 +1,9 @@
 # Caliper — Build & Verification Report
 
+> This is the report of one day in June 2026 and is kept as it was. What was checked since, and what
+> was not (Studio has long been run; no physical arm has been driven), is in the book:
+> [Verification](book/src/verification.md).
+
 **Snapshot:** HEAD `37d8156` (2026-06-29) · all 9 MASTER_PLAN phases built.
 **Method:** Pinocchio oracle cross-validation + 156 Rust tests + a 90-agent/2-Codex correctness+safety audit (all findings fixed) + an independent first-principles **math re-derivation** of all 11 algorithm clusters (30 agents) + numerical-stress sweep.
 

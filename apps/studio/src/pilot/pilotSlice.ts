@@ -4,7 +4,8 @@
 //
 // The process belongs to the app, not to the arm: it takes long to load, so it
 // stays when the arm is disconnected, and `pilot_terms` gives it to the arm that
-// is connected then. What was said is sent with the first press after a change.
+// is connected then. What was said is sent with the first press of every hold, and
+// judged by the arm and the cameras as they are by then.
 // ============================================================
 
 import { invoke } from "@tauri-apps/api/core";
@@ -162,9 +163,13 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
   /** Looks and checks are numbered: only the newest one's answer counts. */
   let looks = 0;
   let checks = 0;
-  /** What the arm's session was last told, and the load it was told of. */
-  let told = "";
+  /** The hold the arm's session was last told how to run it for; a look counts down. */
+  let told = 0;
+  let previews = 0;
+  let telling: Promise<unknown> = Promise.resolve();
   let loads = 0;
+  /** The last taking off: one that is late would stop the load after it. */
+  let takenOff: Promise<unknown> = Promise.resolve();
   /** The hold a take was asked for. */
   let recorded = 0;
 
@@ -184,7 +189,8 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
     const mine = ++looks;
     try {
       const pilotLook = await invoke<PilotLook>("pilot_look", { dir, dataset: get().recRoot });
-      if (mine !== looks) return;
+      // (loaded meanwhile: the card is of the one that runs)
+      if (mine !== looks || get().pilotLoading || get().pilotReady) return;
       remember(DIR_KEY, dir);
       set({
         pilotLook,
@@ -203,21 +209,29 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
     }
   }
 
-  /** Tell the arm's session how it is to be run, if that has changed. */
-  async function tell(): Promise<boolean> {
+  /** Tell the arm's session how it is to be run in `hold`: once for each, as a camera may
+   *  have been switched off and on, or the arm moved, with nothing said anew. */
+  function tell(hold: number): Promise<boolean> {
+    // (one after the other: what was said last is what counts at the arm)
+    const mine = telling.then(() => tellNow(hold));
+    telling = mine;
+    return mine;
+  }
+  async function tellNow(hold: number): Promise<boolean> {
+    if (told === hold) return true;
+    const mine = loads;
     const s = get();
     const terms = pilotTerms(s);
     const sessionId = s.hw?.sessionId;
     if (typeof terms === "string" || sessionId === undefined) return false;
-    const now = JSON.stringify([loads, sessionId, terms]);
-    if (now === told) return true;
     try {
       const pilotFindings = await invoke<PilotFinding[]>("pilot_terms", { sessionId, terms });
-      told = now;
+      if (mine !== loads) return false; // (taken off meanwhile)
+      told = hold;
       set({ pilotFindings });
       return true;
     } catch (e) {
-      set({ pilotError: String(e) });
+      if (mine === loads) set({ pilotError: String(e) });
       return false;
     }
   }
@@ -308,6 +322,8 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
       const mine = ++loads;
       set({ pilotLoading: true, pilotReady: null, pilotError: null });
       try {
+        await takenOff;
+        if (mine !== loads) return;
         const pilotReady = await invoke<PilotReady>("pilot_load", { dir: pilotLook.dir, python });
         if (mine === loads) set({ pilotReady });
       } catch (e) {
@@ -319,26 +335,31 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
 
     async pilotUnload() {
       loads += 1;
+      // (what it would do is not shown any longer either)
+      const { pilotPreview, traj } = get();
+      if (pilotPreview && traj === pilotPreview.traj) get().clearTraj();
       set({ pilotLoading: false, pilotReady: null, pilotPreview: null });
-      try {
-        await invoke("pilot_unload");
-      } catch (e) {
-        set({ pilotError: String(e) });
-      }
+      const done = invoke("pilot_unload").catch((e) => set({ pilotError: String(e) }));
+      takenOff = done;
+      await done;
     },
 
     async pilotAsk() {
       if (get().pilotAsking || pilotBlocked(get())) return;
       set({ pilotAsking: true, pilotError: null });
       const sid = get().hw?.sessionId;
+      const mine = loads;
+      const mode = get().mode;
       try {
-        if (!(await tell())) return;
+        if (!(await tell(--previews))) return;
         const pilotPreview = await invoke<PilotPreview>("pilot_preview", { sessionId: sid });
-        if (get().hw?.sessionId !== sid) return;
-        if (get().mode !== "motion") get().setMode("motion");
-        set({ pilotPreview, traj: pilotPreview.traj, playhead: 0, playing: true });
+        // (its arm, itself or the page it was asked on is gone)
+        if (get().hw?.sessionId !== sid || mine !== loads || get().mode !== mode) return;
+        get().clearTraj();
+        set({ pilotPreview, traj: pilotPreview.traj });
+        get().play();
       } catch (e) {
-        set({ pilotError: String(e) });
+        if (mine === loads) set({ pilotError: String(e) });
       } finally {
         set({ pilotAsking: false });
       }
@@ -349,8 +370,9 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
       const sessionId = s.hw?.sessionId;
       if (sessionId === undefined || pilotBlocked(s)) return false;
       try {
-        if (!s.hw?.policy?.running) {
-          if (!(await tell())) return false;
+        // (not by what the arm says: a hold right after another finds that one still on)
+        if (told !== hold) {
+          if (!(await tell(hold))) return false;
           // with every run a take, the take comes first
           if (get().recRuns && recorded !== hold) {
             recorded = hold;
@@ -359,7 +381,10 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
             if (take === "refused") set({ pilotError: get().recError ?? "the take could not begin" });
             if (take !== "go") return false;
           }
-          if (get().pilotPreview) set({ pilotPreview: null, traj: null, playing: false, playhead: 0 });
+          if (get().pilotPreview) {
+            get().clearTraj();
+            set({ pilotPreview: null });
+          }
         }
         const on = await invoke<boolean>("hw_run_policy", { sessionId, hold, speedDeg: get().pilotSpeed });
         const here = get().hw?.sessionId === sessionId && on === true;

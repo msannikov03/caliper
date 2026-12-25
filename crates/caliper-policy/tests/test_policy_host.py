@@ -539,6 +539,17 @@ def test_an_observation_is_what_lerobot_makes_of_one(act):
     assert 0 <= batch[WRIST].min() < 0.3 and 0.7 < batch[WRIST].max() <= 1
 
 
+def test_a_camera_may_have_its_colours_last(copy_of_act):
+    """As an old dataset has them: the pictures are given to the policy the same way."""
+    want = host.Runner(copy_of_act, "cpu").answer(message(observation(1)))[0]
+    config = json.loads((copy_of_act / "config.json").read_text())
+    config["input_features"][FRONT]["shape"] = [SIZE[1], SIZE[0], 3]
+    edit(copy_of_act / "config.json", input_features=config["input_features"])
+    runner = host.Runner(copy_of_act, "cpu")
+    assert runner.cameras[FRONT] == SIZE
+    np.testing.assert_allclose(runner.answer(message(observation(1)))[0], want)
+
+
 def test_pictures_go_by_the_policys_keys_whatever_the_training_renamed(copy_of_act):
     want = host.Runner(copy_of_act, "cpu").answer(message(observation(1)))[0]
     file = copy_of_act / "policy_preprocessor.json"
@@ -607,6 +618,7 @@ def test_pickles_are_refused_before_anything_is_imported(copy_of_act, tmp_path_f
     [
         {"class": "subprocess.Popen", "config": {"args": ["touch", "ran"]}},
         {"class": "lerobot_evil.Step"},
+        {"registry_name": None, "class": "subprocess.Popen", "config": {"args": ["touch", "ran"]}},
         {"registry_name": "action_tokenizer_processor", "config": {"trust_remote_code": True}},
     ],
 )
@@ -650,6 +662,15 @@ def test_policies_that_look_back_or_need_more_are_refused(copy_of_act):
         edit(copy_of_act / "config.json", input_features={**config["input_features"], key: feature})
         with pytest.raises(host.Refused, match=key):
             host.Runner(copy_of_act, "cpu")
+
+
+def test_the_state_is_as_wide_as_its_training_numbers(act):
+    """A fine-tuned policy's config may still have its base model's width."""
+    pre = host.Runner(act, "cpu").pre
+    assert host.numbers_read(32, pre) == 6
+    assert host.numbers_read(6, pre) == 6
+    assert host.numbers_read(4, pre) == 4
+    assert host.numbers_read(32, None) == 32
 
 
 def test_a_newer_config_is_named_as_the_likely_reason(copy_of_act):

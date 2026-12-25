@@ -147,21 +147,65 @@ describe("a policy", () => {
     expect(S().pilotPython).toBe("/envs/lerobot/bin/python");
   });
 
-  it("told how to run it once, runs while its Run is pressed", async () => {
+  it("told how to run it with each hold, runs while its Run is pressed", async () => {
     await loaded();
     expect(pilotBlocked(S())).toBeNull();
     expect(await S().pilotPress(1)).toBe(true);
     expect(await S().pilotPress(1)).toBe(true);
     expect(sent("pilot_terms")).toHaveLength(1);
     expect(sent("hw_run_policy")).toEqual(Array(2).fill({ sessionId: 7, hold: 1, speedDeg: 60 }));
-    // a change is told before the next hold
     S().pilotSet({ pilotFps: 20 });
     expect(await S().pilotPress(2)).toBe(true);
     expect(sent("pilot_terms")[1]).toMatchObject({ sessionId: 7, terms: { fps: 20, steps: 50, floorMm: 10 } });
-    // and so is another arm
-    useStore.setState({ hw: { ...arm(), sessionId: 8 } });
-    await S().pilotPress(3);
+    // nothing said anew, but the camera may be on again, or the arm elsewhere: judged by now
+    answer.pilot_terms = () => [{ code: "F012", severity: "warning", message: "it is far off" }];
+    expect(await S().pilotPress(3)).toBe(true);
     expect(sent("pilot_terms")).toHaveLength(3);
+    expect(S().pilotFindings).toMatchObject([{ code: "F012" }]);
+    await S().pilotAsk();
+    await S().pilotAsk();
+    expect(sent("pilot_terms")).toHaveLength(5);
+  });
+
+  it("the one that is loaded stays on the card, whatever was picked meanwhile", async () => {
+    vi.mocked(open).mockResolvedValueOnce("/p/act");
+    await S().pilotChoose();
+    S().pilotSetPython("/envs/lerobot/bin/python");
+    let pick!: (dir: string) => void;
+    vi.mocked(open).mockReturnValueOnce(new Promise((r) => (pick = r)) as never);
+    const choosing = S().pilotChoose();
+    await S().pilotLoad();
+    pick("/p/other");
+    await choosing;
+    expect(S().pilotLook?.dir).toBe("/p/act");
+    // and one picked before, looked at until after
+    await S().pilotUnload();
+    let seen!: () => void;
+    answer.pilot_look = ({ dir }) => new Promise((r) => (seen = () => r({ ...LOOK, dir })));
+    vi.mocked(open).mockResolvedValueOnce("/p/other");
+    const looking = S().pilotChoose();
+    await vi.waitFor(() => expect(seen).toBeDefined());
+    const loading = S().pilotLoad();
+    seen();
+    await looking;
+    await loading;
+    expect(S().pilotLook?.dir).toBe("/p/act");
+  });
+
+  it("is loaded only once the one before is off", async () => {
+    await loaded();
+    let off!: () => void;
+    answer.pilot_unload = () => new Promise<void>((r) => (off = r));
+    const unloading = S().pilotUnload();
+    const loading = S().pilotLoad();
+    await Promise.resolve();
+    expect(S().pilotLoading).toBe(true);
+    expect(sent("pilot_load")).toHaveLength(1);
+    off();
+    await unloading;
+    await loading;
+    expect(sent("pilot_load")).toHaveLength(2);
+    expect(S().pilotReady).not.toBeNull();
   });
 
   it("does not move the arm when what it needs is not said, or is refused", async () => {
@@ -193,6 +237,66 @@ describe("a policy", () => {
     // it runs: the preview is over
     await S().pilotPress(1);
     expect(S().traj).toBeNull();
+    // and so it is when the policy is taken off
+    await S().pilotAsk();
+    expect(S().traj?.kind).toBe("policy");
+    await S().pilotUnload();
+    expect([S().traj, S().pilotPreview, S().playing]).toEqual([null, null, false]);
+  });
+
+  it("what it would do is played, from its start", async () => {
+    await loaded();
+    const play = vi.fn();
+    useStore.setState({ play, playhead: 1.5 });
+    await S().pilotAsk();
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(S().playhead).toBe(0);
+  });
+
+  it("what it would do is not shown once it is taken off, or on another page", async () => {
+    for (const leave of [() => S().pilotUnload(), async () => S().setMode("jog")]) {
+      await loaded();
+      useStore.setState({ mode: "motion" });
+      let shows!: () => void;
+      answer.pilot_preview = () => new Promise((r) => (shows = () => r({ traj: TRAJ, cut: null, took: 0.2 })));
+      const asking = S().pilotAsk();
+      await vi.waitFor(() => expect(shows).toBeDefined());
+      await leave();
+      const mode = S().mode;
+      shows();
+      await asking;
+      expect([S().traj, S().pilotPreview, S().mode, S().pilotError]).toEqual([null, null, mode, null]);
+    }
+  });
+
+  it("the arm is told one thing after the other, and last what was said last", async () => {
+    await loaded();
+    const said: (() => void)[] = [];
+    answer.pilot_terms = () => new Promise((r) => said.push(() => r([])));
+    S().pilotSet({ pilotFps: 40 });
+    const first = S().pilotPress(1);
+    await vi.waitFor(() => expect(said).toHaveLength(1));
+    S().pilotSet({ pilotFps: 20 });
+    const second = S().pilotPress(2);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(said).toHaveLength(1);
+    said[0]();
+    await vi.waitFor(() => expect(said).toHaveLength(2));
+    said[1]();
+    await Promise.all([first, second]);
+    expect(sent("pilot_terms").map((a) => (a as { terms: { fps: number } }).terms.fps)).toEqual([40, 20]);
+  });
+
+  it("a hold right after another is one of its own, also while the arm still says it runs", async () => {
+    await loaded();
+    const begun: number[] = [];
+    useStore.setState({ recRuns: true, recRunBegins: async (hold: number) => (begun.push(hold), "go" as const) });
+    await S().pilotPress(1);
+    useStore.setState({ hw: arm({ policy: POLICY }) });
+    await S().pilotPress(1);
+    await S().pilotPress(2);
+    expect(begun).toEqual([1, 2]);
+    expect(sent("pilot_terms")).toHaveLength(2);
   });
 
   it("taken off while it loads, is not there when that ends", async () => {

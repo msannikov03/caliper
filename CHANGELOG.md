@@ -25,7 +25,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   - Training's first picture can be laid over what each camera sees now: a camera that was
     moved shows double.
   - Each answer is checked as a path (the arm against itself and the table) before any
-    of it is sent (#5372), and the next one is asked for while it is played.
+    of it is sent (#5372), and the next one is asked for while it is played. Each goal, and the
+    straight way to it, is checked once more just before it goes out.
+  - A camera that stops giving pictures ends the hold, also in the middle of an answer.
   - After a run: how often and for how long the arm waited, was stopped or slowed down,
     and which joints were where they never were in training. An arm that hardly moved,
     against what it did in training, is told of: a policy that collapsed to one pose

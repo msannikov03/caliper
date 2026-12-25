@@ -17,7 +17,7 @@ no cloud.** ¹
 Caliper is a single deterministic Rust engine for serial-arm robotics, exposed
 through three faces that share the exact same code:
 
-- **CLI** — `caliper fetch | fk | ik | analyze | move | plan | sim | record | doctor | report | graph …`
+- **CLI** — `caliper fetch | fk | ik | analyze | move | plan | sim | record | doctor | report | policy | graph …`
 - **Python** — `import caliper` (built with [maturin](https://www.maturin.rs/)), scriptable like MATLAB/NumPy
 - **Studio** — *Caliper Studio*, a Tauri + React desktop app: a 3D scene with five modes (Jog, Motion, Simulate, Graph, Data), a Simulink-style dataflow graph editor, and dark and light themes
 
@@ -68,6 +68,9 @@ and hopes for the best*. Caliper replaces hope with reports:
   caught *before* the GPU bill, not after.
 - **Trajectory lint** (`caliper report`, `T001`–`T009`) — limit violations,
   360° detours, jerk spikes, singular corridors, near-misses; `--strict` gates CI.
+- **Policy check** (`caliper policy check`, `F001`–`F019`) — what speaks against
+  running a LeRobot checkpoint on this arm: a missing camera, a joint that never
+  moved in training, an arm calibrated anew since — before anything is loaded.
 - **Policy autopsy** (`caliper-learn autopsy`, `E`/`L`/`P` codes) — the trained
   policy's post-mortem: is it a data problem, a model problem, or a deploy-loop
   problem? One report, one verdict paragraph.
@@ -134,6 +137,9 @@ where a number is still `TBD`, the page says so instead of rounding hope.
 | **3 Motion** | Jerk-limited 7-segment S-curve trajectories; time-synchronized **MOVE_J**, Cartesian **MOVE_L / MOVE_C** (arc through a via point); **time-optimal (TOPP) retiming**; waypoint retiming; O(1) closed-form `sample(t)` |
 | **4 Dynamics** | Inverse dynamics (**RNEA**), joint-space mass matrix (**CRBA**), forward dynamics, centroidal quantities (COM / total mass), semi-implicit-Euler `Simulator` with gravity |
 | **5 Real robots** | Real `RobotBackend` contract; computed-torque `ControlLoop` (+ streaming `run_stream`); `SafetyMonitor`; teleop (leader–follower); LeRobotDataset **v3.0 native** record/replay (+ legacy v2.1) — loads directly in `lerobot` >= 0.4 (proven vs 0.4.4 and 0.6.0; pair with `pip install "lerobot[dataset]"`), no converter; feature-gated CAN / Dynamixel hardware skeletons |
+| **SO-101, for real work** | In Studio: LeRobot-compatible calibration, a motor doctor, jogging, planned moves checked for collisions, hand-guiding and leader–follower teleop, one gate for every goal and one Stop. **Built against an emulated SO-101; no physical arm has been driven yet** |
+| **Demonstrations** | [Record](docs/book/src/capabilities/recording.md) the arm and its cameras into LeRobotDataset v3.0: one clock, the actions the servos were really given, takes that survive a crash, and a doctor's remark after each episode |
+| **Trained policies** | [Run a LeRobot policy](docs/book/src/capabilities/policies.md) (ACT, SmolVLA, Diffusion …) on the arm through the same gate: what speaks against it is said before it is loaded (`F001`–`F019`), a preview shows what it would do, and [Trials](docs/book/src/capabilities/trials.md) say what ten tries can tell |
 | **6 Planning** | **RRT-Connect** + **RRT\*** + **PRM** (deterministic, seeded), shortcut smoothing, **CHOMP-style trajectory optimization** (`caliper-trajopt`), collision-aware reachability |
 | **7 Learning** | `learn/caliper_learn` — pure-PyTorch behavior-cloning sidecar (BC-MLP / ACT-lite / optional DDPM), goal-conditioned, zero `lerobot` runtime dependency |
 | **8 Studio graph** | `caliper-graph` serde dataflow IR + deterministic executor (11 node kinds) + a Simulink-style node editor face (run on all three faces) |
@@ -184,7 +190,7 @@ Caliper is built "verify as you go". The trust story, in short:
 
 The **Studio GUI**'s non-visual half (store logic, graph serialization ↔ Rust
 schema contract, coordinate conventions, palette/command model, session
-persistence) is pinned by a **headless vitest harness (130+ tests, in CI)**; the
+persistence) is pinned by a **headless vitest harness (1,000+ tests, in CI)**; the
 app builds, code-signs, and launches. What is *not* machine-verified is the
 rendered pixels — the visual/UX review is a human pass. Full details, residuals,
 and the honest gap list are in

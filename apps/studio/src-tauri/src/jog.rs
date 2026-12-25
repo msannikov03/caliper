@@ -891,7 +891,11 @@ impl Jog {
             | Some(Press {
                 motion: Motion::Follow(_),
                 ..
-            }) => Follow::new(speed, self.params.lag_limit.clone()),
+            }) => {
+                // (one that took over from another does not go on to that one's pose)
+                self.lead = None;
+                Follow::new(speed, self.params.lag_limit.clone())
+            }
             Some(other) => {
                 self.press = Some(other);
                 return self.refuse(hold, "let go of the arm's buttons first");
@@ -942,6 +946,18 @@ impl Jog {
     /// follow speed, once matched.
     pub fn follow_speed(&self) -> Option<f64> {
         self.follow().filter(|f| f.matched()).map(|f| f.speed)
+    }
+
+    /// The most a joint turns now while it follows, rad/s: until matched, no more than the
+    /// jog speed.
+    pub fn follows_at(&self) -> f64 {
+        let asked = self.follow().map_or(self.speed, |f| f.speed);
+        self.follow_speed().unwrap_or(self.speed.min(asked))
+    }
+
+    /// Which hold is on.
+    pub fn held(&self) -> Option<u64> {
+        self.press.as_ref().map(|p| p.hold)
     }
 
     /// How fast a held button turns its joint, rad/s.

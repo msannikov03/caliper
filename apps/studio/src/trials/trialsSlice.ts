@@ -64,8 +64,9 @@ export interface TrialsSlice {
 export function trialsSlice(set: Set, get: Get): TrialsSlice {
   let on: OnArm | null = null;
   let spent = -1;
-  /** The policy's last hold that had its try. */
-  let held = 0;
+  /** The policy's last hold that had its try, and which policy that was: it stays loaded
+   *  when its arm goes, and is no other one when the arm is back. */
+  let held: { of: unknown; run: number } = { of: null, run: 0 };
   /** How far into the plan the arm was last seen. */
   let far = 0;
   let reading: Promise<void> | null = null;
@@ -87,7 +88,7 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
   function end(why: string, verdict?: Verdict): void {
     if (!on) return;
     const seconds = Math.round((Date.now() - on.began) / 100) / 10;
-    if (on.policy) held = on.run;
+    if (on.policy) held.run = on.run;
     else spent = on.run;
     on = null;
     changeLast((t) => ({ ...t, seconds, end: why, verdict: verdict ?? t.verdict }));
@@ -96,17 +97,19 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
   /** The same for a policy: see `policyStep`. */
   function policyWatch(): void {
     if (on && !on.policy) return;
-    const look = () => policyStep(on, held, get().hw);
-    // (another one loaded: its holds are counted from the start again)
-    if ((get().hw?.policy?.run ?? 0) < held) held = 0;
+    const look = () => policyStep(on, held.run, get().hw);
     const over = look();
     if (over?.is === "ends") end(over.end);
+    // (another one loaded: its holds are counted from the start again. None: nothing begins)
+    const of = get().pilotReady;
+    if (!of) return;
+    if (held.of !== of) held = { of, run: 0 };
     const what = look();
     if (what?.is === "begins") {
       const s = get();
       // (one already under way when counting begins is not a whole try)
       if (!s.trialsOn) {
-        held = what.run;
+        held.run = what.run;
         return;
       }
       on = { policy: true, run: what.run, began: Date.now() };

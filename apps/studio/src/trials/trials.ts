@@ -68,6 +68,7 @@ export function step(on: OnArm | null, spent: number, hw: HwInfo | null, shown: 
   if (hw.jog?.latched) return { is: "ends", end: hw.jog.latched };
   if (run?.id !== on.run) return { is: "ends", end: "its plan was dropped before it was done" };
   if (run.t >= run.duration) return { is: "ends", end: DONE };
+  if (hw.policy?.running) return { is: "ends", end: "a policy ran before it was done" };
   // (nothing on screen goes on with it: another plan, or another mode)
   return shown !== on.run && !run.running ? { is: "ends", end: "it was left before it was done" } : null;
 }

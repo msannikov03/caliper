@@ -68,7 +68,7 @@ impl Sums {
     fn add(&mut self, rgb: &[u8]) {
         self.pictures += 1;
         self.pixels += rgb.len() as u64 / 3;
-        for p in rgb.chunks_exact(3) {
+        for p in rgb.as_chunks::<3>().0 {
             for (c, &v) in p.iter().enumerate() {
                 self.min[c] = self.min[c].min(v);
                 self.max[c] = self.max[c].max(v);
@@ -99,7 +99,7 @@ impl Sums {
 fn to_yuv(rgb: &[u8], width: usize, height: usize, yuv: &mut Vec<u8>) {
     yuv.clear();
     let clamp = |v: i32| v.clamp(0, 255) as u8;
-    yuv.extend(rgb.chunks_exact(3).map(|p| {
+    yuv.extend(rgb.as_chunks::<3>().0.iter().map(|p| {
         let [r, g, b] = [p[0], p[1], p[2]].map(i32::from);
         clamp(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16)
     }));

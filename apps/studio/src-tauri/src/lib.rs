@@ -46,6 +46,7 @@ mod live;
 mod policy;
 mod rec;
 mod run_report;
+mod trials;
 
 /// Loaded robot, shared across commands. `None` until `robot_info` succeeds.
 #[derive(Default)]
@@ -4752,6 +4753,9 @@ pub fn run() {
             graph_run,
             graph_validate,
             save_graph,
+            trials::trials_load,
+            trials::trials_save,
+            trials::trials_export,
             load_graph,
             list_graphs,
             delete_graph,

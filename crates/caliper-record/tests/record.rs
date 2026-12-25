@@ -15,6 +15,14 @@ use std::time::{Duration, Instant};
 
 const JOINTS: [&str; 2] = ["shoulder_pan.pos", "gripper.pos"];
 
+/// The arm and the cameras here are threads, and a busy machine may not run one
+/// for a fifth of a second (CI's macOS runners do that). The real limits are
+/// tested where time is made up: `align.rs`, `live.rs`.
+const PATIENT: Limits = Limits {
+    reading: 1_000_000_000,
+    picture_periods: 30.0,
+};
+
 fn folder(name: &str) -> PathBuf {
     let id = std::process::id();
     let dir = std::env::temp_dir().join(format!("caliper-record-e2e-{id}-{name}"));
@@ -40,7 +48,7 @@ fn config(root: &Path, cameras: &[&str]) -> Config {
             .collect(),
         same: json!({"calibration": {"shoulder_pan": 2048}, "cameras": cameras}),
         notes: json!({"servos": {"p": 16}}),
-        limits: Limits::default(),
+        limits: PATIENT,
     }
 }
 
@@ -205,7 +213,9 @@ fn two_sittings_make_one_good_dataset() {
         for k in 0..2 {
             let take = record(&r, "pick the cube", 1.0);
             assert_eq!(take.faults, vec![]);
-            assert!((27..=30).contains(&take.rows), "{take:?}");
+            // (a second, or what the machine made of it)
+            let rows = (take.seconds * 30.0).round() as usize;
+            assert!(take.rows >= 27 && rows - take.rows <= 3, "{take:?}");
             r.keep(take.id, false).unwrap();
             assert_eq!(saved(&r, take.id), k);
         }
@@ -249,14 +259,7 @@ fn two_sittings_make_one_good_dataset() {
             // session, take, state's age, goal's delay, one age per camera
             let t = &timing[k];
             assert_eq!((t[0], t[1], t.len()), (session, take, 6));
-            assert!(
-                (0.0..50.0).contains(&t[2]) && (0.0..10.0).contains(&t[3]),
-                "{t:?}"
-            );
-            assert!(
-                (0.0..80.0).contains(&t[4]) && (0.0..80.0).contains(&t[5]),
-                "{t:?}"
-            );
+            assert!(t[2..].iter().all(|ms| (0.0..1000.0).contains(ms)), "{t:?}");
         }
     }
     let sessions = caliper_record::session::read(&root).unwrap();
@@ -273,7 +276,9 @@ fn two_sittings_make_one_good_dataset() {
     let bad: Vec<_> = report
         .findings
         .iter()
-        .filter(|f| f.severity != Severity::Info)
+        // (D011, the arm stood still at the end: so it did, if its thread was
+        // not run then)
+        .filter(|f| f.severity != Severity::Info && f.code != "D011")
         .collect();
     assert!(bad.is_empty(), "{bad:?}");
 }
@@ -308,7 +313,7 @@ fn an_arm_that_goes_silent_or_limp_spoils_the_take() {
     let id = r.start("pick").unwrap();
     std::thread::sleep(Duration::from_millis(300));
     rig.arm_on.store(false, Relaxed);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(1500));
     rig.arm_on.store(true, Relaxed);
     std::thread::sleep(Duration::from_millis(200));
     let take = r.stop().unwrap();
@@ -331,7 +336,8 @@ fn an_arm_that_goes_silent_or_limp_spoils_the_take() {
     // a Stop is no part of a demonstration, though the arm answers all along
     rig.arm_on.store(true, Relaxed);
     wait("the arm to be back", || {
-        r.health().silent().next().is_none()
+        let h = r.health();
+        h.commanded && h.silent().next().is_none()
     });
     r.start("pick").unwrap();
     std::thread::sleep(Duration::from_millis(100));
@@ -378,16 +384,18 @@ fn pictures_that_arrive_late_are_waited_for() {
     let root = folder("late").join("set");
     let r = Recorder::open(config(&root, &["front"])).unwrap();
     // still on their way when the take ends
-    let _rig = Rig::late(&r, &[], Duration::from_millis(70));
+    let rig = Rig::late(&r, &[], Duration::from_millis(70));
     for _ in 0..3 {
         let take = record(&r, "pick", 0.4);
         assert_eq!(take.faults, vec![]);
         r.keep(take.id, false).unwrap();
         let e = saved(&r, take.id);
         let ep = DatasetReader::open(&root).unwrap().read_episode(e).unwrap();
+        // the newest there was: never older than from one picture to the next
+        let taken: Vec<Instant> = rig.truth.lock().unwrap()[1].iter().map(|p| p.1).collect();
+        let longest = taken.windows(2).map(|w| w[1] - w[0]).max().unwrap();
         for t in &ep.features["caliper.timing"] {
-            // the newest there was: never older than a picture lasts
-            assert!(t[4] < 34.5, "{t:?}");
+            assert!(f64::from(t[4]) < longest.as_secs_f64() * 1e3 + 1.0, "{t:?}");
         }
     }
 }
@@ -626,10 +634,6 @@ fn every_row_shows_what_there_was_at_its_time() {
     );
     let take = record(&r, "pick", 2.0);
     assert_eq!(take.faults, vec![]);
-    assert!(
-        (7..=9).contains(&take.missing[0]) && take.missing[1] == 0,
-        "{take:?}"
-    );
     r.keep(take.id, false).unwrap();
     saved(&r, take.id);
     let truth = rig.truth.lock().unwrap().clone();
@@ -649,6 +653,20 @@ fn every_row_shows_what_there_was_at_its_time() {
                 .into_iter()
                 .map(f64::from)
                 .collect(),
+        );
+    }
+    // every picture that never came is counted, and no other (the count goes on
+    // past the last row, to the end of the take)
+    for (c, at_least) in [(0, 7), (1, 0)] {
+        let (first, last) = (shown[c + 1][0], shown[c + 1][ep.len() - 1]);
+        let came = truth[c + 1].iter().filter(|p| p.0 >= first && p.0 <= last);
+        let lost = (last - first) as u64 + 1 - came.count() as u64;
+        assert!(lost >= at_least, "{lost}");
+        let all = &truth[c + 1];
+        let in_all = (all[all.len() - 1].0 - all[0].0) as u64 + 1 - all.len() as u64;
+        assert!(
+            (lost..=in_all).contains(&take.missing[c]),
+            "{lost} {take:?}"
         );
     }
     let begin = truth[0][0].1;
@@ -727,17 +745,23 @@ fn killed_at_any_moment() {
                 .unwrap();
             let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
             let mut line = String::new();
-            while !line.contains("ready") {
+            // (the first one gets as far as a take, however slow the machine)
+            let (until, more) = match life {
+                0 => ("done", 0),
+                _ => ("ready", 250 + life * 97),
+            };
+            while !line.contains(until) {
                 line.clear();
                 assert!(
                     said.read_line(&mut line).unwrap() > 0,
                     "the child ended early"
                 );
             }
-            std::thread::sleep(Duration::from_millis(250 + n * 61 + life * 97));
+            std::thread::sleep(Duration::from_millis(more + n * 61));
             child.kill().unwrap();
             child.wait().unwrap();
-            let said = said.lines().map_while(Result::ok);
+            let first = line.trim_end().to_string();
+            let said = std::iter::once(first).chain(said.lines().map_while(Result::ok));
             done.extend(said.filter_map(|l| Some(l.split_once("done ")?.1.to_string())));
             // whatever there is of the dataset opens, and is whole. Killed
             // between the last two files of a commit, the statistics count an

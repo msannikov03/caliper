@@ -165,7 +165,7 @@ fn alarm_latch(readings: &[ServoReading]) -> Option<String> {
 }
 /// The gripper's joint: a "go to" leaves it as it is (decision pending: it
 /// would close the gripper on whatever it holds).
-const GRIPPER: usize = 5;
+pub(crate) const GRIPPER: usize = 5;
 /// A pose's joint held this far or more inside its soft limits stops short of
 /// it, rad (0.1°).
 const SHORT_RAD: f64 = 0.1 * std::f64::consts::PI / 180.0;
@@ -1454,6 +1454,14 @@ impl LinkState {
                 let _ = out.0.send(q.filter(|q| !q.is_empty()));
                 Ok(Vec::new())
             }
+            HwRequest::Calibration { out } => match self.link() {
+                Link::Arm(b) => {
+                    // the asker may have given up: nothing to send to then
+                    let _ = out.0.send(*b.calibration());
+                    Ok(Vec::new())
+                }
+                _ => Err("calibrate the arm first".into()),
+            },
             HwRequest::SoftLimits { out } => {
                 let soft = self.gate.as_ref().map(|g| g.soft.clone());
                 // the asker may have given up: nothing to send to then

@@ -2315,7 +2315,7 @@ mod tests {
     fn a_run_goes_on_with_something_in_the_gripper() {
         let mut j = picking(20.0);
         let mut a = Rig::at(&pick()[0], 2.0, 0.35);
-        let mut go_to = |j: &mut Jog, a: &mut Rig, hold: u64, pan: f64| {
+        let go_to = |j: &mut Jog, a: &mut Rig, hold: u64, pan: f64| {
             for _ in 0..2_000 {
                 if a.sent[0] >= pan {
                     return;

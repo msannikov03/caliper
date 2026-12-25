@@ -893,8 +893,10 @@ while line := sys.stdin.buffer.readline():
             serde_json::json!({ "observation.state": { "mean": mean, "std": std } }),
         );
         let recorded_with = |cal: &serde_json::Value| {
-            let session = serde_json::json!({ "same": { "calibration": cal } });
-            write("caliper_sessions.json", serde_json::json!([session]));
+            let session = |cal| serde_json::json!({ "same": { "calibration": cal } });
+            // (the last sitting's is what counts)
+            let all = [session(&serde_json::json!({})), session(cal)];
+            write("caliper_sessions.json", serde_json::json!(all));
         };
         let found = || {
             let req = CheckReq {
@@ -930,8 +932,28 @@ while line := sys.stdin.buffer.readline():
             why.contains("\"pick\"") && why.contains("shoulder_lift by 10.0°"),
             "{why}"
         );
-        // (what keeps it from running is said first)
-        assert_eq!(found()[0].severity, "error");
+        // the worst is said first, this among the warnings
+        let all = found();
+        let rank = |f: &PilotFindingDto| {
+            ["error", "warning", "info"]
+                .iter()
+                .position(|s| *s == f.severity)
+        };
+        assert!(all.is_sorted_by_key(rank), "{all:?}");
+        assert_eq!(
+            (all[0].severity, all[all.len() - 1].severity),
+            ("error", "info")
+        );
+
+        // a checkpoint that says its own rate is believed over the dataset
+        let config = dir.join("config.json");
+        let mut said: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        said["fps"] = 50.into();
+        std::fs::write(&config, said.to_string()).unwrap();
+        assert_eq!(look(&dir, Some(&set)).unwrap().fps, Some(50.0));
+        said.as_object_mut().unwrap().remove("fps");
+        std::fs::write(&config, said.to_string()).unwrap();
 
         // not at hand: as it was
         assert_eq!(look(&dir, None).unwrap().fps, None);

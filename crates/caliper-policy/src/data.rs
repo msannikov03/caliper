@@ -226,6 +226,39 @@ mod tests {
         assert_eq!(find(&c, Some(&root), None), None);
     }
 
+    /// Each of its four rows can tell it from another dataset, and so can their width.
+    #[test]
+    fn one_number_apart_is_another_dataset() {
+        let f = Fixture::act("data-apart");
+        let (_at, root) = dataset(&f, "cubes");
+        let mut c = f.open();
+        let was = numbers(&root);
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut now = was.clone();
+            change(&mut now["observation.state"]);
+            write(&root, "stats.json", &now);
+        };
+        with(&|s| s["std"][4] = json!(777.0));
+        assert_eq!(find(&c, Some(&root), None), None);
+
+        c.trained_on = Some("me/cubes".into());
+        assert!(find(&c, Some(&root), None).is_some(), "recorded on since");
+        for (what, narrower) in [("min", 1e4), ("max", -1e4)] {
+            with(&|s| {
+                s["mean"][0] = json!(777.0);
+                s[what][5] = json!(narrower);
+            });
+            assert_eq!(find(&c, Some(&root), None), None, "{what}");
+        }
+        // more than the arm's joints in it: the policy was given a part of them
+        with(&|s| {
+            for what in ["mean", "std", "min", "max"] {
+                s[what].as_array_mut().unwrap().push(json!(0.5));
+            }
+        });
+        assert_eq!(find(&c, Some(&root), None), None);
+    }
+
     #[test]
     fn it_is_looked_for_where_lerobot_keeps_it() {
         let f = Fixture::act("data-kept");

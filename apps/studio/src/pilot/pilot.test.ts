@@ -7,6 +7,7 @@ import {
   matchCameras,
   namedFeeds,
   pilotLine,
+  pauseOf,
   pythonName,
   reportLines,
   slowLine,
@@ -137,15 +138,35 @@ describe("what is said of it", () => {
     expect(reportLines({ ...r, answers: 0 })).toEqual([]);
   });
 
-  it("says beforehand that it thinks longer than it acts", () => {
-    expect(slowLine(LOOK, 3300, 30)).toBeNull();
-    expect(slowLine(LOOK, 3400, 30)).toBe(
-      "An answer takes 3.4 s here and is 3.3 s of motion: the arm will stand in between. A faster GPU helps.",
+  // (the same table as how_long_it_stands_between_answers in caliper-policy's play.rs, which
+  // plays them)
+  it.each([
+    [100, 100, 0.02, 0],
+    [50, 50, 0.25, 0],
+    [50, 50, 0.7, 0],
+    [50, 50, 1.0, 1.0],
+    [50, 50, 1.9, 1.9],
+    [50, 10, 1.0, 0.18],
+    [15, 8, 0.1, 0],
+    [15, 8, 0.23, 0.03],
+    [15, 8, 0.44, 0.24],
+    [15, 8, 2.15, 1.95],
+  ])("knows how long the arm stands: %i actions, again after %i, %f s", (chunk, steps, takes, pause) => {
+    expect(pauseOf(chunk, steps, 30, takes)).toBeCloseTo(pause, 1);
+  });
+
+  it("says beforehand that the arm will stand between answers", () => {
+    const smolvla = { ...LOOK, chunk: 50, steps: 50 };
+    expect(slowLine(smolvla, 250, 30, null)).toBeNull();
+    expect(slowLine(smolvla, 1000, 30, null)).toBe(
+      "An answer takes 1.0 s here and is 1.7 s of motion: the arm will stand for about 1.0 s after each. A faster GPU helps.",
     );
-    expect(slowLine(LOOK, 3400, 25)).toBeNull();
-    const diffusion = { ...LOOK, kind: "diffusion", chunk: 15 };
-    expect(slowLine(diffusion, 230, 30)).toBeNull();
-    expect(slowLine(diffusion, 2150, null)).toMatch(/2\.1 s here and is 0\.5 s.*DDIM/);
+    // it depends on what is set
+    expect(slowLine(smolvla, 1000, 15, null)).toBeNull();
+    expect(slowLine(smolvla, 1000, 30, 10)).toMatch(/about 0\.2 s/);
+    const diffusion = { ...LOOK, kind: "diffusion", chunk: 15, steps: 8 };
+    expect(slowLine(diffusion, 230, 30, null)).toBeNull();
+    expect(slowLine(diffusion, 440, null, null)).toMatch(/0\.4 s here and is 0\.5 s.*about 0\.2 s.*DDIM/);
   });
 
   it("calls a Python by its environment", () => {

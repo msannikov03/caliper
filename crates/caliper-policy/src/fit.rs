@@ -21,6 +21,7 @@
 //! | F016 | Info | nothing says how many actions a second it was trained at |
 //! | F017 | Error | its weights are missing |
 //! | F018 | Warning | the arm was calibrated anew since its dataset was recorded ([`crate::data`]) |
+//! | F019 | Warning | a joint that did not follow in training: it never read what it was sent |
 
 use std::path::Path;
 
@@ -118,6 +119,8 @@ pub struct Arm {
 impl Arm {
     /// A joint's position as it is said to a person.
     fn says(&self, joint: usize, at: f64) -> String {
+        // (no "-0.0")
+        let at = (at * 10.0).round() / 10.0 + 0.0;
         match (joint < BODY, self.units) {
             (true, Units::Degrees) => format!("{at:.1}°"),
             (true, Units::Hundred) => format!("{at:.1}"),
@@ -241,8 +244,12 @@ impl Out {
         code: &'static str,
         severity: Severity,
         joint: Option<usize>,
-        message: String,
+        mut message: String,
     ) {
+        // (a sentence, whatever it starts with)
+        if let Some(first) = message.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
         self.0.push(Finding {
             code,
             severity,
@@ -494,6 +501,7 @@ fn numbers(c: &Checkpoint, arm: Option<&Arm>, joints: &[String], out: &mut Out) 
         );
     }
 
+    did_not_follow(c, joints, out);
     let Some(arm) = arm else { return };
     let seen = seen(c);
     if !c.relative {
@@ -525,6 +533,35 @@ fn numbers(c: &Checkpoint, arm: Option<&Arm>, joints: &[String], out: &mut Out) 
                 arm.says(joint, max),
             ),
         );
+    }
+}
+
+/// A joint that was sent about in training, and read as standing, or as somewhere else
+/// altogether: its horn slipped, its servo was off, or its zero was a turn away. Of 73 public
+/// policies this is so for one, and all others are far from it.
+fn did_not_follow(c: &Checkpoint, joints: &[String], out: &mut Out) {
+    if c.relative {
+        return;
+    }
+    let (sent, read) = (range(c.action_stats.as_ref()), seen(c));
+    for (joint, (sent, read)) in sent.iter().zip(&read).enumerate() {
+        let (goes, went) = (sent.1 - sent.0, read.1 - read.0);
+        let apart = (read.0 - sent.1).max(sent.0 - read.1);
+        if goes > 20.0 && (apart > 5.0 || went < 0.3 * goes) {
+            out.add(
+                "F019",
+                Severity::Warning,
+                Some(joint),
+                format!(
+                    "In training {} was sent {:.0} to {:.0} and read {:.0} to {:.0}: it did not follow, or its zero was off. What the policy learned of that joint is wrong.",
+                    label(joints, joint),
+                    sent.0,
+                    sent.1,
+                    read.0,
+                    read.1,
+                ),
+            );
+        }
     }
 }
 
@@ -935,7 +972,7 @@ mod tests {
         assert_eq!((severity, joint), (Severity::Warning, Some(4)));
         assert_eq!(
             says,
-            "joint 5 (wrist_roll) did not move in training. A change of only 0.2 there is 10 times what the policy is used to, and can upset all it does. Keep it at 6.6."
+            "Joint 5 (wrist_roll) did not move in training. A change of only 0.2 there is 10 times what the policy is used to, and can upset all it does. Keep it at 6.6."
         );
         // not at all: LeRobot's own least is 1e-8
         f.set("observation.state.std", 4, 0.0);
@@ -1005,6 +1042,40 @@ mod tests {
     }
 
     #[test]
+    fn f019_a_joint_that_did_not_follow() {
+        // a real one: anondownloader/so101_push_dp_model
+        let mut f = degrees("slipped");
+        let joint = |f: &mut Fixture, sent: (f64, f64), read: (f64, f64)| {
+            f.set("action.min", 4, sent.0);
+            f.set("action.max", 4, sent.1);
+            f.set("observation.state.min", 4, read.0);
+            f.set("observation.state.max", 4, read.1);
+        };
+        joint(&mut f, (-54.9, 121.1), (185.6, 190.5));
+        let all = on(&f, &arm());
+        let (severity, at, says) = one(&all, "F019");
+        assert_eq!((severity, at), (Severity::Warning, Some(4)));
+        assert!(
+            says.starts_with("In training joint 5 (wrist_roll) was sent -55 to 121 and read 186 to 190: it did not follow"),
+            "{says}"
+        );
+        // it is known without an arm, and differences are no positions
+        assert_eq!(with(&findings(&f.open(), None), "F019").len(), 1);
+        f.at(CONFIG)["use_relative_actions"] = json!(true);
+        assert!(with(&on(&f, &arm()), "F019").is_empty());
+        f.at(CONFIG)["use_relative_actions"] = json!(false);
+        for (sent, read, is) in [
+            ((-50.0, 50.0), (0.0, 10.0), 1),   // it stood
+            ((-50.0, 50.0), (-10.0, 60.0), 0), // it lagged, or was pushed
+            ((-50.0, 50.0), (60.0, 140.0), 1), // it moved, but somewhere else
+            ((0.0, 5.0), (12.0, 12.5), 0),     // nothing much was asked of it
+        ] {
+            joint(&mut f, sent, read);
+            assert_eq!(with(&on(&f, &arm()), "F019").len(), is, "{sent:?} {read:?}");
+        }
+    }
+
+    #[test]
     fn f011_only_the_leader_went_past() {
         // a real one: it pressed down on something
         let mut f = degrees("pressed");
@@ -1031,7 +1102,7 @@ mod tests {
         assert_eq!((severity, joint), (Severity::Warning, Some(2)));
         assert_eq!(
             says,
-            "joint 3 (elbow_flex) is at 97.0°, and in training it was always between -22.1° and 88.2°: bring it in there first."
+            "Joint 3 (elbow_flex) is at 97.0°, and in training it was always between -22.1° and 88.2°: bring it in there first."
         );
         // the gripper's are parts of its opening, and -100 to 100 has no name
         arm.units = Units::Hundred;

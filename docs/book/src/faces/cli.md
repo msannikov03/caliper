@@ -30,7 +30,7 @@ The full verb set (from the clap `Cmd` enum in `crates/caliper-cli/src/main.rs`)
 | `graph` | `run` / `validate` a `.caliper-graph.json` dataflow graph. |
 | `doctor` | **Asset doctor**: diagnose a URDF/xacro (`A001`–`A014`); `--repair` writes a repaired copy. |
 | `data doctor` | **Dataset doctor**: pre-training diagnostics over a LeRobotDataset v3.0 (`D001`–`D019`). |
-| `policy check` | What a trained LeRobot policy takes and gives, and what speaks against running it on an SO-101 (`F001`–`F018`, `--json`). See [Running a trained policy](../capabilities/policies.md). |
+| `policy check` | What a trained LeRobot policy takes and gives, and what speaks against running it on an SO-101 (`F001`–`F019`, `--json`). See [Running a trained policy](../capabilities/policies.md). |
 | `data delete` / `split` / `merge` / `tag` | **Dataset edit**: offline episode surgery + the caliper tags sidecar (atomic rewrite, always lerobot-loadable). |
 
 See [Doctors & trajectory lint](../capabilities/doctors.md) for the full

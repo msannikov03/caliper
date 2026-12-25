@@ -293,7 +293,7 @@ function Run() {
   const running = isPiloted(hw);
   const p = hw?.policy;
   const line = pilotLine(p);
-  const slow = useStore((s) => s.pilotLook && s.pilotReady && slowLine(s.pilotLook, s.pilotReady.warmMs, s.pilotFps));
+  const slow = useStore((s) => s.pilotLook && s.pilotReady && slowLine(s.pilotLook, s.pilotReady.warmMs, s.pilotFps, s.pilotSteps));
   return (
     <>
       <button

@@ -82,17 +82,20 @@ policy's files: two checkpoints of one name are not the same policy.
 
 ### How long it thinks
 
-A policy that needs longer for an answer than the answer lasts leaves the arm standing in
-between. The card says so once it is loaded, before anything runs. Measured, one answer
-with two 640×480 cameras (Diffusion) or its own (the others):
+The next answer is asked for while the arm still plays the last one, so it goes on without a
+stop. That works as long as thinking takes less than about half of what an answer lasts.
+From then on the arm stands after each answer. The card says for how long once the policy
+is loaded, before anything runs. Measured, one answer with two 640×480 cameras (Diffusion)
+or its own (the others):
 
-| Policy | Where | An answer takes | and is |
-|---|---|---|---|
-| ACT | GTX 1080 Ti | 0.02 s | 3.3 s of motion |
-| SmolVLA | Apple GPU (mps) | 0.25 s | 1.7 s |
-| SmolVLA | the same Mac's CPU | 1.9 s | 1.7 s |
-| Diffusion, 100 steps | GTX 1080 Ti | 2.2 s | 0.5 s |
-| Diffusion, DDIM with 10 steps | GTX 1080 Ti | 0.23 s | 0.5 s |
+| Policy | Where | An answer takes | and is | The arm stands after it |
+|---|---|---|---|---|
+| ACT | GTX 1080 Ti | 0.02 s | 3.3 s of motion | not at all |
+| SmolVLA | Apple GPU (mps) | 0.25 s | 1.7 s | not at all |
+| SmolVLA | the same Mac's CPU | 1.9 s | 1.7 s | 1.9 s |
+| Diffusion, 100 steps | GTX 1080 Ti | 2.2 s | 0.5 s | 2.0 s |
+| Diffusion, 100 steps | RTX 5090 | 0.44 s | 0.5 s | 0.2 s |
+| Diffusion, DDIM with 10 steps | GTX 1080 Ti | 0.23 s | 0.5 s | hardly |
 
 LeRobot saves a Diffusion policy with 100 denoising steps unless told otherwise. Fewer are
 two lines in the checkpoint's `config.json`, without training it anew:
@@ -130,6 +133,7 @@ arm's limits, where it stands, and the cameras.
 | F015, F017 | an adapter without its base model, or no weights |
 | F016 | nothing says how many actions a second it was trained at |
 | F018 | the arm was calibrated anew since [its dataset](#its-dataset) was recorded |
+| F019 | a joint that did not follow in training: it never read what it was sent |
 
 ## What does not run yet
 

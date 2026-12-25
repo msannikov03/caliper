@@ -18,7 +18,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   virtual arm and public ACT, SmolVLA and Diffusion checkpoints.
   - What speaks against a checkpoint is said before anything is loaded: another robot,
     a camera that is missing (LeRobot issue #5118), a joint that never moved in training
-    (#5289), actions past this arm's limits, joints in other units.
+    (#5289), or did not follow what it was sent, actions past this arm's limits, joints in other units.
   - *What would it do?* shows an answer as the see-through arm. Nothing moves.
   - If its dataset is on this computer, the rate is taken from there, and an arm that was
     calibrated anew since is told of, by joint (#3758).
@@ -31,7 +31,7 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   - Pressing Follow at a leader arm takes over from it. A take that is recorded goes on.
   - Trials count each hold as a try, with a fingerprint of the policy's files (#4617).
 - New crate `caliper-policy`: reads a LeRobot checkpoint without Python, says whether it
-  fits the arm (`F001`–`F018`), runs it in a process of the LeRobot that is installed, and
+  fits the arm (`F001`–`F019`), runs it in a process of the LeRobot that is installed, and
   plays its answers on a clock. `caliper policy check DIR` prints the first two.
 - `caliper-record`: `meta/caliper_drivers.json` says for each take who asked for its
   actions, a leader, a plan, a jog or a policy, and from which row on.

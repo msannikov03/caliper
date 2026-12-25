@@ -648,3 +648,89 @@ fn clear(rules: &ArmRules, from: &[f64], rows: &[Vec<f64>]) -> (usize, Option<St
     }
     (rows.len(), None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Still;
+    impl Brain for Still {
+        fn ask(&mut self, moments: &[Moment], _: &str, _: &AtomicBool) -> Result<Chunk, String> {
+            Ok(Chunk {
+                actions: vec![moments[0].state.clone(); 61],
+                policy_ms: 1.0,
+                total_ms: 1.0,
+            })
+        }
+        fn reset(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    // What a policy that looks back answers is played from its later look on: counted from
+    // the earlier one, the arm would jump ahead by an action with each answer.
+    #[test]
+    fn the_answer_counts_from_the_last_look() {
+        let model = crate::hw::tests::so101();
+        let arm = caliper::hal::VirtualArm::so101();
+        let cal = caliper::hal::calibrate_virtual(&arm).unwrap();
+        let raw = cal.from_joint_rad(&[0.0; 6]).unwrap();
+        // (read ever later, and never too long ago: no clock of a slow machine matters)
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let read = move || Seen {
+            at: Instant::now()
+                + Duration::from_secs(1000) * (1 + reads.fetch_add(1, Ordering::Relaxed)),
+            raw,
+            cal,
+            soft: vec![(-3.0, 3.0); 6],
+            goal: vec![0.0; 6],
+        };
+        let (mut asker, feed) = Asker::new(Box::new(Still), 0.0);
+        feed.saw(read());
+        // the arm is read and goes on by 10 ms with each picture taken
+        let goes = {
+            let feed = feed.clone();
+            move || {
+                feed.saw(read());
+                let speeds = Speeds {
+                    approach: 1.0,
+                    play: 1.0,
+                };
+                feed.step(0.01, speeds)?;
+                Ok(Picture {
+                    key: "observation.images.front".into(),
+                    width: 1,
+                    height: 1,
+                    jpeg: Arc::from([0]),
+                })
+            }
+        };
+        let terms = Terms {
+            body: NormMode::Degrees,
+            fps: 100.0,
+            steps: usize::MAX,
+            back: 2,
+            task: String::new(),
+            who: serde_json::Value::Null,
+            looks: vec![Box::new(goes)],
+            seen: Vec::new(),
+            spread: Vec::new(),
+            rules: ArmRules::with(&model, -0.3, "policy").unwrap(),
+        };
+        feed.set_terms(terms).unwrap();
+        feed.begin().unwrap();
+        asker.turn();
+        let l = lock(&feed.live);
+        let hold = l.hold.as_ref().unwrap();
+        let (mut asked, terms) = (hold.player.time(), hold.terms.clone());
+        let (n, mut seen) = (hold.n, l.seen.clone().unwrap());
+        drop(l);
+        let (before, first) = (asked, seen.at);
+        let moments = asker.look(n, &mut asked, &mut seen, &terms).unwrap();
+        assert_eq!(moments.len(), 3);
+        // two pictures were taken before the last look, and one with it
+        assert!((asked - before - 0.02).abs() < 1e-9, "{before} {asked}");
+        let read = seen.at - first;
+        assert!((1500..2500).contains(&read.as_secs()), "{read:?}");
+    }
+}

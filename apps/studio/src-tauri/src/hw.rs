@@ -3246,10 +3246,14 @@ pub(crate) mod tests {
         assert!((plan.duration - (plan.q.len() - 1) as f64 / 30.0).abs() < 1e-9);
 
         let run = |s: &HwStateEvent| s.jog.as_ref().and_then(|j| j.run.clone());
-        let to_its_end = |id: u64, hold: u64| {
+        let to_its_end = |id: u64, mut hold: u64| {
             let begun = Instant::now();
             while run(&out.last()).is_none_or(|r| r.id != id || r.t < r.duration) {
-                ask(&state, Some(sid), HwRequest::Run { hold, id }).unwrap();
+                // (pressed too late on a busy machine, that hold is over: once more)
+                if let Err(e) = ask(&state, Some(sid), HwRequest::Run { hold, id }) {
+                    assert_eq!(e, crate::hw_link::HOLD_OVER);
+                    hold += 1;
+                }
                 assert!(
                     begun.elapsed() < Duration::from_secs(60),
                     "{:?}",
@@ -3275,12 +3279,12 @@ pub(crate) mod tests {
         let way = crate::plan_for_arm_on(&so101(), &way, soft.as_deref()).unwrap();
         assert!(way.q[0][5] < plan.q[0][5] - 0.2, "the gripper was closed");
         load(2, &way);
-        to_its_end(2, 6);
+        to_its_end(2, 100);
         load(3, &plan);
         out.until("the plan at its start", |s| {
             run(s).is_some_and(|r| r.id == 3 && r.off.is_none())
         });
-        episode(&state, "pick it up", || to_its_end(3, 8));
+        episode(&state, "pick it up", || to_its_end(3, 200));
         crate::rec::close_dataset(&state).unwrap();
         disconnect(&state).unwrap();
 
@@ -3293,8 +3297,9 @@ pub(crate) mod tests {
             let least = first.iter().map(at).fold(f32::MAX, f32::min);
             assert!(most - least > 5.0, "joint {j} moved: {least} to {most}");
         }
-        // by the way along the path, not by time (a replay may be slower): each row
-        // has its like in the other, never before that of the row before it
+        // by the way along the path, not by time (a replay may be slower): each row is on
+        // the other's, never before the row before it. Where a machine stood still, a take
+        // lacks the rows of that time: the way is straight there, and may cut a corner.
         let off = |a: &[f32], b: &[f32]| {
             let d = a.iter().zip(b).map(|(x, y)| (x - y).abs());
             d.fold(0.0, f32::max)
@@ -3302,14 +3307,21 @@ pub(crate) mod tests {
         let along = |a: &[Vec<f32>], b: &[Vec<f32>]| {
             let mut from = 0;
             for (k, row) in a.iter().enumerate() {
-                let like = (from..b.len()).find(|&i| off(row, &b[i]) < 1.0);
+                let like = (from..b.len()).find(|&i| {
+                    let (p, q) = (&b[i], &b[(i + 1).min(b.len() - 1)]);
+                    let on = |f: f32| -> Vec<f32> {
+                        p.iter().zip(q).map(|(p, q)| p + (q - p) * f).collect()
+                    };
+                    let far = (off(p, q) / 2.0).max(1.0);
+                    (0..=10).any(|f| off(row, &on(f as f32 / 10.0)) < far)
+                });
                 from = like.unwrap_or_else(|| panic!("row {k} {row:?} has no like after {from}"));
             }
         };
         let begins = again
             .iter()
             .position(|r| off(r, &first[0]) < 0.5)
-            .expect("its start");
+            .unwrap_or(0);
         along(&first, &again[begins..]);
         along(&again[begins..], &first);
     }

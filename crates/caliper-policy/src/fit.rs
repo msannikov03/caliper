@@ -302,7 +302,11 @@ fn files(c: &Checkpoint, out: &mut Out) {
         );
     }
     // (a name on the Hub is "someone/model")
-    let is_path = |base: &str| Path::new(base).is_absolute() || base.matches('/').count() > 1;
+    let is_path = |base: &str| {
+        let here = ["./", "../"].iter().any(|dots| base.starts_with(dots));
+        let windows = base.contains('\\') || base.get(1..2) == Some(":");
+        Path::new(base).is_absolute() || base.matches('/').count() > 1 || here || windows
+    };
     let gone = |base: &str| is_path(base) && !Path::new(base).exists();
     match (&c.base, c.adapter) {
         (Some(base), true) if gone(base) => out.error(
@@ -346,7 +350,14 @@ fn robot(c: &Checkpoint, joints: &[String], out: &mut Out) -> bool {
     if names == joints {
         return true;
     }
-    if joints.iter().all(|joint| names.contains(joint)) {
+    // (some may have names of their own)
+    let elsewhere = |(at, name)| {
+        joints
+            .iter()
+            .position(|j| j == name)
+            .is_some_and(|j| j != at)
+    };
+    if names.iter().enumerate().any(elsewhere) {
         out.error(
             "F002",
             format!(
@@ -441,7 +452,18 @@ fn cameras(c: &Checkpoint, arm: &Arm, out: &mut Out) {
 /// numbers that mean nothing.
 fn scaled(c: &Checkpoint, out: &mut Out) -> bool {
     let lacks = |what: &str, stats: &Option<Stats>| {
-        stats.is_none() && c.norm.get(what).is_some_and(|how| how != "IDENTITY")
+        let has = |rows: fn(&Stats) -> [&Option<Vec<f64>>; 2]| {
+            stats
+                .as_ref()
+                .is_some_and(|s| rows(s).iter().all(|r| r.is_some()))
+        };
+        c.norm.get(what).is_some_and(|how| match how.as_str() {
+            "IDENTITY" => false,
+            "MEAN_STD" => !has(|s| [&s.mean, &s.std]),
+            "MIN_MAX" => !has(|s| [&s.min, &s.max]),
+            "QUANTILES" => !has(|s| [&s.q01, &s.q99]),
+            _ => stats.is_none(),
+        })
     };
     let missing = match (
         c.state.is_some() && lacks("STATE", &c.state_stats),
@@ -828,6 +850,14 @@ mod tests {
         assert_eq!(severity, Severity::Error);
         assert!(says.contains("(gripper, shoulder_lift, "), "{says}");
 
+        // one of them has another name: the others are still swapped
+        turned = JOINTS;
+        turned.swap(1, 2);
+        turned[5] = "claw";
+        assert_eq!(one(&named(&turned), "F002").0, Severity::Error);
+        turned.swap(1, 2);
+        assert_eq!(one(&named(&turned), "F002").0, Severity::Warning);
+
         let all = named(&["j1", "j2", "j3", "j4", "j5", "j6"]);
         let (severity, _, says) = one(&all, "F002");
         assert_eq!(severity, Severity::Warning);
@@ -1178,6 +1208,17 @@ mod tests {
             "{all:?}"
         );
 
+        // some of them, and not the ones it scales with
+        for (what, lacks) in [("std", true), ("mean", true), ("min", false)] {
+            let mut f = degrees("no-row");
+            f.stats.remove(&format!("observation.state.{what}"));
+            assert_eq!(
+                with(&on(&f, &arm()), "F014").len(),
+                usize::from(lacks),
+                "{what}"
+            );
+        }
+
         // the state's alone
         let mut f = degrees("no-state");
         f.stats
@@ -1218,7 +1259,15 @@ mod tests {
         assert_eq!(severity, Severity::Error);
         assert!(says.contains("/no/such/base"), "{says}");
         assert_eq!(of(Some("outputs/train/base")).0, Severity::Error);
-        assert_eq!(of(Some("/no-such-base")).0, Severity::Error);
+        for gone in [
+            "/no-such-base",
+            "./base",
+            "../base",
+            "C:\\models\\base",
+            "D:/base",
+        ] {
+            assert_eq!(of(Some(gone)).0, Severity::Error, "{gone}");
+        }
         let here = std::env::temp_dir();
         assert_eq!(of(here.to_str()).0, Severity::Info);
     }

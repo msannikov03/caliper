@@ -680,6 +680,7 @@ impl LinkState {
     fn reset_gate(&mut self) {
         // a latch not cleared latches the next gate too
         self.keep_latch();
+        self.policy_let_go();
         if let Some(mut g) = self.gate.take() {
             g.jog.stop();
             self.hold_over = self.hold_over.max(g.jog.over());
@@ -1041,11 +1042,18 @@ impl LinkState {
 
     pub(crate) fn jog_tick(&mut self, dt: f64, q: &[f64], all_hold: bool) {
         self.tell_policy(q);
+        if let (Some(tap), Some(g)) = (&self.recording, &self.gate) {
+            if !g.jog.pressed() {
+                // (nor is a take that begins now the last one's who drove)
+                tap.driver(&serde_json::Value::Null);
+            }
+        }
         let followed = self.following();
         self.move_tick(dt, q, all_hold);
         if !followed || self.following() {
             return;
         }
+        self.policy_let_go();
         if self
             .gate
             .as_ref()
@@ -1061,6 +1069,13 @@ impl LinkState {
             }
         });
         self.follow_ended(why);
+    }
+
+    /// The policy, if there is one, drives no arm now: it may be told anew how to.
+    fn policy_let_go(&self) {
+        if let Some(p) = &self.policy {
+            p.end();
+        }
     }
 
     /// The policy hears where the arm is, and whether it still drives it.
@@ -1197,10 +1212,9 @@ impl LinkState {
                 },
                 Source::Policy => match &self.policy {
                     Some(p) => {
-                        let slow = g.jog.speed();
-                        let play = g.jog.follow_speed().unwrap_or(slow);
+                        let play = g.jog.follows_at();
                         let speeds = Speeds {
-                            approach: slow.min(play),
+                            approach: g.jog.speed().min(play),
                             play,
                         };
                         p.step(g.jog.counted(dt), speeds)
@@ -1244,9 +1258,20 @@ impl LinkState {
             0.0
         };
         let (safe, verdict) = g.monitor.propose(&goal, step);
+        if let (Source::Policy, true, Some(p)) = (self.source, g.jog.following(), &self.policy) {
+            let last = g.monitor.last().to_vec();
+            if !p.may_go(&last, &safe, step) {
+                // (nor is it gone to with the next tick)
+                let (asked, aim) = (last.clone(), last);
+                let _ = g.jog.lead(Lead { asked, aim });
+                return;
+            }
+        }
         if let Some(tap) = &self.recording {
             // (the goal that follows is this one's)
             tap.driver(&match self.source {
+                // (a grip that eases once let go of)
+                _ if !g.jog.pressed() => serde_json::Value::Null,
                 _ if !g.jog.following() => {
                     serde_json::json!({ "by": if g.jog.running() { "plan" } else { "jog" } })
                 }
@@ -1814,7 +1839,9 @@ impl LinkState {
         if over {
             return Err(HOLD_OVER.into());
         }
-        let begins = !self.follows(source);
+        let held = self.gate.as_ref().and_then(|g| g.jog.held());
+        // (a policy begins with each hold, also when the one before is not let go of yet)
+        let begins = !self.follows(source) || source == Source::Policy && held != Some(hold);
         let refused = self.press_refused(holding).or_else(|| {
             if !FOLLOW_SPEED_DEG.contains(&speed) {
                 let (lo, hi) = (FOLLOW_SPEED_DEG.start(), FOLLOW_SPEED_DEG.end());
@@ -1822,6 +1849,9 @@ impl LinkState {
             }
             if !begins {
                 return None; // (one that goes on is judged at every tick)
+            }
+            if held.is_some() && !self.following() {
+                return Some("let go of the arm's buttons first".into());
             }
             let ready = match (source, &self.leader, &self.policy) {
                 (Source::Leader, None, _) => return Some("connect the leader first".into()),
@@ -2168,6 +2198,8 @@ impl LinkState {
     pub(crate) fn close(&mut self) -> Option<String> {
         // a latch not cleared is kept for the next connect, whatever the end
         self.keep_latch();
+        // (it stays loaded, and the next session is told of it)
+        self.policy_let_go();
         if matches!(self.link, Some(Link::Calibrating { .. })) {
             self.abort_calibration();
         }
@@ -3038,6 +3070,350 @@ mod tests {
         let row = said[1].row as f64;
         assert!((row - took * 30.0).abs() < 6.0, "{took} s: {said:?}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The arm stands with the leader's last goal when the next take begins, and nobody drives
+    // it until the policy has thought: those rows are no person's correction.
+    #[test]
+    fn a_take_begins_with_nobody_driving() {
+        let root = std::env::temp_dir().join(format!("caliper-nobody-{}", std::process::id()));
+        let recorder = caliper_record::Recorder::open(caliper_record::Config {
+            root: root.join("set"),
+            fps: 30,
+            robot_type: "arm".into(),
+            joints: (0..6).map(|i| format!("j{i}")).collect(),
+            cameras: Vec::new(),
+            same: serde_json::json!({}),
+            notes: serde_json::json!({}),
+            limits: Default::default(),
+        })
+        .unwrap();
+        let (_, mut l, mut asker, _) = policy_link(|s| Ok(pans(s, 20.0)));
+        let feed = LeaderFeed::by_hand();
+        let lead = Some(crate::hw::Lead(feed.clone()));
+        ok(&mut l, HwRequest::Leader { feed: lead });
+        let Link::Arm(b) = l.link() else {
+            unreachable!()
+        };
+        let tap = Some(Tap(recorder.arm(), crate::rec::calibration_of(b).unwrap()));
+        ok(&mut l, HwRequest::Record { tap });
+        // (the recorder's clock is the real one)
+        let on = |l: &mut LinkState| {
+            tick(l, 1);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        };
+        let here = units(&mut l);
+        for k in 0..30 {
+            feed.put(heard(), leads(here));
+            if k % 10 == 0 {
+                follow(&mut l, 1).unwrap();
+            }
+            on(&mut l);
+        }
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        // (refused while a machine that is busy with something else has let the arm be silent)
+        let id = (0..20).find_map(|_| {
+            (0..5).for_each(|_| on(&mut l));
+            recorder.start("pick").ok()
+        });
+        let id = id.expect("a take begins");
+        for k in 0..80 {
+            tick(&mut l, 1);
+            // (right after the arm is read: a machine may stop between any two)
+            if k % 10 == 0 {
+                run_policy(&mut l, 2).unwrap();
+            }
+            if k > 40 {
+                asker.turn(); // it has thought
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        recorder.stop().unwrap();
+        recorder.keep(id, true).unwrap();
+        recorder.close().unwrap();
+        let said = caliper_record::drivers::read(&root.join("set")).unwrap();
+        let by = said[0].drivers.iter().map(|d| d.driver["by"].as_str());
+        assert_eq!(by.collect::<Vec<_>>(), [None, Some("policy")], "{said:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The policy stays loaded when its arm goes, or is calibrated anew: it can be told how to
+    // run at the next one, whatever was held when the session ended.
+    #[test]
+    fn a_policy_is_let_go_of_with_its_session() {
+        for calibrates in [false, true] {
+            let (_, mut l, mut asker, _) = policy_link(|s| Ok(pans(s, 20.0)));
+            let feed = l.policy.clone().unwrap();
+            policy_for(&mut l, &mut asker, 1, 0.3).unwrap();
+            assert!(feed.set_terms(policy_terms()).is_err());
+            if calibrates {
+                ok(&mut l, HwRequest::TorqueOff);
+                ok(&mut l, HwRequest::CalibrateStart);
+            } else {
+                l.close();
+            }
+            feed.set_terms(policy_terms()).unwrap();
+            let p = feed.dto(None);
+            assert!(!p.running && p.report.unwrap().time > 0.1);
+        }
+    }
+
+    // Refused for another button that is held, it has not run: that is no try, and the last
+    // hold's report stays.
+    #[test]
+    fn a_refused_run_is_none() {
+        let (_, mut l, mut asker, _) = policy_link(|s| Ok(pans(s, 20.0)));
+        policy_for(&mut l, &mut asker, 1, 0.5).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 1);
+        let before = policy_dto(&l);
+        let (hold, joint, dir) = (2, 0, 1);
+        l.serve(HwRequest::Jog { hold, joint, dir }, true).unwrap();
+        let why = run_policy(&mut l, 3).unwrap_err();
+        assert!(why.contains("let go of the arm's buttons first"), "{why}");
+        assert_eq!(policy_dto(&l), before);
+        assert_eq!(before.run, 1);
+    }
+
+    // Run let go of and pressed again, and the new press overtakes the release on its way: it
+    // is another hold, which looks before it moves.
+    #[test]
+    fn a_new_hold_begins_anew_before_the_last_is_let_go_of() {
+        let (_, mut l, mut asker, asked) = policy_link(|s| Ok(pans(s, 20.0)));
+        policy_for(&mut l, &mut asker, 1, 0.5).unwrap();
+        assert_eq!(policy_dto(&l).run, 1);
+        run_policy(&mut l, 2).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        let p = policy_dto(&l);
+        assert!(p.running && p.thinking && p.run == 2, "{p:?}");
+        let so_far = asked.lock().unwrap().len();
+        policy_for(&mut l, &mut asker, 2, 0.5).unwrap();
+        assert!(asked.lock().unwrap().len() > so_far);
+        assert_eq!(policy_dto(&l).run, 2);
+    }
+
+    // Past its soft limit a joint stays there, and the next answer begins where the arm is:
+    // the other joints do not wait for a way back that nobody goes.
+    #[test]
+    fn a_joint_past_its_limit_does_not_hold_the_others_up() {
+        let (arm, mut l, mut asker, _) = policy_link(|s| {
+            let mut all = pans(s, 20.0);
+            for (k, a) in all.iter_mut().enumerate() {
+                a[1] += 2.0 * k as f64;
+            }
+            Ok(all)
+        });
+        let end = deg(&arm)[1] + 5.0;
+        let mut limits = so101_limits();
+        limits[1] = limits[1].map(|(lo, _)| (lo, end.to_radians() + JOG_MARGIN_DEG.to_radians()));
+        ok(&mut l, HwRequest::TorqueOff);
+        l.set_model_limits(limits);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        policy_for(&mut l, &mut asker, 1, 4.0).unwrap();
+        let r = policy_dto(&l).report.unwrap();
+        assert!(r.answers >= 3 && r.held_back[1] > 1.0, "{r:?}");
+        assert!(r.slowed < 0.1, "{r:?}");
+    }
+
+    // Standing between two answers says nothing of what the policy does.
+    #[test]
+    fn a_slow_policy_is_not_said_to_stand_still() {
+        for (every, still) in [(300, false), (1, true)] {
+            let (_, mut l, mut asker, _) = policy_link(|s| Ok(pans(s, 0.0)));
+            for k in 0..1300 {
+                tick(&mut l, 1);
+                if k % 10 == 0 {
+                    run_policy(&mut l, 1).unwrap();
+                }
+                if k % every == 0 {
+                    asker.turn();
+                }
+            }
+            assert_eq!(policy_dto(&l).report.unwrap().still, still, "{every}");
+        }
+    }
+
+    // A thing keeps the gripper open that the policy has closed. The way of the closed one is
+    // clear to its end; the open jaw would go into the surface: the arm stops above it.
+    #[test]
+    fn a_jaw_held_open_by_a_thing_is_kept_off_the_surface() {
+        const SHUT: f64 = 2.0;
+        let way = |s: &[f64]| {
+            let end = [s[0], 30.0, 30.0, -30.0, -135.0, SHUT];
+            let at = |k: i32| {
+                let mut a = std::array::from_fn(|j| s[j] + (end[j] - s[j]) * f64::from(k) / 120.0);
+                a[5] = SHUT;
+                a
+            };
+            (1..=120).map(at).collect::<Vec<[f64; 6]>>()
+        };
+        for thing in [false, true] {
+            // (one answer, played to its end; then it stays there)
+            let mut end = None;
+            let (arm, mut l, mut asker, _) = policy_link(move |s| {
+                if let Some(end) = end {
+                    return Ok(vec![end; 5]);
+                }
+                let all = way(s);
+                end = all.last().copied();
+                Ok(all)
+            });
+            if thing {
+                arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER)));
+            }
+            let rules = policy_terms().rules;
+            for _ in 0..80 {
+                policy_for(&mut l, &mut asker, 1, 0.1).unwrap();
+                let goal = l.gate.as_ref().unwrap().monitor.last().to_vec();
+                rules.touches(&goal, "what was sent").unwrap();
+            }
+            let (at, p) = (units(&mut l), policy_dto(&l));
+            assert!(p.running, "{p:?}");
+            if thing {
+                let why = p.blocked.unwrap_or_default();
+                assert!(
+                    why.contains("moving_jaw") && why.contains("surface"),
+                    "{why}"
+                );
+                assert!(
+                    at[4] < -90.0 && at[4] > -134.0,
+                    "it went as far as it could: {at:?}"
+                );
+            } else {
+                assert!(
+                    p.blocked.is_none() && (at[4] + 135.0).abs() < 2.0,
+                    "{at:?} {p:?}"
+                );
+            }
+        }
+    }
+
+    // Two poses that are clear, and the straight way from one to the other is not (the jaw
+    // swings through the surface): it is not sent across, however far apart two goals are.
+    #[test]
+    fn a_goal_is_not_sent_across_the_surface() {
+        let (_, mut l, _, _) = policy_link(|s| Ok(pans(s, 0.0)));
+        tick(&mut l, 1);
+        run_policy(&mut l, 1).unwrap();
+        let Link::Arm(b) = l.link() else {
+            unreachable!()
+        };
+        let cal = *b.calibration();
+        let turned = |roll: f64| {
+            let q = cal.lerobot_to_joint_rad(&[0.0, 32.0, 30.0, -30.0, roll, 60.0]);
+            q.to_vec()
+        };
+        let (from, over, to) = (turned(-90.0), turned(-40.0), turned(95.0));
+        let rules = policy_terms().rules;
+        assert!(rules.touches(&from, "").is_ok() && rules.touches(&to, "").is_ok());
+        assert!(rules.touches(&over, "").is_err());
+        let p = l.policy.clone().unwrap();
+        assert!(p.may_go(&from, &turned(-80.0), 0.01));
+        assert_eq!(policy_dto(&l).blocked, None);
+        assert!(!p.may_go(&from, &to, 0.01));
+        assert!(policy_dto(&l)
+            .blocked
+            .unwrap()
+            .contains("below the surface"));
+    }
+
+    // The picture it looks at is there, and then the camera goes: the hold ends, and not
+    // only when the answer that is played is over (here after 3 s).
+    #[test]
+    fn a_camera_that_goes_ends_the_hold() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let there = Arc::new(AtomicBool::new(true));
+        let sees = |there: &Arc<AtomicBool>| {
+            let there = there.clone();
+            let look: crate::pilot::Look = Box::new(move || {
+                let jpeg = Arc::from([0]);
+                let (key, width, height) = ("front".into(), 1, 1);
+                let picture = caliper_policy::host::Picture {
+                    key,
+                    width,
+                    height,
+                    jpeg,
+                };
+                let gone = || "its front camera: unplugged".to_string();
+                there.load(Relaxed).then_some(picture).ok_or_else(gone)
+            });
+            let looks = vec![look];
+            Terms {
+                looks,
+                ..policy_terms()
+            }
+        };
+        let slow = |s: &[f64]| (0..3).flat_map(|_| pans(s, 0.0)).collect::<Vec<_>>();
+        let (_, mut l, mut asker, _) = policy_link(move |s| Ok(slow(s)));
+        l.policy.as_ref().unwrap().set_terms(sees(&there)).unwrap();
+        policy_for(&mut l, &mut asker, 1, 0.5).unwrap();
+        assert_eq!(policy_dto(&l).report.unwrap().answers, 1);
+        there.store(false, Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        assert_eq!(
+            policy_for(&mut l, &mut asker, 1, 0.3),
+            Err(HOLD_OVER.into())
+        );
+        let why = "policy: its front camera: unplugged";
+        assert_eq!(policy_dto(&l).ended.as_deref(), Some(why));
+        assert!(!policy_dto(&l).running);
+
+        // (said with the state in which the hold ends, not with the next one)
+        there.store(true, Relaxed);
+        l.policy.as_ref().unwrap().set_terms(sees(&there)).unwrap();
+        policy_for(&mut l, &mut asker, 2, 0.3).unwrap();
+        there.store(false, Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        asker.turn();
+        assert!(policy_dto(&l).running && policy_dto(&l).ended.is_none());
+        tick(&mut l, 1);
+        assert!(!policy_dto(&l).running && policy_dto(&l).ended.is_some());
+
+        // gone while it thinks: that answer is not played
+        there.store(true, Relaxed);
+        let goes = there.clone();
+        let (_, mut l, mut asker, _) = policy_link(move |s| {
+            goes.store(false, Relaxed);
+            Ok(pans(s, 40.0))
+        });
+        l.policy.as_ref().unwrap().set_terms(sees(&there)).unwrap();
+        let before = units(&mut l)[0];
+        let _ = policy_for(&mut l, &mut asker, 1, 0.5);
+        let p = policy_dto(&l);
+        assert_eq!(p.ended.as_deref(), Some(why));
+        assert_eq!(p.report.unwrap().answers, 0);
+        assert!((units(&mut l)[0] - before).abs() < 0.2);
+    }
+
+    // Run, pressed while the arm still follows a leader: it does not go on to where the
+    // leader was while the policy thinks.
+    #[test]
+    fn a_policy_that_takes_over_from_a_leader_starts_where_the_arm_is() {
+        let (_, mut l, _, _) = policy_link(|s| Ok(pans(s, 40.0)));
+        let feed = LeaderFeed::by_hand();
+        let lead = Some(crate::hw::Lead(feed.clone()));
+        ok(&mut l, HwRequest::Leader { feed: lead });
+        let mut there = units(&mut l);
+        there[0] += 60.0;
+        for k in 0..60 {
+            feed.put(heard(), leads(there));
+            if k % 10 == 0 {
+                follow(&mut l, 1).unwrap();
+            }
+            tick(&mut l, 1);
+        }
+        run_policy(&mut l, 2).unwrap();
+        let goal = |l: &LinkState| l.gate.as_ref().unwrap().monitor.last().to_vec();
+        let here = goal(&l);
+        for k in 0..60 {
+            if k % 10 == 0 {
+                run_policy(&mut l, 2).unwrap();
+            }
+            tick(&mut l, 1);
+        }
+        assert!(policy_dto(&l).thinking);
+        assert_eq!(goal(&l), here);
     }
 
     #[test]

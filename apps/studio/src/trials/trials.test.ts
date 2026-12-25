@@ -66,6 +66,8 @@ describe("what a try is", () => {
     expect(why(hw(run(), { latched: "joint 2 is 11.0° from where it was sent" }))).toContain("joint 2");
     expect(why(hw(null))).toContain("dropped");
     expect(why(hw(run({ id: 4 })))).toContain("dropped");
+    // left where it is for a policy's run
+    expect(why(hw(run({ t: 1, running: false }), { policy: { running: true } }))).toContain("a policy ran");
   });
   it("knows the same path at the same timing", () => {
     const a = { dt: 0.02, q: [[0, 1], [0.5, 1]] };

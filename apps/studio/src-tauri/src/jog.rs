@@ -817,11 +817,6 @@ impl Jog {
         self.follow().filter(|f| f.matched()).map(|f| f.speed)
     }
 
-    /// No joint may still be on its way to a goal sent at the follow speed.
-    pub fn settled(&self) -> bool {
-        self.trail.is_empty() && !self.followed
-    }
-
     /// How fast a held button turns its joint, rad/s.
     pub fn speed(&self) -> f64 {
         self.speed

@@ -24,7 +24,7 @@ use caliper::hal::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::follow::Lead;
+use crate::follow::{Lead, LAG_S};
 use crate::grip::Grip;
 use crate::hw::{findings_dto, HwFindingDto, HwRequest, Reply};
 use crate::jog::{Jog, JogParams, JogStep};
@@ -219,6 +219,10 @@ struct ArmGate {
     measured: Vec<f64>,
     /// The gate and the servos may be at the follow speed, not the jog's.
     raised: bool,
+    /// The last write of the servos' cap failed: some have it, some do not.
+    unsure: bool,
+    /// s since the gate's ceiling last came down.
+    lowered: f64,
 }
 
 impl ArmGate {
@@ -273,28 +277,41 @@ impl ArmGate {
             short: Vec::new(),
             measured: q.to_vec(),
             raised: false,
+            unsure: false,
+            lowered: f64::INFINITY,
         })
     }
 
     /// The gate's ceiling and the servos' cap at the follow speed once the arm
-    /// follows, and back at the jog speed after. The servos' is raised first and
-    /// lowered last, so no goal outruns them: and it stays up until a joint still
-    /// on its way has had the time to arrive. A write that fails is tried again
-    /// at the next tick, the gate staying at the lower speed.
-    fn set_speeds(&mut self, b: &mut FeetechBackend) {
-        if let Some(v) = self.jog.follow_speed() {
-            self.raised = true;
-            let up = b.speed_cap().is_some_and(|cap| cap >= v) || b.set_speed_cap(Some(v)).is_ok();
-            if up {
-                let _ = self.monitor.set_ceiling(Some(v));
-            }
-        } else if self.raised {
-            let v = self.jog.speed();
+    /// follows, and back at the jog speed after; `dt` s since the last goal went
+    /// out (infinite: none is on its way). Up, the servos go first, down, last: no
+    /// goal outruns them, and a joint still on its way to a goal sent before has the
+    /// time to arrive. A write that fails is tried again at the next tick, the gate
+    /// staying at the lower speed.
+    fn set_speeds(&mut self, b: &mut FeetechBackend, dt: f64) {
+        let follows = self.jog.follow_speed();
+        if follows.is_none() && !self.raised {
+            return;
+        }
+        self.raised = true;
+        let v = follows.unwrap_or(self.jog.speed());
+        if self.monitor.ceiling().is_none_or(|c| c > v) {
             let _ = self.monitor.set_ceiling(Some(v));
-            if self.jog.settled() && b.set_speed_cap(Some(v)).is_ok() {
-                self.raised = false;
+            self.lowered = 0.0;
+        }
+        self.lowered += dt;
+        let has = b.speed_cap().filter(|_| !self.unsure);
+        if has != Some(v) {
+            if self.lowered < LAG_S && has.is_none_or(|cap| cap > v) {
+                return;
+            }
+            self.unsure = b.set_speed_cap(Some(v)).is_err();
+            if self.unsure {
+                return;
             }
         }
+        let _ = self.monitor.set_ceiling(Some(v));
+        self.raised = follows.is_some();
     }
 }
 
@@ -1072,7 +1089,7 @@ impl LinkState {
         if !can {
             g.armed = false;
             g.jog.stop();
-            g.set_speeds(b);
+            g.set_speeds(b, f64::INFINITY);
             return;
         }
         if !g.armed {
@@ -1100,7 +1117,7 @@ impl LinkState {
                 self.follow_end = Some(format!("leader: {why}"));
             }
         }
-        g.set_speeds(b);
+        g.set_speeds(b, dt);
         // a servo's alarm latches whatever the jog does: pressed, its next goal
         // would turn a tripped servo on again; let go against something, its
         // last goal keeps it pushing
@@ -2481,6 +2498,65 @@ mod tests {
         follow(&mut l, 1).unwrap_err();
         tick(&mut l, 30);
         assert_still(d, deg(&arm), None, 0.3);
+    }
+
+    // The follow speed changed while it follows. Lowered, the gate has it at once
+    // and the servos once a joint on its way has had the time to arrive; and
+    // servos that a failed write left at two speeds all get the one they should
+    // have, though it is the one they had before.
+    #[test]
+    fn a_follow_speed_lowered_reaches_the_servos() {
+        let (arm, mut l, feed) = follow_link();
+        let jog = goal_speeds(&arm); // at 30°/s
+        let mut hold = |l: &mut LinkState, speed: f64, n: usize| {
+            for k in 0..n {
+                feed.put(heard(), leads([0.0, 0.0, 0.0, 0.0, 0.0, 50.0]));
+                if k % 10 == 0 {
+                    follow_at(l, 1, speed).unwrap();
+                }
+                tick(l, 1);
+            }
+        };
+        let are = |deg_per_s: i64| {
+            goal_speeds(&arm)
+                .iter()
+                .zip(&jog)
+                .all(|(v, jog)| (v - jog * deg_per_s / 30).abs() <= deg_per_s / 30)
+        };
+        let ceiling = |l: &LinkState| {
+            let c = l.gate.as_ref().unwrap().monitor.ceiling().unwrap();
+            c.to_degrees().round()
+        };
+        hold(&mut l, 240.0, 200);
+        assert!(
+            follow_dto(&l).matched && are(240),
+            "{:?}",
+            goal_speeds(&arm)
+        );
+        hold(&mut l, 60.0, 1);
+        assert!(ceiling(&l) == 60.0 && are(240), "{:?}", goal_speeds(&arm));
+        hold(&mut l, 60.0, 16);
+        assert!(are(60), "{:?}", goal_speeds(&arm));
+        // up again, and the write fails part-way: the gate stays down
+        follow_at(&mut l, 1, 240.0).unwrap();
+        l.step(0.01).unwrap();
+        let q = l.read().unwrap().q.unwrap();
+        arm.corrupt_after(6 + 2, 1_000);
+        l.jog_tick(0.01, &q, true);
+        arm.corrupt_after(0, 0);
+        assert!(!are(60) && !are(240), "{:?}", goal_speeds(&arm));
+        assert_eq!(ceiling(&l), 60.0);
+        hold(&mut l, 60.0, 17);
+        assert!(are(60), "{:?}", goal_speeds(&arm));
+        // up, with nothing in the way, at once
+        hold(&mut l, 120.0, 1);
+        assert!(ceiling(&l) == 120.0 && are(120), "{:?}", goal_speeds(&arm));
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 1);
+        assert!(ceiling(&l) == 30.0 && are(120), "{:?}", goal_speeds(&arm));
+        tick(&mut l, 16);
+        assert_eq!(goal_speeds(&arm), jog);
+        assert_eq!(l.jog().unwrap().latched, None);
     }
 
     // The leader past this arm's range: it stops at its soft limits, matched as

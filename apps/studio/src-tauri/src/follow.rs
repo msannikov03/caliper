@@ -166,11 +166,6 @@ impl Trail {
         self.0.clear();
     }
 
-    /// Nothing left of it: whatever followed has had the time to arrive.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Joint `j`'s goals of the last [`LAG_S`], rad. A healthy joint that is late
     /// is somewhere between them, whichever way they went. (Not the way they went
     /// added up: to and fro, that grows without the goals going anywhere, and a
@@ -385,7 +380,6 @@ mod tests {
                 let stay = arm.last().to_vec();
                 arm.send(stay);
             }
-            assert!(j.settled());
         }
     }
 
@@ -449,13 +443,11 @@ mod tests {
         };
         assert!((goal[0] - rad(12.0)).abs() < 1e-9);
         j.release(1);
-        assert!(!j.settled());
         // the servo late: read where it was
         assert_eq!(j.tick(DT, &goal, &[0.0; 6]), JogStep::Idle);
         for _ in 0..20 {
             assert_eq!(j.tick(DT, &goal, &goal), JogStep::Idle);
         }
-        assert!(j.settled());
         // and now a joint that far off is an error
         assert!(matches!(j.tick(DT, &goal, &[0.0; 6]), JogStep::Latch(_)));
     }

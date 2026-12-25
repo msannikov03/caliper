@@ -19,7 +19,7 @@ pub(crate) struct Node {
     pub device: PathBuf,
     pub name: String,
     by_serial: Option<String>,
-    by_port: String,
+    pub(crate) by_port: String,
 }
 
 #[cfg(all(test, target_os = "linux"))]

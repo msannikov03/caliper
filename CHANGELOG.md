@@ -73,6 +73,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Dataset doctor: **D019**, a joint resting on the end of its travel while the
   command asks for more: usual when an arm folds to park, a wrong label
   anywhere else.
+- Studio, macOS: while an arm is connected the system neither slows the app down
+  nor falls asleep. An app whose window is covered by another is otherwise run
+  late by a tenth of a second and more, which would jerk the arm and spoil takes.
 - Studio: the **Record** card, for a connected and calibrated SO-101. Tick the
   cameras (each with a live picture), choose or go on with a dataset, and record:
   `R` begins and ends a take, `K` keeps it, `X` throws it away. A take in which

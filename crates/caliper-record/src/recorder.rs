@@ -1069,7 +1069,12 @@ mod tests {
             cameras: vec![],
             same: json!({}),
             notes: json!({}),
-            limits: Limits::default(),
+            // (the arm here is a thread, and a busy machine may not run it for
+            // a fifth of a second)
+            limits: Limits {
+                reading: SECOND,
+                ..Limits::default()
+            },
         }
     }
 
@@ -1160,7 +1165,7 @@ mod tests {
             assert!(what.contains("events were lost"), "{take:?}");
             // the next one lost nothing
             r.start("pick").unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(400));
             assert_eq!(r.stop().unwrap().faults, vec![]);
         });
     }

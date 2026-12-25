@@ -71,6 +71,8 @@ export interface PilotReport {
   heldBack: number[];
   /** time each joint was where it never was in training, s */
   outside: number[];
+  /** it has run for a while, and the arm hardly moved against what it did in training */
+  still: boolean;
 }
 
 /** Mirror of `PolicyDto`: how running it goes, with every state of the arm. */
@@ -257,5 +259,10 @@ export function reportLines(r: PilotReport): string[] {
   r.outside.forEach((s, j) => {
     if (of(s)) lines.push(`${jointName(j)} was for ${secs(s)} where it never was in training`);
   });
+  if (r.still) {
+    lines.push(
+      "the arm hardly moved, against what it did in training: the policy may have collapsed to one pose, or not know what it sees",
+    );
+  }
   return lines;
 }

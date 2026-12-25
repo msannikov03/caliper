@@ -493,6 +493,7 @@
         ],
         "slowed": 0.0,
         "slowest": 0.21,
+        "still": false,
         "time": 4.5,
         "waited": 0.0
       },

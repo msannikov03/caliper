@@ -2603,6 +2603,7 @@ mod tests {
             looks: Vec::new(),
             // (of the pan alone it is known)
             seen: vec![(-180.0, 40.0)],
+            spread: vec![20.0; 6],
             rules: crate::ArmRules::with(&model, -0.01, "policy").unwrap(),
         }
     }
@@ -2682,6 +2683,28 @@ mod tests {
         let asked = asked.lock().unwrap();
         let forgot: Vec<_> = (0..asked.len()).filter(|&n| asked[n].is_empty()).collect();
         assert_eq!(forgot, [0, 1 + r.answers as usize], "{asked:?}");
+    }
+
+    // A policy that has collapsed to one pose says nothing wrong, and the arm stands. That
+    // is told apart from one that works by how far the arm goes, once it was watched.
+    #[test]
+    fn a_policy_that_only_stands_is_told_of() {
+        let still = |sway: f64, secs: f64| {
+            let mut sway = sway;
+            let (_, mut l, mut asker, _) = policy_link(move |s| {
+                sway = -sway;
+                Ok(pans(s, sway))
+            });
+            policy_for(&mut l, &mut asker, 1, secs).unwrap();
+            let r = policy_dto(&l).report.unwrap();
+            // and it is in the last hold's report
+            ok(&mut l, HwRequest::JogRelease { hold: 1 });
+            assert_eq!(policy_dto(&l).report.unwrap().still, r.still);
+            r.still
+        };
+        assert!(still(3.0, 11.0));
+        assert!(!still(3.0, 9.0), "too soon to say");
+        assert!(!still(25.0, 11.0));
     }
 
     // It asks for more than a joint's soft limit, far below the surface: the arm goes to

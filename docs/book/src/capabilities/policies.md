@@ -70,6 +70,11 @@ allows · gripper was for 4.0 s where it never was in training*
 The last kind is worth looking at first. A policy knows only what it saw, and an arm that
 has drifted out of it is lost.
 
+A policy can also fail quietly: it answers in time and the arm just stands. After ten
+seconds the card tells that apart from one that works, by how far the arm went against how
+far its joints were spread in training. Usual reasons are training that collapsed to one
+pose, and a camera that sees something else than in training.
+
 **[Trials](trials.md)** counts each hold as a try, together with a fingerprint of the
 policy's files: two checkpoints of one name are not the same policy.
 

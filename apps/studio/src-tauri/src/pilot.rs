@@ -77,6 +77,8 @@ pub(crate) struct Terms {
     pub(crate) looks: Vec<Look>,
     /// Between what each joint was in training, in the units of `body`; may be empty.
     pub(crate) seen: Vec<(f64, f64)>,
+    /// How far each joint was spread in training, as `seen`.
+    pub(crate) spread: Vec<f64>,
     /// Where the arm may go.
     pub(crate) rules: ArmRules,
 }
@@ -120,6 +122,8 @@ pub struct ReportDto {
     pub(crate) held_back: [f64; 6],
     /// Time each joint was where it never was in training, s: not on the way to the start.
     pub(crate) outside: [f64; 6],
+    /// It has run for a while, and the arm hardly moved against what it did in training.
+    pub(crate) still: bool,
 }
 
 /// The policy at the arm, as the UI shows it.
@@ -162,6 +166,10 @@ struct Hold {
     /// Why the chunk that is played ends early.
     cut: Option<String>,
     report: ReportDto,
+    /// For how long the arm was seen doing what the policy says, s.
+    watched: f64,
+    /// Between what each joint was in that time, in the policy's units.
+    went: [(f64, f64); 6],
 }
 
 impl Hold {
@@ -176,6 +184,8 @@ impl Hold {
             time: p.time + self.report.blocked,
             waited: p.waited,
             slowed: p.slowed,
+            still: self.watched >= fit::WATCHED
+                && fit::hardly_moved(&self.terms.spread, &self.went),
             ..self.report.clone()
         }
     }
@@ -247,6 +257,8 @@ impl PolicyFeed {
             problem: None,
             cut: None,
             report: ReportDto::default(),
+            watched: 0.0,
+            went: [(f64::INFINITY, f64::NEG_INFINITY); 6],
         });
         Ok(())
     }
@@ -281,10 +293,14 @@ impl PolicyFeed {
                     h.report.held_back[j] += dt;
                 }
             }
-            if !h.player.approaches() {
-                let now = s.cal.to_lerobot(&s.raw, h.terms.body);
-                for (j, _) in fit::outside(&h.terms.seen, &now.unwrap_or([f64::NAN; 6])) {
+            let now = s.cal.to_lerobot(&s.raw, h.terms.body);
+            if let (false, Ok(now)) = (h.player.approaches(), now) {
+                for (j, _) in fit::outside(&h.terms.seen, &now) {
                     h.report.outside[j] += dt;
+                }
+                h.watched += dt;
+                for ((min, max), now) in h.went.iter_mut().zip(now) {
+                    (*min, *max) = (min.min(now), max.max(now));
                 }
             }
         }

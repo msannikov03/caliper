@@ -33,6 +33,28 @@ input, never touches the store or session resume, and never shows again once
 dismissed or finished (the `caliper.tourDone` localStorage flag). Replay it
 any time via ⌘K → *Show tour*.
 
+## An SO-101 on a cable
+
+Jog and Motion also drive a real SO-101 (Feetech STS3215 servos), or a virtual one on
+the same code, through the **Arm** card:
+
+- **Connect** only reads. **Calibrate…** makes or loads LeRobot's calibration file;
+  **Check calibration** measures it against the arm's own stops.
+- **Every motion is held**: jog buttons, **Go**, and **Run** for a plan or a graph's
+  program. Letting go stops the arm. Following a leader is the one exception, and has
+  its own switch.
+- A joint that cannot follow its goal stops the arm, by name, and holds it. **Stop**
+  works from every mode.
+- After a run, **Last run** compares where the arm was with where it was sent.
+- **[Leader](../capabilities/leader.md)**: the arm follows a second SO-101 moved by hand.
+- **[Record](../capabilities/recording.md)**: the arm and its cameras into a
+  LeRobotDataset v3.0. **Replay** runs an episode again.
+- **[Trials](../capabilities/trials.md)**: how often a plan works, and what so many tries
+  can tell.
+
+> All of it was made and tested against the virtual arm. Each part's page says what has
+> been tried on real hardware so far.
+
 ## Doctors
 
 Both diagnostic engines are wired in (see [Doctors & trajectory

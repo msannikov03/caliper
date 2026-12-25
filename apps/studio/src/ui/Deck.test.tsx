@@ -485,6 +485,13 @@ describe("jogging a real arm (hold-to-run)", () => {
     }
   });
 
+  // the gripper's own button squeezes no harder than the grip: it is set here too
+  it("the grip is beside the speed while the arm is jogged", () => {
+    Object.assign(S, { hwGrip: 7 });
+    render();
+    expect(host.querySelector<HTMLInputElement>('.deck-head input[aria-label="grip, degrees"]')!.value).toBe("7");
+  });
+
   it("the speed goes to the session when the slider is let go", () => {
     render();
     const slider = host.querySelector<HTMLInputElement>('.deck-speed input[type="range"]')!;
@@ -641,7 +648,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
   it("Grip is there for a plan that drives the gripper, and only then", () => {
     const slider = () => host.querySelector<HTMLInputElement>('input[aria-label="grip, degrees"]');
     const set = vi.fn();
-    Object.assign(S, { hwFollowGrip: 5, hwSetFollowGrip: set });
+    Object.assign(S, { hwGrip: 5, hwSetGrip: set });
     S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     render();
     expect(slider()).toBeNull();

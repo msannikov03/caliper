@@ -1,11 +1,15 @@
-//! A gripper that closes on things, pure and clock-free: the rule that following a
-//! leader ([`Follow`](crate::follow::Follow)) and a run of a plan share.
+//! A gripper that closes on things, pure and clock-free: one rule for whatever
+//! closes it (a leader, a plan, its own button).
 //!
 //! Sent to close on a thing, a gripper stops at it. Its goal must not go on
 //! without end (the servo would push into its overload alarm), and its lag is no
 //! error. So its goal is never more than [`Grip::lead`] past where it was
-//! measured, in the closing direction: the squeeze is bounded. Opening is not
-//! limited.
+//! measured, in the closing direction: the squeeze is bounded, and that much more
+//! than its usual lag is no error. Opening is not limited, and watched as any
+//! joint's way is.
+//!
+//! A grip lowered while it holds something lets go of the rest at the speed the arm
+//! moves at (following, within 0.15 s), not at once: goals never jump.
 
 use crate::follow::LAG_S;
 
@@ -28,6 +32,24 @@ pub struct Grip {
     pub joint: usize,
     /// How far past the measured gripper its goal may be when closing, rad.
     pub lead: f64,
+}
+
+impl Grip {
+    /// The most closed the gripper, read at `measured`, may be sent.
+    pub fn bound(&self, measured: f64) -> f64 {
+        measured - self.lead
+    }
+
+    /// `goal`, the next after `last`, held to that; a goal already past it (the
+    /// grip was lowered, or the thing is wider now) comes back by `reach` at most.
+    pub fn hold(&self, goal: f64, last: f64, measured: f64, reach: f64) -> f64 {
+        let bound = self.bound(measured);
+        if goal < bound {
+            bound.min(last + reach)
+        } else {
+            goal
+        }
+    }
 }
 
 /// What a hold knows of the gripper it closes.
@@ -56,7 +78,7 @@ impl Hand {
         } else {
             (self.rests.0, self.rests.1 + dt)
         };
-        let bound = measured - grip.lead;
+        let bound = grip.bound(measured);
         if aim >= bound {
             self.stopped = false;
         } else if (last - bound).abs() < STOPPED && self.rests.1 >= STOPPED_S {

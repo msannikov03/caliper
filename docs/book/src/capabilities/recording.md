@@ -33,7 +33,7 @@ again once the arm is there), and hold **Run** once more. What is run is `action
 sent, as LeRobot's own replay does, to within 0.25° (the flicker between neighbouring
 servo steps is left out). It goes at the jog speed at most, and the card says how much
 slower than it was recorded that is. A gripper that was used in the episode closes on
-things again, with the same **Grip** as in Follow; one that was not is left alone. An
+things again, with the session's **Grip**; one that was not is left alone. An
 episode that goes more than 1° past a soft limit is refused, and so is one whose path
 does not pass the check. With *Every run of a plan is a take* on, a replay is
 recorded, under the episode's own task: the same motion with other things on the

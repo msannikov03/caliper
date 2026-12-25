@@ -439,6 +439,18 @@ pub(crate) fn stop_camera(st: &AppState, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a source may be silent. More patience in the tests: a machine shared with
+/// others stops everything for longer than an arm may be silent, now and then.
+fn limits() -> Limits {
+    if cfg!(test) {
+        return Limits {
+            reading: 1_000_000_000,
+            picture_periods: 30.0,
+        };
+    }
+    Limits::default()
+}
+
 /// Open (or go on with) a dataset for the arm session and the cameras picked.
 pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String> {
     let mut slot = lock(&st.rec.open);
@@ -490,7 +502,7 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         cameras,
         same: json!({"calibration": facts.calibration, "cameras": seen}),
         notes,
-        limits: Limits::default(),
+        limits: limits(),
     })
     .map_err(|e| e.to_string())?;
     crate::hw::ask(

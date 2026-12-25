@@ -40,10 +40,10 @@ export interface HwLeaderFiles {
 
 /** The most a joint turns while following, °/s (hw_link.rs FOLLOW_SPEED_DEG). */
 export const FOLLOW_SPEED = { min: 30, default: 120, max: 240, step: 10 } as const;
-/** How far past the measured gripper following may send it to close, degrees
- *  (hw_link.rs GRIP_DEG): the more, the harder it squeezes. The default is a
+/** How far past the measured gripper it may be sent to close, degrees, whatever
+ *  closes it (hw_link.rs GRIP_DEG): the more, the harder it squeezes. The default is a
  *  guess until a real arm is measured. */
-export const FOLLOW_GRIP = { min: 3, default: 5, max: 30, step: 1 } as const;
+export const GRIP = { min: 3, default: 5, max: 30, step: 1 } as const;
 
 /** `v` within a slider's range, on its steps. */
 export function onSlider(r: { min: number; default: number; max: number; step: number }, v: number): number {

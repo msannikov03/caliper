@@ -15,7 +15,7 @@ import { useStore } from "../store";
 import { _resetHw, endHwNow, hwCanJog, hwMoveBlocked } from "./hwSlice";
 import { hwInfoFromConnect, VIRTUAL_PORT, type HwInfo } from "./hw";
 import { leaderSlice } from "./leaderSlice";
-import { FOLLOW_GRIP, FOLLOW_SPEED, FOLLOWING, VIRTUAL_LEADER, type HwLeader } from "./leader";
+import { GRIP, FOLLOW_SPEED, FOLLOWING, VIRTUAL_LEADER, type HwLeader } from "./leader";
 import wire from "./wire.fixture.json";
 
 const mockInvoke = vi.mocked(invoke);
@@ -59,7 +59,7 @@ beforeEach(() => {
     hwLeaderFolder: null,
     hwFollowOn: false,
     hwFollowSpeed: FOLLOW_SPEED.default,
-    hwFollowGrip: FOLLOW_GRIP.default,
+    hwGrip: GRIP.default,
   });
 });
 afterEach(() => {
@@ -70,19 +70,18 @@ afterEach(() => {
 const later = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
 describe("Follow", () => {
-  it("keeps pressing one hold with the sliders as they are, until switched off", async () => {
+  it("keeps pressing one hold at the speed the slider has, until switched off", async () => {
     S().hwFollowToggle();
     expect(S().hwFollowOn).toBe(true);
     await later(250);
     const first = sent("hw_follow");
     expect(first).toHaveLength(3);
     S().hwSetFollowSpeed(60);
-    S().hwSetFollowGrip(10);
     await later(100);
     const last = sent("hw_follow").slice(-1)[0]!;
     const { hold } = first[0] as { hold: number };
-    expect(first[0]).toEqual({ sessionId: 7, hold, speedDeg: 120, gripDeg: 5 });
-    expect(last).toEqual({ sessionId: 7, hold, speedDeg: 60, gripDeg: 10 });
+    expect(first[0]).toEqual({ sessionId: 7, hold, speedDeg: 120 });
+    expect(last).toEqual({ sessionId: 7, hold, speedDeg: 60 });
     expect(Object.keys(last).sort()).toEqual(Object.keys(wire.followReq).sort());
     S().hwFollowToggle();
     expect(S().hwFollowOn).toBe(false);
@@ -92,24 +91,51 @@ describe("Follow", () => {
     expect(sent("hw_follow")).toHaveLength(n);
   });
 
-  it("the grip is remembered, for following and runs alike", () => {
+  it("the session is told the grip, one value at a time, the slider's last one last", async () => {
+    const go: (() => void)[] = [];
+    answer = () => new Promise<void>((r) => go.push(r));
+    S().hwSetGrip(10);
+    expect(sent("hw_grip")).toEqual([wire.gripReq]);
+    // dragged on while that one is on its way
+    for (const v of [11, 12, 13]) S().hwSetGrip(v);
+    expect(sent("hw_grip")).toHaveLength(1);
+    go[0]();
+    await later(1);
+    expect(sent("hw_grip").slice(1)).toEqual([{ sessionId: 7, deg: 13 }]);
+    // another arm meanwhile: it is told too
+    useStore.setState({ hw: { ...ready(), sessionId: 8 } });
+    void S().hwTellGrip();
+    go[1]();
+    await later(1);
+    expect(sent("hw_grip").slice(2)).toEqual([{ sessionId: 8, deg: 13 }]);
+    go[2]();
+    await later(1);
+    expect(sent("hw_grip")).toHaveLength(3);
+    // with no arm it is only remembered
+    useStore.setState({ hw: null });
+    S().hwSetGrip(5);
+    await later(1);
+    expect(sent("hw_grip")).toHaveLength(3);
+  });
+
+  it("the grip is remembered", () => {
     const kept: Record<string, string | null> = {};
     vi.stubGlobal("localStorage", {
       getItem: (k: string) => kept[k] ?? null,
       setItem: (k: string, v: string) => void (kept[k] = v),
     });
     try {
-      S().hwSetFollowGrip(12);
+      S().hwSetGrip(12);
       expect(kept).toEqual({ "caliper.hw.grip": "12" });
       const next = () => leaderSlice(vi.fn(), S as never, { remembered: (k: string) => kept[k] ?? null } as never);
-      expect(next().hwFollowGrip).toBe(12);
+      expect(next().hwGrip).toBe(12);
       // what is there is off the slider, or no number
       kept["caliper.hw.grip"] = "400";
-      expect(next().hwFollowGrip).toBe(FOLLOW_GRIP.max);
+      expect(next().hwGrip).toBe(GRIP.max);
       kept["caliper.hw.grip"] = "tight";
-      expect(next().hwFollowGrip).toBe(FOLLOW_GRIP.default);
+      expect(next().hwGrip).toBe(GRIP.default);
       delete kept["caliper.hw.grip"];
-      expect(next().hwFollowGrip).toBe(FOLLOW_GRIP.default);
+      expect(next().hwGrip).toBe(GRIP.default);
     } finally {
       vi.unstubAllGlobals();
     }

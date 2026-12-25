@@ -4849,6 +4849,7 @@ pub fn run() {
             hw::hw_run_export,
             hw::hw_jog_release,
             hw::hw_jog_speed,
+            hw::hw_grip,
             hw::hw_jog_clear,
             hw::hw_connect,
             hw::hw_disconnect,

@@ -674,6 +674,21 @@
 .deck-speed .mono {
   min-width: 4.5em;
 }
+.deck-speed.grip .mono {
+  min-width: 2em;
+}
+/* two of them beside a jogged arm's title and its hint: in a narrow window they
+   give way, not the buttons after them */
+.deck-head .deck-speed {
+  flex: 0 1 210px;
+}
+.deck-head .deck-speed.grip {
+  flex-basis: 160px;
+}
+.deck-head .deck-speed input {
+  flex: 1;
+  width: 36px;
+}
 
 /* the jog latched: why, while the arm holds where it is */
 .deck-latch {

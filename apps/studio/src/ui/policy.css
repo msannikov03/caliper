@@ -39,6 +39,10 @@
   font-weight: 600;
   color: var(--muted);
 }
+.policy-card .pilot-then {
+  position: absolute;
+  inset: 0;
+}
 .policy-card .hint {
   overflow-wrap: anywhere; /* a dataset's name has no spaces */
 }

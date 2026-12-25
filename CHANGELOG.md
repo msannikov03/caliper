@@ -22,6 +22,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   - *What would it do?* shows an answer as the see-through arm. Nothing moves.
   - If its dataset is on this computer, the rate is taken from there, and an arm that was
     calibrated anew since is told of, by joint (#3758).
+  - Training's first picture can be laid over what each camera sees now: a camera that was
+    moved shows double.
   - Each answer is checked as a path (the arm against itself and the table) before any
     of it is sent (#5372), and the next one is asked for while it is played.
   - After a run: how often and for how long the arm waited, was stopped or slowed down,

@@ -13,6 +13,7 @@ use caliper_policy::checkpoint::{self, Checkpoint};
 use caliper_policy::data::{self, Data};
 use caliper_policy::fit::{self, Arm, Camera, Severity, Units, UnitsGuess};
 use caliper_policy::host::{Chunk, Host, Moment, Picture};
+use caliper_policy::picture;
 use caliper_policy::play::farthest;
 use serde::{Deserialize, Serialize};
 
@@ -254,6 +255,23 @@ pub(crate) fn look(dir: &Path, dataset: Option<&Path>) -> Result<LookDto, String
         fps: c.fps,
         dataset: found.map(|d| d.name),
     })
+}
+
+/// What the camera `key` of the policy in `dir` saw first in training, as a JPEG that `python`
+/// makes of its dataset's video.
+pub(crate) fn then(
+    dir: &Path,
+    dataset: Option<&Path>,
+    key: &str,
+    python: &Path,
+) -> Result<Vec<u8>, String> {
+    let c = checkpoint::open(dir).map_err(|e| e.to_string())?;
+    let (_, found) = with_data(c, dataset);
+    let found = found.ok_or("its dataset is not on this computer")?;
+    let video = found
+        .video(key)
+        .ok_or_else(|| format!("its dataset \"{}\" has no video of it", found.name))?;
+    picture::first(python, &video, Duration::from_secs(60))
 }
 
 /// What speaks against `c`, or is worth knowing, at the arm of `session`, with these cameras.
@@ -564,6 +582,22 @@ pub async fn pilot_look(
 ) -> Result<LookDto, String> {
     blocking(app, move |_| {
         crate::logged("pilot_look", look(&dir, dataset.as_deref()))
+    })
+    .await
+}
+
+/// What a camera saw first in training. See [`then`].
+#[tauri::command]
+pub async fn pilot_then(
+    dir: PathBuf,
+    dataset: Option<PathBuf>,
+    key: String,
+    python: PathBuf,
+    app: tauri::AppHandle,
+) -> Result<tauri::ipc::Response, String> {
+    blocking(app, move |_| {
+        crate::logged("pilot_then", then(&dir, dataset.as_deref(), &key, &python))
+            .map(tauri::ipc::Response::new)
     })
     .await
 }

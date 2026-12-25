@@ -187,6 +187,22 @@ pub struct Host {
     _home: Home,
 }
 
+/// `python`, to run something with the LeRobot it has.
+pub(crate) fn command(python: &Path) -> Command {
+    let mut command = Command::new(python);
+    // -E: no PYTHONPATH, which may be for another Python (ROS sets one). Packages in the
+    // user's own folder (~/.local) stay: pip takes them for installed, and leaves them out of
+    // an environment.
+    command.args(["-E", "-u"]);
+    if let (Some(libraries), Some(app)) = (
+        std::env::var_os("LD_LIBRARY_PATH"),
+        std::env::var_os("APPDIR"),
+    ) {
+        command.env("LD_LIBRARY_PATH", without(&libraries, Path::new(&app)));
+    }
+    command
+}
+
 impl Host {
     /// Start `python` (one that has LeRobot) with the policy in `dir`, on `device` (auto, cpu, cuda
     /// or mps).
@@ -250,12 +266,8 @@ impl Host {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         options.open(&file)?.write_all(script.as_bytes())?;
 
-        let mut command = Command::new(python);
+        let mut command = command(python);
         command
-            // -E: no PYTHONPATH, which may be for another Python (ROS sets one). Packages in the
-            // user's own folder (~/.local) stay: pip takes them for installed, and leaves
-            // them out of an environment.
-            .args(["-E", "-u"])
             .arg(&file)
             .arg(std::path::absolute(dir)?)
             .args(["--device", device])
@@ -264,12 +276,6 @@ impl Host {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let (Some(libraries), Some(app)) = (
-            std::env::var_os("LD_LIBRARY_PATH"),
-            std::env::var_os("APPDIR"),
-        ) {
-            command.env("LD_LIBRARY_PATH", without(&libraries, Path::new(&app)));
-        }
         let mut child = command.spawn()?;
 
         let (say, to_say) = mpsc::channel();

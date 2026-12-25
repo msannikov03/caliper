@@ -17,8 +17,8 @@ what so many tries can tell.
 4. **Same plan again** loads the same path once more. Off its start, the Run bar
    offers **Plan to its start**: the way back is planned and checked like any plan,
    and you hold Run for it (straight back, the arm could meet what the plan went
-   around). Once the arm is there and you let go, the plan loads itself. The way
-   back is not a try.
+   around). Once the arm is there, the plan loads itself; let go, and hold Run for
+   it. The way back is not a try.
 
 ## What the numbers mean
 

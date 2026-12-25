@@ -2118,6 +2118,22 @@ mod tests {
         assert_eq!(j.press_run(3, 9, &p[0], &p[0]), Ok(true));
     }
 
+    // At its end the hold is over, though the button may still be down: a plan
+    // loaded then (the one it led to) does not go with it.
+    #[test]
+    fn a_hold_that_ran_a_plan_to_its_end_starts_no_other() {
+        let mut j = loaded();
+        let p = plan();
+        run_on(&mut j, 1, &p[0], 0.01);
+        assert!(!j.run().unwrap().running);
+        j.load(10, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
+        for _ in 0..3 {
+            assert_eq!(j.press_run(1, 10, &p[0], &p[0]), Ok(false));
+            assert_eq!(j.tick(0.01, &p[0], &p[0]), JogStep::Idle);
+        }
+        assert_eq!(j.press_run(2, 10, &p[0], &p[0]), Ok(true));
+    }
+
     // A latch ends the run's press and keeps its place; another plan's id,
     // or none loaded, is refused.
     #[test]

@@ -1038,7 +1038,7 @@ function RunBar() {
       pct = v.pct;
       const at = Math.round(pct * 100);
       if (v.state === "done")
-        note = next ? `there · let go to load ${next}` : `done · ${episode ? "Replay it" : "plan"} again for another run`;
+        note = next ? `there · loading ${next}` : `done · ${episode ? "Replay it" : "plan"} again for another run`;
       else if (v.state === "running") note = `${at}% · ${v.secs.toFixed(1)} s left`;
       // (said of a way to its start: not once the arm is there)
       else if (v.refusal && !(off === null && v.refusal.startsWith(NO_WAY))) {

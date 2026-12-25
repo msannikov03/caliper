@@ -2101,7 +2101,8 @@ export const useStore = create<StudioState>((set, get) => ({
 useStore.subscribe((s, was) => {
   if (s.hw === was.hw && s.hwRunPlan === was.hwRunPlan && s.traj === was.traj) return;
   s.trialsWatch();
-  // at the start of the plan it was on its way to, and let go of: that plan
+  // at the start of the plan it was on its way to: that plan (a hold that is over
+  // starts nothing, however long the button stays down)
   if (s.hwRunPlan?.traj.then && hwRunView(s).state === "done" && !s.hw?.jog?.run?.running) void s.loadPlanAgain();
 });
 

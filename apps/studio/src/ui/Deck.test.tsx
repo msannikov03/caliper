@@ -825,7 +825,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(again).toHaveBeenCalledTimes(1);
     S.hw = arm({ ...run({ t: 2 }), id: 4 });
     render();
-    expect(note()).toBe("there · let go to load the program");
+    expect(note()).toBe("there · loading the program");
     S.hwRunPlan = { ...(S.hwRunPlan as object), status: "refused", why: "it meets the table" };
     render();
     expect(note()).toBe("the way to the start of the program: it meets the table");

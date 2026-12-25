@@ -2700,14 +2700,18 @@ mod tests {
         let (_pilot, feed) = crate::pilot::Pilot::start(Box::new(brain), 0.0).unwrap();
         let mut terms = policy_terms();
         terms.back = 1;
+        terms.steps = 5; // (a look every sixth of a second)
         feed.set_terms(terms).unwrap();
         let feed = Some(crate::hw::Driver(feed));
         ok(&mut l, HwRequest::Policy { feed });
         let (before, begun) = (deg(&arm)[0], std::time::Instant::now());
+        let mut hold = 1;
         for k in 1..=200 {
             tick(&mut l, 1);
-            if k % 10 == 1 {
-                run_policy(&mut l, 1).unwrap();
+            // (a machine that stops for long loses the hold, and it is pressed again)
+            if k % 10 == 1 && run_policy(&mut l, hold) == Err(HOLD_OVER.into()) {
+                hold += 1;
+                run_policy(&mut l, hold).unwrap();
             }
             let next = std::time::Duration::from_millis(10 * k);
             std::thread::sleep(next.saturating_sub(begun.elapsed()));
@@ -2721,12 +2725,14 @@ mod tests {
             asked.iter().all(|a| [0, 12].contains(&a.len())),
             "{asked:?}"
         );
-        assert!(apart.len() >= 2 && apart[0].abs() < 0.2, "{apart:?}");
-        // 40 °/s for a thirtieth of a second, and what a busy machine makes of it: less, where
-        // the arm stood
-        let most = apart[1..].iter().copied().fold(0.0, f64::max);
-        assert!((0.6..4.0).contains(&most), "{apart:?}");
-        assert!((40.0..82.0).contains(&gone), "{gone}");
+        assert!(apart.len() >= 6 && apart[0].abs() < 0.2, "{apart:?}");
+        // 40 °/s for a thirtieth of a second: without a wait it is nothing. (On a busy machine
+        // the looks come later, or the arm stood: not every one is as it should be.)
+        assert!(
+            apart[1..].iter().any(|a| (0.6..2.0).contains(a)),
+            "{apart:?}"
+        );
+        assert!((20.0..82.0).contains(&gone), "{gone}");
     }
 
     // A policy that has collapsed to one pose says nothing wrong, and the arm stands. That

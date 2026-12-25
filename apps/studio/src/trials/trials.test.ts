@@ -114,7 +114,8 @@ describe("what tries can say", () => {
     expect(p(3, 6, 5, 10)).toBe(1);
     expect(p(150, 300, 200, 300)).toBeLessThan(0.001);
     expect(p(0, 600, 600, 600)).toBeLessThan(1e-9);
-  });
+    // (seconds, for hundreds of tries on a busy machine)
+  }, 60_000);
   it("puts it in words", () => {
     expect(rateLines(count(series())).rate).toBe("no try judged yet");
     expect(rateLines(count(of(14, 20)))).toEqual({

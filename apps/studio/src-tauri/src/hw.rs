@@ -4309,15 +4309,18 @@ mod tests {
         // a stop just past the joint: pressed on, as the UI does, until the
         // joint cannot follow
         arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
-        let jog = HwRequest::Jog {
-            hold: 1,
+        // (a stall past the heartbeat ends the hold, as it must: held again, as the
+        // UI's next press would)
+        let press = |hold| HwRequest::Jog {
+            hold,
             joint: 0,
             dir: 1,
         };
-        let mut k = 0;
+        let (mut k, mut hold) = (0, 1);
         let e = loop {
-            match ask(&state, Some(sid), jog.clone()) {
+            match ask(&state, Some(sid), press(hold)) {
                 Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) if e == crate::hw_link::HOLD_OVER => hold += 1,
                 Err(e) => break e,
             }
             k += 1;
@@ -4340,7 +4343,7 @@ mod tests {
         let e = ask(&state, Some(sid), HwRequest::JogClear).unwrap_err();
         assert!(e.contains("Stop is latched"), "{e}");
         ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
-        let e = ask(&state, Some(sid), jog.clone()).unwrap_err();
+        let e = ask(&state, Some(sid), press(1)).unwrap_err();
         assert!(e.ends_with("clear it first"), "{e}");
         ask(&state, Some(sid), HwRequest::JogClear).unwrap();
         let st = out.until("unlatched", |s| s.jog.is_some() && latched(s).is_none());

@@ -691,7 +691,6 @@ fn run<E: HwEmitter>(
                     // a motor known to have let go (an overload trip): no goal
                     // drives it on again
                     link.jog_tick(now.duration_since(jog_at).as_secs_f64(), q, all_hold(&off));
-                    link.spoil_on_latch();
                     jog_at = now;
                 }
                 let hz = rate.tick(Instant::now());
@@ -2529,7 +2528,8 @@ mod tests {
             }],
         };
         crate::rec::open_dataset(&state, req()).unwrap();
-        assert!(crate::rec::open_dataset(&state, req()).is_err());
+        let e = crate::rec::open_dataset(&state, req()).unwrap_err();
+        assert!(e.contains("close it first"), "{e}");
         assert!(crate::rec::start_camera(&state, camera.id.clone(), format).is_err());
         let wait = |what: &str, f: &dyn Fn(&crate::rec::RecStatusDto) -> bool| {
             let begun = Instant::now();
@@ -2589,9 +2589,48 @@ mod tests {
         assert!(rec(&|r| r.keep(bad.id, false).map(|()| None)).is_err());
         let takes = rec(&|r| Ok(r.takes().into_iter().next())).unwrap().unwrap();
         assert_eq!(takes.state, State::Saved { episode: 0 });
-        crate::rec::close_dataset(&state).unwrap();
-        // closed, the arm is free to be calibrated again
+
+        // nor is a joint that ran into something
         ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |s| s.enabled && s.jog.is_some());
+        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        let arm = state.hw_virtual.lock().unwrap().as_ref().unwrap().0.clone();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        let pan = HwRequest::Jog {
+            hold: 20,
+            joint: 0,
+            dir: 1,
+        };
+        let begun = Instant::now();
+        while ask(&state, Some(sid), pan.clone()).is_ok() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "never latched");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let bad = rec(&|r| r.stop().map(Some)).unwrap().unwrap();
+        let what = &bad.faults[0].what;
+        assert!(what.contains("held where it was: joint 1"), "{bad:?}");
+        crate::rec::close_dataset(&state).unwrap();
+
+        // gone on with: what is in it is not news, and another camera under the
+        // same name is another dataset
+        crate::rec::open_dataset(&state, req()).unwrap();
+        let v = json(&crate::rec::status(&state.rec));
+        assert_eq!(
+            (&v["dataset"]["checked"], &v["dataset"]["episodes"]),
+            (&1.into(), &1.into())
+        );
+        crate::rec::close_dataset(&state).unwrap();
+        let another = caliper_camera::list_virtual().remove(1);
+        crate::rec::start_camera(&state, another.id.clone(), another.formats[0]).unwrap();
+        let mut other = req();
+        other.cameras[0].id = another.id;
+        let e = crate::rec::open_dataset(&state, other).unwrap_err();
+        assert!(e.contains("cameras.front"), "{e}");
+        // no dataset is open, so nothing is tied to this calibration
+        ask(&state, Some(sid), HwRequest::TorqueOff).unwrap();
+        ask(&state, Some(sid), HwRequest::CalibrateStart).unwrap();
+        ask(&state, Some(sid), HwRequest::CalibrateCancel).unwrap();
 
         let set = caliper_dataset::DatasetReader::open(&root).unwrap();
         let ep = set.read_episode(0).unwrap();

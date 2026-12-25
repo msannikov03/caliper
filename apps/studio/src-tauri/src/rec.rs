@@ -620,3 +620,127 @@ pub(crate) fn shut_down(app: &tauri::AppHandle) {
     }
     lock(&st.rec.feeds).clear();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caliper::hal::{calibrate_virtual, RobotBackend, VirtualArm};
+    use caliper_camera::{VirtualCamera, VirtualFault};
+    use std::time::Instant;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("caliper-rec-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let begun = Instant::now();
+        while !done() {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // `action` is what the servos got, `caliper.requested` what was asked for,
+    // both in degrees; an arm let go of has no action.
+    #[test]
+    fn a_goal_is_recorded_as_it_was_sent_and_as_it_was_asked() {
+        let root = folder("units").join("set");
+        let arm = VirtualArm::so101();
+        let cal = calibrate_virtual(&arm).unwrap();
+        let mut b = FeetechBackend::virtual_so101(&arm, cal).unwrap();
+        let r = Recorder::open(Config {
+            root: root.clone(),
+            fps: 30,
+            robot_type: "so101_follower".into(),
+            joints: SO101_MOTORS.iter().map(|m| format!("{m}.pos")).collect(),
+            cameras: vec![],
+            same: json!({}),
+            notes: json!({}),
+            limits: Limits {
+                reading: 500_000_000,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        watch_arm(&mut b, r.arm());
+        b.enable().unwrap();
+        let home = b.read_state().unwrap().q;
+        let turned = |deg: f64| {
+            let mut q = home.clone();
+            q[0] += deg.to_radians();
+            q
+        };
+        b.command_limited(&turned(10.0), &turned(20.0)).unwrap();
+        let go_on = |b: &mut FeetechBackend, times: usize| {
+            for _ in 0..times {
+                b.step(0.01).unwrap();
+                b.read_state().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let run = |b: &mut FeetechBackend, r: &Recorder| {
+            until("the arm to be heard", || {
+                b.read_state().unwrap();
+                r.health().silent().next().is_none() && r.health().commanded
+            });
+            r.start("turn").unwrap();
+            go_on(b, 40);
+        };
+        run(&mut b, &r);
+        // (the arm goes on being read while the take ends)
+        let take = std::thread::scope(|s| {
+            let end = s.spawn(|| r.stop().unwrap());
+            go_on(&mut b, 40);
+            end.join().unwrap()
+        });
+        assert_eq!(take.faults, vec![]);
+        r.keep(take.id, false).unwrap();
+        until("the episode", || r.episodes() == 1);
+
+        run(&mut b, &r);
+        b.release_torque().unwrap();
+        b.read_state().unwrap();
+        let limp = r.stop().unwrap();
+        assert!(limp.faults[0].what.contains("switched off"), "{limp:?}");
+        r.close().unwrap();
+
+        let set = caliper_dataset::DatasetReader::open(&root).unwrap();
+        let ep = set.read_episode(0).unwrap();
+        let first = |name: &str| ep.features[name][0][0];
+        let state = ep.features["observation.state"].last().unwrap()[0];
+        // (a step of the servo is 0.09 degrees)
+        let asked = first("caliper.requested") - first("action");
+        assert!((asked - 10.0).abs() < 0.2, "{asked}");
+        assert!((state - first("action")).abs() < 1.0, "{state}");
+
+        // what the doctor has to say is told, not its small talk
+        let all = caliper_dataset::analyze(&root, AnalyzeOptions::default()).unwrap();
+        let loud = |s: &Severity| *s != Severity::Info;
+        assert!(all.findings.iter().any(|f| loud(&f.severity)));
+        let told: Vec<String> = notes_on(&root).into_iter().map(|n| n.code).collect();
+        for f in &all.findings {
+            let outlier = f.code == "D018" || f.code == "D019";
+            let tell = loud(&f.severity) || outlier;
+            assert_eq!(told.contains(&f.code), tell, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn a_camera_that_was_unplugged_is_opened_again() {
+        let info = caliper_camera::list_virtual().remove(0);
+        let format = info.formats[0];
+        let faults = [VirtualFault::DieAfter { frames: 3 }];
+        let first = VirtualCamera::open(&info.id, format, &faults).unwrap();
+        let shared = Arc::new(Shared::default());
+        let theirs = shared.clone();
+        let t = std::thread::spawn(move || read(&info.id, format, Box::new(first), &theirs));
+        // (the first one gives three)
+        until("pictures again", || lock(&shared.picture).0 > 6);
+        assert_eq!(*lock(&shared.error), None);
+        shared.stop.store(true, Relaxed);
+        t.join().unwrap();
+    }
+}

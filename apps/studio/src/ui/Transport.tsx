@@ -20,7 +20,8 @@ export function Transport() {
   const clearTraj = useStore((s) => s.clearTraj);
   if (!clip) return null;
   const isSim = clip.kind === "sim";
-  const within = clip.maxJerkRatio <= 1.0;
+  // (a move timed at its limit reads 1.00, give or take a rounding)
+  const within = clip.maxJerkRatio < 1.005;
   const drift = isSim ? (clip as SimTrajectoryDto).energyDrift : 0;
   return (
     <aside className="transport">

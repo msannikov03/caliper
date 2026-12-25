@@ -184,7 +184,7 @@ impl ImageBuffer for Yuyv<'_> {
         let start = usize::from(y) * self.stride;
         let row = &self.data[start..start + usize::from(self.width) * 2];
         let [luma, blue, red, _] = buffers;
-        for pair in row.chunks_exact(4) {
+        for pair in row.as_chunks::<4>().0 {
             let (y, cb, cr) = self.to_jpeg.pair([pair[0], pair[2]], pair[1], pair[3]);
             luma.extend(y);
             blue.extend([cb, cb]);

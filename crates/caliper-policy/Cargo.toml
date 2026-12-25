@@ -11,6 +11,10 @@ description = "Trained LeRobot policies: does one fit this arm, and what does it
 keywords = ["robotics", "policy", "lerobot", "imitation-learning"]
 categories = ["science::robotics"]
 
+[features]
+# Made-up checkpoints, for tests elsewhere.
+fixture = []
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true

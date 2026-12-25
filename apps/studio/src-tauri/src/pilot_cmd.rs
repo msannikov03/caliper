@@ -604,6 +604,7 @@ pub async fn hw_run_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hw::tests::{so101, Collect};
 
     fn rows(first: f64) -> Vec<Vec<f64>> {
         // from 0, far from where the policy starts, then 0.01 rad an action
@@ -611,18 +612,18 @@ mod tests {
         (0..5).map(|k| vec![joint(k); 6]).collect()
     }
 
-    fn preview(first: f64, cut: Option<usize>) -> PreviewDto {
+    fn shows(first: f64, cut: Option<usize>) -> PreviewDto {
         let p = Preview {
             rows: rows(first),
             cut: cut.map(|k| (k, "why".into())),
             took: 0.2,
         };
-        shown(&crate::hw::tests::so101(), p, 30.0)
+        shown(&so101(), p, 30.0)
     }
 
     #[test]
     fn a_preview_goes_to_where_the_policy_starts_at_the_jogs_speed() {
-        let p = preview(1.0, None);
+        let p = shows(1.0, None);
         let step = p.traj.q.windows(2).map(|w| w[1][0] - w[0][0]);
         let fastest = step.fold(0.0, f64::max) * 30.0;
         assert!(fastest <= APPROACH * 1.0001, "{fastest}");
@@ -632,18 +633,197 @@ mod tests {
         assert_eq!(p.traj.kind, "policy");
         assert!((p.traj.dt - 1.0 / 30.0).abs() < 1e-12);
         // already there: its rows as they are
-        assert_eq!(preview(-0.005, None).traj.q, rows(-0.005));
+        assert_eq!(shows(-0.005, None).traj.q, rows(-0.005));
     }
 
     #[test]
     fn a_previews_cut_is_at_the_last_pose_that_is_clear() {
         // its third action (row 3) is not: the second is at 59/30 s
-        let at = |k| preview(1.0, Some(k)).cut.unwrap().at;
+        let at = |k| shows(1.0, Some(k)).cut.unwrap().at;
         assert!((at(3) - 59.0 / 30.0).abs() < 1e-9, "{}", at(3));
         // the way to its first is not: nothing of it is
         assert_eq!(at(1), 0.0);
         assert_eq!(at(0), 0.0);
-        assert!(preview(1.0, None).cut.is_none());
+        assert!(shows(1.0, None).cut.is_none());
+    }
+
+    /// A virtual arm under torque with two cameras read, and its session.
+    fn an_arm() -> (AppState, Collect, u64, Vec<String>) {
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let connect = serde_json::json!({ "port": crate::hw::VIRTUAL });
+        let connect = serde_json::from_value(connect).unwrap();
+        let sid = crate::hw::connect_on(&state, connect, out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("a first state", |s| s.q.is_some());
+        crate::hw::ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("torque", |s| s.enabled);
+        let cameras = caliper_camera::list_virtual();
+        let ids: Vec<_> = cameras.into_iter().take(2).map(|c| c.id).collect();
+        for id in &ids {
+            let format = caliper_camera::Format {
+                width: 640,
+                height: 480,
+                fps: 30,
+            };
+            crate::rec::start_camera(&state, id.clone(), format).unwrap();
+        }
+        (state, out, sid, ids)
+    }
+
+    /// Say each of `policy`'s cameras is one of `ids`, in their order.
+    fn cameras(policy: &LookDto, ids: &[String]) -> Vec<CameraFor> {
+        let one = |(c, id): (&CameraDto, &String)| CameraFor {
+            key: c.key.clone(),
+            id: Some(id.clone()),
+        };
+        policy.cameras.iter().zip(ids).map(one).collect()
+    }
+
+    fn terms(policy: &LookDto, ids: &[String]) -> TermsReq {
+        TermsReq {
+            units: UnitsDto::Degrees,
+            fps: 30.0,
+            steps: policy.steps,
+            task: "pick".into(),
+            floor_mm: 10.0,
+            cameras: cameras(policy, ids),
+        }
+    }
+
+    /// Hold Run for `secs`.
+    fn run(state: &AppState, sid: u64, hold: u64, secs: f64) {
+        let begun = std::time::Instant::now();
+        while begun.elapsed().as_secs_f64() < secs {
+            let speed_deg = 60.0;
+            let req = HwRequest::RunPolicy { hold, speed_deg };
+            crate::hw::ask(state, Some(sid), req).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Speaks the wire of the real host without LeRobot: 30 actions from where the arm is, its
+    /// pan at 20 of its degrees a second.
+    #[cfg(unix)]
+    const STAND_IN: &str = r#"
+import json, sys
+def say(m): sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+say({"type":"ready","kind":"act","device":"cpu","chunk":30,"steps":30,"lerobot":"0.7.1","warmMs":5})
+while line := sys.stdin.buffer.readline():
+    m = json.loads(line)
+    if m["type"] == "stop": break
+    if m["type"] == "reset": continue
+    for i in m["images"]:
+        jpeg = sys.stdin.buffer.read(i["bytes"])
+        assert jpeg[:2] == b"\xff\xd8" and (i["width"], i["height"]) == (640, 480)
+    assert [i["key"] for i in m["images"]] == ["observation.images.top", "observation.images.wrist"]
+    rows = [[m["state"][0] + 20 * k / 30, *m["state"][1:]] for k in range(30)]
+    say({"type":"chunk","id":m["id"],"actions":rows,"ms":{"pictures":1,"policy":4,"total":5}})
+"#;
+
+    #[cfg(unix)]
+    fn stand_in(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let (script, python) = (dir.join("stand_in.py"), dir.join("python"));
+        std::fs::write(&script, STAND_IN).unwrap();
+        let sh = format!("#!/bin/sh\nexec python3 {}\n", script.display());
+        std::fs::write(&python, sh).unwrap();
+        std::fs::set_permissions(&python, PermissionsExt::from_mode(0o755)).unwrap();
+        python
+    }
+
+    // The card's whole way, from a folder to the arm moving and the process gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_is_looked_at_loaded_shown_and_run() {
+        use caliper_policy::fixture::{folder, Fixture};
+        let (state, out, sid, ids) = an_arm();
+        let (dir, bin) = (Fixture::act("studio").write(), folder("python"));
+        let python = stand_in(&bin);
+
+        let policy = look(&dir).unwrap();
+        assert_eq!((policy.kind.as_str(), policy.chunk), ("act", 100));
+        let check_with = |cameras| {
+            let req = CheckReq {
+                dir: dir.to_path_buf(),
+                session_id: Some(sid),
+                units: Some(UnitsDto::Degrees),
+                cameras,
+            };
+            check(&state, &req).unwrap()
+        };
+        let errors = |found: &[PilotFindingDto]| -> Vec<&'static str> {
+            let error = |f: &&PilotFindingDto| f.severity == "error";
+            found.iter().filter(error).map(|f| f.code).collect()
+        };
+        assert_eq!(errors(&check_with(cameras(&policy, &ids[..1]))), ["F005"]);
+        assert!(errors(&check_with(cameras(&policy, &ids))).is_empty());
+
+        let e = set_terms(&state, sid, terms(&policy, &ids)).unwrap_err();
+        assert!(e.contains("load the policy first"), "{e}");
+        let ready = load(&state, &dir, &python).unwrap();
+        assert_eq!((ready.lerobot.as_str(), ready.print.len()), ("0.7.1", 12));
+        // a camera short: refused, and the arm has not got it
+        let e = set_terms(&state, sid, terms(&policy, &ids[..1])).unwrap_err();
+        assert!(e.contains("wrist"), "{e}");
+        assert!(out.states.lock().unwrap().last().unwrap().policy.is_none());
+
+        set_terms(&state, sid, terms(&policy, &ids)).unwrap();
+        let pan = |s: &crate::hw::HwStateEvent| s.q.as_ref().unwrap()[0].to_degrees();
+        let before = pan(&out.until("the policy", |s| s.policy.is_some()));
+        let shown = preview(&state, sid).unwrap();
+        assert!(shown.cut.is_none(), "{:?}", shown.cut);
+        let end = shown.traj.q.last().unwrap()[0].to_degrees();
+        assert!(
+            (end - before - 20.0 * 29.0 / 30.0).abs() < 1.0,
+            "{before} {end}"
+        );
+        assert!((pan(&out.until("still", |_| true)) - before).abs() < 0.2);
+
+        run(&state, sid, 1, 2.0);
+        let s = out.until("let go of", |s| !s.policy.as_ref().unwrap().running);
+        let report = s.policy.unwrap().report.unwrap();
+        assert!(report.answers >= 2 && report.blocked == 0.0, "{report:?}");
+        let went = pan(&out.until("still", |_| true)) - before;
+        assert!((15.0..45.0).contains(&went), "{went}");
+
+        unload(&state);
+        out.until("it is gone", |s| s.policy.is_none());
+        assert!(preview(&state, sid).is_err());
+        crate::hw::ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+    }
+
+    // The same with a real checkpoint in a real LeRobot, and what it costs. Moves only the
+    // virtual arm.
+    #[test]
+    #[ignore = "needs CALIPER_POLICY_DIR and CALIPER_POLICY_PYTHON"]
+    fn a_real_policy_runs() {
+        let of = |name: &str| PathBuf::from(std::env::var(name).unwrap());
+        let dir = of("CALIPER_POLICY_DIR");
+        let (state, out, sid, ids) = an_arm();
+        let policy = look(&dir).unwrap();
+        println!("{policy:?}");
+        let begun = std::time::Instant::now();
+        let ready = load(&state, &dir, &of("CALIPER_POLICY_PYTHON")).unwrap();
+        println!("{ready:?} after {:.1?}", begun.elapsed());
+        for f in set_terms(&state, sid, terms(&policy, &ids)).unwrap() {
+            println!("{} {}: {}", f.code, f.severity, f.message);
+        }
+        out.until("the policy", |s| s.policy.is_some());
+        let shown = preview(&state, sid).unwrap();
+        println!(
+            "preview: {} rows, cut {:?}, took {:.3} s",
+            shown.traj.q.len(),
+            shown.cut,
+            shown.took
+        );
+        run(&state, sid, 1, 15.0);
+        let s = out.until("let go of", |s| !s.policy.as_ref().unwrap().running);
+        println!("{:?}", s.policy);
+        println!("read at {:.1} Hz, {} errors", s.read_hz, s.read_errors);
     }
 
     #[test]

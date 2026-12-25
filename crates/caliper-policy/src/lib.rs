@@ -10,7 +10,8 @@
 
 pub mod checkpoint;
 pub mod fit;
-#[cfg(test)]
-mod fixture;
+#[cfg(any(test, feature = "fixture"))]
+#[doc(hidden)]
+pub mod fixture;
 pub mod host;
 pub mod play;

@@ -162,7 +162,7 @@ pub struct HwStateEvent {
     link: &'static str,
     /// Joint values, rad, in the model's order (the SO-101's six); `None`
     /// without a calibration.
-    q: Option<Vec<f64>>,
+    pub(crate) q: Option<Vec<f64>>,
     qd: Option<Vec<f64>>,
     /// Column-major world matrices of the model's frames at `q`, unclamped.
     frames: Option<Vec<[f64; 16]>>,
@@ -173,15 +173,15 @@ pub struct HwStateEvent {
     holding: bool,
     /// Torque on went through and Stop has not latched since: the state in which
     /// motion commands, when there are any, are accepted.
-    enabled: bool,
+    pub(crate) enabled: bool,
     estopped: bool,
     /// Torque On now keeps the torque on: this app has held the arm since its
     /// own torque-on, this session or the one before (no limp window).
     keeps_hold: bool,
     /// Reads per second achieved over the last second.
-    read_hz: f64,
+    pub(crate) read_hz: f64,
     /// State reads that failed this session, retries and all: how good the link is.
-    read_errors: u64,
+    pub(crate) read_errors: u64,
     /// The recording, while calibrating.
     calib: Option<CalibDto>,
     /// The calibration check, while one runs.
@@ -198,7 +198,7 @@ pub struct HwStateEvent {
     /// The leader arm, if one is connected, and how following it goes.
     leader: Option<LeaderDto>,
     /// The policy, if one is loaded, and how running it goes.
-    policy: Option<PolicyDto>,
+    pub(crate) policy: Option<PolicyDto>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -233,7 +233,7 @@ pub struct HwConnectReq {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct HwConnectDto {
-    session_id: Option<u64>,
+    pub(crate) session_id: Option<u64>,
     error: Option<String>,
     findings: Vec<HwFindingDto>,
 }
@@ -1989,8 +1989,8 @@ pub(crate) mod tests {
     use super::*;
 
     #[derive(Clone, Default)]
-    struct Collect {
-        states: Arc<Mutex<Vec<HwStateEvent>>>,
+    pub(crate) struct Collect {
+        pub(crate) states: Arc<Mutex<Vec<HwStateEvent>>>,
         ended: Arc<Mutex<Vec<HwEndedEvent>>>,
     }
     impl HwEmitter for Collect {
@@ -2011,7 +2011,7 @@ pub(crate) mod tests {
                 .expect("a state")
         }
         /// Wait (up to 5 s) until `f` holds for the latest state.
-        fn until(&self, what: &str, f: impl Fn(&HwStateEvent) -> bool) -> HwStateEvent {
+        pub(crate) fn until(&self, what: &str, f: impl Fn(&HwStateEvent) -> bool) -> HwStateEvent {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if let Some(s) = self.states.lock().unwrap().last().filter(|s| f(s)) {

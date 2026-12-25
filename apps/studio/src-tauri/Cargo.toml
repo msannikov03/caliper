@@ -60,6 +60,8 @@ caliper-record = { workspace = true }
 caliper-sim-mujoco = { workspace = true }
 nalgebra = { workspace = true }
 
+[dev-dependencies]
+caliper-policy = { workspace = true, features = ["fixture"] }
 
 # Linux: dlopen check for libGLESv2 before any webview starts (lib.rs, missing_gles)
 [target.'cfg(target_os = "linux")'.dependencies]

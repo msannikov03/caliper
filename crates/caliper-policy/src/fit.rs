@@ -13,7 +13,7 @@
 //! | F008 | Error/Warning | it does not resize pictures, and a camera gives another size (Warning: not known whether it resizes) |
 //! | F009 | Warning/Info | degrees or −100…100: cannot be told (Warning), or probably −100…100 (Info) |
 //! | F010 | Warning | a joint that never moved in training, where noise is blown up |
-//! | F011 | Warning/Info | its actions go past this arm's soft limits (Info: in training the arm did not get that far itself) |
+//! | F011 | Warning/Info | its actions go past this arm's soft limits (Info: in training the arm itself got no more than 10 units past them) |
 //! | F012 | Warning | the arm is now where the policy has never seen it |
 //! | F013 | Warning | the preprocessor and the postprocessor have different numbers for the actions |
 //! | F014 | Error | it has no numbers to scale its input or its output with: a base model |
@@ -48,6 +48,10 @@ const NOISE: f64 = 0.2;
 const BLOWN_UP: f64 = 3.0;
 /// Past a soft limit by less than this is not worth a word.
 const PAST_LIMIT: f64 = 1.0;
+/// The arm got past a soft limit by more than this in training: the policy may well need to get
+/// there. Below it is what two arms of a kind differ by (each has its own calibrated range, and
+/// the soft limits are a few degrees inside it): most policies trained elsewhere are over by some.
+const FAR_PAST: f64 = 10.0;
 /// Outside the training range by less than this is not outside: calibrations differ by as much.
 const OUTSIDE: f64 = 2.0;
 
@@ -468,7 +472,8 @@ fn numbers(c: &Checkpoint, arm: Option<&Arm>, joints: &[String], out: &mut Out) 
 }
 
 /// A joint that was sent past this arm's limits. A leader arm often asks for more than the
-/// follower gets to (it presses on something, or lags): where only that goes past, little is lost.
+/// follower gets to (it presses on something, or lags): it is where the follower got to that
+/// counts, and only far past ([`FAR_PAST`]) is it a warning.
 fn past_limits(
     joint: usize,
     sent: (f64, f64),
@@ -486,7 +491,7 @@ fn past_limits(
         if sent - limit <= PAST_LIMIT {
             continue;
         }
-        if got.is_none_or(|got| got - limit > PAST_LIMIT) {
+        if got.unwrap_or(sent) - limit > FAR_PAST {
             severity = Severity::Warning;
         }
         let got = got.map_or(String::new(), |got| {
@@ -887,8 +892,9 @@ mod tests {
         f.set("action.max", 3, 95.9);
         f.set("observation.state.max", 3, 95.9);
         let all = on(&f, &arm());
+        // by as much as two arms' calibrations differ
         let (severity, joint, says) = one(&all, "F011");
-        assert_eq!((severity, joint), (Severity::Warning, Some(1)));
+        assert_eq!((severity, joint), (Severity::Info, Some(1)));
         assert_eq!(
             says,
             "In training joint 2 (shoulder_lift) was sent down to -105.9 and got to -104.5, and this arm stops at -100.5."
@@ -896,12 +902,16 @@ mod tests {
         // up as well, where the arm did not follow
         f.set("action.max", 1, 104.0);
         let all = on(&f, &arm());
-        let (severity, _, says) = one(&all, "F011");
-        assert_eq!(severity, Severity::Warning);
+        let (_, _, says) = one(&all, "F011");
         assert!(
             says.contains("; up to 104.0 and got to 44.3, and this arm stops at 100.5"),
             "{says}"
         );
+        // the arm itself got 10 past, and a little more
+        for (got, is) in [(-110.4, Severity::Info), (-110.6, Severity::Warning)] {
+            f.set("observation.state.min", 1, got);
+            assert_eq!(one(&on(&f, &arm()), "F011").0, is, "{got}");
+        }
         // differences are no positions
         f.at(CONFIG)["use_relative_actions"] = json!(true);
         assert!(with(&on(&f, &arm()), "F011").is_empty());
@@ -911,13 +921,13 @@ mod tests {
     fn f011_only_the_leader_went_past() {
         // a real one: it pressed down on something
         let mut f = degrees("pressed");
-        f.set("action.max", 3, 100.7);
+        f.set("action.max", 3, 106.0);
         let all = on(&f, &arm());
         let (severity, joint, says) = one(&all, "F011");
         assert_eq!((severity, joint), (Severity::Info, Some(3)));
         assert_eq!(
             says,
-            "In training joint 4 (wrist_flex) was sent up to 100.7 and got to 80.3, and this arm stops at 95.0."
+            "In training joint 4 (wrist_flex) was sent up to 106.0 and got to 80.3, and this arm stops at 95.0."
         );
         // where the arm got is not known
         f.stats.remove("observation.state.max");

@@ -183,7 +183,7 @@ impl Player {
         };
         let go = left.min(dt * pace);
         self.time += go;
-        self.played.waited += dt - go / pace;
+        self.played.waited += (dt - go / pace).max(0.0);
         self.played.slowed += go / pace - go;
         let to = row(self.time)?;
         let left = farthest(at, &to);

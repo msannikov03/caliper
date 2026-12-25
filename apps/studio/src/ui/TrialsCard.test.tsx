@@ -71,6 +71,25 @@ describe("the Trials card", () => {
     expect(verdicts()[7]).toBe("worked");
   });
 
+  it("leaves the keys to a dialog", () => {
+    render();
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.append(dialog);
+    press("y");
+    expect(verdicts()[7]).toBeNull();
+    dialog.remove();
+    press("y");
+    expect(verdicts()[7]).toBe("worked");
+  });
+
+  it("shows the new try, whichever was picked", () => {
+    render();
+    act(() => host.querySelectorAll<HTMLButtonElement>(".trials-try")[2].click());
+    act(() => useStore.setState({ trials: [{ ...slow, tries: [...slow.tries, tried(null)] }, fast] }));
+    expect(host.textContent).toContain("try 9: not said yet");
+  });
+
   it("lets an earlier try be judged again", () => {
     render();
     act(() => host.querySelectorAll<HTMLButtonElement>(".trials-try")[2].click());

@@ -65,6 +65,8 @@ export interface PilotReport {
   answers: number;
   slowest: number;
   heldBack: number[];
+  /** time each joint was where it never was in training, s */
+  outside: number[];
 }
 
 /** Mirror of `PolicyDto`: how running it goes, with every state of the arm. */
@@ -230,6 +232,7 @@ export function pythonName(path: string): string {
   return env.slice(-2).join("/") || path;
 }
 
+const jointName = (j: number) => SO101_JOINTS[j] ?? `joint ${j + 1}`;
 const secs = (s: number) => `${s.toFixed(1)} s`;
 
 /** What is worth saying of a hold: how long, then only what went another way than the
@@ -243,7 +246,10 @@ export function reportLines(r: PilotReport): string[] {
   if (of(r.blocked)) lines.push(`stood ${secs(r.blocked)} because its way was not clear`);
   if (of(r.slowed)) lines.push(`${secs(r.slowed)} behind it: it asked for more than the speed allows`);
   r.heldBack.forEach((s, j) => {
-    if (of(s)) lines.push(`${SO101_JOINTS[j] ?? `joint ${j + 1}`} was held at its limit for ${secs(s)}`);
+    if (of(s)) lines.push(`${jointName(j)} was held at its limit for ${secs(s)}`);
+  });
+  r.outside.forEach((s, j) => {
+    if (of(s)) lines.push(`${jointName(j)} was for ${secs(s)} where it never was in training`);
   });
   return lines;
 }

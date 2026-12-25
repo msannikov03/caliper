@@ -394,6 +394,7 @@ pub(crate) fn set_terms(
         }),
         task: req.task,
         looks: looks(st, &c, &req.cameras)?,
+        seen: fit::seen(&c),
         rules,
     })?;
     if given != Some(session) {

@@ -187,16 +187,22 @@ pub fn findings(c: &Checkpoint, arm: Option<&Arm>) -> Vec<Finding> {
     out.0
 }
 
-/// The joints outside what the policy saw in training, and by how much (units), for a live
-/// reading. Less than 2 units is not counted.
-pub fn outside(c: &Checkpoint, now: &[f64]) -> Vec<(usize, f64)> {
+/// Between what each joint was in training; empty, if that is not known.
+pub fn seen(c: &Checkpoint) -> Vec<(f64, f64)> {
     range(c.state_stats.as_ref())
-        .into_iter()
+}
+
+/// The joints outside what the policy saw in training ([`seen`]), and by how much (units),
+/// for a live reading. Less than 2 units is not counted.
+pub fn outside<'a>(
+    seen: &'a [(f64, f64)],
+    now: &'a [f64],
+) -> impl Iterator<Item = (usize, f64)> + 'a {
+    seen.iter()
         .zip(now)
         .enumerate()
         .map(|(joint, ((min, max), now))| (joint, (min - now).max(now - max)))
         .filter(|(_, by)| *by > OUTSIDE)
-        .collect()
 }
 
 struct Out(Vec<Finding>);
@@ -461,7 +467,7 @@ fn numbers(c: &Checkpoint, arm: Option<&Arm>, joints: &[String], out: &mut Out) 
     }
 
     let Some(arm) = arm else { return };
-    let seen = range(c.state_stats.as_ref());
+    let seen = seen(c);
     if !c.relative {
         let sent = range(c.action_stats.as_ref());
         for (joint, (sent, limit)) in sent.iter().zip(&arm.limits).enumerate() {
@@ -477,7 +483,7 @@ fn numbers(c: &Checkpoint, arm: Option<&Arm>, joints: &[String], out: &mut Out) 
         }
     }
     let now = arm.now.as_deref().unwrap_or_default();
-    for (joint, _) in outside(c, now) {
+    for (joint, _) in outside(&seen, now) {
         let (min, max) = seen[joint];
         out.add(
             "F012",
@@ -990,6 +996,7 @@ mod tests {
     #[test]
     fn outside_the_training_range_by_joint() {
         let c = Fixture::act("outside-range").open();
+        let outside = |c: &Checkpoint, now: &[f64]| outside(&seen(c), now).collect::<Vec<_>>();
         let inside = [10.0, -30.0, 40.0, 60.0, 5.0, 5.0];
         assert_eq!(outside(&c, &inside), []);
         // 1.9 past the top is not counted, 10 below the bottom is

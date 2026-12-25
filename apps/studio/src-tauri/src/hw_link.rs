@@ -2592,6 +2592,8 @@ mod tests {
             task: "pick".into(),
             who: serde_json::json!({ "by": "policy", "fingerprint": "ab12" }),
             looks: Vec::new(),
+            // (of the pan alone it is known)
+            seen: vec![(-180.0, 40.0)],
             rules,
         };
         let (asker, feed) = Asker::new(Box::new(brain), 0.0);
@@ -2649,7 +2651,15 @@ mod tests {
         assert!((55.0..80.5).contains(&gone), "{gone}");
         let p = policy_dto(&l);
         assert!(p.running && !p.thinking && p.blocked.is_none(), "{p:?}");
-        assert!((2..=4).contains(&p.report.unwrap().answers));
+        let r = p.report.unwrap();
+        assert!((2..=4).contains(&r.answers));
+        // from 2° past what it knows on
+        let past = (units(&mut l)[0] - 42.0) / 40.0;
+        assert!(
+            past > 0.2 && (r.outside[0] - past).abs() < 0.1,
+            "{past} {r:?}"
+        );
+        assert_eq!(r.outside[1..], [0.0; 5]);
         ok(&mut l, HwRequest::JogRelease { hold: 1 });
         tick(&mut l, 30);
         let stood = deg(&arm)[0];

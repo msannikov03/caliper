@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use caliper::hal::backends::feetech::NormMode;
 use caliper::hal::So101Calibration;
+use caliper_policy::fit;
 use caliper_policy::host::{Chunk, Picture};
 use caliper_policy::play::{farthest, Player, Rows, Speeds, NEAR};
 use serde::Serialize;
@@ -74,6 +75,8 @@ pub(crate) struct Terms {
     /// What a dataset recorded with it says of who drove.
     pub(crate) who: serde_json::Value,
     pub(crate) looks: Vec<Look>,
+    /// Between what each joint was in training, in the units of `body`; may be empty.
+    pub(crate) seen: Vec<(f64, f64)>,
     /// Where the arm may go.
     pub(crate) rules: ArmRules,
 }
@@ -115,6 +118,8 @@ pub struct ReportDto {
     pub(crate) slowest: f64,
     /// Time each joint was held back at its soft limit, s.
     pub(crate) held_back: [f64; 6],
+    /// Time each joint was where it never was in training, s: not on the way to the start.
+    pub(crate) outside: [f64; 6],
 }
 
 /// The policy at the arm, as the UI shows it.
@@ -274,6 +279,12 @@ impl PolicyFeed {
                 let (lo, hi) = s.soft[j];
                 if *q < lo - HELD_BACK || *q > hi + HELD_BACK {
                     h.report.held_back[j] += dt;
+                }
+            }
+            if !h.player.approaches() {
+                let now = s.cal.to_lerobot(&s.raw, h.terms.body);
+                for (j, _) in fit::outside(&h.terms.seen, &now.unwrap_or([f64::NAN; 6])) {
+                    h.report.outside[j] += dt;
                 }
             }
         }

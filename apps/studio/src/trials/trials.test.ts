@@ -160,7 +160,7 @@ describe("a try of a policy", () => {
     approaching: false,
     blocked: null,
     ended: null,
-    report: { time: 1, waited: 0, blocked: 0, slowed: 0, answers: 1, slowest: 0.1, heldBack: [] },
+    report: { time: 1, waited: 0, blocked: 0, slowed: 0, answers: 1, slowest: 0.1, heldBack: [], outside: [] },
     ...over,
   });
   const at = (policy: HwPolicy | null, over: object = {}) =>

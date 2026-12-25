@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
+mod awake;
 mod calib_files;
 mod follow;
 mod grip;

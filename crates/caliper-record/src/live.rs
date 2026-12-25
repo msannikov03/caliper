@@ -213,8 +213,21 @@ impl Rates {
         cameras: &[(String, u32)],
         limits: &Limits,
     ) -> Health {
-        let now = line.now();
-        let pulse = line.pulse();
+        Health {
+            sources: self.stock(line.now(), &line.pulse(), cameras, limits),
+            commanded: line.commanded(),
+        }
+    }
+
+    /// `pulse`, per source: when it was last heard of (0: never), and how often
+    /// so far.
+    fn stock(
+        &mut self,
+        now: Stamp,
+        pulse: &[(Stamp, u64)],
+        cameras: &[(String, u32)],
+        limits: &Limits,
+    ) -> Vec<SourceHealth> {
         self.seen.push((now, pulse.iter().map(|p| p.1).collect()));
         // the newest that is a second old, and all after it
         let old = self
@@ -226,8 +239,8 @@ impl Rates {
         let (then, before) = &self.seen[0];
         let seconds = now.saturating_sub(*then) as f64 / SECOND as f64;
         let names = std::iter::once("arm").chain(cameras.iter().map(|c| c.0.as_str()));
-        let sources = names
-            .zip(&pulse)
+        names
+            .zip(pulse)
             .enumerate()
             .map(|(i, (name, &(last, count)))| {
                 let age = (last > 0).then(|| now.saturating_sub(last));
@@ -248,11 +261,7 @@ impl Rates {
                     ok: age.is_some_and(|a| a as f64 <= limit),
                 }
             })
-            .collect();
-        Health {
-            sources,
-            commanded: line.commanded(),
-        }
+            .collect()
     }
 }
 
@@ -391,37 +400,51 @@ mod tests {
 
     #[test]
     fn health_names_the_silent_source_and_gives_the_rates() {
-        let (line, _out) = Line::new(2);
-        let (arm, front) = (
-            ArmTap(line.clone()),
-            CameraTap {
-                line: line.clone(),
-                cam: 0,
-            },
-        );
+        const MS: Stamp = 1_000_000;
         let cameras = [("front".to_string(), 30), ("wrist".to_string(), 30)];
-        let mut rates = Rates::new();
         let limits = Limits::default();
-        let mut health = Health::default();
-        for k in 0..60 {
-            let t = Instant::now();
-            arm.reading(t, t, &[0.0]);
-            if k % 3 == 0 {
-                front.picture(t, k, Arc::from([0u8]));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            health = rates.health(&line, &cameras, &limits);
+        let mut rates = Rates::new();
+        let mut last = Vec::new();
+        // the arm every 10 ms, one camera every 30; the rate is that of the last
+        // second, not of the pause before it
+        for k in 0..300 {
+            let (now, count) = (9 * SECOND + k * 10 * MS, k + 1);
+            let front = (9 * SECOND + k / 3 * 30 * MS, k / 3 + 1);
+            let pulse = [(now, count), front, (0, 0)];
+            last = rates.stock(now + MS, &pulse, &cameras, &limits);
         }
-        assert_eq!(health.silent().collect::<Vec<_>>(), ["wrist"]);
-        assert_eq!(health.sources[2].age_ms, None);
-        // a sleeping thread oversleeps: only the ratio is sure
-        let (a, f) = (health.sources[0].rate, health.sources[1].rate);
+        let silent = |s: &[SourceHealth]| {
+            let names = s.iter().filter(|s| !s.ok).map(|s| s.name.clone());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(silent(&last), ["wrist"]);
+        assert_eq!((last[0].age_ms, last[2].age_ms), (Some(1.0), None));
+        let (arm, front) = (last[0].rate, last[1].rate);
         assert!(
-            a > 50.0 && a <= 205.0 && (a / f - 3.0).abs() < 0.5,
-            "{a} {f}"
+            (arm - 100.0).abs() < 1.5 && (front - 33.3).abs() < 1.5,
+            "{arm} {front}"
         );
-        std::thread::sleep(Duration::from_millis(100));
-        let health = rates.health(&line, &cameras, &limits);
-        assert_eq!(health.silent().count(), 3);
+        assert!(rates.seen.len() < 110, "{}", rates.seen.len());
+        // nothing new for longer than each may be silent
+        let pulse = [(12 * SECOND, 300), (12 * SECOND, 100), (0, 0)];
+        let late = rates.stock(12 * SECOND + 60 * MS, &pulse, &cameras, &limits);
+        assert_eq!(silent(&late), ["arm", "wrist"]);
+        let late = rates.stock(12 * SECOND + 100 * MS, &pulse, &cameras, &limits);
+        assert_eq!(silent(&late).len(), 3);
+    }
+
+    #[test]
+    fn what_is_heard_counts_for_the_source_that_said_it() {
+        let (line, _out) = Line::new(2);
+        let camera = CameraTap {
+            line: line.clone(),
+            cam: 1,
+        };
+        let t = Instant::now();
+        ArmTap(line.clone()).reading(t, t, &[0.0]);
+        camera.picture(t, 0, Arc::from([0u8]));
+        camera.picture(t, 1, Arc::from([0u8]));
+        let heard: Vec<u64> = line.pulse().iter().map(|p| p.1).collect();
+        assert_eq!(heard, [1, 0, 2]);
     }
 }

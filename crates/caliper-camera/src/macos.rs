@@ -23,7 +23,7 @@ use objc2_av_foundation::{
     AVCaptureVideoDataOutputSampleBufferDelegate, AVError, AVMediaType, AVMediaTypeVideo,
 };
 use objc2_core_media::{
-    CMClock, CMClockOrTimebase, CMSampleBuffer, CMSyncConvertTime, CMTime, CMTimeFlags,
+    CMClock, CMClockOrTimebase, CMSampleBuffer, CMSyncConvertTime, CMTime,
     CMVideoFormatDescriptionGetDimensions,
 };
 use objc2_core_video::{
@@ -36,6 +36,7 @@ use objc2_foundation::{
     NSBundle, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, ns_string,
 };
 
+use crate::times::Times;
 use crate::{Camera, CameraError, CameraInfo, Format, Image, jpeg, whole_rate};
 
 /// Frames held for a caller that is late, as on Linux.
@@ -80,6 +81,15 @@ fn catching<T>(
             },
         })
     })
+}
+
+/// Does its work when it goes out of scope, also when an exception cuts short what comes before.
+struct Finally<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Finally<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 fn video() -> &'static AVMediaType {
@@ -232,6 +242,7 @@ impl MacCamera {
             info: info.clone(),
             format,
             arrivals: arrivals.clone(),
+            times: Mutex::new(Times::new(host_time)),
         });
         let queue = DispatchQueue::new("caliper-camera", None);
         unsafe {
@@ -276,16 +287,16 @@ impl MacCamera {
             self.device
                 .lockForConfiguration()
                 .map_err(|error| failed(&self.info, &error))?;
+            // Left locked, no program could set up this camera until ours ends.
+            let _unlock = Finally(|| self.device.unlockForConfiguration());
             self.device.setActiveFormat(&native);
             self.device.setActiveVideoMinFrameDuration(duration);
             self.device.setActiveVideoMaxFrameDuration(duration);
             self.session.startRunning();
-            let got = (
+            (
                 size(&self.device.activeFormat()),
                 self.device.activeVideoMinFrameDuration().seconds(),
-            );
-            self.device.unlockForConfiguration();
-            got
+            )
         };
         self.still_there()?;
         // Its successor `synchronizationClock` is the same clock, but only since macOS 12.3.
@@ -477,6 +488,7 @@ struct Listener {
     info: CameraInfo,
     format: Format,
     arrivals: Arc<Arrivals>,
+    times: Mutex<Times>,
 }
 
 define_class!(
@@ -513,7 +525,12 @@ impl Listener {
         let Some(clock) = self.arrivals.clock.get() else {
             return;
         };
-        let taken = taken(sample, clock.as_deref().map(AsRef::as_ref));
+        let stamp = stamp(sample, clock.as_deref().map(AsRef::as_ref));
+        let taken = self
+            .times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .taken(stamp, Instant::now());
         self.arrivals.arrived(|seq| {
             let bad = |what: String| CameraError::BadFrame {
                 camera: self.info.name.clone(),
@@ -546,47 +563,55 @@ fn compress(pixels: &CVPixelBuffer) -> Result<(u32, u32, Vec<u8>), String> {
     if CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA {
         return Err("it is not in the form asked for".into());
     }
-    let (width, height) = (
+    let no_sense = "the size that macOS gives for it makes no sense";
+    let (width, height, stride) = (
         CVPixelBufferGetWidth(pixels),
         CVPixelBufferGetHeight(pixels),
+        CVPixelBufferGetBytesPerRow(pixels),
     );
-    let stride = CVPixelBufferGetBytesPerRow(pixels);
+    let length = stride.checked_mul(height).ok_or(no_sense)?;
+    let width = u32::try_from(width).map_err(|_| no_sense)?;
+    let height = u32::try_from(height).map_err(|_| no_sense)?;
     // SAFETY: between lock and unlock the memory stays where it is, `height` rows of `stride` bytes;
     // read-only, and nothing writes to a frame that has been handed out.
     unsafe {
         if CVPixelBufferLockBaseAddress(pixels, CVPixelBufferLockFlags::ReadOnly) != 0 {
             return Err("its memory cannot be read".into());
         }
+        let _unlock = Finally(|| {
+            CVPixelBufferUnlockBaseAddress(pixels, CVPixelBufferLockFlags::ReadOnly);
+        });
         let start = CVPixelBufferGetBaseAddress(pixels).cast::<u8>();
-        let jpeg = if start.is_null() {
-            Err("its memory cannot be read".into())
-        } else {
-            let data = std::slice::from_raw_parts(start, stride * height);
-            jpeg::from_bgra(data, stride, width as u32, height as u32)
-        };
-        CVPixelBufferUnlockBaseAddress(pixels, CVPixelBufferLockFlags::ReadOnly);
-        Ok((width as u32, height as u32, jpeg?))
+        if start.is_null() {
+            return Err("its memory cannot be read".into());
+        }
+        let data = std::slice::from_raw_parts(start, length);
+        let jpeg = jpeg::from_bgra(data, stride, width, height)?;
+        Ok((width, height, jpeg))
     }
 }
 
-/// When the system got the frame, on [`Instant`]'s clock. Both that and the "host time clock" count
-/// `mach_absolute_time`, so the age of the frame is all that is needed.
-fn taken(sample: &CMSampleBuffer, clock: Option<&CMClockOrTimebase>) -> Instant {
+/// The computer's own clock: `mach_absolute_time`, which [`Instant`] counts as well.
+fn host_time() -> Duration {
+    // SAFETY: a plain query.
+    let seconds = unsafe { CMClock::host_time_clock().time().seconds() };
+    // It cannot fail; if it did, every frame would have the time of its arrival.
+    Duration::try_from_secs_f64(seconds).unwrap_or_default()
+}
+
+/// When the system got the frame, on the clock of [`host_time`]; `None` when it does not say.
+/// `clock`: the one that the frame's time is on, if it is another.
+fn stamp(sample: &CMSampleBuffer, clock: Option<&CMClockOrTimebase>) -> Option<Duration> {
     // SAFETY: queries of live objects; both clocks are clocks.
-    let age = unsafe {
-        let host = CMClock::host_time_clock();
+    let seconds = unsafe {
         let mut stamp = sample.presentation_time_stamp();
         if let Some(clock) = clock {
-            stamp = CMSyncConvertTime(stamp, clock, (*host).as_ref());
+            stamp = CMSyncConvertTime(stamp, clock, (*CMClock::host_time_clock()).as_ref());
         }
-        let flags = stamp.flags;
-        (flags == CMTimeFlags::Valid || flags == CMTimeFlags::Valid | CMTimeFlags::HasBeenRounded)
-            .then(|| host.time().seconds() - stamp.seconds())
+        stamp.seconds()
     };
-    let now = Instant::now();
-    // No usable time, or one that has not come yet: the moment we got the frame.
-    let age = age.and_then(|age| Duration::try_from_secs_f64(age).ok());
-    age.and_then(|age| now.checked_sub(age)).unwrap_or(now)
+    // Not a number, or infinite, for a time marked as anything but valid.
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 /// No camera and no permission are needed for these: the frames are made here and handed to the
@@ -598,7 +623,7 @@ mod tests {
 
     use objc2_core_foundation::CFRetained;
     use objc2_core_media::{
-        CMSampleTimingInfo, CMTimebase, CMVideoFormatDescriptionCreateForImageBuffer,
+        CMSampleTimingInfo, CMTimeFlags, CMTimebase, CMVideoFormatDescriptionCreateForImageBuffer,
     };
     use objc2_core_video::CVPixelBufferCreate;
 
@@ -617,6 +642,7 @@ mod tests {
             },
             format: FORMAT,
             arrivals: Arc::default(),
+            times: Mutex::new(Times::new(super::host_time)),
         }
     }
 
@@ -735,7 +761,8 @@ mod tests {
                 .subtract(CMTime::with_seconds(0.05, 1_000_000_000))
         };
         let sample = sample(64, 48, [0; 4], stamp);
-        let age = taken(&sample, Some((*ahead).as_ref())).elapsed();
+        let stamp = super::stamp(&sample, Some((*ahead).as_ref())).unwrap();
+        let age = super::host_time() - stamp;
         assert!(
             age >= Duration::from_millis(49) && age < Duration::from_secs(5),
             "{age:?}"
@@ -768,19 +795,37 @@ mod tests {
 
     #[test]
     fn a_time_from_the_future_or_none_is_the_moment_of_arrival() {
-        // SAFETY: arithmetic.
-        let invalid = unsafe { CMTime::new(0, 0) };
-        for stamp in [
-            ago(-60.0),
-            CMTime {
-                flags: CMTimeFlags(0),
-                ..invalid
-            },
-        ] {
+        let marked = |flags| CMTime { flags, ..ago(1.0) };
+        let invalid = marked(CMTimeFlags(0));
+        let endless = marked(CMTimeFlags::Valid | CMTimeFlags::NegativeInfinity);
+        for time in [invalid, endless] {
+            assert_eq!(stamp(&sample(64, 48, [0; 4], time), None), None);
+        }
+        for time in [ago(-60.0), invalid, endless] {
+            let (listener, sample) = (started(), sample(64, 48, [0; 4], time));
             let before = Instant::now();
-            let taken = taken(&sample(64, 48, [0; 4], stamp), None);
+            listener.received(&sample);
+            let taken = next(&listener).unwrap().taken;
             assert!(taken >= before && taken <= Instant::now());
         }
+    }
+
+    #[test]
+    fn frames_keep_the_cameras_distance_and_never_go_back() {
+        let listener = started();
+        let first = ago(1.0);
+        // SAFETY: arithmetic.
+        let after = |ms| unsafe { first.add(CMTime::new(ms, 1000)) };
+        let taken = [0, 33, 30, 67].map(|ms| {
+            // Read later each time, by an amount that has nothing to do with the camera.
+            std::thread::sleep(Duration::from_millis(ms as u64 % 7));
+            listener.received(&sample(64, 48, [0; 4], after(ms)));
+            next(&listener).unwrap().taken
+        });
+        let distance = |i: usize| (taken[i] - taken[0]).as_secs_f64() * 1000.0;
+        assert!((distance(1) - 33.0).abs() < 0.001, "{}", distance(1));
+        assert_eq!(taken[2], taken[1]);
+        assert!((distance(3) - 67.0).abs() < 0.001, "{}", distance(3));
     }
 
     #[test]
@@ -862,6 +907,18 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("index 3"), "{error}");
+    }
+
+    /// So that a camera is unlocked whatever happens while it is set up.
+    #[test]
+    fn what_must_be_done_is_done_when_an_exception_is_raised() {
+        let mut unlocked = 0;
+        let error = catching("Test camera", || {
+            let _unlock = Finally(|| unlocked += 1);
+            Ok(objc2_foundation::NSArray::<NSObject>::new().objectAtIndex(3))
+        });
+        assert!(error.is_err());
+        assert_eq!(unlocked, 1);
     }
 
     #[test]

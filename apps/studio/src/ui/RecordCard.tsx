@@ -1,0 +1,434 @@
+// ============================================================
+// RecordCard.tsx — recording demonstrations with the connected arm (right
+// column): pick the cameras and see them, choose the dataset, then take after
+// take: record, look at what is wrong with it, keep or redo. Pure renderer:
+// what is possible, and why not, is decided in rec/rec.ts.
+// ============================================================
+
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useStore } from "../store";
+import { baseName } from "../commands";
+import { armMode } from "../hw/hwSlice";
+import {
+  faultLines,
+  formatKey,
+  formatLabel,
+  lostPictures,
+  nameProblem,
+  newestNotes,
+  openBlocker,
+  recKey,
+  recordingTake,
+  startBlocker,
+  takeLabel,
+  takeTone,
+  waitingTake,
+  type RecDataset,
+  type RecFeed,
+  type RecTake,
+} from "../rec/rec";
+import { recPress } from "../rec/recSlice";
+import { Icon } from "./icons";
+import "./rec.css";
+
+/** Between two pictures of the preview. */
+const LOOK_MS = 80;
+
+/** What a camera sees now. */
+function Preview({ id, name, error }: { id: string; name: string; error: string | null }) {
+  const img = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    let on = true;
+    let url: string | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const look = async () => {
+      try {
+        const jpeg = await invoke<ArrayBuffer>("rec_picture", { id });
+        if (on && img.current && jpeg.byteLength > 0) {
+          const next = URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
+          const old = url;
+          url = next;
+          img.current.onload = () => old && URL.revokeObjectURL(old);
+          img.current.src = next;
+        }
+      } catch {
+        // the feed has just ended: its error comes with the status
+      }
+      if (on) timer = setTimeout(() => void look(), LOOK_MS);
+    };
+    void look();
+    return () => {
+      on = false;
+      clearTimeout(timer);
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [id]);
+  return (
+    <div className={`rec-view${error ? " off" : ""}`}>
+      <img ref={img} alt={`what ${name} sees`} />
+      {error && <p className="hint warn">{error}</p>}
+    </div>
+  );
+}
+
+function Cameras() {
+  const cameras = useStore((s) => s.recCameras);
+  const picks = useStore((s) => s.recPicks);
+  const feeds = useStore((s) => s.recStatus.cameras);
+  const busy = useStore((s) => s.recBusy);
+  const pick = useStore((s) => s.recPickCamera);
+  const setFormat = useStore((s) => s.recSetFormat);
+  const setName = useStore((s) => s.recSetName);
+  const look = useStore((s) => s.recLook);
+  return (
+    <>
+      <div className="rec-line">
+        <span className="rec-label">Cameras</span>
+        <button
+          className="icon-btn small"
+          title="look for cameras again"
+          aria-label="Refresh cameras"
+          disabled={busy}
+          onClick={() => void look()}
+        >
+          <Icon name="reload" size={13} />
+        </button>
+      </div>
+      {cameras?.length === 0 && <p className="hint">No camera found. A dataset can do without.</p>}
+      {cameras?.map((c) => {
+        const mine = picks.find((p) => p.id === c.id);
+        const feed = feeds.find((f) => f.id === c.id);
+        const others = picks.filter((p) => p.id !== c.id).map((p) => p.name);
+        const bad = mine ? nameProblem(mine.name, others) : null;
+        return (
+          <div className="rec-cam" key={c.id}>
+            <label>
+              <input
+                type="checkbox"
+                checked={!!mine}
+                disabled={busy}
+                onChange={(e) => void pick(c, e.target.checked)}
+              />
+              <span className="rec-cam-name" title={c.id}>
+                {c.name}
+              </span>
+            </label>
+            {mine && (
+              <>
+                {feed && <Preview id={c.id} name={mine.name} error={feed.error} />}
+                <div className="rec-row">
+                  <input
+                    aria-label={`name of ${c.name} in the dataset`}
+                    title="its name in the dataset: observation.images.<name>"
+                    value={mine.name}
+                    aria-invalid={!!bad}
+                    onChange={(e) => setName(c.id, e.target.value.trim())}
+                  />
+                  <select
+                    aria-label={`size of ${c.name}`}
+                    value={formatKey(mine.format)}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const f = c.formats.find((x) => formatKey(x) === e.target.value);
+                      if (f) void setFormat(c.id, f);
+                    }}
+                  >
+                    {c.formats.map((f) => (
+                      <option key={formatKey(f)} value={formatKey(f)}>
+                        {formatLabel(f)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {bad && <p className="hint warn">{bad}</p>}
+              </>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+function SetUp() {
+  const hw = useStore((s) => s.hw);
+  const root = useStore((s) => s.recRoot);
+  const picks = useStore((s) => s.recPicks);
+  const feeds = useStore((s) => s.recStatus.cameras);
+  const busy = useStore((s) => s.recBusy);
+  const choose = useStore((s) => s.recChoose);
+  const open = useStore((s) => s.recOpen);
+  const why = openBlocker({ arm: hw?.link === "arm", root, picks, feeds });
+  return (
+    <>
+      <Cameras />
+      <span className="rec-label">Dataset</span>
+      {root && (
+        <p className="hint mono rec-root" title={root}>
+          {baseName(root)}
+        </p>
+      )}
+      <div className="btn-row">
+        <button className="btn small" onClick={() => void choose(false)}>
+          New…
+        </button>
+        <button
+          className="btn small"
+          title="add episodes to a dataset recorded before"
+          onClick={() => void choose(true)}
+        >
+          Go on with…
+        </button>
+        <button
+          className="btn small primary"
+          disabled={!!why || busy}
+          title={why ?? "open the dataset; nothing is written before the first episode"}
+          onClick={() => void open()}
+        >
+          Open
+        </button>
+      </div>
+      {why && <p className="hint">{why}</p>}
+    </>
+  );
+}
+
+function Sources({ d, feeds }: { d: RecDataset; feeds: RecFeed[] }) {
+  return (
+    <>
+      <div className="rec-sources">
+        {d.sources.map((s) => (
+          <span key={s.name} className={`hw-pill tone-${s.ok ? "ok" : "danger"}`}>
+            <i />
+            {s.name}
+            <small className="mono">{s.ok ? `${Math.round(s.rate)}/s` : "silent"}</small>
+          </span>
+        ))}
+      </div>
+      {feeds.some((f) => f.name) && (
+        <div className="rec-views">
+          {feeds
+            .filter((f) => f.name)
+            .map((f) => (
+              <Preview key={f.id} id={f.id} name={f.name!} error={f.error} />
+            ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** A take that waits for a word. */
+function Verdict({ take, cameras }: { take: RecTake; cameras: string[] }) {
+  const busy = useStore((s) => s.recBusy);
+  const keep = useStore((s) => s.recKeep);
+  const discard = useStore((s) => s.recDiscard);
+  const faults = faultLines(take);
+  const lost = lostPictures(take, cameras);
+  const bad = take.faults.length > 0;
+  return (
+    <div className="rec-verdict" data-tone={takeTone(take)}>
+      <div className="rec-line">
+        <span className={`hw-pill tone-${takeTone(take)}`}>
+          <i />
+          Take {take.id}: {takeLabel(take)}
+        </span>
+        <span className="mono hint">{take.seconds.toFixed(1)} s</span>
+      </div>
+      {faults.map((f) => (
+        <p key={f} className="hint warn">
+          {f}
+        </p>
+      ))}
+      {lost && <p className="hint">{lost}</p>}
+      <div className="btn-row">
+        <button
+          className={`btn small${bad ? "" : " primary"}`}
+          disabled={busy || take.rows === 0}
+          title={bad ? "make it an episode all the same" : "make it an episode (K)"}
+          onClick={() => void keep(take, bad)}
+        >
+          {bad ? "Keep anyway" : "Keep"}
+        </button>
+        <button
+          className={`btn small${bad ? " primary" : ""}`}
+          disabled={busy}
+          title="throw it away for good (X)"
+          onClick={() => void discard(take)}
+        >
+          Throw away
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Takes({ d }: { d: RecDataset }) {
+  const feeds = useStore((s) => s.recStatus.cameras);
+  const task = useStore((s) => s.recTask);
+  const setTask = useStore((s) => s.recSetTask);
+  const runs = useStore((s) => s.recRuns);
+  const setRuns = useStore((s) => s.recSetRuns);
+  const busy = useStore((s) => s.recBusy);
+  const start = useStore((s) => s.recStart);
+  const stop = useStore((s) => s.recStop);
+  const close = useStore((s) => s.recClose);
+  const show = useStore((s) => s.recShow);
+  const now = recordingTake(d);
+  const why = startBlocker(d, task);
+  const waiting = d.takes.filter((t) => t.state.is === "waiting" || t.state.is === "failed");
+  const newest = waitingTake(d);
+  const saving = d.takes.filter((t) => t.state.is === "saving").length;
+  const cameras = d.sources.slice(1).map((s) => s.name);
+  return (
+    <>
+      <Sources d={d} feeds={feeds} />
+      <input
+        value={task}
+        disabled={!!now}
+        aria-label="Task"
+        placeholder="the task, e.g. pick up the red cube"
+        title="what this demonstration shows: each episode carries its own"
+        onChange={(e) => setTask(e.target.value)}
+      />
+      {now ? (
+        <>
+          <button className="btn danger rec-main" disabled={busy} onClick={() => void stop()}>
+            <Icon name="stop" size={12} />
+            End the take
+            <span className="mono">{now.seconds.toFixed(1)} s</span>
+          </button>
+          {now.faults.map((f) => (
+            <p key={f.source} className="hint warn">
+              {f.source}: {f.what}
+            </p>
+          ))}
+        </>
+      ) : (
+        <button
+          className="btn danger rec-main"
+          disabled={!!why || busy}
+          title={why ?? "begin a take (R)"}
+          onClick={() => void start()}
+        >
+          <Icon name="record" size={13} />
+          Record a take
+        </button>
+      )}
+      {!now && why && <p className="hint">{why}</p>}
+      {!now && newest && <Verdict take={newest} cameras={cameras} />}
+      {!now && waiting.length > 1 && (
+        <p className="hint">{waiting.length - 1} more waiting to be kept or thrown away</p>
+      )}
+      <label className="rec-check" title="Motion's Run: a take begins and ends with each run">
+        <input type="checkbox" checked={runs} onChange={(e) => setRuns(e.target.checked)} />
+        Every run of a plan is a take
+      </label>
+      {newestNotes(d).map((n) => (
+        <p key={`${n.code}-${n.episode}-${n.message}`} className="hint warn">
+          {n.message}
+        </p>
+      ))}
+      <div className="rec-line">
+        <span className="hint" title={d.root}>
+          {d.episodes} episode{d.episodes === 1 ? "" : "s"} in {baseName(d.root)}
+          {saving > 0 && `, ${saving} being saved`}
+        </span>
+      </div>
+      <div className="btn-row">
+        <button
+          className="btn small"
+          disabled={!!now || busy}
+          title="takes not decided on stay in the folder beside the dataset"
+          onClick={() => void close()}
+        >
+          Close
+        </button>
+        <button
+          className="btn small ghost"
+          disabled={!!now || busy || d.episodes === 0}
+          title="close it and look at it in Data (this ends the arm's session)"
+          onClick={() => void show()}
+        >
+          Open in Data
+        </button>
+      </div>
+    </>
+  );
+}
+
+export function RecordCard() {
+  const mode = useStore((s) => s.mode);
+  const hw = useStore((s) => s.hw);
+  const d = useStore((s) => s.recStatus.dataset);
+  const error = useStore((s) => s.recError);
+  const look = useStore((s) => s.recLook);
+  const [open, setOpen] = useState(false);
+  const shown = armMode(mode) && hw?.link === "arm";
+  useEffect(() => {
+    if (!shown || !d) return;
+    const onKey = (e: KeyboardEvent) => {
+      const key = recKey(e);
+      if (!key) return;
+      e.preventDefault();
+      recPress(useStore.getState, key);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [shown, !d]);
+  if (!shown) return error ? <Said error={error} /> : null;
+  const now = d && recordingTake(d);
+  const unfolded = open || !!d;
+  return (
+    <div className="card rec-card" data-recording={!!now || undefined}>
+      <div className="card-head">
+        <span className="card-title">Record</span>
+        <span className="sp" />
+        {now && (
+          <span className="rec-dot mono">
+            <i />
+            take {now.id}
+          </span>
+        )}
+        {!d && (
+          <button
+            className="icon-btn h-toggle"
+            aria-expanded={open}
+            aria-label={open ? "hide recording" : "record demonstrations"}
+            title={open ? "hide recording" : "record demonstrations"}
+            onClick={() => {
+              if (!open) void look();
+              setOpen(!open);
+            }}
+          >
+            <Icon name="chevron" size={13} />
+          </button>
+        )}
+      </div>
+      {unfolded && (d ? <Takes d={d} /> : <SetUp />)}
+      {error && <p className="hint warn">{error}</p>}
+    </div>
+  );
+}
+
+/** Said though the card has gone with its arm. */
+function Said({ error }: { error: string }) {
+  return (
+    <div className="card rec-card">
+      <div className="card-head">
+        <span className="card-title">Record</span>
+        <span className="sp" />
+        <button
+          className="icon-btn small"
+          title="dismiss"
+          aria-label="dismiss"
+          onClick={() => useStore.setState({ recError: null })}
+        >
+          <Icon name="close" size={12} />
+        </button>
+      </div>
+      <p className="hint warn">{error}</p>
+    </div>
+  );
+}

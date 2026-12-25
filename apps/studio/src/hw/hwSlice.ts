@@ -616,7 +616,10 @@ function flush(get: Get, set: Set): void {
         ...(get().hwArmPlanning && !ev!.jog ? { hwArmPlanning: null } : {}),
         _reqId: get()._reqId + 1,
       });
-      if (ended) void get().hwRunReportFetch(rp.id);
+      if (ended) {
+        void get().hwRunReportFetch(rp.id);
+        void get().recRunEnded();
+      }
       const now = performance.now();
       if (now - lastAnalyze >= ANALYZE_EVERY_MS) {
         lastAnalyze = now;
@@ -654,6 +657,8 @@ const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
 /** Ids of plans loaded to run, rising: a load that lands late is not taken
  *  for a newer one. */
 let reportSeq = 0;
+/** The newest hold of Run a take was asked for. */
+let recordedHold = 0;
 let runSeq = 0;
 
 /** A hold-to-run press out to the session: never waits for busy (like Stop)
@@ -1011,6 +1016,15 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         set({ hwRunPlan: { ...cur, refusal }, ...(said ? { hwError: null } : {}) });
       };
       try {
+        // its first press: with every run a take, the take comes first, and
+        // without one the arm does not move
+        if (get().recRuns && recordedHold !== hold) {
+          recordedHold = hold;
+          if (!(await get().recRunBegins())) {
+            note(get().recError ?? "the take could not begin");
+            return false;
+          }
+        }
         const on = await invoke<boolean>("hw_run", { sessionId: sid, hold, id: plan.id });
         if (on === true) note(null);
         return still(get, sid) && on === true;

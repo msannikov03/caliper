@@ -239,18 +239,18 @@ pub(crate) fn watch_arm(b: &mut FeetechBackend, tap: ArmTap) {
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PickedCamera {
-    id: String,
+    pub(crate) id: String,
     /// Its name in the dataset: `observation.images.<name>`.
-    name: String,
+    pub(crate) name: String,
 }
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct RecOpenReq {
-    session_id: u64,
-    root: PathBuf,
-    fps: u32,
-    cameras: Vec<PickedCamera>,
+    pub(crate) session_id: u64,
+    pub(crate) root: PathBuf,
+    pub(crate) fps: u32,
+    pub(crate) cameras: Vec<PickedCamera>,
 }
 
 /// Something the dataset doctor has to say about what was recorded.
@@ -309,7 +309,7 @@ pub struct RecStatusDto {
     dataset: Option<DatasetDto>,
 }
 
-fn status(rec: &Rec) -> RecStatusDto {
+pub(crate) fn status(rec: &Rec) -> RecStatusDto {
     let open = lock(&rec.open);
     let named = |id: &str| {
         let o = open.as_ref()?;
@@ -398,8 +398,23 @@ fn notes_on(root: &Path) -> Vec<NoteDto> {
     }
 }
 
+pub(crate) fn start_camera(st: &AppState, id: String, format: Format) -> Result<(), String> {
+    // (held, so that no dataset opens meanwhile)
+    let open = lock(&st.rec.open);
+    if open.is_some() {
+        return Err("the cameras are fixed while a dataset is open".into());
+    }
+    // the old one lets go of the camera first; neither that nor opening it,
+    // which can take seconds, holds up who looks at the other cameras
+    let old = lock(&st.rec.feeds).remove(&id);
+    drop(old);
+    let feed = Feed::start(&id, format)?;
+    lock(&st.rec.feeds).insert(id, feed);
+    Ok(())
+}
+
 /// Open (or go on with) a dataset for the arm session and the cameras picked.
-fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String> {
+pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String> {
     let mut slot = lock(&st.rec.open);
     if slot.is_some() {
         return Err("a dataset is open already: close it first".into());
@@ -478,7 +493,7 @@ pub(crate) fn close_dataset(st: &AppState) -> Result<(), String> {
 }
 
 /// Do something with the open dataset's recorder.
-fn with<T>(
+pub(crate) fn with<T>(
     st: &AppState,
     f: impl FnOnce(&Recorder) -> Result<T, caliper_record::Error>,
 ) -> Result<T, String> {
@@ -517,16 +532,7 @@ pub async fn rec_camera_start(
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     crate::hw::blocking(app, move |st| {
-        let open = lock(&st.rec.open);
-        if open.is_some() {
-            return Err("the cameras are fixed while a dataset is open".into());
-        }
-        let mut feeds = lock(&st.rec.feeds);
-        // the old one lets go of the camera first
-        drop(feeds.remove(&id));
-        let feed = crate::logged("rec_camera_start", Feed::start(&id, format.into()))?;
-        feeds.insert(id, feed);
-        Ok(())
+        crate::logged("rec_camera_start", start_camera(st, id, format.into()))
     })
     .await
 }

@@ -1,0 +1,233 @@
+// ============================================================
+// rec/rec.ts — recording demonstrations: the backend's words (rec.rs), and the
+// decisions the card and the store slice make from them. No I/O here.
+// ============================================================
+
+export interface RecFormat {
+  width: number;
+  height: number;
+  fps: number;
+}
+
+/** A camera that can be picked. */
+export interface RecCamera {
+  id: string;
+  name: string;
+  formats: RecFormat[];
+}
+
+/** A camera being read. */
+export interface RecFeed {
+  id: string;
+  /** its name in the open dataset */
+  name: string | null;
+  format: RecFormat;
+  /** pictures so far */
+  seq: number;
+  error: string | null;
+}
+
+/** The arm or a camera, as the recorder hears it. */
+export interface RecSource {
+  name: string;
+  ageMs: number | null;
+  /** per second, lately */
+  rate: number;
+  ok: boolean;
+}
+
+export interface RecFault {
+  source: string;
+  /** seconds into the take */
+  at: number;
+  what: string;
+}
+
+export type RecTakeState =
+  | { is: "recording" }
+  | { is: "waiting" }
+  | { is: "saving" }
+  | { is: "saved"; episode: number }
+  | { is: "failed"; why: string };
+
+export interface RecTake {
+  id: number;
+  task: string;
+  state: RecTakeState;
+  rows: number;
+  seconds: number;
+  /** why it is bad; a good one has none */
+  faults: RecFault[];
+  repeated: number[];
+  missing: number[];
+}
+
+/** Something the dataset doctor has to say. */
+export interface RecNote {
+  code: string;
+  severity: string;
+  episode: number | null;
+  message: string;
+}
+
+export interface RecDataset {
+  root: string;
+  sessionId: number;
+  fps: number;
+  episodes: number;
+  sources: RecSource[];
+  /** the arm holds a goal: without one there is no action to record */
+  commanded: boolean;
+  takes: RecTake[];
+  checked: number;
+  notes: RecNote[];
+}
+
+export interface RecStatus {
+  cameras: RecFeed[];
+  dataset: RecDataset | null;
+}
+
+/** A camera the person picked, and what it is to be called in the dataset. */
+export interface RecPick {
+  id: string;
+  name: string;
+  format: RecFormat;
+}
+
+export const sameFormat = (a: RecFormat, b: RecFormat): boolean =>
+  a.width === b.width && a.height === b.height && a.fps === b.fps;
+
+export const formatKey = (f: RecFormat): string => `${f.width}x${f.height}@${f.fps}`;
+
+export const formatLabel = (f: RecFormat): string => `${f.width} × ${f.height} · ${f.fps}/s`;
+
+/** What a camera starts at: 640 × 480 at 30, what most policies are trained on,
+ *  or what comes nearest: the size first, then the rate. */
+export function firstFormat(formats: RecFormat[]): RecFormat | null {
+  const off = (f: RecFormat) =>
+    Math.abs(Math.log((f.width * f.height) / (640 * 480))) * 10 + Math.abs(f.fps - 30) / 30;
+  // (a picture's size has to be even to be a video)
+  const can = formats.filter((f) => f.width % 2 === 0 && f.height % 2 === 0);
+  return can.reduce<RecFormat | null>((best, f) => (best === null || off(f) < off(best) ? f : best), null);
+}
+
+const NAMES = ["front", "wrist", "top", "side"];
+
+/** A name for the next camera: the ones LeRobot's SO-101 sets use. */
+export function nextName(taken: string[]): string {
+  const free = NAMES.find((n) => !taken.includes(n));
+  if (free) return free;
+  for (let i = NAMES.length + 1; ; i++) if (!taken.includes(`camera${i}`)) return `camera${i}`;
+}
+
+/** Why a camera cannot be called this, or null. */
+export function nameProblem(name: string, others: string[]): string | null {
+  if (!name) return "give the camera a name";
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) return "letters, digits, - and _ only";
+  if (name === "arm" || name === "disk") return `a camera cannot be called ${name}`;
+  if (others.some((o) => o.toLowerCase() === name.toLowerCase())) return `two cameras are called ${name}`;
+  return null;
+}
+
+/** Why no dataset can be opened now, or null. */
+export function openBlocker(p: {
+  /** the arm is calibrated and connected */
+  arm: boolean;
+  root: string | null;
+  picks: RecPick[];
+  feeds: RecFeed[];
+}): string | null {
+  if (!p.arm) return "calibrate the arm first";
+  if (!p.root) return "choose where the dataset goes";
+  for (const [i, c] of p.picks.entries()) {
+    const others = p.picks.filter((_, j) => j !== i).map((o) => o.name);
+    const bad = nameProblem(c.name, others);
+    if (bad) return bad;
+    const feed = p.feeds.find((f) => f.id === c.id);
+    if (!feed) return `${c.name} is not running`;
+    if (feed.error) return `${c.name}: ${feed.error}`;
+  }
+  return null;
+}
+
+/** The take being recorded, if one is. */
+export const recordingTake = (d: RecDataset): RecTake | null =>
+  d.takes.find((t) => t.state.is === "recording") ?? null;
+
+/** The take that waits for a word: the newest one not decided on. */
+export function waitingTake(d: RecDataset): RecTake | null {
+  const open = d.takes.filter((t) => t.state.is === "waiting" || t.state.is === "failed");
+  return open[open.length - 1] ?? null;
+}
+
+/** Why no take can begin now, or null: said before the demonstration, not
+ *  after it. */
+export function startBlocker(d: RecDataset, task: string): string | null {
+  if (!task.trim()) return "say what the task is first";
+  const silent = d.sources.filter((s) => !s.ok).map((s) => s.name);
+  if (d.sources.length === 0) return "nothing is coming in yet";
+  if (silent.length > 0) return `nothing is coming from ${silent.join(", ")}`;
+  if (!d.commanded) return "the arm holds no goal: turn its torque on first";
+  return null;
+}
+
+/** What is wrong with a take, one line per source. */
+export const faultLines = (t: RecTake): string[] => [
+  ...(t.state.is === "failed" ? [`not saved: ${t.state.why}`] : []),
+  ...t.faults.map((f) => `${f.source}, at ${f.at.toFixed(1)} s: ${f.what}`),
+];
+
+/** Pictures lost here and there: no fault, but worth knowing. */
+export function lostPictures(t: RecTake, cameras: string[]): string | null {
+  const lost = t.missing
+    .map((n, i) => ({ n, name: cameras[i] ?? `camera ${i + 1}` }))
+    .filter((c) => c.n > 0)
+    .map((c) => `${c.n} of ${c.name}`);
+  return lost.length === 0 ? null : `pictures lost on the way: ${lost.join(", ")}`;
+}
+
+export function takeLabel(t: RecTake): string {
+  switch (t.state.is) {
+    case "recording":
+      return "recording";
+    case "waiting":
+      return t.faults.length > 0 ? "bad" : "good";
+    case "saving":
+      return "saving";
+    case "saved":
+      return `episode ${t.state.episode}`;
+    case "failed":
+      return "not saved";
+  }
+}
+
+export function takeTone(t: RecTake): "ok" | "warn" | "danger" | "idle" {
+  if (t.state.is === "failed") return "danger";
+  if (t.state.is === "saving") return "idle";
+  return t.faults.length > 0 ? "danger" : "ok";
+}
+
+/** The doctor's word on the newest episodes first, and on the dataset. */
+export function newestNotes(d: RecDataset, most = 3): RecNote[] {
+  return [...d.notes].sort((a, b) => (b.episode ?? -1) - (a.episode ?? -1)).slice(0, most);
+}
+
+export type RecKey = "record" | "keep" | "discard";
+
+/** The recording keys, for hands that are busy with an arm: R begins and ends
+ *  a take, K keeps the one that waits, X throws it away. Nothing while typing. */
+export function recKey(e: {
+  key: string;
+  repeat: boolean;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  target: unknown;
+}): RecKey | null {
+  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return null;
+  const tag = (e.target as { tagName?: string } | null)?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return null;
+  const keys: Record<string, RecKey> = { r: "record", k: "keep", x: "discard" };
+  return keys[e.key.toLowerCase()] ?? null;
+}

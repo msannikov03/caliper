@@ -1,0 +1,173 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const S: Record<string, unknown> = {};
+vi.mock("../store", () => ({
+  useStore: Object.assign((sel: (s: Record<string, unknown>) => unknown) => sel(S), {
+    getState: () => S,
+    setState: (p: object) => Object.assign(S, p),
+  }),
+}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => new ArrayBuffer(0) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
+
+import { RecordCard } from "./RecordCard";
+import type { RecTake } from "../rec/rec";
+
+const format = { width: 640, height: 480, fps: 30 };
+const take = (p: Partial<RecTake> = {}): RecTake => ({
+  id: 4,
+  task: "pick",
+  state: { is: "waiting" },
+  rows: 96,
+  seconds: 3.2,
+  faults: [],
+  repeated: [0],
+  missing: [0],
+  ...p,
+});
+const dataset = (p: object = {}) => ({
+  root: "/data/pick-cube",
+  sessionId: 1,
+  fps: 30,
+  episodes: 2,
+  sources: [
+    { name: "arm", ageMs: 4, rate: 99.7, ok: true },
+    { name: "front", ageMs: 20, rate: 30, ok: true },
+  ],
+  commanded: true,
+  takes: [],
+  checked: 2,
+  notes: [],
+  ...p,
+});
+
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+let root: Root;
+let host: HTMLElement;
+beforeEach(() => {
+  for (const k of Object.keys(S)) delete S[k];
+  Object.assign(S, {
+    mode: "jog",
+    hw: { sessionId: 1, link: "arm", port: "/dev/ttyACM0" },
+    recCameras: [{ id: "usb-1", name: "USB Camera", formats: [format] }],
+    recPicks: [],
+    recRoot: null,
+    recTask: "pick",
+    recStatus: { cameras: [], dataset: null },
+    recBusy: false,
+    recError: null,
+    recRuns: false,
+  });
+  for (const f of ["Look", "PickCamera", "SetFormat", "SetName", "SetTask", "SetRuns", "Choose", "Open", "Close"])
+    S[`rec${f}`] = vi.fn();
+  for (const f of ["Show", "Start", "Stop", "Keep", "Discard"]) S[`rec${f}`] = vi.fn();
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+const draw = () => act(() => root.render(<RecordCard />));
+const button = (text: string) => {
+  const all = [...host.querySelectorAll("button")];
+  const b = all.find((x) => (x.textContent + (x.getAttribute("aria-label") ?? "")).includes(text));
+  if (!b) throw new Error(`no button "${text}" in: ${host.textContent}`);
+  return b;
+};
+const press = (b: HTMLElement) => act(() => b.click());
+
+describe("RecordCard", () => {
+  it("is there for a calibrated arm only", () => {
+    S.hw = null;
+    draw();
+    expect(host.textContent).toBe("");
+    S.hw = { sessionId: 1, link: "uncalibrated" };
+    draw();
+    expect(host.textContent).toBe("");
+  });
+
+  it("looks for cameras when it is opened, not before, and shows why it cannot begin", () => {
+    draw();
+    expect(S.recLook).not.toHaveBeenCalled();
+    press(button("record demonstrations"));
+    expect(S.recLook).toHaveBeenCalledOnce();
+    expect(host.textContent).toContain("USB Camera");
+    expect(button("Open").disabled).toBe(true);
+    expect(host.textContent).toContain("choose where the dataset goes");
+    press(host.querySelector<HTMLElement>("input[type=checkbox]")!);
+    expect(S.recPickCamera).toHaveBeenCalledWith((S.recCameras as object[])[0], true);
+    S.recRoot = "/data/pick-cube";
+    draw();
+    press(button("Open"));
+    expect(S.recOpen).toHaveBeenCalledOnce();
+  });
+
+  it("names the silent source and keeps the button off", () => {
+    const d = dataset();
+    d.sources[1].ok = false;
+    S.recStatus = { cameras: [], dataset: d };
+    draw();
+    expect(button("Record a take").disabled).toBe(true);
+    expect(host.textContent).toContain("nothing is coming from front");
+    d.sources[1].ok = true;
+    S.recStatus = { cameras: [], dataset: d };
+    draw();
+    press(button("Record a take"));
+    expect(S.recStart).toHaveBeenCalledOnce();
+  });
+
+  it("shows a fault while the take still runs", () => {
+    const now = take({ state: { is: "recording" }, faults: [{ source: "front", at: 1, what: "it has gone silent" }] });
+    S.recStatus = { cameras: [], dataset: dataset({ takes: [now] }) };
+    draw();
+    expect(host.textContent).toContain("front: it has gone silent");
+    press(button("End the take"));
+    expect(S.recStop).toHaveBeenCalledOnce();
+  });
+
+  it("offers to keep a good take, and a bad one only by saying so", () => {
+    S.recStatus = { cameras: [], dataset: dataset({ takes: [take()] }) };
+    draw();
+    expect(host.textContent).toContain("Take 4: good");
+    press(button("Keep"));
+    expect(S.recKeep).toHaveBeenCalledWith(take(), false);
+    const bad = take({ faults: [{ source: "front", at: 1.2, what: "no picture for 130 ms" }] });
+    S.recStatus = { cameras: [], dataset: dataset({ takes: [bad] }) };
+    draw();
+    expect(host.textContent).toContain("front, at 1.2 s: no picture for 130 ms");
+    press(button("Keep anyway"));
+    expect(S.recKeep).toHaveBeenLastCalledWith(bad, true);
+    press(button("Throw away"));
+    expect(S.recDiscard).toHaveBeenCalledWith(bad);
+  });
+
+  it("has keys while a dataset is open, and none after", () => {
+    const key = (k: string) => act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: k })));
+    draw();
+    key("r");
+    expect(S.recStart).not.toHaveBeenCalled();
+    S.recStatus = { cameras: [], dataset: dataset({ takes: [take()] }) };
+    draw();
+    key("r");
+    expect(S.recStart).toHaveBeenCalledOnce();
+    key("k");
+    expect(S.recKeep).toHaveBeenCalledWith(take(), false);
+    S.recStatus = { cameras: [], dataset: null };
+    draw();
+    key("r");
+    expect(S.recStart).toHaveBeenCalledOnce();
+  });
+
+  it("goes on saying what went wrong after the arm has gone", () => {
+    S.hw = null;
+    S.recError = "the arm's session ended";
+    draw();
+    expect(host.textContent).toContain("the arm's session ended");
+    press(button("dismiss"));
+    expect(S.recError).toBeNull();
+  });
+});

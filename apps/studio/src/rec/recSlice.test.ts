@@ -1,0 +1,207 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const calls: { cmd: string; args: Record<string, unknown> }[] = [];
+let answer: (cmd: string, args: Record<string, unknown>) => unknown = () => undefined;
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+    if (cmd !== "rec_status") calls.push({ cmd, args });
+    return answer(cmd, args);
+  },
+}));
+const dialog = { open: vi.fn(), save: vi.fn() };
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: (o: unknown) => dialog.open(o),
+  save: (o: unknown) => dialog.save(o),
+}));
+
+import { VIRTUAL_PORT } from "../hw/hw";
+import type { StudioState } from "../store";
+import { recPress, recSlice } from "./recSlice";
+import type { RecStatus, RecTake } from "./rec";
+
+let S: StudioState;
+let status: RecStatus;
+const take = (p: Partial<RecTake> = {}): RecTake => ({
+  id: 1,
+  task: "pick",
+  state: { is: "waiting" },
+  rows: 30,
+  seconds: 1,
+  faults: [],
+  repeated: [],
+  missing: [],
+  ...p,
+});
+const format = { width: 640, height: 480, fps: 30 };
+const camera = { id: "usb-1", name: "Webcam", formats: [format] };
+const dataset = (takes: RecTake[] = []) => ({
+  root: "/data/set",
+  sessionId: 7,
+  fps: 30,
+  episodes: 0,
+  sources: [{ name: "arm", ageMs: 3, rate: 100, ok: true }],
+  commanded: true,
+  takes,
+  checked: 0,
+  notes: [],
+});
+const did = () => calls.map((c) => c.cmd);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  const kept = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => kept.get(k) ?? null,
+    setItem: (k: string, v: string) => void kept.set(k, v),
+  });
+  calls.length = 0;
+  status = { cameras: [], dataset: null };
+  answer = (cmd) => (cmd === "rec_status" ? structuredClone(status) : undefined);
+  S = { hw: { sessionId: 7, link: "arm", port: "/dev/ttyACM0" }, hwConnecting: false } as never;
+  Object.assign(S, recSlice((p) => Object.assign(S, p), () => S));
+});
+afterEach(() => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("setting up", () => {
+  it("offers the made-up cameras to the virtual arm only", async () => {
+    answer = (cmd) => (cmd === "rec_status" ? status : [camera]);
+    await S.recLook();
+    expect(calls[0]).toEqual({ cmd: "rec_cameras", args: { virtualToo: false } });
+    S.hw = { ...S.hw!, port: VIRTUAL_PORT };
+    await S.recLook();
+    expect(calls[1]).toEqual({ cmd: "rec_cameras", args: { virtualToo: true } });
+  });
+  it("starts a picked camera at once and remembers it for the next time", async () => {
+    await S.recPickCamera(camera, true);
+    expect(calls).toEqual([{ cmd: "rec_camera_start", args: { id: "usb-1", format } }]);
+    expect(S.recPicks).toEqual([{ id: "usb-1", name: "front", format }]);
+    const again = recSlice(() => {}, () => S);
+    expect(again.recPicks).toEqual(S.recPicks);
+    await S.recPickCamera(camera, false);
+    expect(did()).toEqual(["rec_camera_start", "rec_camera_stop"]);
+    expect(S.recPicks).toEqual([]);
+  });
+  it("opens the dataset for this session, or says why not", async () => {
+    await S.recOpen();
+    expect(did()).toEqual([]);
+    expect(S.recError).toMatch(/where/);
+    dialog.save.mockResolvedValue("/data/set");
+    await S.recChoose(false);
+    await S.recOpen();
+    expect(calls).toEqual([
+      { cmd: "rec_open", args: { req: { sessionId: 7, root: "/data/set", fps: 30, cameras: [] } } },
+    ]);
+  });
+  it("shows what the backend refused", async () => {
+    S.recRoot = "/data/set";
+    answer = (cmd) => {
+      if (cmd === "rec_open") throw "this dataset was recorded differently";
+      return structuredClone(status);
+    };
+    await S.recOpen();
+    expect(S.recError).toBe("this dataset was recorded differently");
+    expect(S.recBusy).toBe(false);
+  });
+});
+
+describe("take after take", () => {
+  beforeEach(async () => {
+    status.dataset = dataset();
+    await S.recPoll();
+    S.recTask = " pick the cube ";
+  });
+  it("begins and ends with the one key, keeps with another, never a bad one", async () => {
+    recPress(() => S, "record");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls.pop()).toEqual({ cmd: "rec_start", args: { task: "pick the cube" } });
+    status.dataset = dataset([take({ state: { is: "recording" } })]);
+    await S.recPoll();
+    recPress(() => S, "keep");
+    recPress(() => S, "discard");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(did()).toEqual([]);
+    recPress(() => S, "record");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(did()).toEqual(["rec_stop"]);
+    status.dataset = dataset([take({ faults: [{ source: "arm", at: 1, what: "Stop was pressed" }] })]);
+    await S.recPoll();
+    recPress(() => S, "keep");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(did()).toEqual(["rec_stop"]);
+    status.dataset = dataset([take()]);
+    await S.recPoll();
+    recPress(() => S, "keep");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls.pop()).toEqual({ cmd: "rec_keep", args: { id: 1, evenIfBad: false } });
+  });
+  it("asks for the status five times a second while there is something to ask about", async () => {
+    let asked = 0;
+    answer = (cmd) => {
+      if (cmd === "rec_status") asked += 1;
+      return structuredClone(status);
+    };
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(asked).toBe(5);
+    status.dataset = null;
+    await vi.advanceTimersByTimeAsync(200);
+    asked = 0;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(asked).toBe(0);
+  });
+  it("closes the dataset and lets go of the cameras when the arm has gone", async () => {
+    status.cameras = [{ id: "usb-1", name: "front", format, seq: 1, error: null }];
+    S.hw = null;
+    answer = (cmd, args) => {
+      if (cmd === "rec_close") status.dataset = null;
+      if (cmd === "rec_camera_stop") status.cameras = status.cameras.filter((c) => c.id !== args.id);
+      return structuredClone(status);
+    };
+    await S.recPoll();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(did()).toEqual(["rec_close", "rec_camera_stop"]);
+    expect(S.recStatus).toEqual({ cameras: [], dataset: null });
+    expect(S.recError).toMatch(/session ended/);
+  });
+});
+
+describe("every run a take", () => {
+  beforeEach(async () => {
+    status.dataset = dataset();
+    await S.recPoll();
+    S.recTask = "pick";
+    answer = (cmd) => {
+      if (cmd === "rec_start") status.dataset = dataset([take({ state: { is: "recording" } })]);
+      if (cmd === "rec_stop") status.dataset = dataset([take()]);
+      return cmd === "rec_status" ? structuredClone(status) : 1;
+    };
+  });
+  it("does nothing unless asked to", async () => {
+    expect(await S.recRunBegins()).toBe(true);
+    await S.recRunEnded();
+    expect(did()).toEqual([]);
+  });
+  it("begins before the run and ends once the arm is at rest", async () => {
+    S.recSetRuns(true);
+    expect(await S.recRunBegins()).toBe(true);
+    expect(did()).toEqual(["rec_start"]);
+    const ended = S.recRunEnded();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(did()).toEqual(["rec_start"]);
+    // the next run waits for that
+    const next = S.recRunBegins();
+    await vi.advanceTimersByTimeAsync(100);
+    await ended;
+    expect(await next).toBe(true);
+    expect(did()).toEqual(["rec_start", "rec_stop", "rec_start"]);
+  });
+  it("keeps the arm still when the take cannot begin", async () => {
+    S.recSetRuns(true);
+    S.recTask = "";
+    expect(await S.recRunBegins()).toBe(false);
+    expect(S.recError).toMatch(/task/);
+  });
+});

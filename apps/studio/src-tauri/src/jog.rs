@@ -2118,20 +2118,30 @@ mod tests {
         assert_eq!(j.press_run(3, 9, &p[0], &p[0]), Ok(true));
     }
 
-    // At its end the hold is over, though the button may still be down: a plan
-    // loaded then (the one it led to) does not go with it.
+    // The plan a run led to is loaded by itself: never into the hold that ran, and
+    // that hold, let go of or lost, does not start it, however late a press of it
+    // comes in.
     #[test]
     fn a_hold_that_ran_a_plan_to_its_end_starts_no_other() {
-        let mut j = loaded();
+        let next = |j: &mut Jog| j.load(10, plan(), DT, ARM.to_vec(), &[HARD; 6]);
         let p = plan();
-        run_on(&mut j, 1, &p[0], 0.01);
-        assert!(!j.run().unwrap().running);
-        j.load(10, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
-        for _ in 0..3 {
+        for lost in [false, true] {
+            let mut j = loaded();
+            run_on(&mut j, 1, &p[0], 0.01);
+            assert!(j.run().unwrap().running);
+            assert!(next(&mut j).unwrap_err().contains("let go first"));
+            if lost {
+                while j.run().unwrap().running {
+                    assert_eq!(j.tick(0.05, &p[4], &p[4]), JogStep::Idle);
+                }
+            } else {
+                j.release(1);
+            }
+            next(&mut j).unwrap();
             assert_eq!(j.press_run(1, 10, &p[0], &p[0]), Ok(false));
             assert_eq!(j.tick(0.01, &p[0], &p[0]), JogStep::Idle);
+            assert_eq!(j.press_run(2, 10, &p[0], &p[0]), Ok(true));
         }
-        assert_eq!(j.press_run(2, 10, &p[0], &p[0]), Ok(true));
     }
 
     // A latch ends the run's press and keeps its place; another plan's id,

@@ -1027,6 +1027,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "caliper-policy"
+version = "0.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "caliper-py"
 version = "0.4.1"
 dependencies = [

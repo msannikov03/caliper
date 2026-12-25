@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -40,6 +40,8 @@ pub(crate) struct Rec {
 
 /// An open dataset.
 struct Open {
+    /// Which opening it is: a click meant for an earlier one does nothing.
+    id: u64,
     recorder: Recorder,
     /// The arm session it records.
     session_id: u64,
@@ -289,6 +291,7 @@ pub struct SourceDto {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetDto {
+    pub(crate) id: u64,
     root: String,
     session_id: u64,
     fps: u32,
@@ -306,7 +309,7 @@ pub struct DatasetDto {
 #[serde(rename_all = "camelCase")]
 pub struct RecStatusDto {
     cameras: Vec<FeedDto>,
-    dataset: Option<DatasetDto>,
+    pub(crate) dataset: Option<DatasetDto>,
 }
 
 pub(crate) fn status(rec: &Rec) -> RecStatusDto {
@@ -331,6 +334,7 @@ pub(crate) fn status(rec: &Rec) -> RecStatusDto {
         check_new_episodes(o, episodes);
         let checked = lock(&o.checked);
         DatasetDto {
+            id: o.id,
             root: o.recorder.config().root.display().to_string(),
             session_id: o.session_id,
             fps: o.recorder.config().fps,
@@ -413,6 +417,17 @@ pub(crate) fn start_camera(st: &AppState, id: String, format: Format) -> Result<
     Ok(())
 }
 
+pub(crate) fn stop_camera(st: &AppState, id: &str) -> Result<(), String> {
+    let open = lock(&st.rec.open);
+    if open.is_some() {
+        return Err("the cameras are fixed while a dataset is open".into());
+    }
+    let feed = lock(&st.rec.feeds).remove(id);
+    drop(open);
+    drop(feed); // (waits for its thread)
+    Ok(())
+}
+
 /// Open (or go on with) a dataset for the arm session and the cameras picked.
 pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String> {
     let mut slot = lock(&st.rec.open);
@@ -420,27 +435,32 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         return Err("a dataset is open already: close it first".into());
     }
     let facts = crate::hw::arm_facts_of(st, req.session_id)?;
-    let feeds = lock(&st.rec.feeds);
+    // (none can come or go while `slot` is held; the lock on them is not kept,
+    // or their pictures would stand still for as long as this takes)
+    let feeds: BTreeMap<String, (Format, Arc<Shared>)> = lock(&st.rec.feeds)
+        .iter()
+        .map(|(id, f)| (id.clone(), (f.format, f.shared.clone())))
+        .collect();
     let mut cameras = Vec::new();
     let mut seen = serde_json::Map::new();
     let mut ids = serde_json::Map::new();
     let known = caliper_camera::list().unwrap_or_default();
     for c in &req.cameras {
-        let f = feeds
+        let (format, _) = feeds
             .get(&c.id)
             .ok_or_else(|| format!("camera {} is not running", c.name))?;
         cameras.push(CameraSpec {
             name: c.name.clone(),
-            width: f.format.width,
-            height: f.format.height,
-            fps: f.format.fps,
+            width: format.width,
+            height: format.height,
+            fps: format.fps,
         });
         // its make and size have to stay the same; the socket it is in may
         // change, and is only written down
         let make = known.iter().find(|k| k.id == c.id).map(|k| k.name.clone());
         seen.insert(
             c.name.clone(),
-            json!({"camera": make.unwrap_or_else(|| c.id.clone()), "format": f.format.to_string()}),
+            json!({"camera": make.unwrap_or_else(|| c.id.clone()), "format": format.to_string()}),
         );
         ids.insert(c.name.clone(), json!(c.id));
     }
@@ -463,14 +483,16 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         },
     )?;
     for c in &req.cameras {
-        *lock(&feeds[&c.id].shared.tap) = recorder.camera(&c.name);
+        *lock(&feeds[&c.id].1.tap) = recorder.camera(&c.name);
     }
     let checked = Checked {
         // what was there before is not news
         episodes: recorder.episodes(),
         ..Checked::default()
     };
+    static OPENED: AtomicU64 = AtomicU64::new(1);
     *slot = Some(Open {
+        id: OPENED.fetch_add(1, Relaxed),
         recorder,
         session_id: req.session_id,
         cameras: req.cameras.into_iter().map(|c| (c.id, c.name)).collect(),
@@ -481,7 +503,9 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
 
 /// Close the open dataset, if any: what is being saved is saved first.
 pub(crate) fn close_dataset(st: &AppState) -> Result<(), String> {
-    let Some(o) = lock(&st.rec.open).take() else {
+    // (held to the end: closed means saved, for quitting and for the next one)
+    let mut slot = lock(&st.rec.open);
+    let Some(o) = slot.take() else {
         return Ok(());
     };
     for f in lock(&st.rec.feeds).values() {
@@ -492,13 +516,15 @@ pub(crate) fn close_dataset(st: &AppState) -> Result<(), String> {
     o.recorder.close().map_err(|e| e.to_string())
 }
 
-/// Do something with the open dataset's recorder.
+/// Do something with the recorder of the open dataset, if it is still `dataset`.
 pub(crate) fn with<T>(
     st: &AppState,
+    dataset: u64,
     f: impl FnOnce(&Recorder) -> Result<T, caliper_record::Error>,
 ) -> Result<T, String> {
     let slot = lock(&st.rec.open);
-    let o = slot.as_ref().ok_or("no dataset is open")?;
+    let o = slot.as_ref().filter(|o| o.id == dataset);
+    let o = o.ok_or("that dataset is not open any more")?;
     f(&o.recorder).map_err(|e| e.to_string())
 }
 
@@ -539,19 +565,12 @@ pub async fn rec_camera_start(
 
 #[tauri::command]
 pub async fn rec_camera_stop(id: String, app: tauri::AppHandle) -> Result<(), String> {
-    crate::hw::blocking(app, move |st| {
-        if lock(&st.rec.open).is_some() {
-            return Err("the cameras are fixed while a dataset is open".into());
-        }
-        let feed = lock(&st.rec.feeds).remove(&id);
-        drop(feed);
-        Ok(())
-    })
-    .await
+    crate::hw::blocking(app, move |st| stop_camera(st, &id)).await
 }
 
-/// A camera's newest picture, as a JPEG (empty: none yet).
-#[tauri::command]
+/// A camera's newest picture, as a JPEG (empty: none yet). Not on the main
+/// thread, which also passes a Stop on.
+#[tauri::command(async)]
 pub fn rec_picture(id: String, state: tauri::State<'_, AppState>) -> tauri::ipc::Response {
     let feeds = lock(&state.rec.feeds);
     let jpeg = feeds
@@ -580,34 +599,39 @@ pub async fn rec_close(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Begin a take; its number.
 #[tauri::command]
-pub async fn rec_start(task: String, app: tauri::AppHandle) -> Result<u64, String> {
+pub async fn rec_start(dataset: u64, task: String, app: tauri::AppHandle) -> Result<u64, String> {
     crate::hw::blocking(app, move |st| {
-        crate::logged("rec_start", with(st, |r| r.start(&task)))
+        crate::logged("rec_start", with(st, dataset, |r| r.start(&task)))
     })
     .await
 }
 
 /// End the take, and say what it is worth.
 #[tauri::command]
-pub async fn rec_stop(app: tauri::AppHandle) -> Result<Take, String> {
-    crate::hw::blocking(app, |st| {
-        crate::logged("rec_stop", with(st, Recorder::stop))
+pub async fn rec_stop(dataset: u64, app: tauri::AppHandle) -> Result<Take, String> {
+    crate::hw::blocking(app, move |st| {
+        crate::logged("rec_stop", with(st, dataset, Recorder::stop))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn rec_keep(id: u64, even_if_bad: bool, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn rec_keep(
+    dataset: u64,
+    id: u64,
+    even_if_bad: bool,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
     crate::hw::blocking(app, move |st| {
-        crate::logged("rec_keep", with(st, |r| r.keep(id, even_if_bad)))
+        crate::logged("rec_keep", with(st, dataset, |r| r.keep(id, even_if_bad)))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn rec_discard(id: u64, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn rec_discard(dataset: u64, id: u64, app: tauri::AppHandle) -> Result<(), String> {
     crate::hw::blocking(app, move |st| {
-        crate::logged("rec_discard", with(st, |r| r.discard(id)))
+        crate::logged("rec_discard", with(st, dataset, |r| r.discard(id)))
     })
     .await
 }

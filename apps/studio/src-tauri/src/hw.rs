@@ -2531,6 +2531,8 @@ mod tests {
         let e = crate::rec::open_dataset(&state, req()).unwrap_err();
         assert!(e.contains("close it first"), "{e}");
         assert!(crate::rec::start_camera(&state, camera.id.clone(), format).is_err());
+        assert!(crate::rec::stop_camera(&state, &camera.id).is_err());
+        let first = crate::rec::status(&state.rec).dataset.unwrap().id;
         let wait = |what: &str, f: &dyn Fn(&crate::rec::RecStatusDto) -> bool| {
             let begun = Instant::now();
             while !f(&crate::rec::status(&state.rec)) {
@@ -2548,7 +2550,8 @@ mod tests {
             &caliper_record::Recorder,
         )
             -> Result<Option<caliper_record::Take>, caliper_record::Error>| {
-            crate::rec::with(&state, f)
+            let id = crate::rec::status(&state.rec).dataset.unwrap().id;
+            crate::rec::with(&state, id, f)
         };
 
         // limp, there is no action to record; the calibration stays as it is
@@ -2610,7 +2613,16 @@ mod tests {
         let bad = rec(&|r| r.stop().map(Some)).unwrap().unwrap();
         let what = &bad.faults[0].what;
         assert!(what.contains("held where it was: joint 1"), "{bad:?}");
-        crate::rec::close_dataset(&state).unwrap();
+        // kept all the same, and closed at once: whoever closes it (the button,
+        // quitting) goes on only when it is saved
+        rec(&|r| r.keep(bad.id, true).map(|()| None)).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| crate::rec::close_dataset(&state).unwrap());
+            std::thread::sleep(Duration::from_millis(30));
+            crate::rec::close_dataset(&state).unwrap();
+            let set = caliper_dataset::DatasetReader::open(&root).unwrap();
+            assert_eq!(set.info().total_episodes, 2);
+        });
 
         // gone on with: what is in it is not news, and another camera under the
         // same name is another dataset
@@ -2618,8 +2630,11 @@ mod tests {
         let v = json(&crate::rec::status(&state.rec));
         assert_eq!(
             (&v["dataset"]["checked"], &v["dataset"]["episodes"]),
-            (&1.into(), &1.into())
+            (&2.into(), &2.into())
         );
+        // what was meant for the opening before does nothing to this one
+        let e = crate::rec::with(&state, first, |r| r.start("wave")).unwrap_err();
+        assert!(e.contains("not open any more"), "{e}");
         crate::rec::close_dataset(&state).unwrap();
         let another = caliper_camera::list_virtual().remove(1);
         crate::rec::start_camera(&state, another.id.clone(), another.formats[0]).unwrap();

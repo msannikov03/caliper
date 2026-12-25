@@ -823,6 +823,33 @@ describe("a plan run on the arm", () => {
     expect(view().state).toBe("dropped");
   });
 
+  it("a run let go of, or refused, ends the take it began, and no other", async () => {
+    await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
+    onArm({ id: loads()[0].id, t: 0, duration: 0.04, running: false, peak: 1 });
+    const was = useStore.getState();
+    const begins = vi.fn(async (_hold: number) => true);
+    const ended = vi.fn(async (_hold: number) => {});
+    useStore.setState({ recRuns: true, recRunBegins: begins, recRunEnded: ended });
+    try {
+      // let go of while the take began: the arm answers that the hold is over
+      answers({ hw_run: () => false });
+      expect(await useStore.getState().hwRunPress(21)).toBe(false);
+      expect(ended.mock.calls).toEqual([[21]]);
+      answers({ hw_run: () => Promise.reject("clear the stop first") });
+      expect(await useStore.getState().hwRunPress(22)).toBe(false);
+      expect(ended.mock.calls).toEqual([[21], [22]]);
+      answers({ hw_run: () => true });
+      expect(await useStore.getState().hwRunPress(23)).toBe(true);
+      expect(await useStore.getState().hwRunPress(23)).toBe(true);
+      expect(begins.mock.calls).toEqual([[21], [22], [23]]);
+      expect(ended.mock.calls).toHaveLength(2);
+      useStore.getState().hwJogRelease(23);
+      expect(ended.mock.calls[2]).toEqual([23]);
+    } finally {
+      useStore.setState({ recRuns: false, recRunBegins: was.recRunBegins, recRunEnded: was.recRunEnded });
+    }
+  });
+
   it("a plan asked for takes the last one off Run until it lands; its refusal is said on it", async () => {
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
     const id = loads()[0].id;

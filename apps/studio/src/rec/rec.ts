@@ -71,6 +71,8 @@ export interface RecNote {
 }
 
 export interface RecDataset {
+  /** Which opening it is: what is asked of an earlier one is refused. */
+  id: number;
   root: string;
   sessionId: number;
   fps: number;
@@ -233,11 +235,14 @@ export function recKey(e: {
   metaKey: boolean;
   ctrlKey: boolean;
   altKey: boolean;
+  defaultPrevented: boolean;
+  isComposing: boolean;
   target: unknown;
 }): RecKey | null {
   if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return null;
-  const tag = (e.target as { tagName?: string } | null)?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return null;
+  if (e.defaultPrevented || e.isComposing) return null;
+  const at = e.target as Partial<Element> | null;
+  if (at?.closest?.("input, textarea, select, [contenteditable]")) return null;
   const keys: Record<string, RecKey> = { r: "record", k: "keep", x: "discard" };
   return keys[e.key.toLowerCase()] ?? null;
 }

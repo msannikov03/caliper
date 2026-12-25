@@ -28,7 +28,7 @@ import {
   type RecFeed,
   type RecTake,
 } from "../rec/rec";
-import { recPress } from "../rec/recSlice";
+import { openHere, recPress } from "../rec/recSlice";
 import { Icon } from "./icons";
 import "./rec.css";
 
@@ -327,7 +327,8 @@ function Takes({ d }: { d: RecDataset }) {
         </button>
       )}
       {!now && why && <p className="hint">{why}</p>}
-      {!now && newest && <Verdict take={newest} cameras={cameras} />}
+      {/* (its own buttons for each take: one held down or focused for this take never acts on the next) */}
+      {!now && newest && <Verdict key={`${d.id} ${newest.id}`} take={newest} cameras={cameras} />}
       {!now && waiting.length > 1 && (
         <p className="hint">{waiting.length - 1} more waiting to be kept or thrown away</p>
       )}
@@ -335,13 +336,6 @@ function Takes({ d }: { d: RecDataset }) {
         <input type="checkbox" checked={runs} onChange={(e) => setRuns(e.target.checked)} />
         Every run of a plan is a take
       </label>
-      {remarks.notes.map((n) => (
-        <p key={`${n.code} ${n.severity}`} className={`hint rec-note${n.severity === "error" ? " warn" : ""}`} title={n.message}>
-          <span>{n.message}</span>
-          {n.more > 0 && <small>and {n.more} more like it</small>}
-        </p>
-      ))}
-      {remarks.rest > 0 && <p className="hint">{remarks.rest} more kinds of remarks: see Data</p>}
       <div className="rec-line">
         <span className="hint" title={d.root}>
           {d.episodes} episode{d.episodes === 1 ? "" : "s"} in {baseName(d.root)}
@@ -366,6 +360,13 @@ function Takes({ d }: { d: RecDataset }) {
           Open in Data
         </button>
       </div>
+      {remarks.notes.map((n) => (
+        <p key={`${n.code} ${n.severity}`} className={`hint rec-note${n.severity === "error" ? " warn" : ""}`} title={n.message}>
+          <span>{n.message}</span>
+          {n.more > 0 && <small>and {n.more} more like it</small>}
+        </p>
+      ))}
+      {remarks.rest > 0 && <p className="hint">{remarks.rest} more kinds of remarks: see Data</p>}
     </>
   );
 }
@@ -373,7 +374,7 @@ function Takes({ d }: { d: RecDataset }) {
 export function RecordCard() {
   const mode = useStore((s) => s.mode);
   const hw = useStore((s) => s.hw);
-  const d = useStore((s) => s.recStatus.dataset);
+  const d = useStore(openHere);
   const error = useStore((s) => s.recError);
   const look = useStore((s) => s.recLook);
   const [open, setOpen] = useState(false);
@@ -382,7 +383,8 @@ export function RecordCard() {
     if (!shown || !d) return;
     const onKey = (e: KeyboardEvent) => {
       const key = recKey(e);
-      if (!key) return;
+      // (nothing behind a palette or the tour)
+      if (!key || document.querySelector(".cmdk-backdrop, [role=dialog]")) return;
       e.preventDefault();
       recPress(useStore.getState, key);
     };

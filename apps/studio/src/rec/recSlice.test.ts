@@ -35,6 +35,7 @@ const take = (p: Partial<RecTake> = {}): RecTake => ({
 const format = { width: 640, height: 480, fps: 30 };
 const camera = { id: "usb-1", name: "Webcam", formats: [format] };
 const dataset = (takes: RecTake[] = []) => ({
+  id: 5,
   root: "/data/set",
   sessionId: 7,
   fps: 30,
@@ -129,7 +130,7 @@ describe("take after take", () => {
   it("begins and ends with the one key, keeps with another, never a bad one", async () => {
     recPress(() => S, "record");
     await vi.advanceTimersByTimeAsync(0);
-    expect(calls.pop()).toEqual({ cmd: "rec_start", args: { task: "pick the cube" } });
+    expect(calls.pop()).toEqual({ cmd: "rec_start", args: { dataset: 5, task: "pick the cube" } });
     status.dataset = dataset([take({ state: { is: "recording" } })]);
     await S.recPoll();
     recPress(() => S, "keep");
@@ -148,7 +149,7 @@ describe("take after take", () => {
     await S.recPoll();
     recPress(() => S, "keep");
     await vi.advanceTimersByTimeAsync(0);
-    expect(calls.pop()).toEqual({ cmd: "rec_keep", args: { id: 1, evenIfBad: false } });
+    expect(calls.pop()).toEqual({ cmd: "rec_keep", args: { dataset: 5, id: 1, evenIfBad: false } });
   });
   it("asks for the status five times a second while there is something to ask about", async () => {
     let asked = 0;
@@ -180,6 +181,51 @@ describe("take after take", () => {
   });
 });
 
+describe("what is asked of a dataset", () => {
+  it("names the one it was meant for", async () => {
+    status.dataset = dataset([take()]);
+    await S.recPoll();
+    S.recTask = "pick";
+    await S.recKeep(take(), false);
+    await S.recDiscard(take());
+    await S.recStart();
+    status.dataset = dataset([take({ state: { is: "recording" } })]);
+    await S.recPoll();
+    await S.recStop();
+    expect(calls.map((c) => [c.cmd, c.args.dataset])).toEqual([
+      ["rec_keep", 5],
+      ["rec_discard", 5],
+      ["rec_start", 5],
+      ["rec_stop", 5],
+    ]);
+  });
+  it("is not asked by a key once another arm is there, nor of a take that could not be saved", async () => {
+    status.dataset = dataset([take({ state: { is: "failed", why: "full" } })]);
+    await S.recPoll();
+    recPress(() => S, "discard");
+    expect(did()).toEqual([]);
+    status.dataset = dataset([take()]);
+    await S.recPoll();
+    S.hw = { ...S.hw!, sessionId: 8 };
+    recPress(() => S, "discard");
+    expect(did()).toEqual([]);
+    S.hw = { ...S.hw!, sessionId: 7 };
+    recPress(() => S, "discard");
+    expect(did()).toEqual(["rec_discard"]);
+  });
+  it("is asked about again after an answer that did not come", async () => {
+    answer = () => {
+      throw "busy";
+    };
+    await S.recPoll();
+    expect(S.recStatus.dataset).toBeNull();
+    status.dataset = dataset();
+    answer = (cmd) => (cmd === "rec_status" ? structuredClone(status) : undefined);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(S.recStatus.dataset?.id).toBe(5);
+  });
+});
+
 describe("every run a take", () => {
   beforeEach(async () => {
     status.dataset = dataset();
@@ -192,28 +238,56 @@ describe("every run a take", () => {
     };
   });
   it("does nothing unless asked to", async () => {
-    expect(await S.recRunBegins()).toBe(true);
-    await S.recRunEnded();
+    expect(await S.recRunBegins(1)).toBe(true);
+    await S.recRunEnded(1);
     expect(did()).toEqual([]);
   });
   it("begins before the run and ends once the arm is at rest", async () => {
     S.recSetRuns(true);
-    expect(await S.recRunBegins()).toBe(true);
+    expect(await S.recRunBegins(1)).toBe(true);
     expect(did()).toEqual(["rec_start"]);
-    const ended = S.recRunEnded();
+    const ended = S.recRunEnded(1);
     await vi.advanceTimersByTimeAsync(200);
     expect(did()).toEqual(["rec_start"]);
     // the next run waits for that
-    const next = S.recRunBegins();
+    const next = S.recRunBegins(2);
     await vi.advanceTimersByTimeAsync(100);
     await ended;
     expect(await next).toBe(true);
     expect(did()).toEqual(["rec_start", "rec_stop", "rec_start"]);
+    // ended once, though told twice, and only by its own hold
+    void S.recRunEnded(1);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(did()).toHaveLength(3);
+    const again = [S.recRunEnded(2), S.recRunEnded(2)];
+    await vi.advanceTimersByTimeAsync(300);
+    await Promise.all(again);
+    expect(did()).toEqual(["rec_start", "rec_stop", "rec_start", "rec_stop"]);
+  });
+  it("leaves a take begun by hand to the hand", async () => {
+    S.recSetRuns(true);
+    await S.recStart();
+    expect(await S.recRunBegins(3)).toBe(true);
+    const ended = S.recRunEnded(3);
+    await vi.advanceTimersByTimeAsync(300);
+    await ended;
+    expect(did()).toEqual(["rec_start"]);
+  });
+  it("does not end the take begun by hand after its own", async () => {
+    S.recSetRuns(true);
+    await S.recRunBegins(4);
+    const ended = S.recRunEnded(4);
+    await S.recStop();
+    status.dataset = dataset([take(), take({ id: 2, state: { is: "recording" } })]);
+    await S.recPoll();
+    await vi.advanceTimersByTimeAsync(300);
+    await ended;
+    expect(did()).toEqual(["rec_start", "rec_stop"]);
   });
   it("keeps the arm still when the take cannot begin", async () => {
     S.recSetRuns(true);
     S.recTask = "";
-    expect(await S.recRunBegins()).toBe(false);
+    expect(await S.recRunBegins(5)).toBe(false);
     expect(S.recError).toMatch(/task/);
   });
 });

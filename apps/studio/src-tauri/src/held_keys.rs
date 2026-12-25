@@ -4,8 +4,8 @@
 //! event at a time: the next waits until the page has dealt with this one. A page that
 //! draws slowly takes less than 25 in a second, so they line up, and the key's release
 //! comes last. A policy held by Space for 8 s ran on for 7 s after the key was let go
-//! (a screen without a graphics card, 25 Dec); by the mouse it stopped in 0.13 s. An Esc
-//! waits in the same line. No control of ours uses these repeats, so they stop here.
+//! (a screen without a graphics card, 25 Dec); by the mouse it stopped in 0.13 s. No
+//! control of ours uses these repeats, so they stop here.
 
 use std::collections::HashMap;
 

@@ -27,6 +27,7 @@ use nalgebra::{Matrix3, Matrix4, Vector3};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod policy;
 mod report;
 mod zoo;
 
@@ -454,6 +455,29 @@ enum Cmd {
     Data {
         #[command(subcommand)]
         action: DataCmd,
+    },
+    /// Trained LeRobot policies.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCmd,
+    },
+}
+
+/// `caliper policy`: trained LeRobot policies.
+#[derive(Subcommand)]
+enum PolicyCmd {
+    /// Say what a trained policy takes and gives, and whether it fits an
+    /// SO-101: another robot's, inputs an arm does not have, units, joints
+    /// that never moved in training, missing training numbers or weights
+    /// (stable codes F001–F017). Reads the checkpoint's files only: no
+    /// Python, no pickle, nothing is run. Findings never change the exit
+    /// code; a directory that is no policy errors out.
+    Check {
+        /// A checkpoint directory, or a training run (its last checkpoint).
+        dir: PathBuf,
+        /// Machine-readable JSON instead of the text report.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1946,6 +1970,16 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Cmd::Policy { action } => match action {
+            PolicyCmd::Check { dir, json } => {
+                let c = caliper_policy::checkpoint::open(&dir)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&policy::check_json(&c))?);
+                } else {
+                    print!("{}", policy::check_text(&c));
+                }
+            }
+        },
         Cmd::Data { action } => match action {
             DataCmd::Doctor { root, json } => {
                 let report =

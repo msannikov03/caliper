@@ -20,6 +20,7 @@ caliper = { workspace = true, features = ["dataset"] }
 caliper-collision.workspace = true
 caliper-dataset.workspace = true
 caliper-doctor.workspace = true
+caliper-policy.workspace = true
 # MJCF generation only (pure string work) — deliberately WITHOUT the `mujoco`
 # feature, so `caliper mjcf` needs no libmujoco on the machine.
 caliper-sim-mujoco.workspace = true

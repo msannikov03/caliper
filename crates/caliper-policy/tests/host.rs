@@ -314,3 +314,71 @@ fn the_real_script_refuses_pickles() {
     assert!(matches!(e, Error::Refused { .. }), "{e:?}");
     assert!(e.to_string().contains("has pytorch_model.BIN"), "{e}");
 }
+
+/// All of it: a policy with random weights, saved and played by LeRobot itself, and asked through
+/// here.
+///
+/// `CALIPER_LEROBOT_PYTHON=…/bin/python cargo test -p caliper-policy --test host -- --ignored`
+#[test]
+#[ignore = "needs CALIPER_LEROBOT_PYTHON, a python with LeRobot"]
+fn a_real_policy_answers_as_lerobot_plays_it() {
+    const MAKE: &str = r#"
+import importlib.util, json, pathlib, sys
+spec = importlib.util.spec_from_file_location("t", sys.argv[1])
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+to = pathlib.Path(sys.argv[2])
+t.save(t.act_config(), to)
+seen = t.observation(1)
+for key, data in seen["pictures"].items():
+    (to / f"{key}.jpg").write_bytes(data)
+actions = t.lerobots_own(to, [seen] * 8).tolist()
+(to / "own.json").write_text(json.dumps([seen["state"], actions]))
+"#;
+    let python = PathBuf::from(std::env::var_os("CALIPER_LEROBOT_PYTHON").expect("which python"));
+    let dir = std::env::temp_dir().join(format!("caliper-policy-real-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/test_policy_host.py");
+    let made = Command::new(&python)
+        .args(["-B", "-c", MAKE])
+        .args([&tests, &dir])
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let (state, own): (Vec<f64>, Vec<Vec<f64>>) =
+        serde_json::from_slice(&std::fs::read(dir.join("own.json")).unwrap()).unwrap();
+    let pictures = ["front", "wrist"].map(|name| {
+        let file = dir.join(format!("observation.images.{name}.jpg"));
+        picture(name, 128, 96, &std::fs::read(file).unwrap())
+    });
+
+    let minutes = Duration::from_secs(180);
+    let (mut host, ready) = Host::start(&python, &dir, "cpu", minutes, &GO).unwrap();
+    assert_eq!(
+        (ready.kind.as_str(), ready.chunk, ready.steps),
+        ("act", 12, 8)
+    );
+    let chunk = host.ask(&state, "pick", &pictures, LONG, &GO).unwrap();
+    assert_eq!(chunk.actions.len(), 12);
+    for (ours, theirs) in chunk.actions.iter().zip(&own) {
+        for (a, b) in ours.iter().zip(theirs) {
+            assert!((a - b).abs() < 2e-3, "{ours:?} is not {theirs:?}");
+        }
+    }
+    let e = host.ask(&state, "pick", &pictures[..1], LONG, &GO);
+    let why = "the policy also needs the picture observation.images.wrist";
+    assert_eq!(e, Err(Error::Ask(why.into())));
+    host.reset().unwrap();
+    let again = host.ask(&state, "pick", &pictures, LONG, &GO).unwrap();
+    assert_eq!(again.actions, chunk.actions);
+
+    let (pid, dropped) = (host.pid(), Instant::now());
+    drop(host);
+    assert!(!alive(pid));
+    assert!(dropped.elapsed() < Duration::from_millis(1900));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

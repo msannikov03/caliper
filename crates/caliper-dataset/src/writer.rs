@@ -31,11 +31,14 @@
 //! [`finalize`](DatasetWriter::finalize) that every referenced mp4 exists.
 
 mod append;
-pub(crate) use append::{EpisodeTable, element_names, height_width_channels, video_fact};
+pub(crate) use append::{
+    EpisodeTable, element_names, height_width_channels, orphan_name, video_fact,
+};
 #[cfg(test)]
 mod crash_tests;
 
 use crate::fsops::{self, create_dirs, partial_path, publish};
+use crate::lock::Lock;
 use crate::meta::{
     DEFAULT_CHUNK_SIZE, DEFAULT_DATA_FILE_SIZE_IN_MB, DEFAULT_DATA_PATH, DEFAULT_EPISODES_PATH,
     DEFAULT_VIDEO_FILE_SIZE_IN_MB, DEFAULT_VIDEO_PATH, FeatureInfo, Info, format_chunk_file_path,
@@ -58,7 +61,7 @@ use parquet::basic::Compression;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -501,18 +504,36 @@ pub struct DatasetWriter {
     published: Option<u64>,
     /// Something is not on disk yet.
     dirty: bool,
+    /// The last commit failed after its episodes were in place, see
+    /// [`DatasetWriter::publish`].
+    unpublished: bool,
+    /// The episode table on disk may name episodes that did not make it.
+    table_ahead: bool,
+    /// Folders in which a file was put in place or a folder made, and which
+    /// were not pushed to the disk since.
+    unflushed: BTreeSet<PathBuf>,
     finalized: bool,
     /// See [`DatasetWriter::set_commit_every_episode`].
     commit_every_episode: bool,
     /// Folders whose names were already pushed to the disk.
     synced_dirs: HashSet<PathBuf>,
+    /// Released when the writer is gone. `None` for an edit, which has it.
+    _lock: Option<Lock>,
 }
 
 impl DatasetWriter {
     /// Create a fresh dataset at `root`. Fails if `root` already holds one.
+    ///
+    /// For as long as the writer lives, nothing else can record into the
+    /// dataset or [edit](crate::edit) it, in this process or another
+    /// ([`Error::Busy`]).
     pub fn create(root: impl AsRef<Path>, spec: DatasetSpec) -> Result<Self, Error> {
         validate(&spec, false)?;
         let root = root.as_ref().to_path_buf();
+        // The caller may have made the folder itself, just now.
+        let mut unflushed = BTreeSet::from([fsops::parent(&root).to_path_buf()]);
+        create_dirs(fsops::parent(&root), &mut unflushed)?;
+        let lock = Lock::take(&root)?;
         if root.join("meta/info.json").exists() {
             return Err(Error::State(format!(
                 "refusing to overwrite existing dataset at {}",
@@ -534,13 +555,18 @@ impl DatasetWriter {
                 root.display()
             )));
         }
-        create_dirs(&root.join("meta"), false)?;
-        create_dirs(&root.join("data"), false)?;
-        Ok(Self::start(root, spec, Prior::default()))
+        create_dirs(&root.join("meta"), &mut unflushed)?;
+        create_dirs(&root.join("data"), &mut unflushed)?;
+        unflushed.insert(root.clone());
+        let mut writer = Self::start(root, spec, Prior::default(), Some(lock));
+        writer.dirty = true; // a dataset without episodes is one too
+        writer.unflushed = unflushed;
+        Ok(writer)
     }
 
-    /// A writer that puts its first episode after `prior`.
-    fn start(root: PathBuf, spec: DatasetSpec, prior: Prior) -> Self {
+    /// A writer that puts its first episode after `prior`. Dropped as it is,
+    /// it writes nothing.
+    fn start(root: PathBuf, spec: DatasetSpec, prior: Prior, lock: Option<Lock>) -> Self {
         let buf = spec
             .features
             .iter()
@@ -571,10 +597,14 @@ impl DatasetWriter {
             data_path: DEFAULT_DATA_PATH.into(),
             video_path: DEFAULT_VIDEO_PATH.into(),
             published: None,
-            dirty: true,
+            dirty: false,
+            unpublished: false,
+            table_ahead: false,
+            unflushed: BTreeSet::new(),
             finalized: false,
             commit_every_episode: false,
             synced_dirs: HashSet::new(),
+            _lock: lock,
         }
     }
 
@@ -1061,6 +1091,20 @@ impl DatasetWriter {
     /// Close the buffered frames as one episode tagged with `task`, writing
     /// its row group to the current data file (rolling to a new file first if
     /// the size target would be exceeded).
+    ///
+    /// An error is one of two:
+    ///
+    /// - [`Error::Unpublished`] (only when
+    ///   [committing every episode](Self::set_commit_every_episode)): the
+    ///   episode **is** saved, and [`publish`](Self::publish) has to finish
+    ///   the commit.
+    /// - any other: it is **not** saved. [`total_episodes`](Self::total_episodes)
+    ///   does not count it and nothing later will bring it back; its frames
+    ///   are still buffered, so call this again, or
+    ///   [`discard_buffered`](Self::discard_buffered). (Episodes packed into
+    ///   the same data file are lost with it if the file can no longer be
+    ///   written; the error says so. When committing every episode there are
+    ///   none.)
     pub fn save_episode(&mut self, task: &str) -> Result<(), Error> {
         let t = task.to_string();
         let frame_tasks = vec![t.clone(); self.buf_times.len()];
@@ -1092,7 +1136,8 @@ impl DatasetWriter {
             source_rows: Some(table.rows()?),
             ..Prior::default()
         };
-        let mut writer = Self::start(root.to_path_buf(), spec, prior);
+        let mut writer = Self::start(root.to_path_buf(), spec, prior, None);
+        writer.dirty = true;
         if let Some(template) = &reader.info().video_path {
             writer.video_path = template.clone();
         }
@@ -1103,6 +1148,32 @@ impl DatasetWriter {
     /// lie anywhere: the source's order and lengths are not judged again.
     pub(crate) fn register_replay(&mut self, key: &str, span: VideoSpan) {
         self.pending_videos.insert(key.to_string(), span);
+    }
+
+    /// Pixel stats an edit worked out for the buffered episode; without, it
+    /// keeps those of its [source row](EpisodeRecord::source_row).
+    pub(crate) fn set_replay_stats(&mut self, key: &str, stats: FeatureStats) {
+        self.pending_video_stats.insert(key.to_string(), stats);
+    }
+
+    /// What an edit's `meta/stats.json` says about the video feature `key`,
+    /// where that is not what the source says. `quantile` gives the value of a
+    /// quantile that is there; `None` leaves it as it is.
+    pub(crate) fn replace_video_stats(
+        &mut self,
+        key: &str,
+        stats: &FeatureStats,
+        quantile: impl Fn(&Quantile) -> Option<Vec<f64>>,
+    ) {
+        let out = &mut self.prior.stats_json;
+        set_stats(out, key, stats, true);
+        for q in &self.prior.quantiles {
+            if out[key].get(&q.key).is_some()
+                && let Some(v) = quantile(q)
+            {
+                out[key][&q.key] = stat_json(&v, true);
+            }
+        }
     }
 
     /// [`save_episode`](Self::save_episode) for the offline edit ops: a task
@@ -1149,15 +1220,66 @@ impl DatasetWriter {
         }
         self.check_registered(len, source_row.is_some())?;
         // Everything that can be refused is refused before the first byte is
-        // written: the frames stay buffered and the dataset stays as it was.
+        // written.
         if self.commit_every_episode {
             self.check_unchanged()?;
-            self.sync_episode_videos()?;
+        }
+        self.finish_earlier()?;
+
+        let episode = self.total_episodes();
+        let (saved, tasks, dirty) = (self.episodes.len(), self.tasks.len(), self.dirty);
+        let held = (
+            self.pending_videos.clone(),
+            self.pending_video_stats.clone(),
+        );
+        let result = match self.write_episode(episode_tasks, frame_tasks, source_row) {
+            Ok(()) if self.commit_every_episode => self.commit(),
+            other => other,
+        };
+        let cause = match result {
+            Err(e) if !matches!(e, Error::Unpublished(_)) => e,
+            done => {
+                self.discard_buffered(); // they are in the dataset now
+                return done;
+            }
+        };
+        if self.episodes.len() > saved {
+            // Its data file stays where it is, under its `.partial` name.
+            let last = self.episodes.pop().expect("longer than before");
+            self.sealed.clear();
+            self.global_index = last.from_index;
+        }
+        self.tasks
+            .truncate(tasks.max(self.tasks_on_disk.unwrap_or(0)));
+        self.dirty = dirty || self.table_ahead;
+        (self.pending_videos, self.pending_video_stats) = held;
+        let others = match saved - self.episodes.len() {
+            0 => String::new(),
+            n => format!(" The {n} episode(s) before it were in the same data file and are lost."),
+        };
+        Err(Error::State(format!(
+            "episode {episode} was not saved ({}).{others} Its frames are still held: free some \
+             disk space, if that is what was missing, and save it again, or discard it",
+            reason(cause)
+        )))
+    }
+
+    /// Write the buffered frames to the data file and list them as an episode.
+    /// They stay buffered.
+    fn write_episode(
+        &mut self,
+        episode_tasks: &[String],
+        frame_tasks: &[String],
+        source_row: Option<usize>,
+    ) -> Result<(), Error> {
+        if self.commit_every_episode {
             if self.published.is_none() {
                 self.publish_empty_info()?;
             }
+            let videos = self.video_files(&self.pending_videos)?;
+            self.sync_videos(&videos)?;
         }
-
+        let len = self.buf_times.len();
         let episode_index = self.total_episodes() as i64;
         for t in episode_tasks {
             self.intern_task(t);
@@ -1174,7 +1296,13 @@ impl DatasetWriter {
         // Flush so the on-disk size drives the next rolling decision (one row
         // group per episode, matching lerobot's per-episode write_table).
         if let Err(e) = data.writer.write(&batch).and_then(|()| data.writer.flush()) {
-            return Err(self.abandon_open_file(e.into()));
+            // What the file holds now is unknown, so it is never written to
+            // again.
+            self.data = None;
+            (self.next_chunk, self.next_file) =
+                next_chunk_file(chunk_index, file_index, self.spec.chunks_size);
+            self.lose_from(chunk_index, file_index);
+            return Err(e.into());
         }
         data.frames += len as u64;
 
@@ -1195,32 +1323,50 @@ impl DatasetWriter {
         });
         self.dirty = true;
         self.global_index += len as i64;
-        for buf in &mut self.buf {
-            match buf {
-                FeatureBuf::Vector(b) => b.clear(),
-                FeatureBuf::Image(b) => b.clear(),
-                FeatureBuf::Video => {}
-            }
-        }
-        self.buf_times.clear();
-        if self.commit_every_episode {
-            // A failed META write leaves the episode saved in memory (its
-            // frames are on disk as `.partial`, and everything is published
-            // at the next save or at finalize), so it is reported, not undone.
-            // A failed data file loses the episode, and that error passes
-            // through as is.
-            let saved = self.episodes.len();
-            self.commit().map_err(|e| {
-                if self.episodes.len() < saved {
-                    return e;
-                }
-                Error::State(format!(
-                    "episode {episode_index} was saved, but committing it to disk failed ({e}); \
-                     it is written again at the next save and at finalize"
-                ))
-            })?;
-        }
         Ok(())
+    }
+
+    /// Bring what was saved before to an end, so that whatever happens to the
+    /// next episode is about that one alone: a commit that
+    /// [`publish`](Self::publish) should have finished, and episodes packed
+    /// into one data file before committing every episode was switched on.
+    fn finish_earlier(&mut self) -> Result<(), Error> {
+        let packed = self.commit_every_episode && (self.data.is_some() || !self.sealed.is_empty());
+        if !packed && !self.unpublished {
+            return Ok(());
+        }
+        let before = self.episodes.len();
+        let mut finish = || {
+            self.check_unchanged()?;
+            if self.published.is_none() {
+                self.publish_empty_info()?;
+            }
+            self.close_data_file()?;
+            if packed {
+                // They were written without a flush.
+                let mut videos = Vec::new();
+                for e in &self.episodes {
+                    videos.extend(self.video_files(&e.videos)?);
+                }
+                self.sync_videos(&videos)?;
+                for file in &self.sealed {
+                    fsops::sync_file(&partial_path(&file.path))?;
+                }
+            }
+            self.publish_all()
+        };
+        finish().map_err(|e| {
+            let lost = match before - self.episodes.len() {
+                0 => String::new(),
+                n => format!(" {n} of those are lost."),
+            };
+            Error::State(format!(
+                "this episode was not saved, because the ones saved before it could not be \
+                 finished first ({}).{lost} Its frames are still held: free some disk space, if \
+                 that is what was missing, and save it again, or discard it",
+                reason(e)
+            ))
+        })
     }
 
     /// Every declared video feature must have the episode's span, and the span
@@ -1274,52 +1420,87 @@ impl DatasetWriter {
         read_json_object(&self.root.join("meta/info.json"))
     }
 
+    /// The paths of the mp4s `spans` points at.
+    fn video_files(&self, spans: &BTreeMap<String, VideoSpan>) -> Result<Vec<PathBuf>, Error> {
+        spans
+            .iter()
+            .map(|(name, v)| {
+                let rel = format_video_path(&self.video_path, name, v.chunk_index, v.file_index)?;
+                Ok(self.root.join(rel))
+            })
+            .collect()
+    }
+
     /// Before an episode is committed, its mp4s must be there and on the disk
     /// themselves: the frame table alone is not the episode.
-    fn sync_episode_videos(&mut self) -> Result<(), Error> {
-        for (name, span) in &self.pending_videos {
-            let rel = format_video_path(&self.video_path, name, span.chunk_index, span.file_index)?;
-            let path = self.root.join(&rel);
+    fn sync_videos(&mut self, files: &[PathBuf]) -> Result<(), Error> {
+        for path in files {
             if !path.is_file() {
                 return Err(Error::State(format!(
-                    "the episode's video '{name}' should be at {rel}, which does not exist under \
-                     {} — finish writing the mp4 before save_episode",
-                    self.root.display()
+                    "the episode's video should be at {}, which does not exist: finish writing \
+                     the mp4 before save_episode",
+                    path.display()
                 )));
             }
-            fsops::sync_file(&path)?;
-            fsops::sync_dir(fsops::parent(&path))?;
-            // The folders above it were made by the caller; once is enough.
-            for dir in path.ancestors().skip(2) {
-                if !self.synced_dirs.contains(dir) {
-                    fsops::sync_dir(dir)?;
-                    self.synced_dirs.insert(dir.to_path_buf());
-                }
-                if dir == self.root {
-                    break;
-                }
+            self.sync_path(path)?;
+        }
+        Ok(())
+    }
+
+    /// Push the file at `path` and the names it is found by to the disk.
+    fn sync_path(&mut self, path: &Path) -> Result<(), Error> {
+        fsops::sync_file(path)?;
+        fsops::sync_dir(fsops::parent(path))?;
+        // The folders above it may have been made without a flush; once is
+        // enough.
+        for dir in path.ancestors().skip(2) {
+            if !self.synced_dirs.contains(dir) {
+                fsops::sync_dir(dir)?;
+                self.synced_dirs.insert(dir.to_path_buf());
+            }
+            if dir == self.root {
+                break;
             }
         }
         Ok(())
     }
 
     /// The first commit of a new dataset starts by making it one: an
-    /// `info.json` with no episodes, so that a kill anywhere later leaves a
-    /// folder that opens and can be appended to.
+    /// `info.json` with no episodes, so that a kill or a failure anywhere
+    /// later leaves a folder that opens and can be appended to.
     fn publish_empty_info(&mut self) -> Result<(), Error> {
-        for dir in [fsops::parent(&self.root), &self.root] {
-            fsops::sync_dir(dir)?; // the folders `create` made
-        }
+        self.flush_names()?; // the folders `create` made
         let mut info = self.build_info();
         info.total_episodes = 0;
         info.total_frames = 0;
         info.total_tasks = 0;
         info.splits.clear();
         let path = self.root.join("meta/info.json");
-        fsops::write_partial(&path, &json_bytes(&info)?, true)?;
-        publish(&path, false)?;
+        fsops::write_partial(&path, &json_bytes(&info)?, self.commit_every_episode)?;
+        self.put_in_place(&path)?;
         self.published = Some(0);
-        Ok(fsops::sync_dir(fsops::parent(&path))?)
+        Ok(self.flush_names()?)
+    }
+
+    /// Rename `<path>.partial` to `path`. The new name is on the disk after
+    /// the next [`flush_names`](Self::flush_names).
+    fn put_in_place(&mut self, path: &Path) -> std::io::Result<()> {
+        fsops::rename(&partial_path(path), path)?;
+        self.unflushed.insert(fsops::parent(path).to_path_buf());
+        Ok(())
+    }
+
+    /// When committing every episode: every name given so far is on the disk
+    /// before one given later can be. A folder that could not be flushed is
+    /// tried again the next time.
+    fn flush_names(&mut self) -> std::io::Result<()> {
+        while self.commit_every_episode
+            && let Some(dir) = self.unflushed.first()
+        {
+            fsops::sync_dir(dir)?;
+            self.unflushed.pop_first();
+        }
+        Ok(())
     }
 
     /// Number of episodes in the dataset: those saved so far plus, after
@@ -1375,6 +1556,7 @@ impl DatasetWriter {
         }
         // Mark first: a failed finalize must not run again from Drop.
         self.finalized = true;
+        let before = self.episodes.len();
         // Close the data file BEFORE the video gate below: whatever else is
         // wrong, the recorded frames must land with a valid parquet footer.
         // A file that cannot be finished costs its episodes; the meta of those
@@ -1391,11 +1573,40 @@ impl DatasetWriter {
             return Err(e);
         }
         let published = if self.dirty {
-            self.check_unchanged().and_then(|()| self.publish_all())
+            self.check_unchanged().and_then(|()| {
+                if self.published.is_none() {
+                    self.publish_empty_info()?;
+                }
+                self.publish_all()
+            })
         } else {
             Ok(())
         };
-        closed.and(published)
+        let lost = before - self.episodes.len();
+        closed.and(published).map_err(|e| {
+            if lost == 0 {
+                return e;
+            }
+            let keep = self.total_episodes();
+            Error::State(format!(
+                "{lost} episode(s) from {keep} on were lost: their data file could not be \
+                 finished ({}); the dataset keeps the {keep} episode(s) before them",
+                reason(e)
+            ))
+        })
+    }
+
+    /// Finish a commit that ended in [`Error::Unpublished`]: push the last
+    /// episode's names to the disk and bring `meta/stats.json` and
+    /// `meta/info.json` up to date. Does nothing when nothing is outstanding.
+    /// On another error, free some disk space, or whatever it says, and call
+    /// this again.
+    pub fn publish(&mut self) -> Result<(), Error> {
+        if !self.unpublished {
+            return Ok(());
+        }
+        self.check_unchanged()?;
+        self.publish_all()
     }
 
     /// Finish the open data file and publish everything: the per-episode
@@ -1409,7 +1620,8 @@ impl DatasetWriter {
     }
 
     /// Write the open data file's footer. It keeps its `.partial` name until
-    /// [`publish_all`](Self::publish_all).
+    /// [`publish_all`](Self::publish_all). A file that cannot be finished
+    /// costs the episodes in it.
     fn close_data_file(&mut self) -> Result<(), Error> {
         let Some(data) = self.data.take() else {
             return Ok(());
@@ -1424,7 +1636,8 @@ impl DatasetWriter {
             Ok(fsops::wrote(&partial, self.commit_every_episode)?)
         });
         if let Err(e) = closed {
-            return Err(self.lose_from(chunk_index, file_index, e));
+            self.lose_from(chunk_index, file_index);
+            return Err(e);
         }
         self.sealed.push(SealedFile {
             path: data.path,
@@ -1439,7 +1652,8 @@ impl DatasetWriter {
     /// dataset that opens and can be appended to, in LeRobot too:
     ///
     /// 1. write all `meta/` files under temporary names (the data files
-    ///    already are): the slow part, and nothing has changed yet;
+    ///    already are): the slow part, which needs the disk space, and nothing
+    ///    has changed yet;
     /// 2. the task table: at worst one task no frame uses;
     /// 3. the episode rows. They name data files that are not there yet, which
     ///    `info.json`, still at the old count, tells readers to expect
@@ -1447,9 +1661,34 @@ impl DatasetWriter {
     /// 4. the data files. The other way round, a kill between the two would
     ///    leave frames without an episode, and LeRobot, which loads all of
     ///    `data/` and counts rows, would mix them into the next recording;
-    /// 5. `stats.json` and `info.json`, which finishes the commit.
+    /// 5. `stats.json`, then `info.json`, which finishes the commit.
+    ///
+    /// The episodes of a data file are in the dataset from its rename in 4 on:
+    /// every reader of this crate sees them, and [`append`](Self::append) does
+    /// 5 if it is missing. A failure up to there takes them back out of this
+    /// writer ([`lose_from`](Self::lose_from), or [`save`](Self::save) for the
+    /// one it was called for). A failure later is [`Error::Unpublished`].
     fn publish_all(&mut self) -> Result<(), Error> {
-        let durable = self.commit_every_episode;
+        let before = self.episodes.len();
+        let result = self.try_publish_all();
+        let ahead = self.total_episodes() as u64 > self.published.unwrap_or(0)
+            || self.commit_every_episode && !self.unflushed.is_empty();
+        self.unpublished = result.is_err() && self.sealed.is_empty() && ahead;
+        result.map_err(|e| {
+            if !self.unpublished || self.episodes.len() < before {
+                return e;
+            }
+            Error::Unpublished(format!(
+                "all {} episodes are saved, the last one too, but the end of the commit failed \
+                 ({e}): meta/stats.json and meta/info.json may not count all of them yet. Free \
+                 some disk space, if that is what was missing, and publish again; opening the \
+                 dataset with append finishes it as well",
+                self.total_episodes()
+            ))
+        })
+    }
+
+    fn try_publish_all(&mut self) -> Result<(), Error> {
         // A data file whose name was taken meanwhile cannot be published: its
         // episodes are out before any table names them.
         let mut lost = None;
@@ -1459,60 +1698,73 @@ impl DatasetWriter {
             .find(|f| fs::symlink_metadata(&f.path).is_ok())
         {
             let (chunk, file) = (blocked.chunk_index, blocked.file_index);
-            let cause = Error::State(format!("{} already exists", blocked.path.display()));
-            lost = Some(self.lose_from(chunk, file, cause));
+            lost = Some(Error::State(format!(
+                "{} already exists",
+                blocked.path.display()
+            )));
+            self.lose_from(chunk, file);
         }
         let mut staged = self.stage_meta()?;
         if let Some(path) = &staged.tasks {
-            publish(path, durable)?;
+            self.put_in_place(path)?;
             self.tasks_on_disk = Some(self.tasks.len());
         }
+        self.flush_names()?;
         if let Some(path) = &staged.episodes {
-            publish(path, durable)?;
+            self.put_in_place(path)?;
+            self.table_ahead = true;
         }
+        self.flush_names()?;
         while let Some(file) = self.sealed.first() {
-            let path = file.path.clone();
-            if let Err(e) = fsops::rename(&partial_path(&path), &path) {
-                let (chunk, file) = (file.chunk_index, file.file_index);
-                lost = Some(self.lose_from(chunk, file, e.into()));
+            let (path, chunk, file) = (file.path.clone(), file.chunk_index, file.file_index);
+            if let Err(e) = self.put_in_place(&path) {
+                lost = Some(e.into());
+                self.lose_from(chunk, file);
                 // The rows just published name the lost episodes: publish the
-                // tables again without them.
+                // table again without them.
                 staged = self.stage_meta()?;
                 if let Some(path) = &staged.episodes {
-                    publish(path, durable)?;
+                    self.put_in_place(path)?;
                 }
+                self.flush_names()?;
                 break;
             }
             self.sealed.remove(0);
-            if durable {
-                fsops::sync_dir(fsops::parent(&path))?;
-            }
+            self.flush_names()?;
         }
-        publish(&staged.stats, false)?;
-        publish(&staged.info, false)?;
-        // Noted before the sync: whether or not that works, this is what
-        // `check_unchanged` will find.
-        self.published = Some(self.total_episodes() as u64);
-        if durable {
-            fsops::sync_dir(fsops::parent(&staged.info))?;
-        }
+        self.table_ahead = false;
+        self.publish_counts(&staged.stats, &staged.info)?;
         self.dirty = false;
         lost.map_or(Ok(()), Err)
+    }
+
+    /// The last step of a commit: the staged `stats.json`, then `info.json`.
+    fn publish_counts(&mut self, stats: &Path, info: &Path) -> Result<(), Error> {
+        self.put_in_place(stats)?;
+        self.flush_names()?;
+        self.put_in_place(info)?;
+        // Noted before the flush: whether or not that works, this is what
+        // `check_unchanged` will find.
+        self.published = Some(self.total_episodes() as u64);
+        Ok(self.flush_names()?)
     }
 
     /// The data file `(chunk, file)` could not be finished: the episodes in it
     /// and after it are not on disk and never will be, so they leave the
     /// in-memory list too — otherwise a later commit, finalize or `Drop` would
     /// publish meta naming a file that does not exist. The `.partial` files
-    /// are left where they are.
-    fn lose_from(&mut self, chunk: u64, file: u64, cause: Error) -> Error {
+    /// are left where they are. (How many went, the callers see from the list,
+    /// and say so.)
+    fn lose_from(&mut self, chunk: u64, file: u64) {
         let keep = self
             .episodes
             .iter()
             .position(|e| (e.chunk_index, e.file_index) >= (chunk, file))
             .unwrap_or(self.episodes.len());
-        let lost = self.episodes.len() - keep;
         self.episodes.truncate(keep);
+        for total in self.video_totals.values_mut() {
+            total.upto = total.upto.min(keep);
+        }
         self.sealed
             .retain(|f| (f.chunk_index, f.file_index) < (chunk, file));
         self.global_index = self
@@ -1520,45 +1772,28 @@ impl DatasetWriter {
             .last()
             .map_or(self.prior.frames, |e| e.to_index);
         self.dirty = true;
-        let keep = self.total_episodes();
-        Error::State(format!(
-            "{lost} episode(s) from {keep} on were lost: their data file could not be sealed \
-             ({cause}); the dataset keeps the {keep} episode(s) before them"
-        ))
-    }
-
-    /// Writing the buffered episode's rows failed (a full disk, usually). What
-    /// the file holds now is unknown, so it is never written to again; the
-    /// episode itself is still buffered.
-    fn abandon_open_file(&mut self, cause: Error) -> Error {
-        let Some(data) = self.data.take() else {
-            return cause;
-        };
-        let (chunk, file) = (data.chunk_index, data.file_index);
-        (self.next_chunk, self.next_file) = next_chunk_file(chunk, file, self.spec.chunks_size);
-        let held = format!(
-            "episode {} could not be written ({cause}); its frames are still held: free some disk \
-             space and save it again, or discard it",
-            self.total_episodes()
-        );
-        if self
-            .episodes
-            .last()
-            .is_some_and(|e| (e.chunk_index, e.file_index) == (chunk, file))
-        {
-            return self.lose_from(chunk, file, Error::State(held));
-        }
-        Error::State(held)
     }
 
     /// Write every `meta/` file that has to change to its `.partial`.
-    fn stage_meta(&self) -> Result<StagedMeta, Error> {
+    fn stage_meta(&mut self) -> Result<StagedMeta, Error> {
         let tasks = if self.tasks_on_disk == Some(self.tasks.len()) {
             None
         } else {
             Some(self.stage_tasks()?)
         };
         let episodes = self.stage_episodes()?;
+        let (stats, info) = self.stage_counts()?;
+        Ok(StagedMeta {
+            tasks,
+            episodes,
+            stats,
+            info,
+        })
+    }
+
+    /// `stats.json` and `info.json`, as they should be now, in their
+    /// `.partial`.
+    fn stage_counts(&self) -> Result<(PathBuf, PathBuf), Error> {
         let durable = self.commit_every_episode;
         let stats = self.root.join("meta/stats.json");
         fsops::write_partial(&stats, &json_bytes(&self.build_stats())?, durable)?;
@@ -1569,12 +1804,7 @@ impl DatasetWriter {
             json_bytes(&self.build_info())?
         };
         fsops::write_partial(&info, &json, durable)?;
-        Ok(StagedMeta {
-            tasks,
-            episodes,
-            stats,
-            info,
-        })
+        Ok((stats, info))
     }
 
     /// The `info.json` on disk with the counts brought up to date. Everything
@@ -1637,8 +1867,12 @@ impl DatasetWriter {
         }
         // Video stats never pass through the per-episode aggregation of data
         // columns (the writer sees no video pixels). Where the caller gave
-        // nothing, what was there stays as it is; an edit never gives any.
+        // nothing, what was there stays as it is. For an edit that is already
+        // what it should be.
         for name in self.video_feature_names() {
+            if self.prior.source_rows.is_some() {
+                break;
+            }
             let unchanged = self.prior.stats_json.contains_key(name)
                 && !self.video_totals.get(name).is_some_and(|t| t.replaces)
                 && !self
@@ -1687,14 +1921,26 @@ impl DatasetWriter {
                  mp4 would be orphaned; call save_episode or discard_buffered first"
             )));
         }
-        if self.prior.resumed && self.episodes.is_empty() {
+        if self.episodes.is_empty() && (self.prior.resumed || self.published.is_some()) {
             return Ok(()); // nothing added: what is missing is not ours to give
         }
         for name in self.video_feature_names() {
-            if self.video_stats(name).is_none() && self.prior.source_rows.is_none() {
+            if self.prior.source_rows.is_some() {
+                break; // an edit gives what the source had
+            }
+            // Every episode the caller's dataset-wide numbers do not cover
+            // must have its own, or stats.json would leave it out unseen.
+            let covered = self.video_totals.get(name).map_or(0, |t| t.upto);
+            let mut rest = self.episodes.iter().skip(covered);
+            let without = rest.find(|e| !e.video_stats.contains_key(name));
+            if without.is_some() || self.video_stats(name).is_none() {
+                let which = without.map_or(String::new(), |e| {
+                    format!(" for episode {}", e.episode_index)
+                });
                 return Err(Error::State(format!(
-                    "video feature '{name}' has no pixel stats; call set_video_stats('{name}', …) \
-                     before finalize"
+                    "video feature '{name}' has no pixel stats{which}; call \
+                     set_video_stats('{name}', …), over all episodes, before finalize, or \
+                     set_episode_video_stats before each save_episode"
                 )));
             }
         }
@@ -1854,14 +2100,14 @@ impl DatasetWriter {
     }
 
     fn open_data_file(&mut self, schema: SchemaRef) -> Result<(), Error> {
-        if self.prior.resumed {
-            self.skip_taken_data_files()?;
-        }
+        self.skip_taken_data_files()?;
         let rel = format_chunk_file_path(&self.data_path, self.next_chunk, self.next_file)?;
         let path = self.root.join(rel);
-        create_dirs(fsops::parent(&path), self.commit_every_episode)?;
+        create_dirs(fsops::parent(&path), &mut self.unflushed)?;
         let partial = partial_path(&path);
-        let file = File::create(&partial)?;
+        // Never one that is there: what a failed save or a killed run left may
+        // be the only copy of a take.
+        let file = File::create_new(&partial)?;
         fsops::created(&partial)?;
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
@@ -1955,7 +2201,7 @@ impl DatasetWriter {
     /// like the converter's `write_episodes`); `None` if there is nothing to
     /// write. Added to an existing dataset, the rows get the columns its table
     /// has.
-    fn stage_episodes(&self) -> Result<Option<PathBuf>, Error> {
+    fn stage_episodes(&mut self) -> Result<Option<PathBuf>, Error> {
         let (chunk, file) = self.episode_file;
         let path = self
             .root
@@ -1983,7 +2229,7 @@ impl DatasetWriter {
         if let Some(kept) = &self.prior.kept_rows {
             rows = stack(kept, &rows)?;
         }
-        create_dirs(fsops::parent(&path), self.commit_every_episode)?;
+        create_dirs(fsops::parent(&path), &mut self.unflushed)?;
         self.write_parquet(&path, &rows, None)?;
         Ok(Some(path))
     }
@@ -2116,11 +2362,14 @@ impl DatasetWriter {
                 columns.push(cells);
             }
             for (i, q) in self.prior.quantiles.iter().enumerate() {
-                let cells = self
+                let cells: Vec<Option<Vec<f64>>> = self
                     .episodes
                     .iter()
                     .map(|e| e.quantiles.get(name).map(|v| v[i].clone()))
                     .collect();
+                if cells.iter().all(Option::is_none) {
+                    continue; // a video; an edit has them from the source row
+                }
                 let cells = number_lists(cells, nested(name));
                 fields.push(field(&format!("stats/{name}/{}", q.key), cells.data_type()));
                 columns.push(cells);
@@ -2557,6 +2806,14 @@ fn set_stats(out: &mut Map<String, Value>, name: &str, stats: &FeatureStats, nes
         entry[key] = stat_json(values, nested);
     }
     entry["count"] = json!(stats.count);
+}
+
+/// `e` as a part of another message.
+fn reason(e: Error) -> String {
+    match e {
+        Error::State(what) => what,
+        other => other.to_string(),
+    }
 }
 
 fn json_bytes(value: &impl serde::Serialize) -> Result<Vec<u8>, Error> {

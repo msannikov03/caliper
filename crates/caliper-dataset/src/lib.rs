@@ -51,6 +51,7 @@ pub mod analyze;
 pub mod edit;
 mod error;
 mod fsops;
+mod lock;
 mod meta;
 mod reader;
 mod review;

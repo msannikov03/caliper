@@ -565,7 +565,7 @@ fn a_dataset_that_cannot_be_numbered_on_is_refused() {
 fn a_missing_data_file_is_an_error_not_a_shorter_dataset() {
     let dir = video_dataset("lostdata", 1);
     let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
-    record_video(&mut w, &dir, None);
+    record_video(&mut w, &dir, Some(grey(0.5)));
     w.finalize().unwrap();
     let data = dir.join("data/chunk-000/file-001.parquet");
     fs::rename(&data, dir.join("elsewhere")).unwrap();
@@ -610,8 +610,8 @@ fn leftovers_are_not_touched_and_their_numbers_not_reused() {
 
     let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
     assert_eq!(contents(&dir), before);
-    assert_eq!(record_video(&mut w, &dir, None), (0, 4));
-    assert_eq!(record_video(&mut w, &dir, None), (0, 5));
+    assert_eq!(record_video(&mut w, &dir, Some(grey(0.5))), (0, 4));
+    assert_eq!(record_video(&mut w, &dir, Some(grey(0.5))), (0, 5));
     w.finalize().unwrap();
     let r = DatasetReader::open(&dir).unwrap();
     let files: Vec<u64> = r.episodes().iter().map(|e| e.data_file_index).collect();
@@ -640,7 +640,7 @@ fn leftovers_are_not_touched_and_their_numbers_not_reused() {
     assert!(!data.join("file-002.parquet").exists());
     assert!(w.set_aside_orphans().unwrap().is_empty());
     w.set_commit_every_episode(true);
-    record_video(&mut w, &dir, None);
+    record_video(&mut w, &dir, Some(grey(0.5)));
     assert!(data.join("file-004.parquet").is_file());
     assert!(w.set_aside_orphans().unwrap().is_empty(), "its own episode");
     w.finalize().unwrap();
@@ -735,12 +735,66 @@ fn video_stats_grow_with_each_episode() {
     close(w.video_stats(CAM).unwrap().mean[0], 0.2);
     w.finalize().unwrap();
 
-    // Given nothing, what was there stays.
+    // A visit that adds nothing leaves them alone.
     let before = json_of(dir.join("meta/stats.json"))[CAM].clone();
+    DatasetWriter::append(&dir, video_spec())
+        .unwrap()
+        .finalize()
+        .unwrap();
+    assert_eq!(json_of(dir.join("meta/stats.json"))[CAM], before);
+}
+
+/// The numbers for the whole dataset must not go on looking complete when a
+/// new episode is not in them.
+#[test]
+fn an_episode_without_pixel_stats_is_noticed() {
+    let dir = video_dataset("vmissing", 2);
+    let before = json_of(dir.join("meta/stats.json"));
+    let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
+    record_video(&mut w, &dir, Some(grey(0.9)));
+    record_video(&mut w, &dir, None);
+    record_video(&mut w, &dir, Some(grey(0.9)));
+    let err = w.finalize().unwrap_err().to_string();
+    assert!(
+        err.contains("no pixel stats for episode 3") && err.contains(CAM),
+        "{err}"
+    );
+    assert_eq!(json_of(dir.join("meta/stats.json")), before);
+
+    // Numbers over everything so far cover it; those after it bring their own.
+    let dir = video_dataset("vcovered", 2);
     let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
     record_video(&mut w, &dir, None);
+    w.set_video_stats(CAM, grey(0.1)).unwrap();
+    record_video(&mut w, &dir, Some(grey(0.3)));
     w.finalize().unwrap();
-    assert_eq!(json_of(dir.join("meta/stats.json"))[CAM], before);
+    let mean = &json_of(dir.join("meta/stats.json"))[CAM]["mean"][0][0][0];
+    close(mean.as_f64().unwrap(), 0.2);
+}
+
+/// LeRobot's merged datasets carry stats in which the highest episode number
+/// is that of one of the parts. They are about all episodes all the same.
+#[test]
+fn the_stats_of_a_merged_dataset_are_taken_as_complete() {
+    let dir = tmpdir("vmerged");
+    let mut w = DatasetWriter::create(&dir, video_spec()).unwrap();
+    for level in [0.1, 0.1, 0.5, 0.5] {
+        record_video(&mut w, &dir, Some(grey(level)));
+    }
+    w.finalize().unwrap();
+    let path = dir.join("meta/stats.json");
+    let mut stats = json_of(path.clone());
+    close(stats[CAM]["mean"][0][0][0].as_f64().unwrap(), 0.3);
+    stats["episode_index"]["max"] = json!([1]);
+    fs::write(&path, stats.to_string()).unwrap();
+
+    let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
+    assert_eq!(w.video_stats(CAM).unwrap().count, [8]);
+    record_video(&mut w, &dir, Some(grey(0.8)));
+    w.finalize().unwrap();
+    let after = json_of(path);
+    assert_eq!(after[CAM]["count"], json!([10]));
+    close(after[CAM]["mean"][0][0][0].as_f64().unwrap(), 0.4);
 }
 
 #[test]
@@ -764,15 +818,51 @@ fn a_discarded_take_leaves_no_video_stats() {
 
 // ===== two at once =====
 
-/// An edit renumbers episodes; a recorder that has the dataset open must not
-/// write on as if nothing had happened.
+/// Recording and editing take turns, and a reader never has to.
 #[test]
-fn an_edit_under_an_open_recorder_is_noticed() {
+fn a_dataset_in_use_is_left_alone() {
+    let dir = video_dataset("inuse", 3);
+    let busy = |e: Option<Error>| match e {
+        Some(Error::Busy(e)) => assert!(
+            e.contains("recording into it or editing it") && e.contains("inuse"),
+            "{e}"
+        ),
+        other => panic!("{other:?}"),
+    };
+    let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
+    let before = contents(&dir);
+    busy(delete_episodes(&dir, &[0]).err());
+    busy(DatasetWriter::append(&dir, video_spec()).err());
+    busy(DatasetWriter::create(&dir, video_spec()).err());
+    assert_eq!(contents(&dir), before);
+    assert_eq!(DatasetReader::open(&dir).unwrap().total_episodes(), 3);
+    record_video(&mut w, &dir, Some(grey(0.5)));
+    w.finalize().unwrap();
+    delete_episodes(&dir, &[0]).unwrap();
+    // a refusal, too, lets go of it
+    refused(&dir, converter_spec());
+    drop(DatasetWriter::append(&dir, video_spec()).unwrap());
+
+    // from the start, not from the first file on
+    let new = tmpdir("inuse_new");
+    let w = DatasetWriter::create(&new, video_spec()).unwrap();
+    busy(DatasetWriter::create(&new, video_spec()).err());
+    drop(w);
+}
+
+/// A program that does not know our lock (LeRobot's own tools) may still edit
+/// under an open recorder, which must not write on as if nothing had happened.
+#[test]
+fn an_edit_by_another_tool_under_an_open_recorder_is_noticed() {
     for commit in [true, false] {
         let dir = video_dataset(&format!("guard_{commit}"), 3);
         let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
         w.set_commit_every_episode(commit);
-        delete_episodes(&dir, &[0]).unwrap();
+        let edited = tmpdir(&format!("guard_{commit}_edited"));
+        copy_tree(&dir, &edited);
+        delete_episodes(&edited, &[0]).unwrap();
+        fs::rename(&dir, tmpdir(&format!("guard_{commit}_old"))).unwrap();
+        fs::rename(&edited, &dir).unwrap();
         let before = contents(&dir);
         for i in 0..3 {
             w.add_frame(&[("observation.state", &[f64::from(i), 0.0])])
@@ -780,6 +870,7 @@ fn an_edit_under_an_open_recorder_is_noticed() {
         }
         touch_video(&dir, 7, "new");
         w.register_episode_video(CAM, 0, 7, 0.0, 0.1).unwrap();
+        w.set_episode_video_stats(CAM, grey(0.5)).unwrap();
         let err = match w.save_episode("pick") {
             Err(e) => {
                 assert!(commit);
@@ -797,6 +888,36 @@ fn an_edit_under_an_open_recorder_is_noticed() {
         }
         assert_eq!(DatasetReader::open(&dir).unwrap().total_episodes(), 2);
     }
+}
+
+/// An error on the way to a writer must not leave half a writer behind, whose
+/// `Drop` would write.
+#[test]
+fn a_table_that_cannot_be_numbered_after_is_refused() {
+    let dir = fixture("ref_v30", "oddname");
+    let table = dir.join("meta/episodes/chunk-000");
+    fs::rename(table.join("file-000.parquet"), table.join("part-0.parquet")).unwrap();
+    assert_eq!(DatasetReader::open(&dir).unwrap().total_episodes(), 3);
+    let err = refused(&dir, converter_spec());
+    assert!(err.contains("part-0.parquet"), "{err}");
+}
+
+#[test]
+fn paths_with_no_room_for_new_files_are_refused() {
+    let one_file = "data/chunk-000/file-000.parquet";
+    let no_chunk = "data/chunk-000/file-{file_index:03d}.parquet";
+    for template in [one_file, no_chunk] {
+        let dir = fixture("ref_v30", "literal");
+        edit_info(&dir, |i| i["data_path"] = json!(template));
+        DatasetReader::open(&dir).unwrap().read_episode(2).unwrap();
+        let err = refused(&dir, converter_spec());
+        assert!(err.contains("data_path") && err.contains(template), "{err}");
+    }
+    let dir = video_dataset("literal_video", 1);
+    let template = format!("videos/{CAM}/chunk-000/file-000.mp4");
+    edit_info(&dir, |i| i["video_path"] = json!(template));
+    let err = refused(&dir, video_spec());
+    assert!(err.contains("video_path"), "{err}");
 }
 
 #[test]
@@ -817,7 +938,6 @@ fn an_episode_whose_video_is_not_there_is_not_committed() {
     assert_eq!(w.buffered_frames(), 3);
     touch_video(&dir, 1, "late");
     w.save_episode("pick").unwrap();
-    std::mem::forget(w);
     assert_eq!(DatasetReader::open(&dir).unwrap().total_episodes(), 2);
 }
 
@@ -925,7 +1045,7 @@ fn features_keep_what_lerobot_wrote_about_them() {
     });
     let before = json_of(dir.join("meta/info.json"));
     let mut w = DatasetWriter::append(&dir, video_spec()).unwrap();
-    record_video(&mut w, &dir, None);
+    record_video(&mut w, &dir, Some(grey(0.5)));
     w.finalize().unwrap();
     assert_eq!(
         json_of(dir.join("meta/info.json"))["features"],

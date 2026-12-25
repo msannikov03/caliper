@@ -118,10 +118,14 @@ def observation(n, size=SIZE, keys=(FRONT, WRIST)):
     return {"state": state, "pictures": {key: jpeg(10 * n + i, size) for i, key in enumerate(keys)}}
 
 
-def message(obs, n=1, task="pick", size=SIZE):
-    """An observation as the script has it once it has read an ask."""
-    images = [{"key": k, "width": size[0], "height": size[1]} for k in obs["pictures"]]
-    return {"id": n, "state": obs["state"], "task": task, "images": images, "pictures": [*obs["pictures"].values()]}
+def message(obs, n=1, task="pick", size=SIZE, before=()):
+    """An observation as the script has it once it has read an ask, with those `before` it."""
+
+    def moment(obs):
+        images = [{"key": k, "width": size[0], "height": size[1]} for k in obs["pictures"]]
+        return {"state": obs["state"], "images": images, "pictures": [*obs["pictures"].values()]}
+
+    return {"id": n, "task": task, **moment(obs), "before": [moment(o) for o in before]}
 
 
 def lerobots_own(directory, observations, device="cpu", policy=None, before=lambda n: None):
@@ -200,11 +204,15 @@ class Process:
         line = self.lines.get(timeout=seconds)
         return json.loads(line) if line else None
 
-    def ask(self, n, obs, **more):
-        asked = message(obs, n)
-        pictures = asked.pop("pictures")
-        for image, data in zip(asked["images"], pictures, strict=True):
-            image["bytes"] = len(data)
+    def ask(self, n, obs, before=(), **more):
+        asked = message(obs, n, before=before)
+        pictures = []
+        for moment in [*asked["before"], asked]:
+            for image, data in zip(moment["images"], moment["pictures"], strict=True):
+                image["bytes"] = len(data)
+            pictures += moment.pop("pictures")
+        if not before:
+            del asked["before"]
         self.send({"type": "ask", **asked, **more})
         self.send(b"".join(pictures))
 
@@ -343,18 +351,46 @@ def diffusion_config(**more):
     return DiffusionConfig(**{**features(), "n_obs_steps": 1, "device": "cpu", **small, **more})
 
 
-def test_diffusion_from_one_observation(tmp_path):
+@pytest.mark.parametrize("moments", [1, 2, 3])
+def test_diffusion_looks_back_as_in_lerobot(tmp_path, moments):
     pytest.importorskip("diffusers")
-    save(diffusion_config(), tmp_path)
+    save(diffusion_config(n_obs_steps=moments), tmp_path)
     observations = [observation(n) for n in range(12)]
     own = lerobots_own(tmp_path, observations, before=lambda n: n % 6 or torch.manual_seed(n))
     runner = host.Runner(tmp_path, "cpu")
     runner.warm_up()
     for first in (0, 6):
+        # (before the first one there is only itself)
+        before = [observations[max(first - k, 0)] for k in range(moments - 1, 0, -1)]
         torch.manual_seed(first)
-        rows, _ = runner.answer(message(observations[first]))
-        assert np.shape(rows) == (6, 6)
-        np.testing.assert_allclose(rows, own[first : first + 6], atol=1e-3)
+        rows, _ = runner.answer(message(observations[first], before=before))
+        # all there is from the present on, not only the six that LeRobot plays
+        assert np.shape(rows) == (16 - (moments - 1), 6)
+        np.testing.assert_allclose(rows[:6], own[first : first + 6], atol=1e-3)
+        if moments > 1:
+            torch.manual_seed(first)
+            still, _ = runner.answer(message(observations[first], before=[observations[first + 3]] * len(before)))
+            assert np.abs(np.array(still) - rows).max() > 1e-3, "it does not go by the earlier ones"
+    with pytest.raises(host.Refused, match=f"looks at {moments - 1} earlier moments, not {moments}"):
+        runner.answer(message(observations[0], before=observations[:moments]))
+
+
+def test_the_earlier_moments_come_over_the_wire(tmp_path):
+    pytest.importorskip("diffusers")
+    save(diffusion_config(n_obs_steps=2), tmp_path)
+    seen = "answer = h.Runner.answer\ndef seeded(self, m):\n    h.sys.modules['torch'].manual_seed(5)\n"
+    seen += "    return answer(self, m)\nh.Runner.answer = seeded"
+    with Process(tmp_path, patch=seen) as p:
+        ready = p.hear()
+        assert (ready["chunk"], ready["steps"]) == (15, 6)
+        got = p.answer(1, observation(4), before=[observation(3)])
+        runner = host.Runner(tmp_path, "cpu")
+        torch.manual_seed(5)
+        want, _ = runner.answer(message(observation(4), before=[observation(3)]))
+        np.testing.assert_allclose(got["actions"], want, atol=1e-3)
+        # without them that ask fails, and the next is understood
+        assert "looks at 1 earlier moments, not 0" in p.answer(2, observation(4))["message"]
+        assert p.answer(3, observation(4), before=[observation(3)])["type"] == "chunk"
 
 
 def smolvla_config(home, cameras):
@@ -595,10 +631,14 @@ def test_missing_weights_are_not_left_random(copy_of_act):
         host.Runner(copy_of_act, "cpu")
 
 
-def test_policies_that_look_back_or_need_more_are_refused(tmp_path, copy_of_act):
-    diffusion_config(n_obs_steps=2).save_pretrained(tmp_path / "back")
-    with pytest.raises(host.Refused, match="diffusion policy looks back"):
-        host.Runner(tmp_path / "back", "cpu")
+def test_policies_that_look_back_or_need_more_are_refused(copy_of_act):
+    config = PreTrainedConfig.from_pretrained(str(copy_of_act))
+    assert host.steps_back(config) == 0
+    for name, value in [("n_obs_steps", 2), ("use_visual_memory", True)]:
+        other = PreTrainedConfig.from_pretrained(str(copy_of_act))
+        setattr(other, name, value)
+        with pytest.raises(host.Refused, match="act policy looks back"):
+            host.steps_back(other)
 
     config = json.loads((copy_of_act / "config.json").read_text())
     for key, feature in [

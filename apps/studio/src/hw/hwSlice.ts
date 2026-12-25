@@ -18,6 +18,8 @@ import { frameAt } from "../sim/props";
 import { GRIPPER, tipDrag, type TipDrag } from "./tipDrag";
 import { cartSpeed, cartTicker, type Axis, type Dir, type Ticker } from "./cartJog";
 import { baseName } from "../commands";
+import { FOLLOWING, isFollowing } from "./leader";
+import { dropFollow, leaderSlice, type LeaderSlice } from "./leaderSlice";
 import { calStamp, handTargets, type HandTo } from "./calflow";
 import {
   classifyHwEvent,
@@ -46,7 +48,7 @@ const CAL_KEY = "caliper.hw.calibration";
 /** how often the singularity HUD re-analyses the mirrored arm */
 const ANALYZE_EVERY_MS = 200;
 
-export interface HwSlice {
+export interface HwSlice extends LeaderSlice {
   /** the connected arm, or null */
   hw: HwInfo | null;
   /** ports from the last refresh, the virtual SO-101 first */
@@ -279,7 +281,8 @@ const END_WAIT_MS = 500;
 let lastAnalyze = 0;
 
 /** A held − / + may move the arm: calibrated, under this session's torque on,
- *  not stopped, no check running, the jog not latched. The session refuses a
+ *  not stopped, no check running, the jog not latched, not following a
+ *  leader. The session refuses a
  *  press otherwise anyway. */
 export function hwCanJog(hw: HwInfo | null): boolean {
   return (
@@ -292,6 +295,7 @@ export function hwCanJog(hw: HwInfo | null): boolean {
     !hw.check &&
     !!hw.jog &&
     !hw.jog.latched &&
+    !isFollowing(hw) &&
     // a motor that let go by itself (an overload trip): the session refuses a
     // press until the torque is turned on again
     !hw.motors.some((m) => m.torqueOn === false)
@@ -310,6 +314,7 @@ export function hwMoveBlocked(hw: HwInfo | null): string | null {
   if (hw.check) return "end the calibration check first";
   if (hw.link !== "arm") return "calibrate the arm first";
   if (hw.jog?.latched) return `${hw.jog.latched}: Clear it in Jog first`;
+  if (isFollowing(hw)) return FOLLOWING;
   if (!hw.holding) return "turn the torque on to move the arm";
   // it holds, but the torque was not turned on since a Stop (or this connect):
   // held as this app left it, Torque on takes it over (the Arm card offers it)
@@ -515,7 +520,8 @@ async function subscribe(get: Get, set: Set, myEpoch: number): Promise<boolean> 
 }
 
 function stopStream(): void {
-  endDrag(); // the session is going: so is any drag of it
+  endDrag(); // the session is going: so is any drag of it,
+  dropFollow(); // and any following
   if (rafId) {
     cancelAnimationFrame(rafId);
     rafId = 0;
@@ -726,6 +732,14 @@ async function whileBusy<T>(get: Get, set: Set, open: () => Promise<T>): Promise
 
 export function hwSlice(set: Set, get: Get): HwSlice {
   return {
+    ...leaderSlice(set, get, {
+      request: (cmd, args) => request(get, set, cmd, args),
+      pressOut: (cmd, args) => pressOut(get, set, cmd, args),
+      whileBusy: (open) => whileBusy(get, set, open),
+      moveBlocked: () => hwMoveBlocked(get().hw),
+      remembered,
+      remember,
+    }),
     hw: null,
     hwPorts: [],
     hwPort: remembered(PORT_KEY),
@@ -838,6 +852,7 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     async disconnectHw() {
       const sid = get().hw?.sessionId;
       if (sid === undefined) return;
+      dropFollow();
       let error: string | null = null;
       const sent = invoke("hw_disconnect");
       afterSettling(sent.catch(() => {}));

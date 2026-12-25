@@ -145,6 +145,8 @@ describe("the keys", () => {
     ]);
     expect(key("r", { repeat: true })).toBeNull();
     expect(key("r", { metaKey: true })).toBeNull();
-    expect(key("k", { target: { tagName: "INPUT" } })).toBeNull();
+    expect(key("k", { target: { tagName: "INPUT", type: "text" } })).toBeNull();
+    // a slider just moved keeps the focus, and is not typed in
+    expect(key("k", { target: { tagName: "INPUT", type: "range" } })).toBe("keep");
   });
 });

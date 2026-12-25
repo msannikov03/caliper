@@ -53,6 +53,19 @@
   justify-content: space-between;
   gap: 8px;
 }
+/* the leader arm, under the arm that follows it */
+.hw-leader {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.hw-leader .deck-speed input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
 .hw-clean {
   display: flex;
   align-items: center;

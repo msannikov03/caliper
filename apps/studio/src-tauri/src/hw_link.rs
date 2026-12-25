@@ -62,13 +62,13 @@ const HOLD_RETRY_S: f64 = 0.3;
 /// The most a joint turns while following a leader, °/s: the slider's range.
 pub(crate) const FOLLOW_SPEED_DEG: std::ops::RangeInclusive<f64> = 30.0..=240.0;
 /// How far past the measured gripper its goal may be when something closes it (a
-/// leader, a run, its button), degrees: the slider's range. The more, the harder it squeezes: a servo's
-/// torque grows with the way to its goal. The default, 5°, is a guess until a real
-/// arm is measured. The gripper's `overload_torque` is 25, and Feetech's
-/// tables read it as the load, in percent, above which 2 s make an alarm: at the
-/// virtual arm's 4 per mille a step (itself a guess) 5° stays under that, 10° does
-/// not. A small lead also slows the closing: a gripper 0.15 s late behind its goal
-/// closes at 33°/s with 5°.
+/// leader, a run, its button), degrees: the slider's range. The more, the harder it
+/// squeezes: a servo's torque grows with the way to its goal. The default, 5°, is a
+/// guess until a real arm is measured. The gripper's `overload_torque` is 25, and
+/// Feetech's tables read it as the load, in percent, above which 2 s make an alarm:
+/// at the virtual arm's 4 per mille a step (itself a guess) 5° stays under that, 10°
+/// does not. A small lead also slows the closing: a gripper 0.15 s late behind its
+/// goal closes at 33°/s with 5°.
 pub(crate) const GRIP_DEG: std::ops::RangeInclusive<f64> = 3.0..=30.0;
 /// The grip of a session that was not told another.
 const GRIP_DEFAULT_DEG: f64 = 5.0;

@@ -341,8 +341,6 @@ pub struct Jog {
     lead: Option<Lead>,
     /// The goals of following, a moment back: also just after it ended.
     trail: Trail,
-    /// The last tick sent a goal of following, which the trail has not got yet.
-    followed: bool,
     /// How the gripper closes on things, whatever closes it; `None`: as any
     /// joint, and stopped by one it latches.
     grip: Option<Grip>,
@@ -386,7 +384,6 @@ impl Jog {
             log_cap: RUN_LOG_ROWS,
             lead: None,
             trail: Trail::default(),
-            followed: false,
             grip: None,
             squeeze: 0.0,
         };
@@ -727,7 +724,6 @@ impl Jog {
     /// The arm's goal is where it is (or about to be): no lag to allow for.
     fn settle(&mut self) {
         self.trail.clear();
-        self.followed = false;
         self.squeeze = 0.0;
     }
 
@@ -954,7 +950,6 @@ impl Jog {
             let goal = f.step(lead, step, self.speed, self.grip, last, measured);
             // sent every tick, the same goal too: what was asked for has moved
             let asked = lead.asked.clone();
-            self.followed = true;
             return JogStep::Lead { goal, asked };
         }
         let mut goal = last.to_vec();
@@ -1077,9 +1072,7 @@ impl Jog {
     /// following arm, and how hard the gripper may be squeezing.
     fn note_following(&mut self, elapsed: f64, last: &[f64], measured: &[f64]) {
         self.trail.age(elapsed);
-        // (the last goal of a hold let go of since, too)
-        let followed = std::mem::take(&mut self.followed);
-        if (followed || self.following()) && last.len() == self.hard.len() {
+        if self.following() && last.len() == self.hard.len() {
             self.trail.mark(last);
         }
         if let Some(g) = self.grip {
@@ -1136,7 +1129,8 @@ impl Jog {
             };
             let (lo, hi) = self.hard[i];
             let lag = (last[i].clamp(lo, hi) - measured[i]).abs();
-            // where it may be: anywhere its goals have been lately
+            // where it may be: anywhere its goals have been lately, the last one (also
+            // of a hold let go of since) included
             let (from, to) = self
                 .trail
                 .goals(i)

@@ -409,16 +409,15 @@ mod tests {
         }
     }
 
-    // The leader wiggles where a stopped joint is not: its goals go far, to and
-    // fro, and get nowhere, and that hides nothing.
+    // The leader wiggles where a stopped joint is not, 18° to 24° away: its goals go
+    // 18° in 0.15 s, to and fro, and get nowhere. That hides nothing.
     #[test]
     fn a_blocked_joint_latches_behind_a_wiggling_leader() {
         let (mut j, mut arm) = (jog(), Arm::at([0.0; 6], 2));
         arm.stop = Some((0, 0.0));
-        // (there faster than it may lag for long)
         let wiggle = |k: usize| match k {
             0..15 => 1.2 * k as f64,
-            _ => 18.0 + 6.0 * (((k - 15) as f64 * 0.2).sin().abs()),
+            _ => 24.0 - 1.2 * ((k - 15) % 10).abs_diff(5) as f64,
         };
         let latched = (0..400).find(|&k| {
             let p = [wiggle(k), 0.0, 0.0, 0.0, 0.0, 0.0];

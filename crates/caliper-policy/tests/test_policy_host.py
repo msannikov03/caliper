@@ -772,8 +772,11 @@ def test_a_real_checkpoint(device):
     size = tuple(config["input_features"][keys[0]]["shape"][:0:-1])
     observations = [observation(n, size, keys) for n in range(4)]
     steps = config["n_action_steps"]
+    # (some start each answer from noise: the same on both sides)
+    seeded = "a = h.Runner.answer\nh.Runner.answer = lambda self, m: (h.seed(), a(self, m))[1]\n"
+    seeded += "h.seed = lambda: __import__('torch').manual_seed(7)"
     began = time.perf_counter()
-    with Process(directory, device) as p:
+    with Process(directory, device, patch=seeded) as p:
         ready = p.hear()
         print(f"\n{device}: ready after {time.perf_counter() - began:.1f} s, warmMs {ready['warmMs']}")
         took = []
@@ -785,7 +788,7 @@ def test_a_real_checkpoint(device):
             ])  # fmt: skip
             took.append([*chunk["ms"].values(), (time.perf_counter() - began) * 1000])
             if n < 4:
-                own = lerobots_own(directory, [observations[n]] * steps, device)
+                own = lerobots_own(directory, [observations[n]] * steps, device, before=lambda k: k or torch.manual_seed(7))
                 np.testing.assert_allclose(chunk["actions"][:steps], own, atol=5e-3)
         for name, column in zip(["pictures", "policy", "total", "there and back"], np.array(took).T, strict=True):
             print(f"{device}: {name}: median {np.median(column):.1f} ms, worst {column.max():.1f} ms")

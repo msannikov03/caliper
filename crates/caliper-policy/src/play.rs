@@ -420,6 +420,33 @@ mod tests {
         assert!(p.time() > 0.95, "the clock hardly waited: {}", p.time());
     }
 
+    // Its fastest joint asks for twice the most, and starts 1.7° ahead: the arm still gets
+    // there, for the clock leaves it some speed for that.
+    #[test]
+    fn a_chunk_faster_than_the_arm_is_joined_too() {
+        let mut p = player(0.0);
+        p.give(line(0.0, 0.0, 0.0, 31));
+        p.step(DT, at_most(1.0));
+        p.give(line(p.time(), 0.03, 2.0, 31));
+        let start = p.time();
+        (0..10).for_each(|_| drop(p.step(DT, at_most(1.0))));
+        let there = 0.03 + 2.0 * (p.time() - start);
+        assert!(near(p.at()[0], there), "{:?}, not {there}", p.at());
+    }
+
+    // An answer half a second late: it is where the chunk is by now that counts, not where
+    // it began, and that is far.
+    #[test]
+    fn a_late_answer_is_near_or_far_by_where_it_is_now() {
+        let mut p = player(0.0);
+        p.give(line(0.0, 0.0, 0.5, 31));
+        (0..50).for_each(|_| drop(p.step(DT, at_most(1.0))));
+        p.give(line(0.0, p.at()[0], 0.5, 31));
+        let t = p.time();
+        p.step(DT, at_most(1.0));
+        assert!(near(p.time(), t), "its clock waits: {} {t}", p.time());
+    }
+
     // 20° off: straight to where the chunk is, its clock waiting, then along it.
     #[test]
     fn a_chunk_that_starts_far_off_is_gone_to_first() {

@@ -2543,7 +2543,8 @@ mod tests {
     use caliper_policy::host::{Chunk, Picture};
     use std::sync::{Arc, Mutex};
 
-    /// A stand-in for a policy: what it answers to a state, and the states it was asked at.
+    /// A stand-in for a policy: what it answers to a state, and the states it was asked at;
+    /// an empty one where it was told to forget the last hold.
     struct StandIn<F> {
         answer: F,
         asked: Arc<Mutex<Vec<Vec<f64>>>>,
@@ -2566,6 +2567,7 @@ mod tests {
         }
 
         fn reset(&mut self) -> Result<(), String> {
+            self.asked.lock().unwrap().push(Vec::new());
             Ok(())
         }
     }
@@ -2578,14 +2580,21 @@ mod tests {
         answer: impl FnMut(&[f64]) -> Result<Vec<[f64; 6]>, String> + Send + 'static,
     ) -> (VirtualArm, LinkState, Asker, Asked) {
         let (arm, mut l) = jog_link();
-        let model = crate::hw::tests::so101();
-        let rules = crate::ArmRules::with(&model, -0.01, "policy").unwrap();
         let asked = Asked::default();
         let brain = StandIn {
             answer,
             asked: asked.clone(),
         };
-        let terms = Terms {
+        let (asker, feed) = Asker::new(Box::new(brain), 0.0);
+        feed.set_terms(policy_terms()).unwrap();
+        let feed = Some(crate::hw::Driver(feed));
+        ok(&mut l, HwRequest::Policy { feed });
+        (arm, l, asker, asked)
+    }
+
+    fn policy_terms() -> Terms {
+        let model = crate::hw::tests::so101();
+        Terms {
             body: caliper::hal::NormMode::Degrees,
             fps: 30.0,
             steps: usize::MAX,
@@ -2594,13 +2603,8 @@ mod tests {
             looks: Vec::new(),
             // (of the pan alone it is known)
             seen: vec![(-180.0, 40.0)],
-            rules,
-        };
-        let (asker, feed) = Asker::new(Box::new(brain), 0.0);
-        feed.set_terms(terms).unwrap();
-        let feed = Some(crate::hw::Driver(feed));
-        ok(&mut l, HwRequest::Policy { feed });
-        (arm, l, asker, asked)
+            rules: crate::ArmRules::with(&model, -0.01, "policy").unwrap(),
+        }
     }
 
     fn run_policy(l: &mut LinkState, hold: u64) -> Reply {
@@ -2642,7 +2646,7 @@ mod tests {
         assert!(!policy_dto(&l).running);
         let (start, before) = (units(&mut l), deg(&arm));
         policy_for(&mut l, &mut asker, 1, 2.0).unwrap();
-        let first = asked.lock().unwrap()[0].clone();
+        let first = asked.lock().unwrap()[1].clone();
         for (a, b) in first.iter().zip(start) {
             assert!((a - b).abs() < 0.2, "{first:?} {start:?}");
         }
@@ -2651,6 +2655,9 @@ mod tests {
         assert!((55.0..80.5).contains(&gone), "{gone}");
         let p = policy_dto(&l);
         assert!(p.running && !p.thinking && p.blocked.is_none(), "{p:?}");
+        let other = policy_terms();
+        let e = l.policy.as_ref().unwrap().set_terms(other).unwrap_err();
+        assert_eq!(e, "let go of Run first");
         let r = p.report.unwrap();
         assert!((2..=4).contains(&r.answers));
         // from 2° past what it knows on
@@ -2670,24 +2677,86 @@ mod tests {
         assert!((1.8..2.0).contains(&p.report.unwrap().time));
         // its hold is over: a late press starts nothing
         assert_eq!(run_policy(&mut l, 1), Err(HOLD_OVER.into()));
+        // what a policy keeps from one answer to the next is not for another hold
+        policy_for(&mut l, &mut asker, 2, 0.5).unwrap();
+        let asked = asked.lock().unwrap();
+        let forgot: Vec<_> = (0..asked.len()).filter(|&n| asked[n].is_empty()).collect();
+        assert_eq!(forgot, [0, 1 + r.answers as usize], "{asked:?}");
     }
 
-    // The first answer starts 40° away: at the jog speed there, whatever it plays at.
+    // It asks for more than a joint's soft limit, far below the surface: the arm goes to
+    // the limit, and what is beyond is nobody's reason to stop.
+    #[test]
+    fn a_policy_past_a_soft_limit_is_held_at_it() {
+        let (arm, mut l, mut asker, _) = policy_link(|s| {
+            let mut a: [f64; 6] = s.try_into().unwrap();
+            a[1] = 95.0;
+            Ok(vec![a; 31])
+        });
+        let end = deg(&arm)[1] + 10.0;
+        let mut limits = so101_limits();
+        limits[1] = limits[1].map(|(lo, _)| (lo, end.to_radians() + JOG_MARGIN_DEG.to_radians()));
+        ok(&mut l, HwRequest::TorqueOff);
+        l.set_model_limits(limits);
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        policy_for(&mut l, &mut asker, 1, 4.0).unwrap();
+        let (p, at) = (policy_dto(&l), deg(&arm)[1]);
+        assert!((at - end).abs() < 0.5, "{at}, not {end}");
+        let r = p.report.unwrap();
+        assert!(p.blocked.is_none() && r.blocked == 0.0, "{:?}", p.blocked);
+        assert!(r.held_back[1] > 1.0 && r.held_back[0] == 0.0, "{r:?}");
+    }
+
+    // An answer that comes after its hold was let go of and Run held anew was asked from
+    // where the arm was then.
+    #[test]
+    fn an_answer_for_the_last_hold_is_not_played_in_the_next() {
+        let feed = Arc::new(Mutex::new(None::<crate::pilot::PolicyFeed>));
+        let (held, mut late) = (feed.clone(), true);
+        let (_, mut l, mut asker, asked) = policy_link(move |s| {
+            if std::mem::take(&mut late) {
+                let feed = held.lock().unwrap();
+                feed.as_ref().unwrap().end();
+                feed.as_ref().unwrap().begin().unwrap();
+            }
+            Ok(pans(s, 40.0))
+        });
+        *feed.lock().unwrap() = l.policy.clone();
+        tick(&mut l, 1);
+        run_policy(&mut l, 1).unwrap();
+        tick(&mut l, 1);
+        asker.turn();
+        assert_eq!(asked.lock().unwrap().len(), 2, "told to forget, and asked");
+        let p = policy_dto(&l);
+        assert!(p.run == 2 && p.thinking, "{p:?}");
+        asker.turn();
+        assert_eq!(policy_dto(&l).report.unwrap().answers, 1);
+    }
+
+    // The first answer starts 40° away: at the jog speed there, whatever it plays at. That
+    // it was never where the arm comes from is no news.
     #[test]
     fn it_goes_slowly_to_where_the_policy_starts() {
         let (arm, mut l, mut asker, _) = policy_link(|s| {
             let mut a: [f64; 6] = s.try_into().unwrap();
-            a[0] = 40.0;
+            a[0] = 20.0;
             Ok(vec![a; 31])
         });
+        hold_for(&mut l, 1, 0, 1, 2.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 30);
         let before = deg(&arm)[0];
-        policy_for(&mut l, &mut asker, 1, 0.5).unwrap();
+        assert!(units(&mut l)[0] > 55.0, "outside what it knows: {before}");
+        policy_for(&mut l, &mut asker, 2, 0.5).unwrap();
         assert!(policy_dto(&l).approaching);
-        let gone = deg(&arm)[0] - before;
+        let gone = before - deg(&arm)[0];
         assert!((12.0..15.1).contains(&gone), "at 30°/s: {gone}");
-        policy_for(&mut l, &mut asker, 1, 1.5).unwrap();
-        assert!((units(&mut l)[0] - 40.0).abs() < 0.5);
-        assert!(!policy_dto(&l).approaching);
+        policy_for(&mut l, &mut asker, 2, 1.5).unwrap();
+        assert!((units(&mut l)[0] - 20.0).abs() < 0.5);
+        let p = policy_dto(&l);
+        assert!(!p.approaching);
+        assert_eq!(p.report.unwrap().outside, [0.0; 6]);
     }
 
     // It folds the arm into the surface: up to where that is clear and no further, and

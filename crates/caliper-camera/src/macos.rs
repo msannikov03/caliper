@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::ptr;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -23,7 +23,7 @@ use objc2_av_foundation::{
     AVCaptureVideoDataOutputSampleBufferDelegate, AVError, AVMediaType, AVMediaTypeVideo,
 };
 use objc2_core_media::{
-    CMClock, CMSampleBuffer, CMSyncConvertTime, CMTime, CMTimeFlags,
+    CMClock, CMClockOrTimebase, CMSampleBuffer, CMSyncConvertTime, CMTime, CMTimeFlags,
     CMVideoFormatDescriptionGetDimensions,
 };
 use objc2_core_video::{
@@ -232,7 +232,6 @@ impl MacCamera {
             info: info.clone(),
             format,
             arrivals: arrivals.clone(),
-            clock: unsafe { host_clock_of(&session) },
         });
         let queue = DispatchQueue::new("caliper-camera", None);
         unsafe {
@@ -289,6 +288,11 @@ impl MacCamera {
             got
         };
         self.still_there()?;
+        // Its successor `synchronizationClock` is the same clock, but only since macOS 12.3.
+        #[allow(deprecated)]
+        // SAFETY: a plain query.
+        let clock = unsafe { self.session.masterClock() };
+        self.arrivals.start(clock);
         let ((got_width, got_height), step) = got;
         if (got_width, got_height, whole_rate(1.0 / step)) != (width, height, Some(fps)) {
             return Err(CameraError::Format {
@@ -395,6 +399,9 @@ fn bgra() -> Retained<NSDictionary<NSString, AnyObject>> {
 struct Arrivals {
     state: Mutex<State>,
     news: Condvar,
+    /// Which clock the session's times are on; `None` inside = the computer's own. The session
+    /// chooses it when it starts, so frames that come before this is known are left out.
+    clock: OnceLock<Option<Retained<CMClock>>>,
 }
 
 #[derive(Default)]
@@ -410,8 +417,14 @@ impl Arrivals {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn start(&self, clock: Option<Retained<CMClock>>) {
+        let _ = self.clock.set(clock);
+    }
+
     fn lost(&self) {
-        self.state().sent += 1;
+        if self.clock.get().is_some() {
+            self.state().sent += 1;
+        }
     }
 
     fn arrived(&self, image: impl FnOnce(u64) -> Result<Image, CameraError>) {
@@ -464,7 +477,6 @@ struct Listener {
     info: CameraInfo,
     format: Format,
     arrivals: Arc<Arrivals>,
-    clock: Option<Retained<CMClock>>,
 }
 
 define_class!(
@@ -498,7 +510,10 @@ impl Receiver {
 
 impl Listener {
     fn received(&self, sample: &CMSampleBuffer) {
-        let taken = taken(sample, self.clock.as_deref());
+        let Some(clock) = self.arrivals.clock.get() else {
+            return;
+        };
+        let taken = taken(sample, clock.as_deref().map(AsRef::as_ref));
         self.arrivals.arrived(|seq| {
             let bad = |what: String| CameraError::BadFrame {
                 camera: self.info.name.clone(),
@@ -554,28 +569,15 @@ fn compress(pixels: &CVPixelBuffer) -> Result<(u32, u32, Vec<u8>), String> {
     }
 }
 
-/// The clock of a session's times, unless that is the computer's own.
-///
-/// # Safety
-/// `session` must not be in use on another thread.
-unsafe fn host_clock_of(session: &AVCaptureSession) -> Option<Retained<CMClock>> {
-    // Its successor `synchronizationClock` is the same clock, but only since macOS 12.3.
-    #[allow(deprecated)]
-    // SAFETY: a plain query.
-    unsafe {
-        session.masterClock()
-    }
-}
-
 /// When the system got the frame, on [`Instant`]'s clock. Both that and the "host time clock" count
 /// `mach_absolute_time`, so the age of the frame is all that is needed.
-fn taken(sample: &CMSampleBuffer, clock: Option<&CMClock>) -> Instant {
+fn taken(sample: &CMSampleBuffer, clock: Option<&CMClockOrTimebase>) -> Instant {
     // SAFETY: queries of live objects; both clocks are clocks.
     let age = unsafe {
         let host = CMClock::host_time_clock();
         let mut stamp = sample.presentation_time_stamp();
         if let Some(clock) = clock {
-            stamp = CMSyncConvertTime(stamp, clock.as_ref(), (*host).as_ref());
+            stamp = CMSyncConvertTime(stamp, clock, (*host).as_ref());
         }
         let flags = stamp.flags;
         (flags == CMTimeFlags::Valid || flags == CMTimeFlags::Valid | CMTimeFlags::HasBeenRounded)
@@ -595,7 +597,9 @@ mod tests {
     use std::ptr::NonNull;
 
     use objc2_core_foundation::CFRetained;
-    use objc2_core_media::{CMSampleTimingInfo, CMVideoFormatDescriptionCreateForImageBuffer};
+    use objc2_core_media::{
+        CMSampleTimingInfo, CMTimebase, CMVideoFormatDescriptionCreateForImageBuffer,
+    };
     use objc2_core_video::CVPixelBufferCreate;
 
     const FORMAT: Format = Format {
@@ -613,8 +617,13 @@ mod tests {
             },
             format: FORMAT,
             arrivals: Arc::default(),
-            clock: None,
         }
+    }
+
+    fn started() -> Listener {
+        let listener = listener();
+        listener.arrivals.start(None);
+        listener
     }
 
     /// A frame of one colour, `age` old. Its rows have a gap when the system wants one.
@@ -687,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_frame_becomes_a_jpeg_with_its_own_time() {
-        let receiver = Receiver::new(listener());
+        let receiver = Receiver::new(started());
         let listener = receiver.ivars();
         listener.received(&sample(64, 48, [200, 30, 60, 255], ago(0.05)));
         let image = next(listener).unwrap();
@@ -702,6 +711,47 @@ mod tests {
         for (got, want) in rgb[..3].iter().zip([60, 30, 200]) {
             assert!((i32::from(*got) - want).abs() <= 3, "{:?}", &rgb[..3]);
         }
+    }
+
+    /// The session's own clock, here one that is ten seconds ahead of the computer's.
+    #[test]
+    #[allow(deprecated)] // the bindings leave the newer name of this call out
+    fn times_are_read_on_the_clock_of_the_session() {
+        // SAFETY: a timebase with a valid source clock; the times are plain numbers.
+        let ahead = unsafe {
+            let mut timebase = ptr::null_mut();
+            let clock = CMClock::host_time_clock();
+            let out = NonNull::from(&mut timebase);
+            assert_eq!(CMTimebase::create_with_master_clock(None, &clock, out), 0);
+            let timebase = CFRetained::from_raw(NonNull::new(timebase).unwrap());
+            timebase.set_time(ago(-10.0));
+            timebase.set_rate(1.0);
+            timebase
+        };
+        // SAFETY: arithmetic.
+        let stamp = unsafe {
+            ahead
+                .time()
+                .subtract(CMTime::with_seconds(0.05, 1_000_000_000))
+        };
+        let sample = sample(64, 48, [0; 4], stamp);
+        let age = taken(&sample, Some((*ahead).as_ref())).elapsed();
+        assert!(
+            age >= Duration::from_millis(49) && age < Duration::from_secs(5),
+            "{age:?}"
+        );
+    }
+
+    #[test]
+    fn frames_before_the_start_are_left_out() {
+        let listener = listener();
+        let black = || sample(64, 48, [0; 4], ago(0.0));
+        listener.received(&black());
+        listener.arrivals.lost();
+        listener.arrivals.start(None);
+        listener.received(&black());
+        assert_eq!(next(&listener).unwrap().seq, 0);
+        assert!(next(&listener).is_err());
     }
 
     /// The names under which AVFoundation calls.
@@ -735,7 +785,7 @@ mod tests {
 
     #[test]
     fn a_changed_size_is_noticed() {
-        let listener = listener();
+        let listener = started();
         listener.received(&sample(32, 24, [0; 4], ago(0.0)));
         assert_eq!(
             next(&listener).unwrap_err().to_string(),
@@ -745,7 +795,7 @@ mod tests {
 
     #[test]
     fn lost_frames_and_a_late_caller_leave_gaps() {
-        let listener = listener();
+        let listener = started();
         let black = || sample(64, 48, [0; 4], ago(0.0));
         listener.received(&black());
         listener.arrivals.lost();

@@ -988,7 +988,7 @@ fn nothing_gets_between_an_edit_and_its_swap() {
     let e = crate::edit::delete_episodes(&root, &[0]).unwrap_err();
     assert!(matches!(e, Error::Busy(_)), "{e}");
     drop(w);
-    crate::edit::delete_episodes(&root, &[0]).unwrap();
+    crate::edit::delete_episodes(&root, &[1]).unwrap();
 }
 
 /// An edit swaps a whole folder; a power cut at any moment leaves the dataset

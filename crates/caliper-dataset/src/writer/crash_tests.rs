@@ -13,6 +13,7 @@
 //! read every one of them.
 
 use super::{DatasetSpec, DatasetWriter, FeatureSpec};
+use crate::Error;
 use crate::fsops::{Event, hook};
 use crate::reader::DatasetReader;
 use crate::stats::FeatureStats;
@@ -104,12 +105,24 @@ fn video_level(episode: usize) -> f64 {
     0.1 * (episode % 10) as f64
 }
 
+/// The process is gone: nothing more is written, and the system takes the lock
+/// back.
+fn die(mut w: DatasetWriter) {
+    w.finalized = true;
+}
+
 /// Record the next episode; its state values say which one it is.
 fn record(w: &mut DatasetWriter) {
     record_as(w, &format!("task {}", w.total_episodes() % 2));
 }
 
 fn record_as(w: &mut DatasetWriter, task: &str) {
+    film(w);
+    w.save_episode(task).unwrap();
+}
+
+/// Everything about the next episode but the saving.
+fn film(w: &mut DatasetWriter) {
     let ep = w.total_episodes();
     for i in 0..FRAMES {
         let s = [(100 * ep + i) as f64, -1.0];
@@ -138,7 +151,6 @@ fn record_as(w: &mut DatasetWriter, task: &str) {
         count: vec![FRAMES as u64],
     };
     w.set_episode_video_stats(CAM, stats).unwrap();
-    w.save_episode(task).unwrap();
 }
 
 /// All rows of an int64 column over `files`, in the order LeRobot loads them.
@@ -202,6 +214,23 @@ fn check_reads(dir: &Path, expected: RangeInclusive<usize>, what: &str) -> usize
     n
 }
 
+/// `meta/stats.json` is about exactly the first `n` episodes.
+fn check_stats(dir: &Path, n: usize, what: &str) {
+    let stats: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("meta/stats.json")).unwrap()).unwrap();
+    for name in ["observation.state", "index", CAM] {
+        assert_eq!(stats[name]["count"][0], n * FRAMES, "{what}: {name}");
+    }
+    let mean = (0..n).map(video_level).sum::<f64>() / n as f64;
+    let got = stats[CAM]["mean"][0][0][0].as_f64().unwrap();
+    assert!(
+        (got - mean).abs() < 1e-9,
+        "{what}: video mean {got}, not {mean}"
+    );
+    let last = (100 * (n - 1) + FRAMES - 1) as f64;
+    assert_eq!(stats["observation.state"]["max"][0], last, "{what}");
+}
+
 /// Everything there is to ask of a folder a dead recorder left: the kept
 /// episodes read, a recording can go on in it, and nothing of it is lost.
 fn check_survives(dir: &Path, cut: &Cut) {
@@ -229,12 +258,29 @@ fn check_survives(dir: &Path, cut: &Cut) {
     let w = DatasetWriter::append(dir, spec()).unwrap_or_else(|e| panic!("{what}: append: {e}"));
     assert_eq!(w.total_episodes(), n, "{what}");
     drop(w);
-    assert_eq!(contents(dir), before, "{what}: opening it changed it");
+    let mut opened = contents(dir);
+    if counted < n {
+        // a commit that was cut off near its end is finished
+        for name in ["meta/stats.json", "meta/info.json"] {
+            for name in [name.to_string(), format!("{name}.partial")] {
+                // (the staged ones have been used for it)
+                match before.get(Path::new(&name)) {
+                    Some(old) => opened.insert(name.into(), old.clone()),
+                    None => opened.remove(Path::new(&name)),
+                };
+            }
+        }
+        check_reads(dir, n..=n, what);
+        let info = DatasetReader::open(dir).unwrap().info().clone();
+        assert_eq!(info.total_episodes as usize, n, "{what}");
+        check_stats(dir, n, what);
+    }
+    assert_eq!(opened, before, "{what}: opening it changed it");
 
     let mut w = DatasetWriter::append(dir, spec()).unwrap();
     w.set_commit_every_episode(true);
     record(&mut w);
-    std::mem::forget(w);
+    die(w);
     let what = &format!("{what}, then one more episode");
     check_reads(dir, n + 1..=n + 1, what);
     let r = DatasetReader::open(dir).unwrap();
@@ -244,20 +290,7 @@ fn check_survives(dir: &Path, cut: &Cut) {
         (n + 1) * FRAMES,
         "{what}: frames without an episode"
     );
-    let stats: serde_json::Value =
-        serde_json::from_slice(&fs::read(dir.join("meta/stats.json")).unwrap()).unwrap();
-    let frames = (n + 1) * FRAMES;
-    for name in ["observation.state", "index", CAM] {
-        assert_eq!(stats[name]["count"][0], frames, "{what}: {name}");
-    }
-    let mean = (0..=n).map(video_level).sum::<f64>() / (n + 1) as f64;
-    let got = stats[CAM]["mean"][0][0][0].as_f64().unwrap();
-    assert!(
-        (got - mean).abs() < 1e-9,
-        "{what}: video mean {got}, not {mean}"
-    );
-    let last = (100 * n + FRAMES - 1) as f64;
-    assert_eq!(stats["observation.state"]["max"][0], last, "{what}");
+    check_stats(dir, n + 1, what);
 
     let after = contents(dir);
     for (path, bytes) in before {
@@ -307,6 +340,13 @@ impl Disk {
             }
         }
         self.sync_names(dir);
+    }
+
+    /// The file at `path` has not reached the disk yet.
+    fn forget(&mut self, path: &Path) {
+        self.files.remove(path).unwrap();
+        let names = self.names.get_mut(path.parent().unwrap()).unwrap();
+        names.remove(path.file_name().unwrap()).unwrap();
     }
 
     fn sync_names(&mut self, dir: &Path) {
@@ -491,7 +531,7 @@ fn a_new_recording_survives_a_cut_anywhere() {
         let mut w = DatasetWriter::create(&root, spec()).unwrap();
         w.set_commit_every_episode(true);
         save_n(&mut w, 3, state);
-        std::mem::forget(w);
+        die(w);
     });
     check_all(&cuts, &base.join("checked"));
 }
@@ -522,13 +562,13 @@ fn a_second_cut_after_the_first_is_survived_too() {
     let mut w = DatasetWriter::create(&root, spec()).unwrap();
     w.set_commit_every_episode(true);
     record(&mut w);
-    std::mem::forget(w);
+    die(w);
     let first = cuts(&root, &base.join("cuts"), 1, |state| {
         let mut w = DatasetWriter::append(&root, spec()).unwrap();
         w.set_commit_every_episode(true);
         record_as(&mut w, "a new task");
         state.set((2, 0));
-        std::mem::forget(w);
+        die(w);
     });
     let mut tried = 0;
     for (i, cut) in first.iter().enumerate() {
@@ -545,7 +585,7 @@ fn a_second_cut_after_the_first_is_survived_too() {
             w.set_commit_every_episode(true);
             record(&mut w);
             state.set((n + 1, 0));
-            std::mem::forget(w);
+            die(w);
         });
         check_all(&second, &base.join(format!("checked-{i}")));
     }
@@ -606,45 +646,349 @@ fn a_packed_recording_never_syncs() {
     assert_eq!(synced.get(), 0);
 }
 
-/// A commit in which one operation fails (a full disk, a pulled cable) reports
-/// it, and the recording goes on: with the episode if its frames were safe,
-/// without it if they were not, and always with a dataset that reads.
+/// A cut-off commit is finished by opening the dataset, and what that relies
+/// on is on the disk when `append` returns, even if the recording that was cut
+/// off never flushed anything.
 #[test]
-fn a_failed_operation_does_not_break_the_recording() {
+fn opening_after_a_cut_makes_the_last_episode_count_for_good() {
+    let base = tmpdir("finish");
+    let root = base.join("set");
+    let mut w = DatasetWriter::create(&root, spec()).unwrap();
+    record(&mut w);
+    w.finalize().unwrap();
+    let states = cuts(&root, &base.join("cuts"), 1, |_| {
+        let mut w = DatasetWriter::append(&root, spec()).unwrap();
+        record_as(&mut w, "a new task");
+        w.finalize().unwrap();
+    });
+    let mut tried = 0;
+    for (i, cut) in states.iter().enumerate() {
+        let r = DatasetReader::open(&cut.dir).unwrap();
+        if cut.what.starts_with("power") || r.info().total_episodes as usize == r.total_episodes() {
+            continue;
+        }
+        tried += 1;
+        let root = base.join(format!("again-{i}"));
+        copy_tree(&cut.dir, &root);
+        let mut disk = Disk::new(&root);
+        for late in [
+            "data/chunk-000/file-001.parquet".to_string(),
+            "meta/episodes/chunk-000/file-001.parquet".into(),
+            "meta/tasks.parquet".into(),
+            format!("videos/{CAM}/chunk-000/file-001.mp4"),
+        ] {
+            disk.forget(&root.join(late));
+        }
+        let disk = Rc::new(RefCell::new(disk));
+        let sees = disk.clone();
+        hook::seen(move |e| sees.borrow_mut().see(e));
+        let w = DatasetWriter::append(&root, spec()).unwrap();
+        hook::clear();
+        die(w);
+        let dir = base.join(format!("power-{i}"));
+        disk.borrow().restore(&dir);
+        let what = &format!("opened after a {}, then a power cut", cut.what);
+        check_reads(&dir, 2..=2, what);
+        let r = DatasetReader::open(&dir).unwrap();
+        assert_eq!(r.info().total_episodes, 2, "{what}");
+        assert_eq!(r.tasks().len(), 2, "{what}");
+        check_stats(&dir, 2, what);
+    }
+    assert_eq!(
+        tried, 2,
+        "after the data file's rename and that of stats.json"
+    );
+}
+
+/// Fail the `at`th operation from now on, or all from there on (a full disk
+/// stays full). Returns the count of operations.
+fn fail(at: Option<usize>, and_all_after: bool) -> Rc<Cell<usize>> {
+    let steps = Rc::new(Cell::new(0));
+    let count = steps.clone();
+    hook::refuse(move |_| {
+        let n = count.replace(count.get() + 1);
+        at.is_some_and(|at| n == at || and_all_after && n > at)
+    });
+    steps
+}
+
+/// Whatever fails in a commit, the caller knows whether the episode is in the
+/// dataset, and that is what a reader finds: either it is not, and saving it
+/// again is a plain save, or it is, and `publish` finishes it.
+#[test]
+fn a_failed_save_leaves_no_doubt() {
     let base = tmpdir("refused");
-    // Count the operations of the commit under test first.
-    let run = |fail_at: Option<usize>, root: &Path| {
+    a_failed_save(&base.join("first"), 0, |root| {
+        DatasetWriter::create(root, spec()).unwrap()
+    });
+    a_failed_save(&base.join("second"), 1, |root| {
         let mut w = DatasetWriter::create(root, spec()).unwrap();
         w.set_commit_every_episode(true);
         record(&mut w);
-        let steps = Rc::new(Cell::new(0));
-        let count = steps.clone();
-        hook::refuse(move |_| {
-            count.set(count.get() + 1);
-            Some(count.get() - 1) == fail_at
-        });
-        let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(&mut w)));
-        hook::clear();
-        (w, steps.get(), saved.is_ok())
-    };
-    let (w, steps, ok) = run(None, &base.join("count"));
-    drop(w);
-    assert!(ok && steps > 15, "{steps}");
-    for fail_at in 0..steps {
-        let root = base.join(format!("{fail_at:03}"));
-        let (mut w, _, ok) = run(Some(fail_at), &root);
-        assert!(!ok, "operation {fail_at} failed and nobody was told");
-        let what = format!("after operation {fail_at} failed");
-        check_reads(&root, 1..=2, &what);
-        w.discard_buffered();
-        let n = w.total_episodes();
+        w
+    });
+    a_failed_save(&base.join("appended"), 1, |root| {
+        let mut w = DatasetWriter::create(root, spec()).unwrap();
         record(&mut w);
-        assert_eq!(w.total_episodes(), n + 1, "{what}");
-        std::mem::forget(w);
-        check_reads(&root, n + 1..=n + 1, &what);
-        let info = DatasetReader::open(&root).unwrap().info().clone();
-        assert_eq!(info.total_episodes as usize, n + 1, "{what}");
+        w.finalize().unwrap();
+        DatasetWriter::append(root, spec()).unwrap()
+    });
+}
+
+fn a_failed_save(base: &Path, before: usize, open: impl Fn(&Path) -> DatasetWriter) {
+    let prepared = |root: &Path| {
+        let mut w = open(root);
+        w.set_commit_every_episode(true);
+        film(&mut w);
+        w
+    };
+    fs::create_dir(base).unwrap(); // or the first run would have more to do
+    let mut w = prepared(&base.join("count"));
+    let steps = fail(None, false);
+    w.save_episode("new").unwrap();
+    hook::clear();
+    die(w);
+    let steps = steps.get();
+    assert!(steps > 20, "{steps}");
+    let mut outcomes = [0, 0];
+    for (at, stays) in (0..steps).flat_map(|at| [(at, false), (at, true)]) {
+        let root = base.join(format!("{at:03}-{stays}"));
+        let what = &format!("operation {at} failed, and all after it: {stays}");
+        let mut w = prepared(&root);
+        let disk = Rc::new(RefCell::new(Disk::new(&root)));
+        let sees = disk.clone();
+        hook::seen(move |e| sees.borrow_mut().see(e));
+        fail(Some(at), stays);
+        let result = w.save_episode("new");
+        fail(None, false);
+        // What a reader finds, and what is left if this is a kill.
+        let killed = base.join(format!("{at:03}-{stays}-killed"));
+        copy_tree(&root, &killed);
+        let now = |w: &DatasetWriter| (w.total_episodes(), w.buffered_frames());
+        match result {
+            Ok(()) => panic!("{what}, and nobody was told"),
+            Err(Error::Unpublished(e)) => {
+                outcomes[0] += 1;
+                let all = format!("all {} episodes are saved", before + 1);
+                assert!(e.contains(&all), "{what}: {e}");
+                assert_eq!(now(&w), (before + 1, 0), "{what}");
+                check_reads(&killed, before + 1..=before + 1, what);
+                // Still no space: neither publishing nor the next take works,
+                // and both say which of the two they mean.
+                fail(Some(0), true);
+                let e = w.publish().unwrap_err();
+                assert!(matches!(e, Error::Unpublished(_)), "{what}: {e}");
+                film(&mut w);
+                let e = w.save_episode("third").unwrap_err();
+                assert!(matches!(e, Error::State(_)), "{what}: {e}");
+                let e = e.to_string();
+                assert!(e.contains("this episode was not saved"), "{what}: {e}");
+                assert_eq!(now(&w), (before + 1, FRAMES), "{what}");
+                fail(None, false);
+                w.discard_buffered();
+                w.publish().unwrap();
+            }
+            Err(e) => {
+                outcomes[1] += 1;
+                let e = e.to_string();
+                let this = format!("episode {before} was not saved");
+                assert!(e.contains(&this), "{what}: {e}");
+                assert_eq!(now(&w), (before, FRAMES), "{what}");
+                if before > 0 || killed.join("meta/info.json").exists() {
+                    check_reads(&killed, before..=before, what);
+                }
+                w.publish().unwrap(); // nothing to finish
+                assert_eq!(now(&w), (before, FRAMES), "{what}");
+                w.save_episode("new").unwrap();
+            }
+        }
+        // Either way it is there once, for good, and nothing is left to do.
+        let steps = fail(None, false);
+        w.publish().unwrap();
+        assert_eq!((now(&w), steps.get()), ((before + 1, 0), 0), "{what}");
+        hook::clear();
+        let power = base.join(format!("{at:03}-{stays}-power"));
+        disk.borrow().restore(&power);
+        for dir in [&root, &power] {
+            check_reads(dir, before + 1..=before + 1, what);
+            let r = DatasetReader::open(dir).unwrap();
+            assert_eq!(r.info().total_episodes as usize, before + 1, "{what}");
+            assert_eq!(r.info().total_tasks as usize, before + 1, "{what}");
+            assert_eq!(r.tasks()[before..], ["new"], "{what}");
+            check_stats(dir, before + 1, what);
+            assert_eq!(
+                column(&parquet_files(&dir.join("data")).unwrap(), "index").len(),
+                (before + 1) * FRAMES,
+                "{what}: frames without an episode"
+            );
+        }
+        // What the failed save had written of the take is still there, under
+        // its name or, if it was the end that failed, under the real one.
+        for (path, bytes) in contents(&killed.join("data")) {
+            let path = root.join("data").join(path);
+            let same = |p: &Path| fs::read(p).is_ok_and(|now| now == bytes);
+            assert!(
+                same(&path) || same(&path.with_extension("")),
+                "{what}: {} was written over",
+                path.display()
+            );
+        }
+        // and the recording goes on
+        record(&mut w);
+        w.finalize().unwrap();
+        check_reads(&root, before + 2..=before + 2, what);
     }
+    assert!(outcomes[0] >= 8 && outcomes[1] >= 20, "{outcomes:?}");
+}
+
+/// A take that could not be saved and is given up leaves nothing in `meta/`.
+#[test]
+fn giving_up_a_failed_take_leaves_the_dataset_as_it_was() {
+    let base = tmpdir("givenup");
+    let mut at = 0;
+    loop {
+        let root = base.join(format!("{at:03}"));
+        let mut w = DatasetWriter::create(&root, spec()).unwrap();
+        w.set_commit_every_episode(true);
+        record(&mut w);
+        film(&mut w);
+        fail(Some(at), false);
+        let result = w.save_episode("new");
+        hook::clear();
+        match result {
+            Ok(()) => break,
+            Err(Error::Unpublished(_)) => die(w),
+            Err(_) => {
+                w.discard_buffered();
+                w.finalize().unwrap();
+                let what = &format!("operation {at} failed");
+                check_reads(&root, 1..=1, what);
+                assert_eq!(
+                    column(&episode_files(&root).unwrap(), "episode_index"),
+                    [0],
+                    "{what}"
+                );
+                check_stats(&root, 1, what);
+            }
+        }
+        at += 1;
+    }
+    assert!(at > 20);
+}
+
+/// The first commit after packed episodes brings those to an end first, so an
+/// error is never about them and the new one at once.
+#[test]
+fn committing_can_be_switched_on_later() {
+    let base = tmpdir("switched");
+    let prepared = |root: &Path| {
+        let mut spec = spec();
+        spec.data_files_size_in_mb = 1e-6; // one file sealed, one open
+        let mut w = DatasetWriter::create(root, spec).unwrap();
+        let disk = Rc::new(RefCell::new(Disk::new(root)));
+        let sees = disk.clone();
+        hook::seen(move |e| sees.borrow_mut().see(e));
+        record(&mut w);
+        record(&mut w);
+        w.set_commit_every_episode(true);
+        film(&mut w);
+        (w, disk)
+    };
+    let (mut w, _) = prepared(&base.join("count"));
+    let steps = fail(None, false);
+    w.save_episode("new").unwrap();
+    let steps = steps.get();
+    die(w);
+    let mut lost_some = 0;
+    for at in 0..=steps {
+        let root = base.join(format!("{at:03}"));
+        let what = &format!("operation {at} failed");
+        let (mut w, disk) = prepared(&root);
+        fail(Some(at), false);
+        let result = w.save_episode("new");
+        fail(None, false);
+        match result {
+            Ok(()) => assert_eq!(at, steps, "{what}, and nobody was told"),
+            Err(Error::Unpublished(_)) => {
+                assert_eq!((w.total_episodes(), w.buffered_frames()), (3, 0), "{what}");
+                w.publish().unwrap();
+            }
+            Err(e) => {
+                let e = e.to_string();
+                assert_eq!(w.buffered_frames(), FRAMES, "{what}");
+                let lost = 2 - w.total_episodes();
+                assert_eq!(e.contains(&format!(" {lost} of those are lost")), lost > 0);
+                if lost > 0 {
+                    // the numbers of the held take are for episode 2
+                    lost_some += 1;
+                    w.discard_buffered();
+                    film(&mut w);
+                }
+                w.save_episode("new").unwrap();
+            }
+        }
+        let n = w.total_episodes();
+        die(w);
+        let power = base.join(format!("{at:03}-power"));
+        disk.borrow().restore(&power);
+        for dir in [&root, &power] {
+            check_reads(dir, n..=n, what);
+            let r = DatasetReader::open(dir).unwrap();
+            assert_eq!(r.info().total_episodes as usize, n, "{what}");
+        }
+    }
+    hook::clear();
+    assert!(lost_some > 0);
+}
+
+/// While an edit is at work nothing else gets at the dataset, not even the
+/// tags, which it has already read.
+#[test]
+fn nothing_gets_between_an_edit_and_its_swap() {
+    let base = tmpdir("between");
+    let root = base.join("set");
+    let mut w = DatasetWriter::create(&root, spec()).unwrap();
+    for _ in 0..3 {
+        record(&mut w);
+    }
+    w.finalize().unwrap();
+    let tags = BTreeMap::from([(1, vec!["good".to_string()])]);
+    let tried = Rc::new(Cell::new(0));
+    let (n, at, new) = (tried.clone(), root.clone(), tags.clone());
+    hook::seen(move |event| {
+        // (between the two renames there is no folder of that name)
+        if !at.exists() {
+            return;
+        }
+        n.set(n.get() + 1);
+        let refused = [
+            DatasetWriter::append(&at, spec()).err(),
+            DatasetWriter::create(&at, spec()).err(),
+            crate::edit::delete_episodes(&at, &[0]).err(),
+            crate::edit::split_episode(&at, 0, 1).err(),
+            crate::edit::merge_episodes(&at, 0, 1).err(),
+        ];
+        for e in refused {
+            assert!(matches!(e, Some(Error::Busy(_))), "{event:?}: {e:?}");
+        }
+        if at.with_file_name("set.caliper-edit-tmp").exists() {
+            let e = crate::edit::write_tags(&at, &new).unwrap_err();
+            assert!(matches!(e, Error::Busy(_)), "{event:?}: {e}");
+        }
+    });
+    crate::edit::delete_episodes(&root, &[2]).unwrap();
+    hook::clear();
+    assert!(tried.get() > 20);
+    crate::edit::write_tags(&root, &tags).unwrap();
+    // A recorder is no edit: takes are tagged while it goes on.
+    let w = DatasetWriter::append(&root, spec()).unwrap();
+    crate::edit::write_tags(&root, &BTreeMap::new()).unwrap();
+    crate::edit::write_tags(&root, &tags).unwrap();
+    assert_eq!(crate::edit::read_tags(&root).unwrap(), tags);
+    let e = crate::edit::delete_episodes(&root, &[0]).unwrap_err();
+    assert!(matches!(e, Error::Busy(_)), "{e}");
+    drop(w);
+    crate::edit::delete_episodes(&root, &[0]).unwrap();
 }
 
 /// An edit swaps a whole folder; a power cut at any moment leaves the dataset

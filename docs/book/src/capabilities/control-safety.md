@@ -111,15 +111,20 @@ used for imitation-learning data — in two versions:
   the last episodes in a power cut.) The cost is one data file per episode
   (still standard v3.0, addressed by `data/chunk_index` + `data/file_index`), a
   rewrite of the session's episode table per commit, which grows with the
-  episode count, and some ten disk flushes: fine for live takes, slow for
+  episode count, and a dozen disk flushes (about 45 ms per episode on a
+  laptop SSD): fine for live takes, slow for
   thousands of generated ones, so bulk generators pass
   `RecorderV3(..., commit_every_episode=False)` and get the packed layout at
   `close()`. In Rust it is opt-in: `DatasetWriter::set_commit_every_episode(true)`. A writer refuses a
   folder whose `meta/` or `data/` already holds files, so a crashed recording
   is never overwritten; `DatasetWriter::append` (Rust) goes on with it, or with
   a dataset LeRobot recorded, after checking that fps, robot type, joints and
-  cameras are the same. Within an episode, timestamps must strictly increase
-  (as stored, in float32).
+  cameras are the same. When a save fails (a full disk), the episode is either
+  not in the dataset, with its frames still held to save again, or it is in and
+  only the counts are missing, which `publish` finishes; the error says which.
+  Recording into a dataset and editing it exclude each other, in whatever
+  Caliper program either happens (LeRobot's own tools do not know of this lock).
+  Within an episode, timestamps must strictly increase (as stored, in float32).
 - **legacy v2.1** (`caliper-hal`, feature `dataset`): kept for older toolchains
   (`--format v21`, `RecorderV21` / `DatasetReader`); lerobot >= 0.4 needs its
   official v2.1→v3.0 converter to load these. (Until 0.3.0 the learning

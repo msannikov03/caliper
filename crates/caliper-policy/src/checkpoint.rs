@@ -535,6 +535,10 @@ fn camera(input: &str, width: u32, height: u32, renames: &BTreeMap<String, Strin
 /// Marks the inputs that had no picture in training. A fine-tuned policy keeps all of its base
 /// model's inputs (SmolVLA's camera1 to camera3), however many cameras its own data had.
 fn mark_empty(cameras: &mut [CameraInput], pictures: &BTreeSet<String>, kind: &str) {
+    // these stop with an error when one is missing, in training too: they had them all
+    if ["act", "diffusion", "vqbet", "tdmpc", "multi_task_dit"].contains(&kind) {
+        return;
+    }
     // these go on without a picture (`prepare_images` and the like in LeRobot 0.7.1)
     let does_without = ["smolvla", "pi0", "pi05", "pi0_fast", "xvla"].contains(&kind);
     // the training numbers have the names of before or after the renaming, by LeRobot's version
@@ -901,6 +905,8 @@ mod tests {
 
         // an ACT stops with an error when one is missing, so it had them all
         f.at(CONFIG)["type"] = json!("act");
+        assert!(f.open().cameras.iter().all(|cam| !cam.empty));
+        f.pictures(&["camera1"]);
         assert!(f.open().cameras.iter().all(|cam| !cam.empty));
     }
 

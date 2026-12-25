@@ -194,6 +194,8 @@ fn camera_dto(c: CameraInfo) -> CameraDto {
 pub(crate) struct ArmFacts {
     pub(crate) calibration: Value,
     pub(crate) settings: Value,
+    /// The leader's calibration and settings, if one is connected.
+    pub(crate) leader: Option<Value>,
 }
 
 /// The arm as a dataset is told of it. Reads the servos' settings; the arm goes
@@ -203,6 +205,7 @@ pub(crate) fn arm_facts(b: &mut FeetechBackend) -> Result<ArmFacts, String> {
     Ok(ArmFacts {
         calibration: serde_json::from_str(&calibration).map_err(|e| e.to_string())?,
         settings: json!(b.read_settings().map_err(|e| e.to_string())?),
+        leader: None,
     })
 }
 
@@ -444,6 +447,12 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         );
         ids.insert(c.name.clone(), json!(c.id));
     }
+    let mut notes = json!({"servos": facts.settings, "cameraIds": ids});
+    if let Some(leader) = facts.leader {
+        // only written down: another leader does not make another dataset, the
+        // actions are this arm's either way
+        notes["leader"] = leader;
+    }
     let recorder = Recorder::open(Config {
         root: req.root,
         fps: req.fps,
@@ -451,7 +460,7 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         joints: SO101_MOTORS.iter().map(|m| format!("{m}.pos")).collect(),
         cameras,
         same: json!({"calibration": facts.calibration, "cameras": seen}),
-        notes: json!({"servos": facts.settings, "cameraIds": ids}),
+        notes,
         limits: Limits::default(),
     })
     .map_err(|e| e.to_string())?;

@@ -38,10 +38,12 @@ use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
 mod calib_files;
+mod follow;
 mod hw;
 mod hw_link;
 // wired into the session thread in PR5's hw_link step
 mod jog;
+mod leader;
 mod live;
 mod policy;
 mod rec;
@@ -70,6 +72,13 @@ struct AppState {
     /// The virtual SO-101 and its calibration, made on first connect and kept, so
     /// it is the same arm across reconnects.
     hw_virtual: crate::hw_link::VirtualCache,
+    /// The leader arm the connected arm follows, if one is connected. See
+    /// [`leader`].
+    hw_leader: Mutex<Option<leader::Leader>>,
+    /// The virtual leader, made on first connect and kept.
+    hw_virtual_leader: Mutex<Option<leader::VirtualLeader>>,
+    /// Held for the length of a leader's connect: they come one at a time.
+    hw_leader_gate: Mutex<()>,
     /// Held for the length of a connect, so connects come one at a time without
     /// holding `hw` (which Stop and quitting need) while a port opens.
     hw_gate: Mutex<()>,
@@ -4810,6 +4819,10 @@ pub fn run() {
             hw::hw_check_end,
             hw::hw_hand,
             hw::hw_let_go,
+            hw::hw_leader_files,
+            hw::hw_leader_connect,
+            hw::hw_leader_disconnect,
+            hw::hw_follow,
             rec::rec_cameras,
             rec::rec_camera_start,
             rec::rec_camera_stop,

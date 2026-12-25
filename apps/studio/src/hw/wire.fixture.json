@@ -44,6 +44,7 @@
     "holding": false,
     "jog": null,
     "keepsHold": true,
+    "leader": null,
     "link": "calibrating",
     "motors": [
       {
@@ -226,6 +227,7 @@
       "target": null
     },
     "keepsHold": true,
+    "leader": null,
     "link": "arm",
     "motors": [
       {
@@ -346,6 +348,148 @@
     "reason": "error: elbow_flex (id 3) did not answer",
     "sessionId": 7
   },
+  "followReq": {
+    "gripDeg": 10,
+    "hold": 6,
+    "sessionId": 7,
+    "speedDeg": 120
+  },
+  "following": {
+    "calib": null,
+    "check": null,
+    "enabled": true,
+    "estopped": false,
+    "file": "/c/arm.json",
+    "frames": [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "holding": true,
+    "jog": {
+      "held": true,
+      "joint": null,
+      "latched": null,
+      "run": null,
+      "speedDeg": 30.0,
+      "target": null
+    },
+    "keepsHold": true,
+    "leader": {
+      "ended": null,
+      "follow": {
+        "joint": 2,
+        "matched": false,
+        "toGoDeg": 34.2
+      },
+      "port": "virtual-leader",
+      "problem": null,
+      "readHz": 99.0
+    },
+    "link": "arm",
+    "motors": [
+      {
+        "alarms": [],
+        "id": 1,
+        "load": -120,
+        "name": "shoulder_pan",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 2,
+        "load": -120,
+        "name": "shoulder_lift",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [
+          "overload"
+        ],
+        "id": 3,
+        "load": -120,
+        "name": "elbow_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 4,
+        "load": -120,
+        "name": "wrist_flex",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 5,
+        "load": -120,
+        "name": "wrist_roll",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": true,
+        "voltage": 7.4
+      },
+      {
+        "alarms": [],
+        "id": 6,
+        "load": -120,
+        "name": "gripper",
+        "position": 2047,
+        "temperatureC": 31,
+        "torqueOn": null,
+        "voltage": 7.4
+      }
+    ],
+    "notice": null,
+    "q": [
+      0.1,
+      -0.2,
+      0.3,
+      -0.4,
+      0.5,
+      0.6
+    ],
+    "qd": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "readErrors": 1,
+    "readHz": 99.5,
+    "sessionId": 7,
+    "t": 0.03,
+    "tick": 3,
+    "unsaved": false
+  },
   "handReq": {
     "sessionId": 7,
     "slot": 2,
@@ -360,6 +504,16 @@
   "jogSpeedReq": {
     "degPerS": 45,
     "sessionId": 7
+  },
+  "leaderConnectReq": {
+    "calibration": "/c/leader.json",
+    "port": "/dev/ttyACM1"
+  },
+  "leaderFiles": {
+    "files": [
+      "/c/leader.json"
+    ],
+    "folder": "/c"
   },
   "moveReq": {
     "hold": 4,
@@ -414,6 +568,7 @@
       }
     },
     "keepsHold": true,
+    "leader": null,
     "link": "arm",
     "motors": [
       {
@@ -667,6 +822,7 @@
       "target": null
     },
     "keepsHold": true,
+    "leader": null,
     "link": "arm",
     "motors": [
       {
@@ -792,6 +948,7 @@
       "target": null
     },
     "keepsHold": true,
+    "leader": null,
     "link": "arm",
     "motors": [
       {
@@ -891,6 +1048,7 @@
     "holding": false,
     "jog": null,
     "keepsHold": true,
+    "leader": null,
     "link": "uncalibrated",
     "motors": [
       {

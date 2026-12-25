@@ -3118,13 +3118,15 @@ mod tests {
         });
         let id = id.expect("a take begins");
         for k in 0..80 {
+            tick(&mut l, 1);
+            // (right after the arm is read: a machine may stop between any two)
             if k % 10 == 0 {
                 run_policy(&mut l, 2).unwrap();
             }
-            on(&mut l);
             if k > 40 {
                 asker.turn(); // it has thought
             }
+            std::thread::sleep(std::time::Duration::from_millis(8));
         }
         recorder.stop().unwrap();
         recorder.keep(id, true).unwrap();

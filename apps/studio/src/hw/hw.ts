@@ -195,6 +195,9 @@ export interface HwRunReport {
   truncated: boolean;
   /** the joints the run drove; the others were held where they were */
   drive: boolean[];
+  /** the gripper (0-based), if it stopped on something: its gap is its
+   *  squeeze, no lag (absent = none) */
+  gripped?: number | null;
   /** per joint, over every row */
   joints: HwJointError[];
   series: HwRunSeries;

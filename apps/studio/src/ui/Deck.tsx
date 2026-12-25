@@ -41,6 +41,7 @@ import { graphProgramFor } from "../graph/program";
 import { EpisodeChart } from "../data/EpisodeChart";
 import { seriesColor } from "../data/episodes";
 import { holdToRun } from "../hw/holdToRun";
+import { GripSlider } from "./GripSlider";
 import { Icon } from "./icons";
 import {
   STEPS,
@@ -766,11 +767,12 @@ function PlanReport() {
 
 const deg = (rad: number) => ((rad * 180) / Math.PI).toFixed(2);
 
-/** The joint a run's report opens on: the one that lagged most. */
+/** The joint a run's report opens on: the one that lagged most. Not a gripper
+ *  that held something: it was to be short of its goal. */
 export function worstJoint(r: HwRunReport): number {
-  let at = 0;
+  let at = r.gripped === 0 ? 1 : 0;
   r.joints.forEach((j, i) => {
-    if (j.max > r.joints[at].max) at = i;
+    if (i !== r.gripped && j.max > r.joints[at].max) at = i;
   });
   return at;
 }
@@ -915,6 +917,7 @@ function RunDetail({
                 >
                   {robot.jointNames[i] ?? `joint ${i + 1}`}
                   {r.drive[i] === false && " · held"}
+                  {r.gripped === i && " · gripping"}
                 </button>
               </td>
               <td className="mono">{deg(j.max)}°</td>
@@ -1070,6 +1073,7 @@ function RunBar() {
       {/* the run's speed, here too: going to Jog for it would drop the plan */}
       {/* no tooltip: it covered the estimate the slider changes (the note says what the speed is) */}
       <JogSpeed title="" />
+      {hwRunPlan?.drive[GRIPPER] && <GripSlider />}
       <div
         className="run-track"
         role="progressbar"

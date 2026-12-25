@@ -11,12 +11,12 @@
 //! - **Distances are the goals'**, not the readings': a loaded joint rests a few
 //!   degrees below its goal and would never count as there. How far a reading
 //!   may be from its goal is the lag latch's business.
-//! - **The gripper closes on things**; that is what demonstrations are for. Its
-//!   goal is never more than the grip lead past where it was measured, in the
-//!   closing direction: the squeeze is bounded, and the servo is not driven into
-//!   its overload alarm. Opening is not limited by this.
+//! - **The gripper closes on things**; that is what demonstrations are for: see
+//!   [`grip`](crate::grip).
 
 use std::collections::VecDeque;
+
+use crate::grip::{Grip, Hand};
 
 /// Every joint within this of the leader's pose: matched, rad (5°).
 pub const MATCH_TOL: f64 = 5.0 * std::f64::consts::PI / 180.0;
@@ -25,14 +25,6 @@ pub const MATCH_TOL: f64 = 5.0 * std::f64::consts::PI / 180.0;
 /// what its goal moved in this time, on top of the jog's limit: 18° at 120°/s.
 /// A guess until a real arm is measured.
 pub const LAG_S: f64 = 0.15;
-
-/// A gripper that moved less than this in [`STOPPED_S`] is stopped by something,
-/// rad (0.5°: the slowest jog speed covers more).
-const STOPPED: f64 = 0.5 * std::f64::consts::PI / 180.0;
-
-/// s: a servo as late as [`LAG_S`] has not begun to move before that, and has
-/// moved by then.
-const STOPPED_S: f64 = 2.0 * LAG_S;
 
 /// How a hold follows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +35,15 @@ pub struct FollowParams {
     pub gripper: usize,
     /// How far past the measured gripper its goal may be when closing, rad.
     pub grip: f64,
+}
+
+impl FollowParams {
+    pub fn grip(&self) -> Grip {
+        Grip {
+            joint: self.gripper,
+            lead: self.grip,
+        }
+    }
 }
 
 /// A leader's pose, as this arm's joint angles, rad.
@@ -70,8 +71,7 @@ pub struct Follow {
     pub params: FollowParams,
     /// `None` before the first step.
     pub state: Option<FollowState>,
-    /// Where the gripper has been for how long, rad and s.
-    rests: (f64, f64),
+    hand: Hand,
 }
 
 impl Follow {
@@ -79,7 +79,7 @@ impl Follow {
         Self {
             params,
             state: None,
-            rests: (f64::INFINITY, 0.0),
+            hand: Hand::default(),
         }
     }
 
@@ -97,29 +97,21 @@ impl Follow {
         last: &[f64],
         measured: &[f64],
     ) -> Vec<f64> {
-        let FollowParams {
-            speed,
-            gripper,
-            grip,
-        } = self.params;
-        self.rests = if (measured[gripper] - self.rests.0).abs() > STOPPED {
-            (measured[gripper], 0.0)
-        } else {
-            (self.rests.0, self.rests.1 + dt)
-        };
-        // as far closed as the gripper may be sent now
-        let bound = measured[gripper] - grip;
-        // stopped by something, its goal as far past it as it may be: it is as
-        // near the leader as it gets, and does not keep the arm from following
-        let gripping = lead.aim[gripper] < bound
-            && (last[gripper] - bound).abs() < STOPPED
-            && self.rests.1 >= STOPPED_S;
+        let FollowParams { speed, gripper, .. } = self.params;
+        let hold = self.hand.step(
+            self.params.grip(),
+            dt,
+            lead.aim[gripper],
+            last[gripper],
+            measured[gripper],
+        );
         let (joint, to_go) = lead
             .aim
             .iter()
             .zip(last)
             .enumerate()
-            .filter(|&(j, _)| !(j == gripper && gripping))
+            // (stopped by something, it does not keep the arm from following)
+            .filter(|&(j, _)| !(j == gripper && self.hand.stopped()))
             .map(|(j, (a, l))| (j, (a - l).abs()))
             .fold((0, 0.0), |far, x| if x.1 > far.1 { x } else { far });
         let matched = self.matched() || to_go <= MATCH_TOL;
@@ -136,11 +128,7 @@ impl Follow {
             };
         (0..last.len())
             .map(|j| {
-                let to = if j == gripper {
-                    lead.aim[j].max(bound)
-                } else {
-                    lead.aim[j]
-                };
+                let to = if j == gripper { hold } else { lead.aim[j] };
                 last[j] + (to - last[j]).clamp(-reach, reach)
             })
             .collect()

@@ -14,6 +14,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useStore } from "../store";
 import { _resetHw, endHwNow, hwCanJog, hwMoveBlocked } from "./hwSlice";
 import { hwInfoFromConnect, VIRTUAL_PORT, type HwInfo } from "./hw";
+import { leaderSlice } from "./leaderSlice";
 import { FOLLOW_GRIP, FOLLOW_SPEED, FOLLOWING, VIRTUAL_LEADER, type HwLeader } from "./leader";
 import wire from "./wire.fixture.json";
 
@@ -89,6 +90,29 @@ describe("Follow", () => {
     const n = sent("hw_follow").length;
     await later(500);
     expect(sent("hw_follow")).toHaveLength(n);
+  });
+
+  it("the grip is remembered, for following and runs alike", () => {
+    const kept: Record<string, string | null> = {};
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => kept[k] ?? null,
+      setItem: (k: string, v: string) => void (kept[k] = v),
+    });
+    try {
+      S().hwSetFollowGrip(12);
+      expect(kept).toEqual({ "caliper.hw.grip": "12" });
+      const next = () => leaderSlice(vi.fn(), S as never, { remembered: (k: string) => kept[k] ?? null } as never);
+      expect(next().hwFollowGrip).toBe(12);
+      // what is there is off the slider, or no number
+      kept["caliper.hw.grip"] = "400";
+      expect(next().hwFollowGrip).toBe(FOLLOW_GRIP.max);
+      kept["caliper.hw.grip"] = "tight";
+      expect(next().hwFollowGrip).toBe(FOLLOW_GRIP.default);
+      delete kept["caliper.hw.grip"];
+      expect(next().hwFollowGrip).toBe(FOLLOW_GRIP.default);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("over in the session, is off and stays off; refused, says why", async () => {

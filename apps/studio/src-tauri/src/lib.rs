@@ -39,6 +39,7 @@ use tauri::Manager;
 
 mod calib_files;
 mod follow;
+mod grip;
 mod hw;
 mod hw_link;
 // wired into the session thread in PR5's hw_link step

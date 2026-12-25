@@ -807,7 +807,7 @@ describe("a plan run on the arm", () => {
     expect(view().state).toBe("ready");
     expect(useStore.getState().hwRunPlan!.seen).toBe(true);
     expect(await useStore.getState().hwRunPress(5)).toBe(true);
-    expect(invoked("hw_run")[0][1]).toEqual({ sessionId: 7, hold: 5, id: load.id });
+    expect(invoked("hw_run")[0][1]).toEqual({ sessionId: 7, hold: 5, id: load.id, gripDeg: 5 });
     // the preview goes where the plan goes; the 3D arm stays the reading
     useStore.getState().seek(0.04);
     s = useStore.getState();

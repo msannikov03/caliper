@@ -52,6 +52,8 @@ pub struct RunReportDto {
     pub truncated: bool,
     /// The joints the run drove; the others were held where they were.
     pub drive: Vec<bool>,
+    /// The gripper (0-based), if it stopped on something: its gap is its squeeze.
+    pub gripped: Option<usize>,
     /// Per joint, over every row.
     pub joints: Vec<JointError>,
     pub series: Series,
@@ -132,6 +134,7 @@ pub fn report(id: u64, log: &RunLog, points: usize) -> RunReportDto {
         held: log.held.last().copied().unwrap_or(0.0),
         truncated: log.truncated,
         drive: log.drive.clone(),
+        gripped: log.gripped,
         joints,
         series,
     }
@@ -216,6 +219,7 @@ mod tests {
             measured: vec![0.0, 1.0, 0.2, 1.0, 1.0, 1.0, 0.7, 1.0],
             truncated: false,
             drive: vec![true, false],
+            gripped: None,
         }
     }
 
@@ -251,6 +255,7 @@ mod tests {
             measured: vec![0.0; rows],
             truncated: true,
             drive: vec![true],
+            gripped: None,
         };
         l.measured[7_777] = -0.2;
         let r = report(4, &l, 2_000);

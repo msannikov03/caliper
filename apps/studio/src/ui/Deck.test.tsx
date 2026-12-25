@@ -592,6 +592,9 @@ describe("jogging a real arm (hold-to-run)", () => {
   });
 });
 
+/** what a plan drives: the arm, its gripper left alone */
+const ARM_ONLY = [true, true, true, true, true, false];
+
 describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
   const press = vi.fn(async () => true);
   const release = vi.fn();
@@ -618,7 +621,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
       traj: T,
       hwJogSpeed: 30,
       hw: arm(run()),
-      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null },
+      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY },
       hwRunPress: press,
       hwJogRelease: release,
       planMoveJ: vi.fn(),
@@ -634,6 +637,23 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     act(() => {
       el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }));
     });
+
+  it("Grip is there for a plan that drives the gripper, and only then", () => {
+    const slider = () => host.querySelector<HTMLInputElement>('input[aria-label="grip, degrees"]');
+    const set = vi.fn();
+    Object.assign(S, { hwFollowGrip: 5, hwSetFollowGrip: set });
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
+    render();
+    expect(slider()).toBeNull();
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY.map(() => true) };
+    render();
+    expect(slider()!.value).toBe("5");
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider()!, "12");
+      slider()!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(set).toHaveBeenCalledWith(12);
+  });
 
   it("ready: how long it takes at the jog speed; held, Run presses for the plan; let go, released", () => {
     render();
@@ -678,18 +698,18 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
   });
 
   it("checking, refused (why), or dropped by the arm: Run is off", () => {
-    S.hwRunPlan = { id: 3, traj: T, status: "checking", why: null, seen: false, refusal: null };
+    S.hwRunPlan = { id: 3, traj: T, status: "checking", why: null, seen: false, refusal: null, drive: ARM_ONLY };
     render();
     expect(note()).toMatch(/checking its path/);
     expect(runBtn().disabled).toBe(true);
     const why = "the arm reads as touching itself where the plan starts (a and b): jog it clear, then plan again";
-    S.hwRunPlan = { id: 3, traj: T, status: "refused", why, seen: false, refusal: null };
+    S.hwRunPlan = { id: 3, traj: T, status: "refused", why, seen: false, refusal: null, drive: ARM_ONLY };
     render();
     expect(note()).toBe(why);
     expect(host.querySelector(".run-note.bad")).not.toBeNull();
     expect(runBtn().disabled).toBe(true);
     // ready here, but the arm holds another plan (or none): not this one to run
-    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     S.hw = arm(run({ id: 4 }));
     render();
     expect(note()).toMatch(/no longer on the arm/);
@@ -698,7 +718,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
 
   it("a press refused says why in the bar, Run still there to try again", () => {
     const why = "the arm left the plan's path (joint 1 is 3.0° off): plan again";
-    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: why };
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: why, drive: ARM_ONLY };
     render();
     expect(note()).toBe(why);
     expect(host.querySelector(".run-note.bad")).not.toBeNull();
@@ -750,7 +770,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     const start = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
     const G = { ...T, kind: "graph", q: [start, start.map((v) => v + 0.1)] };
     Object.assign(S, { traj: G, hwMovePress: move });
-    S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: null };
+    S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     const off = "the arm is not at the plan's start (joint 2 is 13.0° off it): plan from where it is";
     S.hw = arm(run({ t: 0, off }));
     render();
@@ -774,7 +794,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(note()).toMatch(/joint 6 is 9.0° off it\): move the gripper to the program's start in Jog/);
     expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
     // a Motion plan (made from where the arm is): no button either
-    S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "ready", why: null, seen: true, refusal: null };
+    S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     S.traj = (S.hwRunPlan as { traj: unknown }).traj;
     S.hw = arm(run({ t: 0, off }));
     render();
@@ -787,18 +807,18 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     Object.assign(S, { traj: G, hwMovePress: vi.fn() });
     // a press refused off its start (a race: Run is off while it is): not "plan"
     const off = "the arm is not at the plan's start (joint 3 is 4.0° off it): plan from where it is";
-    S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: off };
+    S.hwRunPlan = { id: 3, traj: G, status: "ready", why: null, seen: true, refusal: off, drive: ARM_ONLY };
     render();
     expect(note()).toBe("the arm is not at the plan's start (joint 3 is 4.0° off it): go to its start first");
     // the session refused it at load: its start past a soft limit
     const past = "joint 2 reads -106.0°, past its soft limit at -103.1°: jog it inward (or Go to a pose), then plan again";
-    S.hwRunPlan = { id: 3, traj: G, status: "refused", why: past, seen: false, refusal: null };
+    S.hwRunPlan = { id: 3, traj: G, status: "refused", why: past, seen: false, refusal: null, drive: ARM_ONLY };
     render();
     expect(note()).toBe(
       "the program starts joint 2 at -106.0°, past its soft limit at -103.1°: set its start inside it in Graph, then run the graph again",
     );
     // a Motion plan: the session's words as they are
-    S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "refused", why: past, seen: false, refusal: null };
+    S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "refused", why: past, seen: false, refusal: null, drive: ARM_ONLY };
     S.traj = (S.hwRunPlan as { traj: unknown }).traj;
     render();
     expect(note()).toBe(past);
@@ -893,7 +913,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     S.hwRunPlan = null;
     render();
     expect(bar()).toBeNull();
-    S.hwRunPlan = { id: 3, traj: { ...T }, status: "ready", why: null, seen: true, refusal: null };
+    S.hwRunPlan = { id: 3, traj: { ...T }, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     render();
     expect(bar()).toBeNull();
   });
@@ -946,7 +966,7 @@ describe("the last run's report (what the arm did while Run was held)", () => {
       hwJogSpeed: 30,
       hwBusy: false,
       hw: arm(3),
-      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null },
+      hwRunPlan: { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY },
       hwRunReport: R(),
       hwRunExport: save,
       hwRunPress: vi.fn(async () => true),
@@ -1102,7 +1122,7 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     render();
     expect(host.querySelector(".report-saved")).toBeNull();
     S.hwRunSaved = null;
-    S.hwRunPlan = { id: 4, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hwRunPlan = { id: 4, traj: T, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     S.hw = arm(4);
     render();
     expect(worst()).not.toBeNull();
@@ -1110,7 +1130,7 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(button("Export…").title).toMatch(/no longer on the arm/);
     // busy: off too
     S.hwBusy = true;
-    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null };
+    S.hwRunPlan = { id: 3, traj: T, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     S.hw = arm(3);
     render();
     expect(button("Export…").disabled).toBe(true);
@@ -1147,6 +1167,20 @@ describe("the last run's report (what the arm did while Run was held)", () => {
     expect(host.querySelector(".run-chart-key")?.textContent).toBe(
       `sentread · ${SO101_JOINTS[2]}, ° over the time held, s · dashed: its largest gap`,
     );
+  });
+
+  it("a gripper that held something is no worst joint, and the table says it gripped", () => {
+    const joints = [0.3, 1.2, 0.8, 0.1, 0.2, 5].map((max) => ({ max, rms: 0, atHeld: 0, atT: 0 }));
+    expect(worstJoint(R({ joints }) as never)).toBe(5);
+    expect(worstJoint(R({ joints, gripped: 5 }) as never)).toBe(1);
+    // nor when the first joint is the one left out
+    expect(worstJoint(R({ joints: [...joints].reverse(), gripped: 0 }) as never)).toBe(4);
+    S.hwRunReport = R({ joints, gripped: 5, drive: [true, true, true, true, true, true] });
+    render();
+    expect(worst()).toContain(SO101_JOINTS[1]);
+    act(() => button("Details").click());
+    expect(rows()[5]).toContain("gripping");
+    expect(rows()[1]).not.toContain("gripping");
   });
 
   it("the worst joint is the one with the largest max", () => {

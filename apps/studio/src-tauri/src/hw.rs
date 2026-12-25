@@ -434,10 +434,13 @@ pub(crate) enum HwRequest {
         out: LogOut,
     },
     /// Hold-to-run along the plan loaded as `id`, while presses of `hold` keep
-    /// coming. Released by [`JogRelease`](Self::JogRelease).
+    /// coming. A plan that drives the gripper may close it on things, at most
+    /// `grip_deg` (degrees) past where it is; a press may change it. Released by
+    /// [`JogRelease`](Self::JogRelease).
     Run {
         hold: u64,
         id: u64,
+        grip_deg: f64,
     },
     /// The leader arm to follow from now on (`None`: none). Nothing moves; a
     /// following under way ends.
@@ -1779,10 +1782,11 @@ pub async fn hw_run(
     session_id: u64,
     hold: u64,
     id: u64,
+    grip_deg: f64,
     app: tauri::AppHandle,
 ) -> Result<bool, String> {
     blocking(app, move |st| {
-        let r = ask(st, Some(session_id), HwRequest::Run { hold, id });
+        let r = ask(st, Some(session_id), HwRequest::Run { hold, id, grip_deg });
         match r {
             Ok(_) => Ok(true),
             Err(e) if e == crate::hw_link::HOLD_OVER => Ok(false),
@@ -2474,7 +2478,16 @@ mod tests {
         );
         let near = 1.5f64.to_radians();
         run_load_on(&state, sid, 3, plan(&|_| q0[5] + near), 0.02, drive).unwrap();
-        ask(&state, Some(sid), HwRequest::Run { hold: 1, id: 3 }).unwrap();
+        ask(
+            &state,
+            Some(sid),
+            HwRequest::Run {
+                hold: 1,
+                id: 3,
+                grip_deg: 5.0,
+            },
+        )
+        .unwrap();
         ask(&state, Some(sid), HwRequest::JogRelease { hold: 1 }).unwrap();
         disconnect(&state).unwrap();
     }
@@ -2542,10 +2555,27 @@ mod tests {
         // is held again, as the UI's next press would
         let mut hold = 1;
         for _ in 0..125 {
-            if let Err(e) = ask(&state, Some(sid), HwRequest::Run { hold, id: 7 }) {
+            if let Err(e) = ask(
+                &state,
+                Some(sid),
+                HwRequest::Run {
+                    hold,
+                    id: 7,
+                    grip_deg: 5.0,
+                },
+            ) {
                 assert_eq!(e, "that hold is over");
                 hold += 1;
-                ask(&state, Some(sid), HwRequest::Run { hold, id: 7 }).unwrap();
+                ask(
+                    &state,
+                    Some(sid),
+                    HwRequest::Run {
+                        hold,
+                        id: 7,
+                        grip_deg: 5.0,
+                    },
+                )
+                .unwrap();
             }
             std::thread::sleep(Duration::from_millis(40));
             if out.states.lock().unwrap().last().is_some_and(at_end) {
@@ -3365,7 +3395,7 @@ mod tests {
             "dt": 0.02,
             "drive": [true, true, true, true, true, false],
         });
-        let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2 });
+        let run_req = serde_json::json!({ "sessionId": 7, "hold": 5, "id": 2, "gripDeg": 5 });
         // what the UI's connectLeader and hwFollowPress send, as their tests check
         let leader_connect_req =
             serde_json::json!({ "port": "/dev/ttyACM1", "calibration": "/c/leader.json" });
@@ -3385,6 +3415,7 @@ mod tests {
             measured: vec![0.0, 1.0, 0.25, 1.0],
             truncated: false,
             drive: vec![true, false],
+            gripped: None,
         };
         let run_report = crate::run_report::report(2, &run_log, REPORT_POINTS);
         let run_export_req =

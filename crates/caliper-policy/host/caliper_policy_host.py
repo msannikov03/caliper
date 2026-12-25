@@ -161,6 +161,11 @@ def pick_device(asked):
     return asked
 
 
+# These leave a missing picture out, or fill it in and mask it (`prepare_images` and the like, the same
+# in LeRobot 0.4.4 and 0.7.1). A fine-tuned one often has inputs that had no camera in training either.
+GO_WITHOUT = {"smolvla", "pi0", "pi05", "pi0_fast", "xvla"}
+
+
 class Runner:
     """A policy with its processors, asked for whole chunks."""
 
@@ -259,8 +264,10 @@ class Runner:
             batch[key] = pixels.permute(2, 0, 1).contiguous().to(torch.float32).div(255).unsqueeze(0)
         # (LeRobot fills an "empty camera" itself.)
         missing = [k for k in self.cameras if k not in batch and "empty_camera" not in k]
-        if missing:
+        if missing and self.config.type not in GO_WITHOUT:
             raise Refused(f"the policy also needs the picture {', '.join(missing)}")
+        if self.cameras and not message["images"]:
+            raise Refused(f"the policy needs at least one picture of {', '.join(self.cameras)}")
         batch["task"] = str(message.get("task") or "")
         batch["robot_type"] = ""
         return batch

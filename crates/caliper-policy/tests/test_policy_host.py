@@ -80,7 +80,9 @@ def save(config, directory, processors=None):
     pre.save_pretrained(directory)
     post.save_pretrained(directory)
     # As training leaves it: the name of the ImageNet weights, and a device this machine may not have.
-    edit(directory / "config.json", device="cuda", pretrained_backbone_weights="ResNet18_Weights.IMAGENET1K_V1")
+    edit(directory / "config.json", device="cuda")
+    if hasattr(config, "pretrained_backbone_weights"):
+        edit(directory / "config.json", pretrained_backbone_weights="ResNet18_Weights.IMAGENET1K_V1")
     return directory
 
 
@@ -298,6 +300,15 @@ def test_actions_relative_to_the_state_are_turned_back(tmp_path):
     np.testing.assert_allclose(rows, plain + added, atol=1e-3)
 
 
+def test_quantiles_too(tmp_path):
+    modes = dict.fromkeys(["VISUAL", "STATE", "ACTION"], NormalizationMode.QUANTILES)
+    modes["VISUAL"] = NormalizationMode.IDENTITY
+    save(act_config(normalization_mapping=modes), tmp_path)
+    own = lerobots_own(tmp_path, [observation(2)] * 8)
+    rows, _ = host.Runner(tmp_path, "cpu").answer(message(observation(2)))
+    np.testing.assert_allclose(rows[:8], own, atol=1e-3)
+
+
 def test_a_postprocessor_that_cannot_take_a_chunk_gets_row_by_row(act):
     want = host.Runner(act, "cpu").answer(message(observation(1)))[0]
 
@@ -343,6 +354,84 @@ def test_diffusion_from_one_observation(tmp_path):
         rows, _ = runner.answer(message(observations[first]))
         assert np.shape(rows) == (6, 6)
         np.testing.assert_allclose(rows, own[first : first + 6], atol=1e-3)
+
+
+def smolvla_config(home, cameras):
+    """SmolVLA around a language model of a few thousand numbers, with a tokenizer of a few words. All
+    of it is made here: nothing comes from the Hub."""
+    transformers = pytest.importorskip("transformers")
+    from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    special = ["<pad>", "<unk>", "<bos>", "<eos>", "<image>", "<fake_token_around_image>", "<global-img>"]
+    words = {w: n for n, w in enumerate([*special, "<end_of_utterance>", "pick", "place", "\n"])}
+    tokenizer = Tokenizer(models.WordLevel(words, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split("\n", "isolated")
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, pad_token="<pad>", unk_token="<unk>", bos_token="<bos>", eos_token="<eos>",
+        extra_special_tokens={
+            "image_token": "<image>", "fake_image_token": "<fake_token_around_image>",
+            "global_image_token": "<global-img>", "end_of_utterance_token": "<end_of_utterance>",
+        },
+    )  # fmt: skip
+    text = {"model_type": "llama", "hidden_size": 64, "intermediate_size": 64, "num_hidden_layers": 2}
+    text |= {"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "vocab_size": len(words)}
+    text |= {"pad_token_id": 0, "bos_token_id": 2, "eos_token_id": 3}
+    eyes = {"hidden_size": 32, "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2}
+    eyes |= {"image_size": 64, "patch_size": 16}
+    transformers.SmolVLMConfig(
+        text_config=text, vision_config=eyes, scale_factor=2, image_token_id=4, pad_token_id=0
+    ).save_pretrained(home)
+    transformers.SmolVLMProcessor(
+        transformers.SmolVLMImageProcessor(), tokenizer, transformers.SmolVLMVideoProcessor(), image_seq_len=4
+    ).save_pretrained(home)
+    return SmolVLAConfig(
+        **features(cameras), chunk_size=12, n_action_steps=8, device="cpu", num_steps=2, num_vlm_layers=2,
+        resize_imgs_with_padding=(64, 64), vlm_model_name=str(home), load_vlm_weights=False,
+    )  # fmt: skip
+
+
+def test_smolvla_goes_on_without_the_camera_it_never_had(tmp_path):
+    """A fine-tuned one keeps its base's three inputs, whatever its own arm had."""
+    keys = [f"observation.images.camera{n}" for n in (1, 2, 3)]
+    config = smolvla_config(tmp_path / "vlm", keys)
+    save(config, tmp_path / "policy")
+    runner = host.Runner(tmp_path / "policy", "cpu")
+    runner.warm_up()
+    played = []
+    for there in (keys[:2], keys[:1], keys):
+        obs = observation(1, keys=there)
+        own = lerobots_own(tmp_path / "policy", [obs] * 8, before=lambda n: n or torch.manual_seed(5))
+        torch.manual_seed(5)
+        rows, _ = runner.answer(message(obs))
+        assert np.shape(rows) == (12, 6)
+        np.testing.assert_allclose(rows[:8], own, atol=1e-3)
+        played.append(own)
+    # (Each picture counts.)
+    assert np.abs(played[0] - played[1]).max() > 1e-3 and np.abs(played[0] - played[2]).max() > 1e-3
+    with pytest.raises(host.Refused, match="at least one picture of .*camera1, .*camera3"):
+        runner.answer(message(observation(1, keys=())))
+    with Process(tmp_path / "policy", HF_HUB_OFFLINE="1") as p:
+        assert p.hear()["kind"] == "smolvla"
+        assert p.answer(1, observation(1, keys=keys[:2]))["type"] == "chunk"
+
+
+@pytest.mark.parametrize("kind", ["smolvla", "pi0", "pi05", "pi0_fast", "xvla", "act", "groot", "evo1", "dm05"])
+def test_who_goes_on_without_a_picture(act, kind):
+    """The rule alone, for the kinds too big to build here."""
+    runner = host.Runner(act, "cpu")
+    runner.config = type("Config", (), {"type": kind})()
+    assert set(runner.observation(message(observation(1)))) >= {FRONT, WRIST}
+    one, none = message(observation(1, keys=(FRONT,))), message(observation(1, keys=()))
+    if kind in ("smolvla", "pi0", "pi05", "pi0_fast", "xvla"):
+        batch = runner.observation(one)
+        assert FRONT in batch and WRIST not in batch
+        with pytest.raises(host.Refused, match="at least one picture"):
+            runner.observation(none)
+    else:
+        for asked in (one, none):
+            with pytest.raises(host.Refused, match=f"also needs the picture .*{WRIST}"):
+                runner.observation(asked)
 
 
 def test_an_adapter_goes_on_top_of_its_base(copy_of_act, tmp_path_factory):
@@ -610,7 +699,11 @@ def test_an_ask_that_was_overtaken_is_not_worked_on(act):
         assert [(a["type"], a["id"]) for a in answers] == [("chunk", 1), ("error", 2), ("chunk", 3)]
 
 
-@pytest.mark.parametrize("line", [b"hello\n", b'{"type":"dance"}\n', b'{"type":"ask","id":1}\n', b"x" * (1 << 20)])
+@pytest.mark.parametrize(
+    "line",
+    [b"hello\n", b'{"type":"dance"}\n', b'{"type":"ask","id":1}\n', b"x" * (1 << 20)],
+    ids=["no-json", "no-such-type", "half-an-ask", "no-end"],
+)
 def test_what_is_not_understood_is_the_end(act, line):
     with Process(act) as p:
         p.hear()
@@ -696,13 +789,3 @@ def test_a_real_checkpoint(device):
                 np.testing.assert_allclose(chunk["actions"][:steps], own, atol=5e-3)
         for name, column in zip(["pictures", "policy", "total", "there and back"], np.array(took).T, strict=True):
             print(f"{device}: {name}: median {np.median(column):.1f} ms, worst {column.max():.1f} ms")
-
-
-# (Used by the types above; a policy saved with quantiles goes the same way.)
-def test_quantile_normalization(tmp_path):
-    modes = dict.fromkeys(["VISUAL", "STATE", "ACTION"], NormalizationMode.QUANTILES)
-    modes["VISUAL"] = NormalizationMode.IDENTITY
-    save(act_config(normalization_mapping=modes), tmp_path)
-    own = lerobots_own(tmp_path, [observation(2)] * 8)
-    rows, _ = host.Runner(tmp_path, "cpu").answer(message(observation(2)))
-    np.testing.assert_allclose(rows[:8], own, atol=1e-3)

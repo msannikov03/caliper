@@ -78,3 +78,54 @@ impl Hand {
         self.rests.1 >= STOPPED_S && measured - last > HOLDS
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRIP: Grip = Grip {
+        joint: 0,
+        lead: 0.1,
+    };
+    const DT: f64 = 0.01;
+
+    /// `secs` with the gripper read at `measured`, wanted at `aim`, its goal
+    /// where the step before put it.
+    fn hold(h: &mut Hand, secs: f64, aim: f64, last: &mut f64, measured: f64) {
+        for _ in 0..(secs / DT).round() as usize {
+            *last = h.step(GRIP, DT, aim, *last, measured);
+        }
+    }
+
+    // A thing that gives, or shifts by more than the rest is judged by, is still
+    // held: a run does not stop for it. Wanted open again, it is not.
+    #[test]
+    fn what_is_held_may_shift() {
+        let (mut h, mut last) = (Hand::default(), 0.5);
+        hold(&mut h, STOPPED_S - 0.05, 0.0, &mut last, 0.5);
+        assert!(!h.stopped(), "too early to say");
+        hold(&mut h, 0.1, 0.0, &mut last, 0.5);
+        assert!(h.stopped() && (last - 0.4).abs() < 1e-9);
+        hold(&mut h, DT, 0.0, &mut last, 0.5 - 3.0 * STOPPED);
+        assert!(h.stopped());
+        assert!(
+            (last - (0.4 - 3.0 * STOPPED)).abs() < 1e-9,
+            "it goes after it"
+        );
+        hold(&mut h, DT, 0.6, &mut last, 0.5);
+        assert!(!h.stopped() && last == 0.6, "opening is not limited");
+    }
+
+    // An empty gripper at rest where it was sent, or a little short of it, holds
+    // nothing; nor does one still on its way.
+    #[test]
+    fn an_empty_gripper_holds_nothing() {
+        let (mut h, mut last) = (Hand::default(), 0.2);
+        hold(&mut h, 1.0, 0.2, &mut last, 0.2 + 0.8 * HOLDS);
+        assert!(!h.holds(last, 0.2 + 0.8 * HOLDS));
+        assert!(h.holds(last, 0.2 + 1.2 * HOLDS));
+        let (mut h, mut last) = (Hand::default(), 0.2);
+        hold(&mut h, DT, 0.1, &mut last, 0.2);
+        assert!(!h.holds(last, 0.2), "it has only begun");
+    }
+}

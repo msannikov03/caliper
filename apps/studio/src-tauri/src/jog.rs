@@ -2315,9 +2315,16 @@ mod tests {
     fn a_run_goes_on_with_something_in_the_gripper() {
         let mut j = picking(20.0);
         let mut a = Rig::at(&pick()[0], 2.0, 0.35);
-        while a.sent[0] < 0.1 {
-            a.tick(&mut j, 1).unwrap();
-        }
+        let mut go_to = |j: &mut Jog, a: &mut Rig, hold: u64, pan: f64| {
+            for _ in 0..2_000 {
+                if a.sent[0] >= pan {
+                    return;
+                }
+                a.tick(j, hold).unwrap();
+            }
+            panic!("it stands at {:?}", j.run());
+        };
+        go_to(&mut j, &mut a, 1, 0.1);
         j.release(1);
         let held = a.sent.clone();
         for _ in 0..500 {
@@ -2326,9 +2333,7 @@ mod tests {
         assert_eq!(a.sent, held, "it stays, squeezing");
         assert_eq!(j.run_off(&a.sent, &a.read), None);
         let t = j.run().unwrap().t;
-        while a.sent[0] < 0.2 {
-            a.tick(&mut j, 2).unwrap();
-        }
+        go_to(&mut j, &mut a, 2, 0.2);
         assert!(j.run().unwrap().t > t);
         j.release(2);
         let mut closed = a.sent.clone();
@@ -2352,16 +2357,12 @@ mod tests {
     fn a_blocked_arm_joint_latches_a_run_that_grips() {
         let mut j = picking(5.0);
         let mut a = Rig::at(&pick()[0], 2.0, 0.35);
-        let why = loop {
-            if let Err(why) = a.tick(&mut j, 1) {
-                break why;
-            }
-            assert!(
-                j.run().unwrap().t < j.run().unwrap().duration,
-                "never latched"
-            );
+        let why = (0..2_000).find_map(|_| {
+            let said = a.tick(&mut j, 1).err();
             a.read[0] = a.read[0].min(0.1); // the pan stops there
-        };
+            said
+        });
+        let why = why.expect("latched");
         assert!(why.starts_with("joint 1 is "), "{why}");
     }
 

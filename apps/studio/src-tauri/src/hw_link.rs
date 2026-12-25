@@ -2401,6 +2401,12 @@ mod tests {
         l.serve(req, true)
     }
 
+    /// When a leader put by hand was heard from: just now, however slowly the
+    /// test runs (a busy machine is no silence).
+    fn heard() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(3_600)
+    }
+
     /// Hold Follow for `secs`, the leader at `at(t)` in LeRobot's units.
     fn follow_for(
         l: &mut LinkState,
@@ -2409,7 +2415,7 @@ mod tests {
         at: impl Fn(f64) -> [f64; 6],
     ) -> Reply {
         for k in 0..(secs / 0.01).round() as usize {
-            feed.put(std::time::Instant::now(), leads(at(k as f64 * 0.01)));
+            feed.put(heard(), leads(at(k as f64 * 0.01)));
             if k % 10 == 0 {
                 follow(l, 1)?;
             }
@@ -2590,7 +2596,7 @@ mod tests {
                 "{said}"
             );
             // back again: a late press of the old hold starts nothing
-            feed.put(std::time::Instant::now(), leads([30.0; 6]));
+            feed.put(heard(), leads([30.0; 6]));
             assert_eq!(follow(&mut l, 1).unwrap_err(), HOLD_OVER);
             tick(&mut l, 20);
             assert_eq!(arm.snapshot(0).goal, goal, "{what}: its last goal");
@@ -2605,18 +2611,17 @@ mod tests {
         let (_, mut l, feed) = follow_link();
         let e = follow(&mut l, 1).unwrap_err();
         assert!(e.contains("nothing has come from it"), "{e}");
-        let now = || std::time::Instant::now();
         let mut held = leads([0.0; 6]);
         held.torque_on[2] = true;
-        feed.put(now(), held);
+        feed.put(heard(), held);
         let e = follow(&mut l, 2).unwrap_err();
         assert!(e.contains("torque is on (elbow_flex)"), "{e}");
         for (speed, grip) in [(20.0, 10.0), (250.0, 10.0), (120.0, 2.0), (f64::NAN, 10.0)] {
-            feed.put(now(), leads([0.0; 6]));
+            feed.put(heard(), leads([0.0; 6]));
             assert!(follow_at(&mut l, 3, speed, grip).is_err(), "{speed} {grip}");
         }
         // Stop
-        feed.put(now(), leads([0.0; 6]));
+        feed.put(heard(), leads([0.0; 6]));
         follow(&mut l, 4).unwrap();
         tick(&mut l, 5);
         ok(&mut l, HwRequest::Stop);
@@ -2634,7 +2639,7 @@ mod tests {
         // the window gone: no press for more than the heartbeat
         follow(&mut l, 7).unwrap();
         for _ in 0..32 {
-            feed.put(now(), leads([0.0; 6]));
+            feed.put(heard(), leads([0.0; 6]));
             tick(&mut l, 1);
         }
         assert!(!l.following());

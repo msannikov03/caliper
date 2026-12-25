@@ -352,6 +352,8 @@ pub struct Jog {
     lead: Option<Lead>,
     /// The goals of following, a moment back: also just after it ended.
     trail: Trail,
+    /// The last tick sent a goal of following, which the trail has not got yet.
+    followed: bool,
     squeeze: Option<Squeeze>,
     /// How a run that drives the gripper closes it on things; `None`: as any
     /// joint, and stopped by one it latches.
@@ -393,6 +395,7 @@ impl Jog {
             log_cap: RUN_LOG_ROWS,
             lead: None,
             trail: Trail::default(),
+            followed: false,
             squeeze: None,
             grip: None,
         };
@@ -734,6 +737,7 @@ impl Jog {
     /// The arm's goal is where it is (or about to be): no lag to allow for.
     fn settle(&mut self) {
         self.trail.clear();
+        self.followed = false;
         self.squeeze = None;
     }
 
@@ -840,7 +844,7 @@ impl Jog {
 
     /// No joint may still be on its way to a goal sent at the follow speed.
     pub fn settled(&self) -> bool {
-        self.trail.is_empty()
+        self.trail.is_empty() && !self.followed
     }
 
     /// How fast a held button turns its joint, rad/s.
@@ -964,6 +968,7 @@ impl Jog {
             let goal = f.step(lead, step, self.speed, last, measured);
             // sent every tick, the same goal too: what was asked for has moved
             let asked = lead.asked.clone();
+            self.followed = true;
             return JogStep::Lead { goal, asked };
         }
         let mut goal = last.to_vec();
@@ -1086,7 +1091,9 @@ impl Jog {
     /// following arm, and the gripper a hold leaves behind squeezing.
     fn note_following(&mut self, elapsed: f64, last: &[f64], measured: &[f64]) {
         self.trail.age(elapsed);
-        if self.following() && last.len() == self.hard.len() {
+        // (the last goal of a hold let go of since, too)
+        let followed = std::mem::take(&mut self.followed);
+        if (followed || self.following()) && last.len() == self.hard.len() {
             self.trail.mark(last);
         }
         if self.gripping().is_some() {
@@ -1113,7 +1120,7 @@ impl Jog {
             return f64::INFINITY;
         }
         let squeeze = self.squeeze.as_ref().filter(|s| s.gripper == i);
-        self.trail.moved(i) + squeeze.map_or(0.0, |s| s.grip)
+        squeeze.map_or(0.0, |s| s.grip)
     }
 
     /// One row of `run`'s log for hold `hold`, `elapsed` after the last.
@@ -1163,8 +1170,18 @@ impl Jog {
             };
             let (lo, hi) = self.hard[i];
             let lag = (last[i].clamp(lo, hi) - measured[i]).abs();
+            // where it may be: anywhere its goals have been lately
+            let (from, to) = self
+                .trail
+                .goals(i)
+                .chain([last[i]])
+                .map(|g| g.clamp(lo, hi))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), g| {
+                    (a.min(g), b.max(g))
+                });
+            let off = (from - measured[i]).max(measured[i] - to);
             // a NaN reading or goal compares false: caught here, not passed
-            if lag.is_nan() || lag > limit + self.more_lag(i) {
+            if lag.is_nan() || off > limit + self.more_lag(i) {
                 return Some(format!(
                     "joint {} is {:.1}° from where it was sent",
                     i + 1,

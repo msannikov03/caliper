@@ -21,9 +21,9 @@ use crate::grip::{Grip, Hand};
 /// Every joint within this of the leader's pose: matched, rad (5°).
 pub const MATCH_TOL: f64 = 5.0 * std::f64::consts::PI / 180.0;
 
-/// How late a healthy servo may be behind a moving goal, s. A joint may lag by
-/// what its goal moved in this time, on top of the jog's limit: 18° at 120°/s.
-/// A guess until a real arm is measured.
+/// How late a healthy servo may be behind a moving goal, s. A joint may be anywhere
+/// its goal was in this time, and the jog's limit off that: at 120°/s, 18° behind
+/// and the limit. A guess until a real arm is measured.
 pub const LAG_S: f64 = 0.15;
 
 /// How a hold follows.
@@ -178,15 +178,12 @@ impl Trail {
         self.0.is_empty()
     }
 
-    /// How far joint `j`'s goal went in the last [`LAG_S`], back and forth, rad.
-    /// (Not its speed now times that: when a leader stops short, the speed is 0
-    /// at once and the joint still has the way to go.)
-    pub fn moved(&self, j: usize) -> f64 {
-        self.0
-            .iter()
-            .zip(self.0.iter().skip(1))
-            .map(|(a, b)| (b.goal[j] - a.goal[j]).abs())
-            .sum()
+    /// Joint `j`'s goals of the last [`LAG_S`], rad. A healthy joint that is late
+    /// is somewhere between them, whichever way they went. (Not the way they went
+    /// added up: to and fro, that grows without the goals going anywhere, and a
+    /// joint that is stopped would never be missed.)
+    pub fn goals(&self, j: usize) -> impl Iterator<Item = f64> + '_ {
+        self.0.iter().map(move |m| m.goal[j])
     }
 }
 
@@ -397,6 +394,51 @@ mod tests {
             let r = tick(&mut j, &mut arm, params(120.0, 10.0), [0.0; 6]);
             assert_eq!(r.is_err(), latches, "{off}: {r:?}");
         }
+    }
+
+    // The leader wiggles where a stopped joint is not: its goals go far, to and
+    // fro, and get nowhere, and that hides nothing.
+    #[test]
+    fn a_blocked_joint_latches_behind_a_wiggling_leader() {
+        let (mut j, mut arm) = (jog(), Arm::at([0.0; 6], 2));
+        arm.stop = Some((0, 0.0));
+        // (there faster than it may lag for long)
+        let wiggle = |k: usize| match k {
+            0..15 => 1.2 * k as f64,
+            _ => 18.0 + 6.0 * (((k - 15) as f64 * 0.2).sin().abs()),
+        };
+        let latched = (0..400).find(|&k| {
+            let p = [wiggle(k), 0.0, 0.0, 0.0, 0.0, 0.0];
+            tick(&mut j, &mut arm, params(240.0, 10.0), p).is_err()
+        });
+        // once every goal of the last LAG_S is more than 10° away
+        assert!(latched.is_some_and(|k| k < 30), "{latched:?}");
+    }
+
+    // Let go right after a long step: the joint has not begun it yet, and that is
+    // no error. It is forgotten in time all the same.
+    #[test]
+    fn the_last_goal_of_a_hold_is_allowed_for_too() {
+        let (mut j, mut arm) = (jog(), Arm::at([0.0; 6], 1));
+        let p = params(240.0, 10.0);
+        tick(&mut j, &mut arm, p, [0.0; 6]).unwrap();
+        // a loop that took 50 ms: 12° at once
+        j.press_follow(1, p).unwrap();
+        j.lead(lead([30.0; 6])).unwrap();
+        let JogStep::Lead { goal, .. } = j.tick(0.05, arm.last(), &arm.measured()) else {
+            panic!("not followed");
+        };
+        assert!((goal[0] - rad(12.0)).abs() < 1e-9);
+        j.release(1);
+        assert!(!j.settled());
+        // the servo late: read where it was
+        assert_eq!(j.tick(DT, &goal, &[0.0; 6]), JogStep::Idle);
+        for _ in 0..20 {
+            assert_eq!(j.tick(DT, &goal, &goal), JogStep::Idle);
+        }
+        assert!(j.settled());
+        // and now a joint that far off is an error
+        assert!(matches!(j.tick(DT, &goal, &[0.0; 6]), JogStep::Latch(_)));
     }
 
     // Closed on something, the gripper's goal stays the grip lead past it, for

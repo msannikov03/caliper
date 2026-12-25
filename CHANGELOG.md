@@ -12,6 +12,51 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ## [Unreleased]
 
 ### Added
+- New crate `caliper-record`: records demonstrations into LeRobotDataset v3.0.
+  - One clock for the arm, its goals and every camera. A row shows what there
+    was at its time: the newest reading and pictures, and the first goal *sent*
+    after that reading. `caliper.timing` keeps how old each was.
+  - `action` is what the servos were given, after every limit and their own
+    rounding; `caliper.requested` keeps what was asked for (LeRobot issue #4679:
+    the goal was recorded before the limits). Policies read only the first.
+  - A camera or arm that goes silent makes the take bad, by its name and with
+    the time, instead of repeating its last picture (#5712). A bad take is kept
+    only by saying so.
+  - Nothing is lost: a take goes to a folder of its own beside the dataset while
+    it is recorded, and becomes an episode once its videos are on disk. Killed at
+    any moment, every saved episode opens, and the unfinished take is there on
+    the next opening, marked as cut off.
+  - `meta/caliper_sessions.json` says what each sitting was recorded with
+    (calibration, cameras, servo settings: #5329). Going on with another
+    calibration or camera setting is refused, saying what differs.
+  - Video is AV1, LeRobot's own default, encoded in Rust: no ffmpeg to install.
+    Building it on x86 needs `nasm`, or `--no-default-features`.
+- New crate `caliper-camera`: cameras by one small interface, their pictures as
+  JPEG with the time they were taken; and virtual ones, whose pictures show their
+  own number and which fail on request, to test recorders with.
+- `caliper-dataset`: `DatasetWriter::append` goes on with a dataset recorded
+  earlier, by Caliper or by LeRobot, without rewriting a recorded file. A
+  different fps, robot type, feature, size, joint order, codec or pixel format
+  is refused, naming every difference with both values. With it:
+  `next_video_file` (where the next mp4 goes), `video_stats` and
+  `set_episode_video_stats` (pixel stats one episode at a time), and
+  `set_aside_orphans` (renames frames no episode points at, which LeRobot would
+  otherwise mix in). Checked by reading every frame and picture back with
+  LeRobot 0.4.4 and 0.7.0.
+- `caliper-dataset`: `EpisodeMeta::videos`, where in which mp4 each episode is.
+- `caliper-dataset`: a dataset can be recorded into or edited by one program at a
+  time. While a `DatasetWriter` has it open, or an edit is at work, others are
+  refused (`Error::Busy`) and nothing is changed; before, an edit could swap an
+  older copy in over an episode saved meanwhile. The lock goes when the process
+  does, and leaves an empty file `.<name>.caliper-lock` beside the dataset.
+  Reading is always free, and so is tagging while a recording goes on.
+- `caliper-dataset`: `DatasetWriter::publish` and `Error::Unpublished`, for an
+  episode that is in the dataset while `meta/` could not be brought up to date.
+- Deleting, splitting and merging episodes works on datasets with video, without
+  re-encoding and without copying the videos. A merge that would need encoding
+  (the episodes are not next to each other in the same mp4) is refused with the
+  reason. What the edit does not know (files under `meta/`, keys in `info.json`,
+  columns of the episode table, leftovers under `data/`) is now kept.
 - Dataset doctor: **D017**, a joint that comes to rest beside its command by the
   same amount in every pose. A policy learns that offset as part of the task,
   the training loss does not show it, and the arm then misses by it (LeRobot
@@ -187,6 +232,21 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   with a hold owed, or whose final hold failed leaves nothing to take over.
 
 ### Changed
+- `caliper-dataset`: with `set_commit_every_episode(true)` (what live recorders
+  use) a saved episode now survives a power cut too: files and folders are
+  flushed to the disk before each step that depends on them, and the order of
+  the steps leaves no state that LeRobot misreads. The episode's mp4s must be
+  finished when `save_episode` is called; it refuses otherwise and keeps the
+  frames.
+- `caliper-dataset`: when `save_episode` fails (a full disk, say), the episode is
+  not in the dataset, will not turn up later, and its frames are still held to
+  save again; or the error is `Error::Unpublished` and it is in. Before, some
+  failures lost the frames, and others brought the episode in with a later save.
+- `caliper-dataset`: closing a dataset is refused when an episode has no pixel
+  stats for a camera and no whole-dataset numbers cover it; it used to be left
+  out of `meta/stats.json` without a word.
+- `caliper-dataset`: reading an episode decodes only the part of the data file it
+  lies in.
 - Studio arm: a joint a plan does not drive (e.g. the gripper in a Motion
   plan) is checked for collisions, and loaded, where the arm is, not where
   the plan has it (up to 2° apart before, as a run's start allows). A plan
@@ -362,6 +422,16 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sets it.
 
 ### Fixed
+- `caliper-dataset`: a feature with one element (a gripper, say) was stored as a
+  list of one, which LeRobot cannot load. It is a plain column now; editing an
+  older dataset converts it.
+- `caliper-dataset`: editing a dataset no longer drops what a killed recording
+  left under `data/`; it used to go with the original folder.
+- `caliper-dataset`: deleting episodes takes their pixels out of the cameras'
+  numbers in `meta/stats.json`, when `meta/episodes` has such numbers for all
+  the others.
+- `caliper-dataset`: merging or splitting an episode more than 17 minutes long
+  could move timestamps by over 0.1 ms, and LeRobot then refuses the frame.
 
 - Studio arm (from a Gemini review of #69–#74):
   - A plan's load with a joint it does not drive is refused when the arm has

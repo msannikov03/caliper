@@ -93,13 +93,14 @@ release.
    `curl -sL https://github.com/msannikov03/caliper/releases/latest/download/latest.json`.
    The release workflow itself: version-check, wheels + sdist attached to the
    same release, PyPI publish if `PYPI_API_TOKEN` is set, and a BLOCKING
-   `cargo publish --dry-run` of the 17 crates; the real crates.io publish there
+   `cargo publish --dry-run` of the 19 crates; the real crates.io publish there
    needs a `workflow_dispatch` opt-in, so it is normally done from the Mac (step 9).
 9. crates.io, from this Mac, once the tagged commit is checked out and clean:
    ```sh
    CRATES=(-p caliper-spatial -p caliper-model -p caliper-kinematics -p caliper-dynamics
      -p caliper-ik -p caliper-calib -p caliper-motion -p caliper-hal -p caliper-collision
      -p caliper-dataset -p caliper-doctor -p caliper-trajopt -p caliper-planning
+     -p caliper-camera -p caliper-record
      -p caliper-graph -p caliper-sim-mujoco -p caliper-robotics -p caliper-cli)
    cargo publish "${CRATES[@]}"
    ```

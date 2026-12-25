@@ -9,12 +9,14 @@ members = [
   "crates/caliper-motion",
   "crates/caliper-hal",
   "crates/caliper-dataset",
+  "crates/caliper-record",
   "crates/caliper-collision",
   "crates/caliper-planning",
   "crates/caliper-trajopt",
   "crates/caliper-graph",
   "crates/caliper-calib",
   "crates/caliper-doctor",
+  "crates/caliper-camera",
   # Optional MuJoCo seam. SAFE as a plain member: its `mujoco` feature is off
   # by default, so workspace builds/tests never link (or need) libmujoco —
   # only `--features mujoco` does (see crates/caliper-sim-mujoco/Cargo.toml).
@@ -57,6 +59,7 @@ caliper-dynamics   = { path = "crates/caliper-dynamics", version = "0.4.1" }
 caliper-ik         = { path = "crates/caliper-ik", version = "0.4.1" }
 caliper-motion     = { path = "crates/caliper-motion", version = "0.4.1" }
 caliper-hal        = { path = "crates/caliper-hal", version = "0.4.1" }
+caliper-record     = { path = "crates/caliper-record", version = "0.4.1" }
 caliper-dataset    = { path = "crates/caliper-dataset", version = "0.4.1" }
 caliper-collision  = { path = "crates/caliper-collision", version = "0.4.1" }
 caliper-planning   = { path = "crates/caliper-planning", version = "0.4.1" }
@@ -64,9 +67,29 @@ caliper-trajopt    = { path = "crates/caliper-trajopt", version = "0.4.1" }
 caliper-graph      = { path = "crates/caliper-graph", version = "0.4.1" }
 caliper-calib      = { path = "crates/caliper-calib", version = "0.4.1" }
 caliper-doctor     = { path = "crates/caliper-doctor", version = "0.4.1" }
+caliper-camera     = { path = "crates/caliper-camera", version = "0.4.1" }
 caliper-sim-mujoco = { path = "crates/caliper-sim-mujoco", version = "0.4.1" }
 caliper            = { package = "caliper-robotics", path = "crates/caliper", version = "0.4.1" }
+
+# The video encoder is hundreds of times slower unoptimised: too slow even for
+# tests and debug builds.
+# (rav1e is generic over the pixel type, so much of it is compiled in here)
+[profile.dev.package.caliper-record]
+opt-level = 3
+[profile.dev.package.rav1e]
+opt-level = 3
+[profile.dev.package.v_frame]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The virtual camera draws and compresses its pictures in real time. Unoptimised, one
+# 640x480 frame takes longer than its 33 ms, and every test that uses it would see a slow camera.
+[profile.dev.package.caliper-camera]
+opt-level = 2
+[profile.dev.package.jpeg-encoder]
+opt-level = 2

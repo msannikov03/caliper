@@ -30,4 +30,16 @@ pub enum Error {
     /// leftovers of a crashed previous edit next to the dataset.
     #[error("edit: {0}")]
     Edit(String),
+    /// The episodes saved so far are in the dataset and count, the last one
+    /// too, but the end of the commit failed: `stats.json` and `info.json` do
+    /// not know of all of them yet, or the disk has not confirmed them.
+    /// [`DatasetWriter::publish`](crate::DatasetWriter::publish) finishes it
+    /// (and so does the next save, or the next
+    /// [`append`](crate::DatasetWriter::append)). Do not save the episode
+    /// again, and keep whatever it was made from until then.
+    #[error("{0}")]
+    Unpublished(String),
+    /// Something else is recording into the dataset or editing it.
+    #[error("{0}")]
+    Busy(String),
 }

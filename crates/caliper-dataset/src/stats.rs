@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// min/max/mean/std per element of one feature, plus the sample count.
 /// Serializes to the `{"min": [...], ..., "count": [n]}` shape lerobot writes.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FeatureStats {
     pub min: Vec<f64>,
     pub max: Vec<f64>,
@@ -57,6 +57,12 @@ impl FeatureStats {
             std: var.iter().map(|v| v.sqrt()).collect(),
             count: vec![n as u64],
         }
+    }
+
+    /// The stats of all the samples behind `parts` together, each part
+    /// weighted by its `count` (same algorithm as [`aggregate_stats`]).
+    pub(crate) fn merged(parts: &[&FeatureStats]) -> Self {
+        aggregate_feature(parts)
     }
 
     fn total_count(&self) -> u64 {
@@ -121,6 +127,88 @@ fn aggregate_feature(stats: &[&FeatureStats]) -> FeatureStats {
         std: var.iter().map(|v| v.sqrt()).collect(),
         count: vec![total],
     }
+}
+
+/// One of the `q01`, `q10`, `q50`, `q90`, `q99` entries newer LeRobot versions
+/// put next to min/max/mean/std.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Quantile {
+    pub key: String,
+    /// `q01` → 0.01.
+    p: f64,
+}
+
+impl Quantile {
+    /// `None` when `key` is not `q` and two digits.
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        let digits = key.strip_prefix('q').filter(|d| d.len() == 2)?;
+        let percent: u8 = digits.parse().ok()?;
+        Some(Self {
+            key: key.to_string(),
+            p: f64::from(percent) / 100.0,
+        })
+    }
+
+    /// Where the quantile lies among `n` sorted samples: between `lo` and
+    /// `hi`, `t` of the way (numpy's default, linear interpolation).
+    fn position(&self, n: u64) -> (u64, u64, f64) {
+        let last = n.saturating_sub(1);
+        let at = last as f64 * self.p;
+        let lo = at.floor() as u64;
+        (lo, (lo + 1).min(last), at - at.floor())
+    }
+
+    /// The quantile of 8-bit pixels given how many have each value, on the
+    /// [0, 1] scale.
+    pub(crate) fn of_levels(&self, levels: &[u64; 256]) -> f64 {
+        let (lo, hi, t) = self.position(levels.iter().sum());
+        let value_at = |rank: u64| {
+            let mut seen = 0;
+            let level = levels.iter().position(|&n| {
+                seen += n;
+                seen > rank
+            });
+            level.unwrap_or(0) as f64 / 255.0
+        };
+        let (a, b) = (value_at(lo), value_at(hi));
+        a + (b - a) * t
+    }
+}
+
+/// Per wanted quantile, its value for each element over `rows`.
+pub(crate) fn quantiles_of(rows: &[Vec<f64>], width: usize, wanted: &[Quantile]) -> Vec<Vec<f64>> {
+    let mut out = vec![vec![0.0; width]; wanted.len()];
+    let mut column: Vec<f64> = Vec::with_capacity(rows.len());
+    for j in 0..width {
+        column.clear();
+        column.extend(rows.iter().map(|r| r[j]));
+        column.sort_unstable_by(f64::total_cmp);
+        for (q, out) in wanted.iter().zip(&mut out) {
+            let (lo, hi, t) = q.position(column.len() as u64);
+            if let (Some(a), Some(b)) = (column.get(lo as usize), column.get(hi as usize)) {
+                out[j] = a + (b - a) * t;
+            }
+        }
+    }
+    out
+}
+
+/// One quantile over several episodes from its value in each. The exact one
+/// cannot be had from those. LeRobot 0.7 takes the outermost (the smallest up
+/// to the median, the largest above it), so that the range they span is never
+/// too narrow, and so does this; 0.4 took the mean weighted by frames. `None`
+/// for no parts or parts of different widths.
+pub(crate) fn aggregate_quantiles(q: &Quantile, parts: &[Vec<f64>]) -> Option<Vec<f64>> {
+    let mut out = parts.first()?.clone();
+    for part in &parts[1..] {
+        if part.len() != out.len() {
+            return None;
+        }
+        for (o, &v) in out.iter_mut().zip(part) {
+            *o = if q.p <= 0.5 { o.min(v) } else { o.max(v) };
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]

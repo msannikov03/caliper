@@ -450,7 +450,9 @@ impl<'a> Analyzer<'a> {
     fn new(reader: &'a DatasetReader, opts: &'a AnalyzeOptions) -> Result<Self, Error> {
         let mut feats = BTreeMap::new();
         for (name, fi) in &reader.info().features {
-            if fi.dtype != "float32" || name == "timestamp" {
+            // `caliper.…` is what a recorder noted about each row (how old the
+            // picture was, what was asked for): nothing the robot did
+            if fi.dtype != "float32" || name == "timestamp" || name.starts_with("caliper.") {
                 continue;
             }
             let dim = usize::try_from(fi.shape.iter().product::<u64>())

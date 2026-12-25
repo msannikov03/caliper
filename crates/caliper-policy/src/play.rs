@@ -161,7 +161,10 @@ impl Player {
                 at.iter_mut()
                     .zip(&here)
                     .for_each(|(a, h)| *a += (h - *a) * f);
-                self.played.slowed += dt;
+                // (going to the start slowly is not the policy asking for too much)
+                if self.begun {
+                    self.played.slowed += dt;
+                }
                 return Some(at.clone());
             }
             self.on = true;
@@ -352,11 +355,14 @@ mod tests {
         let asked = p.time();
         p.give(line(asked, 0.1, 0.5, 31));
         assert!(!p.approaches());
+        assert!(near(p.played().slowed, 0.0));
         let before = p.at().to_vec();
         assert!(near(
             farthest(&p.step(DT, at_most(1.0)).unwrap(), &before),
             DT
         ));
+        // which is lost time
+        assert!(near(p.played().slowed, DT));
     }
 
     // 6 s for an answer good for 1 s: asked ahead, each would be over when it came.

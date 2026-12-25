@@ -44,7 +44,10 @@ export function HoldButton({
   // must not leave it armed: the next Space let go would be swallowed, a
   // keyboard Stop among them. So it also ends on the window's blur, on a
   // fresh press of its key (proof the release was missed; that press is let
-  // through), and when the button goes.
+  // through), and when the button goes. Not on a press that comes right after
+  // another key was let go: WebKitGTK loses track of repeats then, and calls
+  // the next one of the key still held a fresh press. It would start a hold that
+  // ended by itself anew, or take the arm back from the leader that F gave it to.
   const keyCatch = useRef<(() => void) | null>(null);
   const catchKey = (key: string) => {
     if (keyCatch.current) return;
@@ -54,9 +57,14 @@ export function HoldButton({
       window.removeEventListener("blur", done);
       keyCatch.current = null;
     };
+    let another = false;
     const on = (ev: globalThis.KeyboardEvent) => {
-      if (ev.key !== key) return;
-      if (ev.type === "keydown" && !ev.repeat) return done();
+      if (ev.key !== key) {
+        if (ev.type === "keyup") another = true;
+        return;
+      }
+      if (ev.type === "keydown" && !ev.repeat && !another) return done();
+      another = false;
       ev.preventDefault();
       ev.stopPropagation();
       if (ev.type !== "keyup") return;

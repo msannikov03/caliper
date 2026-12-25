@@ -74,6 +74,19 @@ const shown = async () => {
   await act(async () => host.querySelector<HTMLButtonElement>(".h-toggle")!.click());
 };
 
+describe("Run", () => {
+  it("does not move under the pointer when it is pressed: what goes then is below it", async () => {
+    useStore.setState({
+      pilotReady: { device: "cpu", lerobot: "0.7.1", warmMs: 40, print: "abc" },
+      pilotPreview: { traj: {}, cut: { at: 1.2, why: "action 5: below the surface" }, took: 0.2 } as never,
+    });
+    await act(async () => root.render(<PolicyCard />));
+    const cut = [...host.querySelectorAll("p")].find((p) => p.textContent?.includes("The arm would stop 1.2 s"))!;
+    const run = button("Hold to run")!;
+    expect(run.compareDocumentPosition(cut) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
 describe("whether a camera moved since training", () => {
   it("lays training's picture over what the camera sees", async () => {
     await shown();

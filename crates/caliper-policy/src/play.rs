@@ -289,6 +289,7 @@ mod tests {
             (50, 50, 1.0, 1.0), // no longer asked ahead
             (50, 50, 1.9, 1.9),
             (50, 10, 1.0, 0.18), // after every other one
+            (100, 1, 2.0, 0.35), // the same
             (15, 8, 0.1, 0.0),
             (15, 8, 0.23, 0.03),
             (15, 8, 0.44, 0.24),
@@ -297,7 +298,7 @@ mod tests {
             let mut p = Player::new(FPS, steps, vec![0.0, 0.0]);
             let (mut due, mut answers, mut from) = (None, 0, Played::default());
             // (the first has nothing before it)
-            while answers < 6 {
+            while answers < 21 {
                 if due.is_none() && p.wants(if answers == 0 { 0.0 } else { takes }) {
                     due = Some((takes, p.time()));
                 }
@@ -314,7 +315,7 @@ mod tests {
                 }
                 p.step(DT, at_most(1.0));
             }
-            let stood = (p.played().waited - from.waited) / 5.0;
+            let stood = (p.played().waited - from.waited) / 20.0;
             assert!(
                 (stood - pause).abs() < 0.04,
                 "{chunk} {steps} {takes}: {stood}"

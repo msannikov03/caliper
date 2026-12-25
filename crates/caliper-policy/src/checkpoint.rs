@@ -172,6 +172,12 @@ pub fn open(dir: &Path) -> Result<Checkpoint, Error> {
         (false, false) => return Err(Error::Old { dir }),
         _ => (steps(&dir, PRE)?, steps(&dir, POST)?),
     };
+    // (LeRobot opens each of them)
+    for (pipeline, all) in [(PRE, &pre), (POST, &post)] {
+        for step in all {
+            state_file(&dir, pipeline, step)?;
+        }
+    }
     // It only tells where the policy comes from, and LeRobot does not read it to run one: a
     // damaged one is as good as none.
     let train = json(&dir.join(TRAIN)).unwrap_or_default();
@@ -226,9 +232,10 @@ pub fn open(dir: &Path) -> Result<Checkpoint, Error> {
     let remembers = ["use_visual_memory", "use_proprioceptive_memory"]
         .iter()
         .any(|key| config[key] == true);
-    let history = match number("memory_frames") {
-        Some(frames) if remembers => frames,
-        _ => number("n_obs_steps").unwrap_or(1),
+    let history = match remembers {
+        // (one that remembers looks back, whether it says how far or not)
+        true => number("memory_frames").unwrap_or(2).max(2),
+        false => number("n_obs_steps").unwrap_or(1),
     };
     // (a horizon begins at the first moment it looks at)
     let ahead = |horizon: usize| horizon.saturating_sub(history - 1).max(1);
@@ -299,9 +306,9 @@ pub fn fingerprint(c: &Checkpoint) -> Result<String, Error> {
             file: name(&path),
             what,
         };
-        let mut file = File::open(&path).map_err(io)?;
+        let (mut file, len) = file(&path)?;
         // its length first, so that a byte cannot go from the end of one to the start of the next
-        hash.update(file.metadata().map_err(io)?.len().to_le_bytes());
+        hash.update(len.to_le_bytes());
         loop {
             match file.read(&mut buffer).map_err(io)? {
                 0 => break,
@@ -561,15 +568,23 @@ fn camera(input: &str, width: u32, height: u32, renames: &BTreeMap<String, Strin
     }
 }
 
+impl Checkpoint {
+    /// What the camera of the input `key` is called in the dataset it was trained on.
+    pub fn dataset_key(&self, key: &str) -> String {
+        let renamed = |c: &&CameraInput| c.input == key && c.renamed;
+        let own = self.cameras.iter().find(renamed);
+        own.map_or(key.into(), |c| format!("observation.images.{}", c.robot))
+    }
+}
+
 /// Marks the inputs that had no picture in training. A fine-tuned policy keeps all of its base
 /// model's inputs (SmolVLA's camera1 to camera3), however many cameras its own data had.
 fn mark_empty(cameras: &mut [CameraInput], pictures: &BTreeSet<String>, kind: &str) {
-    // these stop with an error when one is missing, in training too: they had them all
-    if ["act", "diffusion", "vqbet", "tdmpc", "multi_task_dit"].contains(&kind) {
+    // these go on without a picture (`prepare_images` and the like in LeRobot 0.7.1); any other
+    // stops with an error, in training too: it had them all (GO_WITHOUT in the host's script)
+    if !["smolvla", "pi0", "pi05", "pi0_fast", "xvla"].contains(&kind) {
         return;
     }
-    // these go on without a picture (`prepare_images` and the like in LeRobot 0.7.1)
-    let does_without = ["smolvla", "pi0", "pi05", "pi0_fast", "xvla"].contains(&kind);
     // the training numbers have the names of before or after the renaming, by LeRobot's version
     let seen = |c: &CameraInput| {
         pictures.contains(&c.input) || pictures.contains(&format!("observation.images.{}", c.robot))
@@ -579,9 +594,7 @@ fn mark_empty(cameras: &mut [CameraInput], pictures: &BTreeSet<String>, kind: &s
     for c in cameras {
         c.empty = match known {
             true => !seen(c),
-            false => {
-                does_without && (c.robot.starts_with("empty_camera_") || renamed && !c.renamed)
-            }
+            false => c.robot.starts_with("empty_camera_") || renamed && !c.renamed,
         };
     }
 }
@@ -663,7 +676,7 @@ fn pickle(dir: &Path) -> Option<String> {
         .map(|e| e.path())
         .filter(|p| {
             let kind = p.extension().unwrap_or_default().to_ascii_lowercase();
-            ["bin", "pt", "pth", "ckpt", "pkl"]
+            ["bin", "pt", "pth", "ckpt", "pkl", "pickle"]
                 .iter()
                 .any(|k| kind == *k)
         })
@@ -887,6 +900,10 @@ mod tests {
         let (one, two) = (by_input(&c, "camera1"), by_input(&c, "camera2"));
         assert_eq!((one.robot.as_str(), one.renamed), ("top", true));
         assert_eq!((two.robot.as_str(), two.renamed), ("wrist", true));
+        // its dataset has the pictures under the robot's name
+        assert_eq!(c.dataset_key(&two.input), "observation.images.wrist");
+        let other = "observation.images.camera3";
+        assert_eq!(c.dataset_key(other), other);
         assert!(!one.empty && !two.empty);
         assert!(c.takes_task);
         assert_eq!(c.resizes, Some(true));
@@ -941,6 +958,9 @@ mod tests {
         f.at(CONFIG)["type"] = json!("act");
         assert!(f.open().cameras.iter().all(|cam| !cam.empty));
         f.pictures(&["camera1"]);
+        assert!(f.open().cameras.iter().all(|cam| !cam.empty));
+        // nor is it known of any other kind that it goes without (the host would refuse it)
+        f.at(CONFIG)["type"] = json!("groot");
         assert!(f.open().cameras.iter().all(|cam| !cam.empty));
     }
 
@@ -1049,6 +1069,9 @@ mod tests {
         assert_eq!(f.open().history, 1);
         f.at(CONFIG)["use_visual_memory"] = json!(true);
         assert_eq!(f.open().history, 6);
+        // it does not say how far: LeRobot's own number, more than the present all the same
+        f.at(CONFIG)["memory_frames"] = Value::Null;
+        assert_eq!(f.open().history, 2);
     }
 
     #[test]
@@ -1093,6 +1116,29 @@ mod tests {
         let c = open(&dir).unwrap();
         assert_eq!(c.base, None);
         assert_ne!(fingerprint(&c).unwrap(), first);
+    }
+
+    #[test]
+    fn no_step_names_a_file_outside() {
+        let mut f = Fixture::act("outside");
+        for (pipeline, step) in [(PRE, 0), (POST, 1)] {
+            f.at(pipeline)["steps"][step]["state_file"] = json!("../../numbers.safetensors");
+            let e = open(&f.write()).unwrap_err().to_string();
+            assert!(e.contains("outside the checkpoint"), "{pipeline}: {e}");
+            f.at(pipeline)["steps"][step]["state_file"] = Value::Null;
+        }
+        open(&f.write()).unwrap();
+    }
+
+    // A pipe has no end, and would never let go of who reads it.
+    #[test]
+    fn a_step_that_names_no_file_has_no_fingerprint() {
+        let mut f = Fixture::act("no-file");
+        f.at(PRE)["steps"][0]["state_file"] = json!("numbers.safetensors");
+        let dir = f.write();
+        std::fs::create_dir(dir.join("numbers.safetensors")).unwrap();
+        let e = fingerprint(&open(&dir).unwrap()).unwrap_err().to_string();
+        assert!(e.contains("it is not a file"), "{e}");
     }
 
     #[test]

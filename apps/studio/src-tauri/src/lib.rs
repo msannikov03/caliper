@@ -5048,6 +5048,8 @@ pub fn run() {
                 if let Err(e) = hw::disconnect(&state) {
                     log::error!(target: "studio::hw", "disconnecting on exit: {e}");
                 }
+                // what runs a policy goes with its files
+                pilot_cmd::unload(&state);
                 // the dataset last: what was kept is saved first, which can take
                 // a while, and no arm goes on moving meanwhile
                 rec::shut_down(app);

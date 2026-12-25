@@ -23,6 +23,9 @@ pub struct Data {
     /// What its folder is called.
     pub name: String,
     pub root: PathBuf,
+    /// Its numbers are the checkpoint's own. Else it only has the name, and had room for them:
+    /// it was gone on with since, or is another one of that name.
+    pub same: bool,
     pub fps: f64,
     /// The arm's calibration, as LeRobot's file has it, if Caliper recorded it: in degrees
     /// then, and the same in all of it.
@@ -62,13 +65,16 @@ fn called(c: &Checkpoint, root: &Path) -> bool {
 fn read(c: &Checkpoint, root: &Path, named: bool) -> Option<Data> {
     let json = |file: &str| -> Option<Value> {
         let path = root.join("meta").join(file);
-        let small = std::fs::metadata(&path).ok()?.len() <= MAX_JSON;
+        let file = std::fs::metadata(&path).ok()?;
+        // (a pipe has no end)
+        let small = file.is_file() && file.len() <= MAX_JSON;
         serde_json::from_slice(&small.then(|| std::fs::read(&path))?.ok()?).ok()
     };
     let (info, stats) = (json("info.json")?, json("stats.json")?);
     let state = c.state_stats.as_ref()?;
     let numbers = &stats["observation.state"];
-    if !(same(state, numbers) || named && grown(state, numbers)) {
+    let same = same(state, numbers);
+    if !(same || named && grown(state, numbers)) {
         return None;
     }
     let sessions = json("caliper_sessions.json");
@@ -78,6 +84,7 @@ fn read(c: &Checkpoint, root: &Path, named: bool) -> Option<Data> {
     Some(Data {
         name: root.file_name()?.to_string_lossy().into_owned(),
         root: root.to_path_buf(),
+        same,
         fps: info["fps"].as_f64().filter(|fps| *fps > 0.0)?,
         calibration,
     })
@@ -172,7 +179,11 @@ pub fn recalibrated(was: &Value, now: &Value) -> Vec<(String, f64)> {
         let (Some([h, lo, hi]), Some([h2, lo2, hi2])) = (joint(was, name), joint(now, name)) else {
             continue;
         };
-        let by = if name == "gripper" {
+        // (which end is open; LeRobot reads it for a gripper, not for a joint in degrees)
+        let turned = |of: &Value| of[name]["drive_mode"].as_i64().unwrap_or(0) != 0;
+        let by = if name == "gripper" && turned(was) != turned(now) {
+            100.0
+        } else if name == "gripper" {
             let (low, high) = (apart(h + lo, h2 + lo2), apart(h + hi, h2 + hi2));
             let far = if low.abs() > high.abs() { low } else { high };
             100.0 * far / (hi - lo).abs().max(1.0)
@@ -250,6 +261,7 @@ mod tests {
         let c = f.open();
         let found = find(&c, Some(&root), None).unwrap();
         assert_eq!((found.name.as_str(), found.fps), ("whatever", 25.0));
+        assert!(found.same);
         assert_eq!(found.calibration, None);
         assert_eq!(find(&c, None, None), None);
 
@@ -261,7 +273,8 @@ mod tests {
         assert_eq!(find(&c, Some(&root), None), None);
         let mut c = c;
         c.trained_on = Some("somebody/whatever".into());
-        assert_eq!(find(&c, Some(&root), None).unwrap().fps, 25.0);
+        let found = find(&c, Some(&root), None).unwrap();
+        assert!(found.fps == 25.0 && !found.same, "it may be another one's");
         c.trained_on = Some("somebody/else".into());
         assert_eq!(find(&c, Some(&root), None), None);
         c.trained_in = Some("/home/other/whatever".into());

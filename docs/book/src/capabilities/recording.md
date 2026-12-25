@@ -99,10 +99,10 @@ what differs: such data would teach a policy two different arms.
 ### Who drove
 
 `meta/caliper_drivers.json` says for each take who asked for its actions, and from which
-row on: `"leader"`, `"jog"`, `"plan"`, or `"policy"` with its name, its fingerprint and how
-it was run. It is a file of its own, not a column, so a dataset looks to LeRobot as it
-always did, and one begun without it can be gone on with. To find the rows a person
-corrected:
+row on: `"leader"`, `"jog"`, `"plan"`, or `"policy"` with its name, its fingerprint and
+how it was run; null while nobody did, as before a policy's first answer. It is a file
+of its own, not a column, so a dataset looks to LeRobot as it always did, and one begun
+without it can be gone on with. To find the rows a person corrected:
 
 <!-- snippet-setup
 import json, tempfile

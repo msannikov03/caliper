@@ -106,9 +106,41 @@ describe("counting a policy's holds", () => {
     expect(tries()).toHaveLength(1);
     // taken off, and another loaded: its holds count from 1 again
     S.hw = { sessionId: 1, estopped: false, jog: { latched: null, run: null }, policy: null } as never;
+    S.pilotReady = null;
+    S.trialsWatch();
+    S.pilotReady = { print: "another" } as never;
+    hold(1, 1, { running: false });
+    expect(tries()).toHaveLength(2);
+    // that one's again, at the arm that was gone meanwhile: it has had its try
+    S.hw = null;
+    S.trialsWatch();
+    S.hw = { sessionId: 2, estopped: false, jog: { latched: null, run: null }, policy: null } as never;
     S.trialsWatch();
     hold(1, 1, { running: false });
     expect(tries()).toHaveLength(2);
+    hold(2, 1, { running: false });
+    expect(tries()).toHaveLength(3);
+  });
+  it("of one that is taken off, nothing more is counted", () => {
+    S.trialsBegin("cube");
+    hold(1, 1, { running: false });
+    S.pilotReady = null;
+    hold(1, 1, { running: false });
+    expect(tries()).toHaveLength(1);
+  });
+  it("a hold counts after a plan that was left before its end", () => {
+    S.trialsBegin("cube");
+    S.hwRunPlan = { id: 3, traj, drive: [true] } as never;
+    S.traj = traj as never;
+    arm(3, 0.5, { running: false });
+    expect(tries()).toHaveLength(1);
+    const run = { id: 3, t: 0.5, duration: 2, running: false, peak: 1 };
+    const policy = { run: 1, running: true, ended: null, report: { time: 1 } };
+    S.hw = { sessionId: 1, estopped: false, jog: { latched: null, run, speedDeg }, policy } as never;
+    S.trialsWatch();
+    S.trialsWatch();
+    expect(tries().map((t) => t.with.plan)).toEqual([expect.any(String), "policy act_pick/last"]);
+    expect(tries()[0].end).toContain("a policy ran");
   });
   it("a plan's run after it is counted as before", () => {
     S.trialsBegin("cube");

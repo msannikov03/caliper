@@ -330,12 +330,12 @@ describe("every run a take", () => {
     await vi.advanceTimersByTimeAsync(300);
     await ended;
     // (an episode with no task has nothing to say)
-    for (const p of [plan({ index: 2, task: "" }), plan()]) {
+    for (const [hold, p] of [[2, plan({ index: 2, task: "" })], [3, plan()]] as const) {
       S.hwRunPlan = p;
       calls.length = 0;
-      await S.recRunBegins(2);
+      await S.recRunBegins(hold);
       expect(calls[0]).toMatchObject({ cmd: "rec_start", args: { task: "wipe" } });
-      const over = S.recRunEnded(2);
+      const over = S.recRunEnded(hold);
       await vi.advanceTimersByTimeAsync(300);
       await over;
     }
@@ -344,11 +344,11 @@ describe("every run a take", () => {
     S.recSetRuns(true);
     S.recTask = "wipe";
     S.hwRunPlan = { traj: { kind: "replay", episode: { index: 2, task: "pick" }, then: {} } } as never;
-    for (const [task, is] of [["put it in the bowl ", "put it in the bowl"], ["", "wipe"]]) {
+    for (const [hold, task, is] of [[1, "put it in the bowl ", "put it in the bowl"], [2, "", "wipe"]] as const) {
       calls.length = 0;
-      await S.recRunBegins(1, { task });
+      await S.recRunBegins(hold, { task });
       expect(calls[0]).toMatchObject({ cmd: "rec_start", args: { task: is } });
-      const over = S.recRunEnded(1);
+      const over = S.recRunEnded(hold);
       await vi.advanceTimersByTimeAsync(300);
       await over;
     }
@@ -418,6 +418,16 @@ describe("every run a take", () => {
     await vi.advanceTimersByTimeAsync(300);
     expect(await late).toBe("over");
     expect(did()).toEqual(["rec_start", "rec_stop", "rec_start", "rec_stop"]);
+  });
+  it("begins none for a run let go of before it was asked for", async () => {
+    S.recSetRuns(true);
+    await S.recRunEnded(10);
+    expect(await S.recRunBegins(10)).toBe("over");
+    expect(did()).toEqual([]);
+    // (nor for one before it, whose turn comes late)
+    expect(await S.recRunBegins(9)).toBe("over");
+    expect(did()).toEqual([]);
+    expect(await S.recRunBegins(11)).toBe("go");
   });
   it("begins none in a dataset of the arm before", async () => {
     S.recSetRuns(true);

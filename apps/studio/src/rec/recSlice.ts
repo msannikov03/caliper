@@ -127,6 +127,8 @@ export function recSlice(set: Set, get: Get): RecSlice {
   let takenOver = false;
   /** The hold whose take is to begin, and whether it is over already. */
   let begun = { hold: 0, over: false };
+  /** The hold let go of last. One let go of before its take was asked for has none. */
+  let ended = 0;
   /** The runs' takes begin and end one after another. */
   let turn: Promise<unknown> = Promise.resolve();
   function inTurn<T>(f: () => Promise<T>): Promise<T> {
@@ -336,7 +338,7 @@ export function recSlice(set: Set, get: Get): RecSlice {
     },
 
     recRunBegins(hold, policy) {
-      const me = { hold, over: false };
+      const me = { hold, over: hold <= ended };
       begun = me;
       // (after the end of the run before, if the arm is still coming to rest)
       return inTurn(async () => {
@@ -361,6 +363,7 @@ export function recSlice(set: Set, get: Get): RecSlice {
     },
 
     recRunEnded(hold) {
+      ended = Math.max(ended, hold);
       if (begun.hold === hold) begun.over = true;
       return inTurn(async () => {
         if (!auto || (auto.hold !== hold && !takenOver)) return;

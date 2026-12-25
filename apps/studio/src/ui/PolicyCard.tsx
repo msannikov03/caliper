@@ -72,16 +72,15 @@ function Cameras({ look, disabled }: { look: PilotLook; disabled: boolean }) {
           <select
             aria-label={`the camera that is its ${c.robot}`}
             disabled={disabled}
-            value={c.key in map ? (map[c.key] ?? NONE) : ""}
-            onChange={(e) => e.target.value && setCamera(c.key, e.target.value === NONE ? null : e.target.value)}
+            value={map[c.key] ?? ""}
+            onChange={(e) => e.target.value && setCamera(c.key, e.target.value)}
           >
-            {!(c.key in map) && <option value="">which one?</option>}
+            {!map[c.key] && <option value="">which one?</option>}
             {feeds.map((f) => (
               <option key={f.id} value={f.id}>
                 {f.name} · {f.width}×{f.height}
               </option>
             ))}
-            <option value={NONE}>none: it goes without</option>
           </select>
         </label>
       ))}
@@ -379,11 +378,6 @@ function Run() {
       >
         {asking ? "It thinks…" : "What would it do?"}
       </button>
-      {preview?.cut && (
-        <p className="hint warning">
-          The arm would stop {preview.cut.at.toFixed(1)} s into it: {preview.cut.why}
-        </p>
-      )}
       <HoldButton
         className="btn wide primary"
         label="run the policy"
@@ -397,6 +391,12 @@ function Run() {
       <p className={`hw-follow-line tone-${blocked ? "idle" : line.tone}`} role="status">
         {blocked ?? line.text}
       </p>
+      {/* (under Run: it goes with the press, and Run must not jump away from the pointer) */}
+      {preview?.cut && (
+        <p className="hint warning">
+          The arm would stop {preview.cut.at.toFixed(1)} s into it: {preview.cut.why}
+        </p>
+      )}
       {slow && !running && <p className="hint warning">{slow}</p>}
       {!running && p?.report && reportLines(p.report).map((l) => <p key={l} className="hint">{l}</p>)}
       <Slider

@@ -7,11 +7,13 @@
 //! - **An answer is late.** It is for the moment it was asked at. What was meant for the
 //!   time it took to come is skipped, or the arm would do it twice.
 //! - **The next is asked for ahead** ([`Player::wants`]), so that the arm does not stop
-//!   between chunks. Later than that, the clock and the arm wait.
+//!   between chunks. Later than that, the rest of the old one is played, then the clock
+//!   and the arm wait.
 //! - **The path is kept, the pace is not.** Where the policy is faster than it may be, the
 //!   clock runs slower; no joint cuts a corner for being the fast one.
 //! - **A new chunk starts elsewhere.** Up to [`NEAR`] off, the arm slides over on its way.
-//!   Further, it first goes straight there: the line its path was checked with.
+//!   Further, it first goes straight there: the line its path was checked with. The first
+//!   one, from wherever the arm was, slowly.
 
 /// This near the chunk's path the arm is on it, rad (2°).
 pub const NEAR: f64 = 2.0 * std::f64::consts::PI / 180.0;
@@ -28,12 +30,20 @@ pub struct Rows {
     pub rows: Vec<Vec<f64>>,
 }
 
+/// The most a joint may turn, rad/s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Speeds {
+    /// On the way to where the first chunk starts.
+    pub approach: f64,
+    pub play: f64,
+}
+
 /// What playing came to, since it began.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Played {
-    /// All the time, s.
+    /// All the time since the first chunk came, s.
     pub time: f64,
-    /// Of it, spent with nothing left to play: the policy was late.
+    /// Of it, spent with nothing left to play: the policy was late, or its path ended.
     pub waited: f64,
     /// Of it, lost by going slower than the policy asked.
     pub slowed: f64,
@@ -43,24 +53,31 @@ pub struct Played {
 #[derive(Clone, Debug)]
 pub struct Player {
     fps: f64,
+    /// How many rows of a chunk are played before it looks again.
+    steps: usize,
     time: f64,
     chunk: Option<Rows>,
     /// Where the arm was last wanted.
-    at: Option<Vec<f64>>,
+    at: Vec<f64>,
     /// On the chunk's path, or near it.
     on: bool,
+    /// It has been on one.
+    begun: bool,
     played: Played,
 }
 
 impl Player {
-    /// For a policy that was trained at `fps` actions a second.
-    pub fn new(fps: f64) -> Self {
+    /// For a policy trained at `fps` actions a second, which looks again after `steps` of
+    /// them, and an arm whose goal is `at`.
+    pub fn new(fps: f64, steps: usize, at: Vec<f64>) -> Self {
         Self {
             fps,
+            steps,
             time: 0.0,
             chunk: None,
-            at: None,
+            at,
             on: true,
+            begun: false,
             played: Played::default(),
         }
     }
@@ -75,48 +92,60 @@ impl Player {
     }
 
     /// Where the arm was last wanted.
-    pub fn at(&self) -> Option<&[f64]> {
-        self.at.as_deref()
+    pub fn at(&self) -> &[f64] {
+        &self.at
+    }
+
+    /// It is on the way to where the first chunk starts.
+    pub fn approaches(&self) -> bool {
+        self.chunk.is_some() && !self.on && !self.begun
     }
 
     /// Play `chunk` from now on, in place of what is left of the one before. One without
     /// rows is nothing to play.
     pub fn give(&mut self, chunk: Rows) {
         let start = Self::row(&chunk.rows, (self.time - chunk.asked) * self.fps);
-        self.on = match (&self.at, &start) {
-            (Some(at), Some(to)) => farthest(at, to) <= NEAR,
-            _ => true,
-        };
+        self.on = start
+            .as_ref()
+            .is_none_or(|to| farthest(&self.at, to) <= NEAR);
         self.chunk = start.is_some().then_some(chunk);
+    }
+
+    /// What is left of the chunk after its first `rows`, s on the policy's clock.
+    fn after(&self, rows: usize) -> f64 {
+        self.chunk.as_ref().map_or(0.0, |c| {
+            let last = rows.min(c.rows.len() - 1) as f64;
+            (c.asked + last / self.fps - self.time).max(0.0)
+        })
     }
 
     /// What is left to play, s on the policy's clock.
     pub fn left(&self) -> f64 {
-        let end = |c: &Rows| c.asked + (c.rows.len() - 1) as f64 / self.fps;
-        self.chunk
-            .as_ref()
-            .map_or(0.0, |c| (end(c) - self.time).max(0.0))
+        self.after(usize::MAX)
     }
 
     /// Whether it is time to ask for the next chunk, if an answer takes `takes` s.
     pub fn wants(&self, takes: f64) -> bool {
-        self.left() <= takes + SPARE_S
+        self.after(self.steps) <= takes + SPARE_S
     }
 
-    /// Where the arm is wanted `dt` s on, no joint faster than `speed`, rad/s. `None`
-    /// before the first chunk. With `dt` 0 nothing goes on: where it begins.
-    pub fn step(&mut self, dt: f64, speed: f64) -> Option<Vec<f64>> {
+    /// Where the arm is wanted `dt` s on. `None` with nothing to play.
+    pub fn step(&mut self, dt: f64, speeds: Speeds) -> Option<Vec<f64>> {
         let chunk = self.chunk.as_ref()?;
         self.played.time += dt;
         let row = |time: f64| Self::row(&chunk.rows, (time - chunk.asked) * self.fps);
         let here = row(self.time)?;
-        let at = self.at.get_or_insert_with(|| here.clone());
-        let reach = speed * dt;
+        let at = &mut self.at;
         if !self.on {
             // straight there; the clock waits
+            let speed = if self.begun {
+                speeds.play
+            } else {
+                speeds.approach
+            };
             let left = farthest(at, &here);
-            if left > reach {
-                let f = reach / left;
+            if left > speed * dt {
+                let f = speed * dt / left;
                 at.iter_mut()
                     .zip(&here)
                     .for_each(|(a, h)| *a += (h - *a) * f);
@@ -125,6 +154,8 @@ impl Player {
             }
             self.on = true;
         }
+        self.begun = true;
+        let speed = speeds.play;
         let end = chunk.asked + (chunk.rows.len() - 1) as f64 / self.fps;
         let left = (end - self.time).max(0.0);
         // the pace at which the fastest joint may keep up from here
@@ -144,7 +175,11 @@ impl Player {
         self.played.slowed += go / pace - go;
         let to = row(self.time)?;
         let left = farthest(at, &to);
-        let f = if left > reach { reach / left } else { 1.0 };
+        let f = if left > speed * dt {
+            speed * dt / left
+        } else {
+            1.0
+        };
         at.iter_mut().zip(&to).for_each(|(a, t)| *a += (t - *a) * f);
         Some(at.clone())
     }
@@ -161,7 +196,7 @@ impl Player {
 }
 
 /// The most any joint is apart.
-fn farthest(a: &[f64], b: &[f64]) -> f64 {
+pub fn farthest(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).fold(0.0, |m, (a, b)| m.max((a - b).abs()))
 }
 
@@ -181,25 +216,37 @@ mod tests {
         }
     }
 
+    /// An arm on `line`'s path, its first joint at `from`.
+    fn player(from: f64) -> Player {
+        Player::new(FPS, usize::MAX, vec![from, -0.5 * from])
+    }
+
+    fn at_most(play: f64) -> Speeds {
+        Speeds {
+            approach: 0.2,
+            play,
+        }
+    }
+
     fn near(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
     }
 
     #[test]
     fn a_chunk_is_played_at_its_own_rate_then_waits() {
-        let mut p = Player::new(FPS);
-        assert_eq!(p.step(DT, 1.0), None);
+        let mut p = player(0.2);
+        assert_eq!(p.step(DT, at_most(1.0)), None);
         assert!(p.wants(0.0));
         p.give(line(0.0, 0.2, 0.5, 31));
-        assert!(near(p.step(0.0, 1.0).unwrap()[0], 0.2));
+        assert!(near(p.step(0.0, at_most(1.0)).unwrap()[0], 0.2));
         assert!(near(p.left(), 1.0));
         for k in 1..=100 {
-            let at = p.step(DT, 1.0).unwrap();
+            let at = p.step(DT, at_most(1.0)).unwrap();
             assert!(near(at[0], 0.2 + 0.5 * DT * f64::from(k)), "{k}: {at:?}");
             assert!(near(at[1], -0.5 * at[0]));
         }
         for _ in 0..50 {
-            assert!(near(p.step(DT, 1.0).unwrap()[0], 0.7));
+            assert!(near(p.step(DT, at_most(1.0)).unwrap()[0], 0.7));
         }
         let played = p.played();
         assert!(
@@ -212,15 +259,15 @@ mod tests {
 
     #[test]
     fn what_was_meant_for_the_time_an_answer_took_is_not_done_again() {
-        let mut p = Player::new(FPS);
+        let mut p = player(0.0);
         p.give(line(0.0, 0.0, 0.5, 31));
-        (0..80).for_each(|_| drop(p.step(DT, 1.0)));
+        (0..80).for_each(|_| drop(p.step(DT, at_most(1.0))));
         // asked now, there 0.15 s later: the arm went on meanwhile
         let asked = p.time();
-        (0..15).for_each(|_| drop(p.step(DT, 1.0)));
+        (0..15).for_each(|_| drop(p.step(DT, at_most(1.0))));
         p.give(line(asked, 0.5 * asked, 0.5, 31));
         for k in 1..=60 {
-            let at = p.step(DT, 1.0).unwrap()[0];
+            let at = p.step(DT, at_most(1.0)).unwrap()[0];
             assert!(near(at, 0.5 * (0.95 + DT * f64::from(k))), "{k}: {at}");
         }
         assert!(near(p.played().waited, 0.0));
@@ -230,22 +277,22 @@ mod tests {
     // was meant to happen meanwhile.
     #[test]
     fn a_late_answer_is_played_from_where_the_arm_waited() {
-        let mut p = Player::new(FPS);
+        let mut p = player(0.0);
         p.give(line(0.0, 0.0, 0.5, 31));
-        (0..140).for_each(|_| drop(p.step(DT, 1.0)));
+        (0..140).for_each(|_| drop(p.step(DT, at_most(1.0))));
         p.give(line(1.0, 0.5, 0.5, 31));
-        assert!(near(p.step(DT, 1.0).unwrap()[0], 0.505));
+        assert!(near(p.step(DT, at_most(1.0)).unwrap()[0], 0.505));
         assert!(near(p.played().waited, 0.4));
     }
 
     #[test]
     fn the_next_is_asked_for_ahead() {
-        let mut p = Player::new(FPS);
+        let mut p = player(0.0);
         p.give(line(0.0, 0.0, 0.5, 31));
         let asks = |p: &mut Player, takes: f64| {
             let mut t = 0;
             while !p.wants(takes) {
-                p.step(DT, 1.0);
+                p.step(DT, at_most(1.0));
                 t += 1;
             }
             f64::from(t) * DT
@@ -254,18 +301,64 @@ mod tests {
         assert!((asks(&mut p, 0.1) - 0.2).abs() <= DT);
     }
 
+    // It looks again after the rows it was made for, and plays the rest while it waits.
+    #[test]
+    fn a_policy_that_looks_again_early_is_asked_early() {
+        let mut p = Player::new(FPS, 15, vec![0.0; 2]);
+        p.give(line(0.0, 0.0, 0.5, 31));
+        let mut t = 0.0;
+        while !p.wants(0.1) {
+            p.step(DT, at_most(1.0));
+            t += DT;
+        }
+        assert!((t - (0.5 - 0.1 - SPARE_S)).abs() <= DT, "{t}");
+        assert!(p.left() > 0.6);
+        (0..60).for_each(|_| drop(p.step(DT, at_most(1.0))));
+        assert!(near(p.played().waited, 0.0), "{:?}", p.played());
+        assert!(p.at()[0] > 0.45);
+    }
+
+    // The first chunk starts 23° away: slowly there, then at its own rate.
+    #[test]
+    fn the_first_chunk_is_approached_slowly() {
+        let mut p = player(0.0);
+        p.give(line(0.0, 0.4, 0.5, 31));
+        assert!(p.approaches());
+        let mut n = 0;
+        while p.approaches() {
+            let before = p.at().to_vec();
+            let at = p.step(DT, at_most(1.0)).unwrap();
+            assert!(farthest(&at, &before) <= 0.2 * DT + 1e-3 || !p.approaches());
+            n += 1;
+            assert!(n < 1000);
+        }
+        assert!((f64::from(n) * DT - 2.0).abs() < 0.02, "{n}");
+        let t = p.time();
+        p.step(0.1, at_most(1.0));
+        assert!(near(p.time(), t + 0.1));
+        // the second one, as far off, at the speed it plays at
+        let asked = p.time();
+        p.give(line(asked, 0.1, 0.5, 31));
+        assert!(!p.approaches());
+        let before = p.at().to_vec();
+        assert!(near(
+            farthest(&p.step(DT, at_most(1.0)).unwrap(), &before),
+            DT
+        ));
+    }
+
     // Twice as fast as it may go: the same path in twice the time.
     #[test]
     fn too_fast_a_chunk_goes_slower_along_the_same_path() {
-        let mut p = Player::new(FPS);
+        let mut p = player(0.0);
         // a corner: the second joint turns only from the middle on
         let rows = (0..=30)
             .map(|k| vec![k as f64 / FPS, (k as f64 - 15.0).max(0.0) / FPS])
             .collect();
         p.give(Rows { asked: 0.0, rows });
-        let mut before = p.step(0.0, 0.5).unwrap();
+        let mut before = p.step(0.0, at_most(0.5)).unwrap();
         for k in 0..200 {
-            let at = p.step(DT, 0.5).unwrap();
+            let at = p.step(DT, at_most(0.5)).unwrap();
             assert!(farthest(&at, &before) <= 0.5 * DT + 1e-9, "{k}");
             assert!(near(at[1], (at[0] - 0.5).max(0.0)), "off the path: {at:?}");
             before = at;
@@ -277,13 +370,13 @@ mod tests {
 
     #[test]
     fn a_chunk_that_starts_a_little_off_is_joined_on_the_way() {
-        let mut p = Player::new(FPS);
+        let mut p = player(0.0);
         p.give(line(0.0, 0.0, 0.5, 31));
-        (0..50).for_each(|_| drop(p.step(DT, 1.0)));
+        (0..50).for_each(|_| drop(p.step(DT, at_most(1.0))));
         p.give(line(0.5, 0.25 + 0.03, 0.5, 31));
-        let (mut before, mut joined) = (p.at().unwrap().to_vec(), None);
+        let (mut before, mut joined) = (p.at().to_vec(), None);
         for k in 1..=50 {
-            let at = p.step(DT, 1.0).unwrap();
+            let at = p.step(DT, at_most(1.0)).unwrap();
             assert!(at[0] >= before[0] - 1e-9, "never back");
             assert!(farthest(&at, &before) <= DT + 1e-9, "no jump: {k}");
             if near(at[0], 0.28 + 0.5 * (p.time() - 0.5)) {
@@ -298,16 +391,16 @@ mod tests {
     // 20° off: straight to where the chunk is, its clock waiting, then along it.
     #[test]
     fn a_chunk_that_starts_far_off_is_gone_to_first() {
-        let mut p = Player::new(FPS);
+        let mut p = player(0.0);
         p.give(line(0.0, 0.0, 0.5, 31));
-        (0..50).for_each(|_| drop(p.step(DT, 1.0)));
-        let from = p.at().unwrap().to_vec();
+        (0..50).for_each(|_| drop(p.step(DT, at_most(1.0))));
+        let from = p.at().to_vec();
         let next = line(0.5, 0.6, 0.5, 31);
         let to = next.rows[0].clone();
         p.give(next);
         let mut n = 0;
         while p.time() <= 0.5 + 1e-9 {
-            let at = p.step(DT, 1.0).unwrap();
+            let at = p.step(DT, at_most(1.0)).unwrap();
             if p.time() <= 0.5 + 1e-9 {
                 let f = (at[0] - from[0]) / (to[0] - from[0]);
                 assert!(near(at[1], from[1] + (to[1] - from[1]) * f), "bent: {at:?}");
@@ -320,15 +413,16 @@ mod tests {
 
     #[test]
     fn nothing_to_play_is_no_chunk() {
-        let mut p = Player::new(FPS);
+        let mut p = player(0.0);
         p.give(Rows {
             asked: 0.0,
             rows: Vec::new(),
         });
-        assert_eq!(p.step(DT, 1.0), None);
+        assert_eq!(p.step(DT, at_most(1.0)), None);
         // a single row is a place to be
-        p.give(line(0.0, 0.3, 0.0, 1));
-        assert!(near(p.step(DT, 1.0).unwrap()[0], 0.3));
+        p.give(line(0.0, 0.03, 0.0, 1));
+        (0..10).for_each(|_| drop(p.step(DT, at_most(1.0))));
+        assert!(near(p.at()[0], 0.03));
         assert!(p.wants(0.0) && near(p.left(), 0.0));
     }
 }

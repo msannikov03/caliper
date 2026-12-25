@@ -13,7 +13,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => new ArrayBuffer(0) 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
 
 import { RecordCard } from "./RecordCard";
-import type { RecTake } from "../rec/rec";
+import type { RecFeed, RecTake } from "../rec/rec";
 
 const format = { width: 640, height: 480, fps: 30 };
 const take = (p: Partial<RecTake> = {}): RecTake => ({
@@ -118,6 +118,18 @@ describe("RecordCard", () => {
     draw();
     press(button("Record a take"));
     expect(S.recStart).toHaveBeenCalledOnce();
+  });
+
+  it("says what is wrong with a camera, before and after the dataset is open", () => {
+    const feed: RecFeed = { id: "usb-1", name: "front", format, seq: 0, error: "it is no longer connected" };
+    S.recPicks = [{ id: "usb-1", name: "front", format }];
+    S.recStatus = { cameras: [feed], dataset: null };
+    draw();
+    press(button("record demonstrations"));
+    expect(host.textContent).toContain("it is no longer connected");
+    S.recStatus = { cameras: [feed], dataset: dataset() };
+    draw();
+    expect(host.textContent).toContain("front: it is no longer connected");
   });
 
   it("shows a fault while the take still runs", () => {

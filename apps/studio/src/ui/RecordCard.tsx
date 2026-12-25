@@ -65,9 +65,8 @@ function Preview({ id, name, error }: { id: string; name: string; error: string 
     };
   }, [id]);
   return (
-    <div className={`rec-view${error ? " off" : ""}`}>
+    <div className={`rec-view${error ? " off" : ""}`} title={error ?? name}>
       <img ref={img} alt={`what ${name} sees`} />
-      {error && <p className="hint warn">{error}</p>}
     </div>
   );
 }
@@ -115,9 +114,9 @@ function Cameras() {
               </span>
             </label>
             {mine && (
-              <>
+              <div className="rec-set">
                 {feed && <Preview id={c.id} name={mine.name} error={feed.error} />}
-                <div className="rec-row">
+                <div className="rec-fields">
                   <input
                     aria-label={`name of ${c.name} in the dataset`}
                     title="its name in the dataset: observation.images.<name>"
@@ -141,9 +140,9 @@ function Cameras() {
                     ))}
                   </select>
                 </div>
-                {bad && <p className="hint warn">{bad}</p>}
-              </>
+              </div>
             )}
+            {(feed?.error || bad) && <p className="hint warn">{feed?.error ?? bad}</p>}
           </div>
         );
       })}
@@ -170,12 +169,13 @@ function SetUp() {
         </p>
       )}
       <div className="btn-row">
-        <button className="btn small" onClick={() => void choose(false)}>
+        <button className="btn small" disabled={busy} onClick={() => void choose(false)}>
           New…
         </button>
         <button
           className="btn small"
           title="add episodes to a dataset recorded before"
+          disabled={busy}
           onClick={() => void choose(true)}
         >
           Go on with…
@@ -214,6 +214,15 @@ function Sources({ d, feeds }: { d: RecDataset; feeds: RecFeed[] }) {
               <Preview key={f.id} id={f.id} name={f.name!} error={f.error} />
             ))}
         </div>
+      )}
+      {feeds.map(
+        (f) =>
+          f.name &&
+          f.error && (
+            <p key={f.id} className="hint warn">
+              {f.name}: {f.error}
+            </p>
+          ),
       )}
     </>
   );

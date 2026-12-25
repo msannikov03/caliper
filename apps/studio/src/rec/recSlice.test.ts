@@ -96,6 +96,18 @@ describe("setting up", () => {
       { cmd: "rec_open", args: { req: { sessionId: 7, root: "/data/set", fps: 30, cameras: [] } } },
     ]);
   });
+  it("opens one file dialog at a time", async () => {
+    let choose: (p: string | null) => void = () => {};
+    dialog.save.mockClear().mockReturnValue(new Promise((ok) => (choose = ok)));
+    const first = S.recChoose(false);
+    await S.recChoose(false);
+    await S.recChoose(true);
+    expect(dialog.save).toHaveBeenCalledOnce();
+    expect(dialog.open).not.toHaveBeenCalled();
+    choose(null);
+    await first;
+    expect([S.recBusy, S.recRoot]).toEqual([false, null]);
+  });
   it("shows what the backend refused", async () => {
     S.recRoot = "/data/set";
     answer = (cmd) => {

@@ -310,9 +310,9 @@ export default function App() {
               <HwCard />
             </div>
             <div className="hud-col right">
+              <RecordCard />
               {!isData && <SingularityHud />}
               {!docked && <SimSideCard />}
-              <RecordCard />
               <HwMotorsCard />
             </div>
           </div>

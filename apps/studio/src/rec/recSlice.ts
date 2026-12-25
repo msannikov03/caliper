@@ -208,9 +208,17 @@ export function recSlice(set: Set, get: Get): RecSlice {
     },
 
     async recChoose(existing) {
-      const picked = existing
-        ? await openDialog({ title: "Go on with a dataset", directory: true })
-        : await saveDialog({ title: "Record a new dataset", defaultPath: "so101-demos" });
+      // one dialog at a time: not every desktop keeps the window behind it from being pressed
+      if (get().recBusy) return;
+      set({ recBusy: true });
+      let picked: string | string[] | null;
+      try {
+        picked = existing
+          ? await openDialog({ title: "Go on with a dataset", directory: true })
+          : await saveDialog({ title: "Record a new dataset", defaultPath: "so101-demos" });
+      } finally {
+        set({ recBusy: false });
+      }
       if (typeof picked !== "string") return;
       remember(ROOT_KEY, picked);
       set({ recRoot: picked, recError: null });

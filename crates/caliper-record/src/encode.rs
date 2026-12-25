@@ -9,7 +9,7 @@ use caliper_dataset::FeatureStats;
 use rav1e::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -159,10 +159,8 @@ pub fn encode(
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut part = path.as_os_str().to_os_string();
-    part.push(".partial");
-    let part = Path::new(&part);
-    let mut mp4 = Mp4::new(BufWriter::new(File::create(part)?))?;
+    let part = unfinished(path);
+    let mut mp4 = Mp4::new(BufWriter::new(File::create(&part)?))?;
     let mut sums = Sums::new();
     let mut written = 0;
     // everything the encoder has ready
@@ -214,11 +212,18 @@ pub fn encode(
     let mut out = mp4.finish(&track)?;
     out.flush()?;
     out.get_ref().sync_all()?;
-    fs::rename(part, path)?;
+    fs::rename(&part, path)?;
     if let Some(dir) = path.parent() {
         sync_dir(dir)?;
     }
     Ok(sums.stats())
+}
+
+/// What a video is called until it is whole.
+pub(crate) fn unfinished(path: &Path) -> PathBuf {
+    let mut part = path.as_os_str().to_os_string();
+    part.push(".partial");
+    part.into()
 }
 
 #[cfg(test)]

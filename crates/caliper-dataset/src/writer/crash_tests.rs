@@ -21,7 +21,7 @@ use crate::table::{episode_files, parquet_files, read_parquet};
 use arrow::array::AsArray;
 use arrow::datatypes::Int64Type;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::ops::RangeInclusive;
@@ -644,6 +644,48 @@ fn a_packed_recording_never_syncs() {
     w.finalize().unwrap();
     hook::clear();
     assert_eq!(synced.get(), 0);
+}
+
+/// A disk writes the names it was not told to flush in any order, or some and
+/// not others. ([`Disk`] only knows the state in which none of them made it.)
+/// So a file is only renamed once every name given before it is flushed.
+#[test]
+fn each_step_is_on_the_disk_before_the_next() {
+    let base = tmpdir("order");
+    let root = base.join("set");
+    let renamed = Rc::new(RefCell::new(Vec::new()));
+    for append in [false, true] {
+        let (names, at) = (renamed.clone(), root.clone());
+        let mut waiting = BTreeSet::new();
+        hook::seen(move |event| match event {
+            Event::Renamed(_, to) => {
+                let name = to.strip_prefix(&at).unwrap().display().to_string();
+                assert!(waiting.is_empty(), "{name} before {waiting:?} was flushed");
+                waiting.insert(to.parent().unwrap().to_path_buf());
+                names.borrow_mut().push(name);
+            }
+            Event::SyncedDir(dir) => {
+                waiting.remove(dir);
+            }
+            _ => {}
+        });
+        let mut w = if append {
+            DatasetWriter::append(&root, spec()).unwrap()
+        } else {
+            DatasetWriter::create(&root, spec()).unwrap()
+        };
+        w.set_commit_every_episode(true);
+        record(&mut w);
+        record(&mut w);
+        w.finalize().unwrap();
+        hook::clear();
+    }
+    // (it was looking)
+    let renamed = renamed.borrow();
+    let count = |start: &str| renamed.iter().filter(|n| n.starts_with(start)).count();
+    assert_eq!(count("data/"), 4);
+    assert!(count("meta/episodes/") >= 4 && count("meta/stats.json") >= 4);
+    assert!(count("meta/info.json") >= 4 && count("meta/tasks.parquet") >= 2);
 }
 
 /// A cut-off commit is finished by opening the dataset, and what that relies

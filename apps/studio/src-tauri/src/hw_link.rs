@@ -171,9 +171,15 @@ fn alarm_latch(readings: &[ServoReading]) -> Option<String> {
     })
 }
 
-/// What is said of a torque that went off by itself.
-fn let_go(readings: &[ServoReading]) -> String {
-    alarm_latch(readings).unwrap_or_else(|| "a motor's torque went off".into())
+/// What is said of a torque that went off by itself: what a motor reports, if one
+/// does. (Read again if none did: the last reading may be from before it.)
+fn let_go(b: &mut FeetechBackend) -> String {
+    alarm_latch(b.readings())
+        .or_else(|| {
+            b.read_state().ok()?;
+            alarm_latch(b.readings())
+        })
+        .unwrap_or_else(|| "a motor's torque went off".into())
 }
 
 /// The gripper's joint: a "go to" leaves it as it is (decision pending: it
@@ -971,7 +977,7 @@ impl LinkState {
                 // by itself: said to the take before it hears that the arm holds
                 // no goal, which it takes for an arm switched off
                 if let Some(tap) = self.recording.as_ref().filter(|_| b.is_enabled()) {
-                    tap.spoil(&let_go(b.readings()));
+                    tap.spoil(&let_go(b));
                 }
                 b.torque_seen_off();
             }

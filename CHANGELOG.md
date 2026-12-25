@@ -216,15 +216,18 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   start, the Run bar says so and holds **Go to its start**. A run's report
   says which joints were held from the run itself (a program can drive the
   gripper). **Tested against the virtual arm only.**
-- Studio: a run that drives the gripper may close it on things, as Follow does,
-  with the same **Grip** (one number, remembered, with a slider in the Run bar of
-  such a plan). Tried on the virtual arm only.
-  - The gripper's goal stays within Grip of where it is, and its lag is no error.
-    The arm waits for a gripper that is still closing, and goes on once it has
+- Studio: the gripper may close on things, whatever closes it: Follow, a run of a
+  plan that drives it, its own − button. Tried on the virtual arm only.
+  - Its goal stays within **Grip** of where it is (5°, 3 to 30), and that much lag
+    more is no error. Grip is one number of the session, remembered, with a slider
+    beside the jog speed. The default is a guess until a real gripper is measured.
+    Held closed on a thing, the − button squeezes no harder and does not latch.
+  - A gripper that cannot open latches, as any joint does.
+  - In a run the arm waits for a gripper that is still closing, and goes on once it has
     stopped on something. It goes on squeezing after the run.
   - Run held again goes on with the thing in the gripper: it may be more open than
     the plan has it, never more than 2° more closed.
-  - The five body joints are watched as before: a blocked one latches. The report
+  - The five body joints are watched as in any run: a blocked one latches. The report
     says which gripper was gripping, and does not call it the joint that lagged
     most.
 - Studio: **Replay**, in the Record card: an episode of the open dataset as a plan
@@ -280,16 +283,19 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   - Follow (F) is a hold that a switch keeps pressing. The arm first goes to the
     leader's pose at the jog speed, then follows at up to 120°/s (30 to 240). It
     ends, and does not begin again by itself, with Stop, a latch, the torque off,
-    the window gone, or a leader silent for 0.15 s. Jog, Go and Run are refused
-    meanwhile.
-  - A blocked joint still latches: it may lag 10° plus what its goal moved in the
-    last 0.15 s. The gripper may close on things: its goal stays within Grip (5°,
-    3 to 30) of where it is. That default is a guess until a real one is measured.
+    the window gone, or a leader that was silent for 0.15 s, held by its own torque
+    for a moment, or whose wrist was turned past its encoder's end (it would send
+    the arm's wrist all the way round). Jog, Go and Run are refused meanwhile.
+  - A blocked joint still latches: it must be within 10° of where its goals have been
+    in the last 0.15 s. The arm goes at the follow speed only once each of its joints
+    is within 10° of the leader's.
   - Recorded, `action` is what the arm was sent and `caliper.requested` the
     leader's own pose; the leader's calibration and settings go into the session's
-    notes. A leader lost during a take makes the take bad, by name.
+    notes. A leader lost during a take makes the take bad, by name. So does a motor
+    whose torque goes off by itself, with what it reports.
   - A virtual leader, moved by a made-up hand, for the virtual arm.
-- `caliper-hal`: `So101Leader`, a leader arm that can only be read, and
+- `caliper-hal`: `So101Leader`, a leader arm that can only be read (and
+  `LeaderReading::jumped`, a joint that went further than a hand can turn it), and
   `VirtualArm::so101_leader` and `VirtualArm::put_in_the_way`.
 
 ### Changed

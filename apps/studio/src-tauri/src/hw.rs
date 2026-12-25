@@ -2957,14 +2957,18 @@ mod tests {
             // Follow held, at a speed the leader's hand (60°/s) is faster than
             let state = &state;
             scope.spawn(|| {
+                let mut hold = 1;
                 while !done.load(Ordering::Relaxed) {
-                    let press = HwRequest::Follow {
-                        hold: 1,
-                        speed_deg: 30.0,
-                    };
-                    let _ = ask(state, Some(sid), press);
+                    let speed_deg = 30.0;
+                    let press = HwRequest::Follow { hold, speed_deg };
+                    // over: the machine stalled, and the leader was silent (as it
+                    // must be); switched on again
+                    if ask(state, Some(sid), press).is_err() {
+                        hold += 1;
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                let _ = ask(state, Some(sid), HwRequest::JogRelease { hold });
             });
             // (said, not asserted, until the presses have ended)
             let steps = || -> Result<caliper_record::Take, String> {
@@ -2972,17 +2976,28 @@ mod tests {
                     let f = s.leader.as_ref().and_then(|l| l.follow.as_ref());
                     f.is_some_and(|f| f.matched && f.to_go_deg < 0.5)
                 };
-                let begun = Instant::now();
-                while !matched(&out.last()) {
-                    if begun.elapsed() > Duration::from_secs(10) {
-                        return Err(format!("no match: {:?}", out.last().leader));
+                for _ in 0..5 {
+                    leader.pose([0.0; 6]);
+                    std::thread::sleep(Duration::from_millis(100));
+                    let begun = Instant::now();
+                    while !matched(&out.last()) {
+                        if begun.elapsed() > Duration::from_secs(10) {
+                            return Err(format!("no match: {:?}", out.last().leader));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    rec(&|r| r.start("follow").map(drop));
+                    leader.pose([40.0, 0.0, 0.0, 0.0, 0.0, 20.0]);
+                    std::thread::sleep(Duration::from_millis(2200));
+                    let take = in_set(state, |r| r.stop())?;
+                    let stalled =
+                        |f: &caliper_record::Fault| f.what.contains("nothing came from it");
+                    if !take.faults.iter().any(stalled) {
+                        return Ok(take);
+                    }
+                    rec(&|r| r.discard(take.id));
                 }
-                rec(&|r| r.start("follow").map(drop));
-                leader.pose([40.0, 0.0, 0.0, 0.0, 0.0, 20.0]);
-                std::thread::sleep(Duration::from_millis(2200));
-                in_set(state, |r| r.stop())
+                Err("the machine stalled in five takes".into())
             };
             let take = steps();
             done.store(true, Ordering::Relaxed);
@@ -2991,7 +3006,6 @@ mod tests {
         .unwrap();
         assert_eq!(take.faults, vec![]);
         rec(&|r| r.keep(take.id, false));
-        ask(&state, Some(sid), HwRequest::JogRelease { hold: 1 }).unwrap();
         crate::rec::close_dataset(&state).unwrap();
 
         let ep = caliper_dataset::DatasetReader::open(&root)

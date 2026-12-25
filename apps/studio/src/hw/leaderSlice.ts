@@ -171,6 +171,10 @@ export function leaderSlice(set: Set, get: Get, io: SessionIo): LeaderSlice {
           get().hwJogRelease(hold);
         },
       );
+      // It goes on when another window has the focus, unlike the other holds: no
+      // key or button is held down here, the arm goes after the person's own hand on
+      // the leader. When this window's timers stop, the presses do, and the
+      // session's heartbeat ends it.
       set({ hwFollowOn: true, hwError: null });
       follow.start();
     },

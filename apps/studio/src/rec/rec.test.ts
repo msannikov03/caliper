@@ -3,6 +3,7 @@ import {
   faultLines,
   firstFormat,
   lostPictures,
+  repeatedPictures,
   nameProblem,
   newestNotes,
   nextName,
@@ -116,6 +117,12 @@ describe("what a take is worth", () => {
     expect(lostPictures(take({ missing: [0, 3] }), ["front", "wrist"])).toBe(
       "pictures lost on the way: 3 of wrist",
     );
+  });
+  it("says when a camera gave too few pictures", () => {
+    const of = (repeated: number[], rows = 300) => repeatedPictures(take({ rows, repeated }), ["front", "wrist"]);
+    expect([of([0, 0]), of([14, 0]), of([0], 0)]).toEqual([null, null, null]);
+    expect(of([14, 150])).toContain("50% of wrist: too few");
+    expect(of([150, 150])).toContain("50% of front, 50% of wrist");
   });
   it("says each kind of remark once, the newest episode's first", () => {
     const note = (code: string, episode: number | null) => ({

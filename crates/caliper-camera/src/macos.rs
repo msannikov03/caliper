@@ -59,6 +59,10 @@ pub(crate) fn list() -> Result<Vec<CameraInfo>, CameraError> {
     })
 }
 
+pub(crate) fn socket(_: &str) -> Option<String> {
+    None
+}
+
 pub(crate) fn open(id: &str, format: Format) -> Result<Box<dyn Camera>, CameraError> {
     let camera = catching(id, || MacCamera::start(id, format))?;
     Ok(Box::new(camera))

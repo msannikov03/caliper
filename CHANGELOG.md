@@ -230,14 +230,24 @@ not releases); from `0.1.0` on, every release gets a proper entry.
     more is no error. Grip is one number of the session, remembered, with a slider
     beside the jog speed. The default is a guess until a real gripper is measured.
     Held closed on a thing, the − button squeezes no harder and does not latch.
+    Lowered while it holds something, it eases at once, moving or at rest.
   - A gripper that cannot open latches, as any joint does.
   - In a run the arm waits for a gripper that is still closing, and goes on once it has
     stopped on something. It goes on squeezing after the run.
   - Run held again goes on with the thing in the gripper: it may be more open than
     the plan has it, never more than 2° more closed.
+  - The way on is checked for collisions with the gripper held open too, not only as
+    closed as the plan has it. A thing that holds it further open than is clear stops
+    the run, still held, and the Run bar says so.
+  - A plan begun with something in the gripper goes on holding it until the plan opens it.
   - The five body joints are watched as in any run: a blocked one latches. The report
     says which gripper was gripping, and does not call it the joint that lagged
     most.
+- Studio, Record card: says when a camera gave too few pictures for the dataset's
+  rate, when two cameras have changed names since the last sitting, and the newest
+  failure rather than the one before. A camera unplugged while a dataset is open comes
+  back only from the USB socket it was in (Linux): a twin with the same serial number
+  does not take its place.
 - Studio: **Replay**, in the Record card: an episode of the open dataset as a plan
   for the arm, to plan to its start and Run like any other. Tried on the virtual arm
   only.
@@ -247,6 +257,9 @@ not releases); from `0.1.0` on, every release gets a proper entry.
     limit, a path the collision check refuses, a dataset closed meanwhile.
   - A plan, an episode's or any other, may start where the arm was sent to its start
     and rests a few degrees below it, as a real arm does.
+    Not while it is still moving there, or through it.
+  - Loaded again, or led to, the episode is read again: refused if its dataset was
+    closed or the arm was calibrated since.
   - With *Every run of a plan is a take* on, the take is of the episode's task.
 - Studio run report: Export says "saved <file>" beside the button once the
   session has written it (nothing showed it went through, 12 Dec drive).

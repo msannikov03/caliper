@@ -213,6 +213,19 @@ export function lostPictures(t: RecTake, cameras: string[]): string | null {
   return lost.length === 0 ? null : `pictures lost on the way: ${lost.join(", ")}`;
 }
 
+/** Rows that show a camera's last picture once more, for want of a new one. A few are
+ *  how two clocks meet; more, and the camera gives fewer pictures than the dataset has
+ *  rows (many do in the dark, whatever they are set to). */
+export function repeatedPictures(t: RecTake, cameras: string[]): string | null {
+  const slow = t.repeated
+    .map((n, i) => ({ share: t.rows > 0 ? n / t.rows : 0, name: cameras[i] ?? `camera ${i + 1}` }))
+    .filter((c) => c.share >= 0.05)
+    .map((c) => `${Math.round(c.share * 100)}% of ${c.name}`);
+  return slow.length === 0
+    ? null
+    : `rows with the same picture as the one before: ${slow.join(", ")}: too few pictures a second (more light, or another format)`;
+}
+
 export function takeLabel(t: RecTake): string {
   switch (t.state.is) {
     case "recording":

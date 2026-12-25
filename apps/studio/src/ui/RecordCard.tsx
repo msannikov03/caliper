@@ -17,6 +17,7 @@ import {
   formatKey,
   formatLabel,
   lostPictures,
+  repeatedPictures,
   nameProblem,
   newestNotes,
   openBlocker,
@@ -252,6 +253,7 @@ function Verdict({ take, cameras }: { take: RecTake; cameras: string[] }) {
   const discard = useStore((s) => s.recDiscard);
   const faults = faultLines(take);
   const lost = lostPictures(take, cameras);
+  const again = repeatedPictures(take, cameras);
   const bad = take.faults.length > 0;
   return (
     <div className="rec-verdict" data-tone={takeTone(take)}>
@@ -268,6 +270,7 @@ function Verdict({ take, cameras }: { take: RecTake; cameras: string[] }) {
         </p>
       ))}
       {lost && <p className="hint">{lost}</p>}
+      {again && <p className="hint">{again}</p>}
       <div className="btn-row">
         <button
           className={`btn small${bad ? "" : " primary"}`}
@@ -410,7 +413,8 @@ function Replay({ d }: { d: RecDataset }) {
     following: followOn || isFollowing(hw),
     running: !!hw?.jog?.run?.running,
   });
-  const shown = plan?.traj.episode;
+  // (one of a dataset closed since is not this one's)
+  const shown = plan?.traj.episode?.dataset === d.id ? plan.traj.episode : undefined;
   const v = hwRunView({ hw, hwRunPlan: plan, traj, hwJogSpeed, hwArmPlanning: planning });
   let said: string | null = null;
   if (why) said = `Replay is off: ${why}`;

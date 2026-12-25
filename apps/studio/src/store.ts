@@ -184,8 +184,9 @@ export interface TrajectoryDto {
   maxJerkRatio: number;
   /** absent on sim rollouts; null on graph clips (no motion-limit context). */
   report?: TrajReport | null;
-  /** the recorded episode this replays (kind "replay"), and the task it showed */
-  episode?: { index: number; task: string };
+  /** the recorded episode this replays (kind "replay"), the task it showed, and the
+   *  open dataset it is of (the UI's own) */
+  episode?: { index: number; task: string; dataset?: number };
   /** this is the way to the start of that one, which is loaded again once the arm
    *  is there (the UI's own: the backend does not know it) */
   then?: TrajectoryDto;
@@ -1082,17 +1083,17 @@ export const useStore = create<StudioState>((set, get) => ({
     await loadOnArm(get, set, { seq, sid }, p.traj);
   },
   async planToStart() {
-    const plan = get().hwRunPlan;
-    const to = plan?.traj.then ?? plan?.traj;
+    const to = await planAnew(get, set);
     if (to?.q[0]) await planForArm(get, set, to.q[0], to);
   },
   async loadPlanAgain() {
-    const plan = get().hwRunPlan;
     const sid = get().hw?.sessionId;
-    if (!plan || sid === undefined || get().hwArmPlanning || !hwArmPlans(get())) return;
+    if (sid === undefined || get().hwArmPlanning || !hwArmPlans(get())) return;
+    const to = await planAnew(get, set);
+    if (!to || !hwArmPlans(get())) return;
     const seq = ++armPlanSeq;
     set({ hwArmPlanning: { seq, sessionId: sid } });
-    await loadOnArm(get, set, { seq, sid }, plan.traj.then ?? plan.traj);
+    await loadOnArm(get, set, { seq, sid }, to);
   },
   async loadEpisode(dataset, episode) {
     if (get().hwArmPlanning) return;
@@ -1103,8 +1104,7 @@ export const useStore = create<StudioState>((set, get) => ({
     const seq = ++armPlanSeq;
     set({ hwArmPlanning: { seq, sessionId: sid }, recError: null });
     try {
-      const traj = await invoke<TrajectoryDto>("rec_replay", { dataset, episode });
-      await loadOnArm(get, set, { seq, sid }, traj);
+      await loadOnArm(get, set, { seq, sid }, await replayOf(dataset, episode));
     } catch (e) {
       // (not asked for any more, its refusal is nobody's)
       if (get().hwArmPlanning?.seq === seq) set({ hwArmPlanning: null, recError: String(e) });
@@ -2879,6 +2879,37 @@ async function loadOnArm(
   set({ traj, simTraj: null, playhead: 0, playing: false, hwArmPlanning: null });
   get().play();
   await get().hwRunLoad(traj, drive);
+}
+
+/** Episode `episode` of the open dataset `dataset` as a plan. */
+async function replayOf(dataset: number, episode: number): Promise<TrajectoryDto> {
+  const traj = await invoke<TrajectoryDto>("rec_replay", { dataset, episode });
+  return { ...traj, episode: { index: episode, task: "", ...traj.episode, dataset } };
+}
+
+/** The plan on the arm, or the one it leads to, to be loaded or led to again. An
+ *  episode is read anew: its dataset may be closed by now, or the arm calibrated
+ *  since, and its angles are not this arm's any more. Null when it is refused (the
+ *  plan is then too, and says why), or when something else was asked for meanwhile. */
+async function planAnew(get: () => StudioState, set: (p: Partial<StudioState>) => void): Promise<TrajectoryDto | null> {
+  const plan = get().hwRunPlan;
+  const sid = get().hw?.sessionId;
+  if (!plan || sid === undefined) return null;
+  const traj = plan.traj.then ?? plan.traj;
+  const of = traj.episode;
+  if (of?.dataset === undefined) return traj;
+  const seq = ++armPlanSeq;
+  set({ hwArmPlanning: { seq, sessionId: sid } });
+  const mine = () => get().hwArmPlanning?.seq === seq && seq === armPlanSeq && get().hwRunPlan?.id === plan.id;
+  let made: TrajectoryDto | null = null;
+  try {
+    const read = await replayOf(of.dataset, of.index);
+    if (mine()) made = read;
+  } catch (e) {
+    if (mine()) set({ hwRunPlan: { ...get().hwRunPlan!, status: "refused", why: String(e) } });
+  }
+  if (get().hwArmPlanning?.seq === seq) set({ hwArmPlanning: null });
+  return made;
 }
 
 async function planForArm(

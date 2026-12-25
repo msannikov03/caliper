@@ -220,6 +220,13 @@ pub fn list() -> Result<Vec<CameraInfo>, CameraError> {
     system::list()
 }
 
+/// The USB socket the camera `id` is in now. `None` when that is not known: it is not there, it is
+/// a virtual one, or not on Linux. An id by serial number says which camera only as long as no
+/// other one with that number is plugged in, and cheap cameras of one make often share it.
+pub fn socket(id: &str) -> Option<String> {
+    system::socket(id)
+}
+
 /// Opens a camera by the id from [`list`] or [`list_virtual`] and starts it.
 pub fn open(id: &str, format: Format) -> Result<Box<dyn Camera>, CameraError> {
     if virtual_camera::is_virtual(id) {

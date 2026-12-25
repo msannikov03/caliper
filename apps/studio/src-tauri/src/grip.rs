@@ -9,7 +9,8 @@
 //! joint's way is.
 //!
 //! A grip lowered while it holds something lets go of the rest at the speed the arm
-//! moves at (following, within 0.15 s), not at once: goals never jump.
+//! moves at (following, within 0.15 s), not at once: goals never jump. At rest too:
+//! the goal comes nearer the gripper, never past it, so nothing opens.
 
 use crate::follow::LAG_S;
 
@@ -23,7 +24,7 @@ const STOPPED_S: f64 = 2.0 * LAG_S;
 
 /// A gripper at rest this far short of its goal holds something, rad (2°: more
 /// than an empty one rests short of it).
-const HOLDS: f64 = 2.0 * std::f64::consts::PI / 180.0;
+pub(crate) const HOLDS: f64 = 2.0 * std::f64::consts::PI / 180.0;
 
 /// Which joint is the gripper, and how hard it may squeeze.
 #[derive(Clone, Copy, Debug, PartialEq)]

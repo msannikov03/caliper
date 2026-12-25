@@ -688,7 +688,7 @@ describe("a plan run on the arm", () => {
     expect(invoked("rec_replay").map(([, a]) => a)).toEqual([{ dataset: 5, episode: 4 }]);
     expect(s.mode).toBe("motion");
     expect(s.hwArmPlanning).toBeNull();
-    expect(s.traj?.episode).toEqual({ index: 4, task: "pick" });
+    expect(s.traj?.episode).toEqual({ index: 4, task: "pick", dataset: 5 });
     expect(s.playing).toBe(true);
     expect(s.q).toEqual(READ); // the 3D arm stays the reading
     expect(loads()).toHaveLength(1);
@@ -730,7 +730,7 @@ describe("a plan run on the arm", () => {
       await st().planToStart();
       expect(plans()).toMatchObject([{ qStart: READ, qGoal: START }]);
       expect(loads()).toHaveLength(2);
-      expect(st().hwRunPlan!.traj.then).toBe(program);
+      expect(st().hwRunPlan!.traj.then).toEqual(program);
       // on its way, stopped, there but still held: not yet
       run({ t: 0.02, running: true });
       run({ t: 0.02 });
@@ -740,7 +740,7 @@ describe("a plan run on the arm", () => {
       run({ t: 0.04 });
       await vi.waitFor(() => expect(loads()).toHaveLength(3));
       expect(loads()[2].samples).toEqual(program.q);
-      expect(st().traj).toBe(program);
+      expect(st().traj).toEqual(program);
       expect(st().hwRunPlan).toMatchObject({ status: "ready" });
       expect(st().hwRunPlan!.traj.then).toBeUndefined();
     });
@@ -763,13 +763,14 @@ describe("a plan run on the arm", () => {
       await st().planToStart();
       expect(plans()).toHaveLength(2);
       expect(plans()[1].qGoal).toEqual(START);
-      expect(st().hwRunPlan!.traj.then).toBe(program);
+      expect(st().hwRunPlan!.traj.then).toEqual(program);
       await st().loadPlanAgain();
-      expect(st().traj).toBe(program);
+      expect(st().traj).toEqual(program);
     });
     it("that cannot be made is said on the plan, which stays on the arm", async () => {
       const before = st().hwRunPlan!;
       answers({
+        rec_replay: () => before.traj,
         plan_for_arm: () => {
           throw "no way round the table";
         },
@@ -777,6 +778,45 @@ describe("a plan run on the arm", () => {
       await st().planToStart();
       expect(st().hwRunPlan).toEqual({ ...before, refusal: "no way to its start: no way round the table" });
       expect([st().hwArmPlanning, loads().length]).toEqual([null, 1]);
+    });
+    it("an episode is read anew each time, as its dataset and the calibration are now", async () => {
+      const [moved, reads] = [START.map((v) => v - 0.1), () => invoked("rec_replay").length];
+      const now = { ...episode(), q: [moved, READ, READ] };
+      answers({ rec_replay: () => now, plan_for_arm: () => ({ ...way(), q: [READ, moved] }) });
+      await st().planToStart();
+      expect([reads(), plans()[0].qGoal]).toEqual([2, moved]);
+      run({ t: 0.04 });
+      await vi.waitFor(() => expect(loads()).toHaveLength(3));
+      expect([reads(), loads()[2].samples]).toEqual([3, now.q]);
+      await st().loadPlanAgain();
+      expect([reads(), loads().length]).toEqual([4, 4]);
+    });
+    it("an episode of a dataset closed since goes nowhere, and says why: once", async () => {
+      const closed = {
+        rec_replay: () => {
+          throw "no dataset is open";
+        },
+        plan_for_arm: way,
+      };
+      const reads = () => invoked("rec_replay").length;
+      const says = () => hwRunView(st());
+      await st().planToStart();
+      answers(closed);
+      // there: it would load by itself
+      run({ t: 0.04 });
+      await vi.waitFor(() => expect(says()).toEqual({ state: "refused", why: "no dataset is open" }));
+      const asked = reads();
+      run({ t: 0.04 });
+      run({ t: 0.04 });
+      expect([reads(), loads().length, st().hwArmPlanning]).toEqual([asked, 2, null]);
+      expect(await st().hwRunPress(1)).toBe(false);
+      await st().planToStart();
+      await st().loadPlanAgain();
+      expect([plans().length, loads().length]).toEqual([1, 2]);
+      // opened again: it is loaded
+      answers({ rec_replay: () => ({ ...episode(), q: [START, READ, READ] }) });
+      await st().loadPlanAgain();
+      expect([loads().length, says().state]).toEqual([3, "checking"]);
     });
     it("of a run that is over: the same plan loaded once more", async () => {
       const program = st().traj!;

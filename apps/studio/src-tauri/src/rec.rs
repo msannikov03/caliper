@@ -205,7 +205,7 @@ pub(crate) fn calibration_of(b: &FeetechBackend) -> Result<Value, String> {
     calibration_json(b.calibration())
 }
 
-fn calibration_json(cal: &So101Calibration) -> Result<Value, String> {
+pub(crate) fn calibration_json(cal: &So101Calibration) -> Result<Value, String> {
     serde_json::from_str(&cal.to_calibration().to_json()).map_err(|e| e.to_string())
 }
 
@@ -590,13 +590,6 @@ pub(crate) fn replay_read(
         guard.clone().ok_or("no robot loaded")?
     };
     let cal = crate::hw::calibration_of(st, session_id)?;
-    // (it cannot be changed while the dataset is open: this is in case it was)
-    if calibration_json(&cal)? != same["calibration"] {
-        return Err(
-            "the arm was calibrated since this was recorded: its poses are not the same any more"
-                .into(),
-        );
-    }
     let soft = crate::hw::soft_limits_of(st, session_id);
     let soft = soft.ok_or("the arm has no reading yet: try again")?;
     let named = |e: String| format!("episode {episode}: {e}");
@@ -604,7 +597,13 @@ pub(crate) fn replay_read(
     let names = set.info().features.get("action").map(|f| f.names.clone());
     let rows = ep.features.remove("action").unwrap_or_default();
     let fps = set.fps();
-    let q = crate::replay::poses(&names.unwrap_or_default(), &rows, &cal, &soft, fps);
+    let q = crate::replay::poses(
+        &names.unwrap_or_default(),
+        &rows,
+        (&cal, &same["calibration"]),
+        &soft,
+        fps,
+    );
     let q = q.map_err(named)?;
     let task = ep.tasks.into_iter().next().unwrap_or_default();
     let plan = crate::episode_to_trajectory(&model, episode, task, q, fps);

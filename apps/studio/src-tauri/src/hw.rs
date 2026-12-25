@@ -3232,7 +3232,22 @@ mod tests {
             };
             hold_down(&state, sid, 1, 0.4, press);
         });
-        crate::rec::replay(&state, first, 0).unwrap();
+        let plan = crate::rec::replay(&state, first, 0).unwrap();
+        // it is what the arm was sent, not where it was (the two are near each other)
+        let other = |root: &std::path::Path, column: &str| {
+            let (mut ep, set) = crate::rec::read_episode(root, 0)?;
+            ep.features
+                .get_mut(column)
+                .unwrap()
+                .iter_mut()
+                .for_each(|r| r[2] += 9.0);
+            Ok((ep, set))
+        };
+        for (column, moved) in [("observation.state", 0.0), ("action", 9.0)] {
+            let p = crate::rec::replay_read(&state, first, 0, |r| other(r, column)).unwrap();
+            let by = (p.q[0][2] - plan.q[0][2]).to_degrees();
+            assert!((by - moved).abs() < 0.01, "{column}: {by}");
+        }
         no(first, 1, "episode 1: ");
         in_set(&state, |r| r.start("by hand").map(drop)).unwrap();
         no(first, 0, "a take is being recorded");

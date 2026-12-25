@@ -23,16 +23,20 @@ const FLICKER: f64 = 0.25 * std::f64::consts::PI / 180.0;
 /// left as it is.
 const UNUSED: f64 = 2.0;
 
-/// The poses of an episode, one per row, for the arm calibrated as `cal` and kept
+/// The poses of an episode, one per row, for the arm calibrated as `cal` (the second:
+/// as it was when the dataset was opened, which nothing changes while it is) and kept
 /// within `soft`. `names`: what its `action` calls the joints. A gripper that was not
 /// used stands still in them.
 pub(crate) fn poses(
     names: &Value,
     rows: &[Vec<f32>],
-    cal: &So101Calibration,
+    (cal, recorded): (&So101Calibration, &Value),
     soft: &[(f64, f64)],
     fps: u32,
 ) -> Result<Vec<Vec<f64>>, String> {
+    if crate::rec::calibration_json(cal)? != *recorded {
+        return Err("the arm was calibrated since: its numbers mean other poses now".into());
+    }
     let ours: Vec<String> = SO101_MOTORS.iter().map(|m| format!("{m}.pos")).collect();
     if *names != serde_json::json!(ours) {
         return Err(format!(
@@ -137,7 +141,11 @@ mod tests {
     }
 
     fn of(rows: &[Vec<f32>], soft: &[(f64, f64)]) -> Result<Vec<Vec<f64>>, String> {
-        poses(&names(), rows, &cal(), soft, 30)
+        poses(&names(), rows, (&cal(), &json_of(&cal())), soft, 30)
+    }
+
+    fn json_of(cal: &So101Calibration) -> Value {
+        crate::rec::calibration_json(cal).unwrap()
     }
 
     // Each row is where the calibration puts it, one pose per row.
@@ -206,7 +214,7 @@ mod tests {
     fn what_is_not_this_arms_episode_is_refused() {
         let rows = turn(5, 0.0);
         let no = |names: Value, rows: &[Vec<f32>], soft: &[(f64, f64)], why: &str| {
-            let e = poses(&names, rows, &cal(), soft, 30).unwrap_err();
+            let e = poses(&names, rows, (&cal(), &json_of(&cal())), soft, 30).unwrap_err();
             assert!(e.contains(why), "{e}");
         };
         let mut other = SO101_MOTORS.map(|m| format!("{m}.pos"));
@@ -214,6 +222,10 @@ mod tests {
         no(json!(other), &rows, &WIDE, "not this arm's six joints");
         no(json!(other[..5]), &rows, &WIDE, "not this arm's six joints");
         no(Value::Null, &rows, &WIDE, "not this arm's six joints");
+        let mut other = json_of(&cal());
+        other["elbow_flex"]["homing_offset"] = json!(1234);
+        let e = poses(&names(), &rows, (&cal(), &other), &WIDE, 30).unwrap_err();
+        assert!(e.contains("calibrated since"), "{e}");
         no(names(), &rows[..1], &WIDE, "no motion");
         no(names(), &[], &WIDE, "no motion");
         no(names(), &rows, &WIDE[..5], "not known yet");
@@ -250,6 +262,14 @@ mod tests {
             .all(|(a, b)| (a - b).abs() <= 0.25 + 1e-9));
         assert!(back(&was) > 1_000, "{}", back(&was));
         assert!(back(&now) < 50, "{}", back(&now));
+        // and an episode of it is run that way
+        let rows: Vec<Vec<f32>> = was
+            .iter()
+            .map(|v| vec![*v as f32, 0.0, 0.0, 0.0, 0.0, 50.0])
+            .collect();
+        let q = of(&rows, &[(-3.0, 3.0); 6]).unwrap();
+        let pan: Vec<f64> = q.iter().map(|q| q[0]).collect();
+        assert!(back(&pan) < 50, "{}", back(&pan));
         // the ends are its own, and too short a path is left alone
         assert_eq!((now[0], now[1799]), (was[0], was[1799]));
         for mut short in [vec![], vec![1.0], vec![1.0, 2.0]] {

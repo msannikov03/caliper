@@ -21,6 +21,7 @@ not re-export).
 | `caliper-hal` | Hardware/sim abstraction: the `RobotBackend` contract, computed-torque control loop, `SafetyMonitor`, teleop, LeRobot dataset record/replay, feature-gated CAN / Dynamixel skeletons. |
 | `caliper-dataset` | LeRobotDataset v3.0: read, write, append, edit, and the dataset doctor. |
 | `caliper-record` | Records demonstrations into LeRobotDataset v3.0: one clock for arm and cameras, the action as it was sent, takes that survive a crash, AV1 video. |
+| `caliper-policy` | Trained LeRobot policies: reads a checkpoint and says whether it fits the arm, runs it in LeRobot's own process, plays its answers on a clock. |
 | `caliper-calib` | Kinematic (joint-offset / zero) calibration by damped Gauss–Newton. |
 | `caliper-camera` | Cameras for recording: V4L2 (Linux), AVFoundation (macOS) and a virtual one. Whole JPEG frames with the driver's own times; errors that name the camera. Not re-exported by the umbrella crate. |
 | `caliper-graph` | Phase-8 dataflow IR (serde) + deterministic graph executor. |

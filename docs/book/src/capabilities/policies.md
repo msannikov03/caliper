@@ -1,0 +1,105 @@
+# Running a trained policy
+
+You recorded demonstrations and trained a policy with LeRobot. This runs it on the
+arm, through the same gate as every other motion, and says what kept it from doing
+what it wanted. In Studio it is the **Policy** card; `caliper policy check` looks at a
+checkpoint without an arm.
+
+> Tried with the virtual arm and a public ACT checkpoint (LeRobot 0.7.0, on an RTX 5090
+> and on an M-series Mac). No physical arm has been driven by a policy through Caliper yet:
+> keep a hand on the power switch the first time.
+
+## What you need
+
+- An SO-101, connected and calibrated, and the cameras the policy was trained with.
+- The checkpoint: the folder with `config.json`, the two processor files and
+  `model.safetensors` (LeRobot's `checkpoints/last/pretrained_model`).
+- A Python that has LeRobot 0.4.4 or newer. Caliper uses it as it is and installs
+  nothing. It looks for one where people keep them, and you can choose another.
+
+## Before it moves
+
+1. In **Motion**, open **Policy** (top right) and **Choose…** the folder. At once the
+   card says what the policy is and what speaks against it: a
+   [list of checks](#what-is-checked) that needs neither Python nor a GPU.
+2. Say which of the arm's cameras is which of its. Those of the same name (from the
+   **Record** card) are matched; nothing else is guessed. A policy that gets its wrist
+   picture where the front one belongs still runs, and does nonsense.
+3. **Load**. This starts LeRobot in a process of its own: seconds for ACT, longer for a
+   big model. Nothing moves.
+4. **What would it do?** It looks once, and the see-through arm shows the whole answer.
+   If the arm would be stopped on the way, the card says when and why. Nothing moves.
+
+## Running
+
+Hold **Run**. The arm goes slowly to where the policy starts, then does what it says.
+Let go, and it stops where it is and holds.
+
+- **Speed** is the most a joint turns. A policy that asks for more goes the same way,
+  slower.
+- **Actions a second** must be what the dataset was recorded at. The checkpoint does not
+  say, so check it: at another rate the same motion is played too fast or too slowly.
+- **Looks again after** is how many of an answer's actions are done before it looks
+  again. Fewer reacts sooner; the next answer is asked for while this one is still played.
+- **Surface** is how far below the table's surface it may send the arm. Pressing on the
+  table is part of many tasks.
+
+Every answer is checked as a path before any of it is sent: the arm against itself and
+against the table. It is played up to the last pose that is clear, and the card says what
+was in the way. Then the same limits as for a jog hold: soft limits, speed, the latch on
+a joint that cannot follow, **Stop**.
+
+When you let go, the card says how it went, and only what went another way than the
+policy meant:
+
+*20.0 s: 6 answers, the slowest 0.21 s · 2.0 s behind it: it asked for more than the speed
+allows · gripper was for 4.0 s where it never was in training*
+
+The last kind is worth looking at first. A policy knows only what it saw, and an arm that
+has drifted out of it is lost.
+
+**[Trials](trials.md)** counts each hold as a try, together with a fingerprint of the
+policy's files: two checkpoints of one name are not the same policy.
+
+## Taking over
+
+Connect a [leader arm](leader.md), and press `F` while the policy runs. The policy stops,
+and the arm goes to the leader and follows it. With *Every run is a take* on in
+**[Record](recording.md)** it all goes into one take, until Follow is off: the policy's
+part, and how you got it out of trouble. Such corrections are the most useful
+demonstrations there are. The dataset keeps
+[who drove when](recording.md#who-drove).
+
+## What is checked
+
+```sh
+caliper policy check path/to/pretrained_model          # --json for programs
+```
+
+An **error** keeps it from running. With an arm connected, Studio compares with that
+arm's limits, where it stands, and the cameras.
+
+| Code | What it says |
+|---|---|
+| F001, F002 | made for another robot, or for the joints in another order |
+| F003, F004 | needs what an arm with cameras does not have, or more than one moment at a time |
+| F005–F008 | a camera it was trained with is missing, is not used, was empty in training too, or has another size and it does not resize |
+| F009 | its joints are in degrees or in −100…100, and the numbers do not tell which: LeRobot changed that in 0.4.4 |
+| F010 | a joint that never moved in training: a small change there is blown up into a large one |
+| F011 | in training it was sent further than this arm goes |
+| F012 | the arm stands where the policy never was |
+| F013, F014 | its files with training numbers disagree, or are missing: a base model |
+| F015, F017 | an adapter without its base model, or no weights |
+| F016 | nothing says how many actions a second it was trained at |
+
+## What does not run yet
+
+- Policies that look at several past moments (`n_obs_steps` over 1, the default of
+  Diffusion Policy), at depth, or at a simulation's state.
+- Processors that need code from outside LeRobot. A checkpoint is read as data: weights as
+  safetensors, never pickle.
+- `temporal_ensemble_coeff` is not applied: an answer is played as it came.
+- Arms other than the SO-101.
+
+ACT is what has been run with real weights. SmolVLA, Diffusion Policy with one moment and
+relative actions were run with made-up weights, and gave LeRobot's own numbers.

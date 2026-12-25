@@ -178,7 +178,7 @@ jobs:
         -p caliper-spatial -p caliper-model -p caliper-kinematics
         -p caliper-dynamics -p caliper-ik -p caliper-calib -p caliper-motion
         -p caliper-hal -p caliper-collision -p caliper-dataset
-        -p caliper-camera -p caliper-record
+        -p caliper-camera -p caliper-record -p caliper-policy
         -p caliper-doctor -p caliper-trajopt -p caliper-planning
         -p caliper-graph -p caliper-sim-mujoco -p caliper-robotics
         -p caliper-cli

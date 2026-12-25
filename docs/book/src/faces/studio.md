@@ -49,7 +49,9 @@ the same code, through the **Arm** card:
 - **[Leader](../capabilities/leader.md)**: the arm follows a second SO-101 moved by hand.
 - **[Record](../capabilities/recording.md)**: the arm and its cameras into a
   LeRobotDataset v3.0. **Replay** runs an episode again.
-- **[Trials](../capabilities/trials.md)**: how often a plan works, and what so many tries
+- **[Policy](../capabilities/policies.md)**: a trained LeRobot policy drives the arm while
+  you hold Run. It can be looked at first, and a leader arm takes over from it.
+- **[Trials](../capabilities/trials.md)**: how often a plan or a policy works, and what so many tries
   can tell.
 
 > All of it was made and tested against the virtual arm. Each part's page says what has

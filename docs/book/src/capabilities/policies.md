@@ -5,9 +5,10 @@ arm, through the same gate as every other motion, and says what kept it from doi
 what it wanted. In Studio it is the **Policy** card; `caliper policy check` looks at a
 checkpoint without an arm.
 
-> Tried with the virtual arm and two public checkpoints: an ACT (on an RTX 5090 and on an
-> M-series Mac) and a SmolVLA trained on an SO-101 (on the Mac). No physical arm has been
-> driven by a policy through Caliper yet: keep a hand on the power switch the first time.
+> Tried with the virtual arm and public checkpoints: ACT (on an RTX 5090, a GTX 1080 Ti and
+> an M-series Mac), a SmolVLA trained on an SO-101 (on the Mac) and Diffusion (on the RTX
+> 5090); the ACT also with two real cameras. No physical arm has been driven by a policy
+> through Caliper yet: keep a hand on the power switch the first time.
 
 ## What you need
 

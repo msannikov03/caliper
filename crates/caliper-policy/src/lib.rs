@@ -10,5 +10,7 @@
 
 pub mod checkpoint;
 pub mod fit;
+#[cfg(test)]
+mod fixture;
 pub mod host;
 pub mod play;

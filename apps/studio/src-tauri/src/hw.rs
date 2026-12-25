@@ -508,7 +508,10 @@ impl HwSession {
         let flags = (stop.clone(), superseded.clone(), dead.clone());
         let join = std::thread::Builder::new()
             .name(format!("hw-{id}"))
-            .spawn(move || run(link, model, robot, id, inbox, flags, emitter))
+            .spawn(move || {
+                let _awake = crate::awake::Awake::new("an arm is connected");
+                run(link, model, robot, id, inbox, flags, emitter)
+            })
             .map_err(|e| format!("failed to start the hardware thread: {e}"))?;
         Ok(HwSession {
             id,

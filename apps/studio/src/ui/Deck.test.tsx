@@ -833,6 +833,11 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     S.hwRunPlan = { ...(S.hwRunPlan as object), traj: O };
     render();
     expect(note()).toContain("to the start of the program, the gripper opening on the way · hold Run");
+    // said again half-way
+    S.hw = arm({ ...run({ t: 0.5 }), id: 4 });
+    render();
+    expect(note()).toMatch(/^stopped at \d+% · hold Run to go on, the gripper opening on the way$/);
+    S.hw = arm({ ...run({ off: null }), id: 4 });
     const back = [...host.querySelectorAll<HTMLButtonElement>(".run-bar button")].find((b) => b.textContent === "Back to the program")!;
     act(() => back.click());
     expect(again).toHaveBeenCalledTimes(1);

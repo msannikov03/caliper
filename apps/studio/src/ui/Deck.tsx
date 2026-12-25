@@ -1012,7 +1012,7 @@ function RunBar() {
   const next = then && (then.episode ? `episode ${then.episode.index}` : then.kind === "graph" ? "the program" : "the plan");
   // (what it holds is let go of: said before)
   const way = next ? hwRunPlan!.traj.q.map((q) => q[GRIPPER]) : [0];
-  const opens = way[way.length - 1] - way[0] > 0.05 ? ", the gripper opening on the way" : "";
+  const opens = way[way.length - 1] - way[0] > 0.005 ? ", the gripper opening on the way" : "";
   // run no faster than its own timing: a slow plan peaks below the speed
   const peak = Math.min(hwJogSpeed, ((hw?.jog?.run?.peak ?? Infinity) * 180) / Math.PI);
   let note: string;
@@ -1044,7 +1044,7 @@ function RunBar() {
         // Run is off: why, not "hold Run"
         note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
         if (toStart && !program) note += ", or plan to its start";
-      } else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
+      } else if (at > 0) note = `stopped at ${at}% · hold Run to go on${opens}`;
       else if (next) note = `about ${v.secs.toFixed(1)} s to the start of ${next}${opens} · hold Run, let go to stop`;
       else if (episode) note = `episode ${episode.index}: ${replayPace(v.secs, v.rate)} · hold Run, let go to stop`;
       // the fastest joint peaks at the speed: a smooth move averages less

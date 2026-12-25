@@ -3322,7 +3322,9 @@ mod tests {
             s.leader.as_ref().is_some_and(|l| l.ended.is_some())
         });
         let why = ended.leader.unwrap().ended.unwrap();
-        assert!(why.starts_with("leader: nothing came from it"), "{why}");
+        // (whichever is known first: that it is silent, or that it is gone)
+        let said = ["leader: nothing came from it", "leader: it is gone"];
+        assert!(said.iter().any(|w| why.starts_with(w)), "{why}");
         let take = in_set(&state, |r| r.stop()).unwrap();
         assert!(take.faults.iter().any(|f| f.what == why), "{take:?}");
         crate::rec::close_dataset(&state).unwrap();

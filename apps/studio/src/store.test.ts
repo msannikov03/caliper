@@ -2877,8 +2877,8 @@ describe("episode replay — store wiring", () => {
       features: [{ name: "observation.state", dim: 2, names: null }],
       imageFeatures: [],
       episodes: [
-        { index: 0, length: 3, tasks: ["reach"], tags: [], durationS: 0.06 },
-        { index: 1, length: 3, tasks: ["reach"], tags: [], durationS: 0.06 },
+        { index: 0, number: 0, length: 3, tasks: ["reach"], tags: [], durationS: 0.06 },
+        { index: 1, number: 1, length: 3, tasks: ["reach"], tags: [], durationS: 0.06 },
       ],
     };
   }

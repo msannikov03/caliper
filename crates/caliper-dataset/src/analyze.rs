@@ -38,7 +38,7 @@
 
 use crate::Error;
 use crate::reader::DatasetReader;
-use crate::review::{self, Channel, EpisodeReview, Kind, RADIANS_WITHIN};
+use crate::review::{self, Channel, EpisodeReview, Kind};
 use crate::settle::{self, Follow, Rest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -294,6 +294,11 @@ struct Welford {
     max: f64,
 }
 
+/// A gripper, by its name.
+fn is_gripper(name: &str) -> bool {
+    name.to_lowercase().contains("gripper")
+}
+
 impl Welford {
     fn new() -> Self {
         Self {
@@ -324,6 +329,11 @@ impl Welford {
         } else {
             (self.m2 / self.n as f64).sqrt()
         }
+    }
+
+    /// The largest absolute value.
+    fn largest(&self) -> f64 {
+        self.min.abs().max(self.max.abs())
     }
 
     fn range(&self) -> f64 {
@@ -440,7 +450,9 @@ impl<'a> Analyzer<'a> {
     fn new(reader: &'a DatasetReader, opts: &'a AnalyzeOptions) -> Result<Self, Error> {
         let mut feats = BTreeMap::new();
         for (name, fi) in &reader.info().features {
-            if fi.dtype != "float32" || name == "timestamp" {
+            // `caliper.…` is what a recorder noted about each row (how old the
+            // picture was, what was asked for): nothing the robot did
+            if fi.dtype != "float32" || name == "timestamp" || name.starts_with("caliper.") {
                 continue;
             }
             let dim = usize::try_from(fi.shape.iter().product::<u64>())
@@ -924,14 +936,31 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Whether an arm's joints are in radians, not degrees: judged over all of
+    /// them, and not over its grippers, which are often in percent beside
+    /// joints in radians.
+    fn in_radians(acc: &FeatAcc) -> bool {
+        review::small_units(acc.dims.iter().enumerate().filter_map(|(j, w)| {
+            let name = acc.names.get(j).map_or("", String::as_str);
+            (Kind::of(name) == Kind::Position && !is_gripper(name)).then(|| w.largest())
+        }))
+    }
+
     /// The channels of one feature, by name and range.
     fn channels(acc: &FeatAcc) -> Vec<Channel> {
+        let radians = Self::in_radians(acc);
         acc.dims
             .iter()
             .enumerate()
             .map(|(j, w)| {
-                let kind = acc.names.get(j).map_or(Kind::Position, |n| Kind::of(n));
-                Channel::new(kind, w.range(), w.min.abs().max(w.max.abs()))
+                let name = acc.names.get(j).map_or("", String::as_str);
+                let kind = Kind::of(name);
+                let small = if kind == Kind::Position && !is_gripper(name) {
+                    radians
+                } else {
+                    review::small_units(std::iter::once(w.largest()))
+                };
+                Channel::new(kind, w.range(), small)
             })
             .collect()
     }
@@ -1513,9 +1542,14 @@ impl<'a> Analyzer<'a> {
     /// pose (the arm's own offset), or on the end of its travel (commanded
     /// past its stop).
     fn eval_settled_offset(&mut self) {
+        if self.rests.is_empty() {
+            return;
+        }
         let mut found = Vec::new();
+        let (state, action) = (&self.feats[STATE_FEATURE], &self.feats[ACTION_FEATURE]);
+        let radians = Self::in_radians(state);
         for (j, rests) in self.rests.iter().enumerate() {
-            let (s, a) = (&self.feats[STATE_FEATURE], &self.feats[ACTION_FEATURE]);
+            let (s, a) = (state, action);
             let named = if a.names.is_empty() { s } else { a };
             let label = Self::dof_label(named, j);
             let n = rests
@@ -1526,7 +1560,7 @@ impl<'a> Analyzer<'a> {
             // a gripper closed on something rests off its command by design,
             // and only a position has an offset
             if n < self.opts.settle_min_episodes.max(1)
-                || label.to_lowercase().contains("gripper")
+                || is_gripper(&label)
                 || named
                     .names
                     .get(j)
@@ -1536,10 +1570,7 @@ impl<'a> Analyzer<'a> {
                 continue;
             }
             let (s, a) = (&s.dims[j], &a.dims[j]);
-            let largest = [s.min, s.max, a.min, a.max]
-                .iter()
-                .fold(0.0, |m: f64, v| m.max(v.abs()));
-            let radians = largest <= RADIANS_WITHIN;
+            let largest = s.largest().max(a.largest());
             let floor = if radians {
                 self.opts.settle_offset_deg.to_radians()
             } else {

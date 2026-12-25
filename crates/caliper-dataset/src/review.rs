@@ -113,25 +113,33 @@ pub(crate) struct Channel {
 }
 
 impl Channel {
-    /// `largest` is the largest absolute value in the dataset: it tells
-    /// radians and metres from degrees and percent. The noise is three counts
-    /// of a 12-bit servo, in either.
-    pub(crate) fn new(kind: Kind, range: f64, largest: f64) -> Self {
+    /// The noise is three counts of a 12-bit servo, in radians (metres) or in
+    /// degrees (percent): `small` says which.
+    pub(crate) fn new(kind: Kind, range: f64, small: bool) -> Self {
         Self {
             kind,
             range,
-            noise: if largest <= RADIANS_WITHIN {
-                0.0045
-            } else {
-                0.26
-            },
+            noise: if small { 0.0045 } else { 0.26 },
         }
     }
 }
 
+/// Whether numbers this large are radians (or metres) rather than degrees (or
+/// percent): most of them have to be small. Judged over a whole arm, because
+/// one joint alone tells little: in degrees one may stay within a few, and in
+/// radians a wrist may turn round more than once.
+pub(crate) fn small_units(largest: impl Iterator<Item = f64>) -> bool {
+    let (mut small, mut n) = (0, 0);
+    for v in largest {
+        n += 1;
+        small += usize::from(v <= RADIANS_WITHIN);
+    }
+    2 * small > n
+}
+
 /// Values that never pass this are radians (or metres), not degrees: a full
 /// turn and a little.
-pub(crate) const RADIANS_WITHIN: f64 = 6.5;
+const RADIANS_WITHIN: f64 = 6.5;
 /// A frame's step below this fraction of the joint's range is no motion.
 const STILL_STEP: f64 = 0.0015;
 
@@ -157,6 +165,9 @@ pub(crate) fn motion(
             .collect()
     };
     let (positions, rates) = (of(Kind::Position), of(Kind::Rate));
+    if positions.is_empty() && rates.is_empty() {
+        return None; // forces alone say nothing of motion
+    }
     let going = |k: usize| rates.iter().any(|&j| raw(k, j).abs() > channels[j].noise);
     let moves = !readings
         || (0..rows.len()).any(|k| {
@@ -256,8 +267,15 @@ pub(crate) fn review(all: &[Motion], limits: Limits) -> Vec<EpisodeReview> {
                     m.seconds, seconds.median
                 ),
             ));
+            // a fast take is rougher too, but shakes no more than the others;
+            // one that turns back every frame shakes whatever they do
+            let shaking = if m.shake >= 1.0 {
+                f64::INFINITY
+            } else {
+                shake.z(m.shake)
+            };
             why.push((
-                rough.z(m.rough).min(shake.z(m.shake)) / limits.z,
+                rough.z(m.rough).min(shaking) / limits.z,
                 if rough.median > ROUGH_SPREAD {
                     format!(
                         "jerky: {:.1}× the usual change of speed from frame to frame",
@@ -354,7 +372,7 @@ mod tests {
 
     /// Two joints in radians.
     fn chans(a: f64, b: f64) -> [Channel; 2] {
-        [a, b].map(|range| Channel::new(Kind::Position, range, 1.0))
+        [a, b].map(|range| Channel::new(Kind::Position, range, true))
     }
 
     fn of(ep: i64, rows: &[Vec<f32>]) -> Motion {
@@ -393,6 +411,44 @@ mod tests {
         let r = only(&all);
         assert_eq!(r.episode, 42);
         assert!(r.reasons[0].starts_with("jerky"), "{r:?}");
+    }
+
+    #[test]
+    fn a_shaking_take_stands_out_among_noisy_ones() {
+        // slow takes whose sensor noise is as large as their steps
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (f64::from(seed >> 8) / f64::from(1u32 << 24) - 0.5) * 0.008
+        };
+        let mut take = |e: i64, shake: f32| {
+            let mut rows = reach(300 + e as usize, 0.4);
+            for (k, r) in rows.iter_mut().enumerate() {
+                r[0] += noise() as f32 + if k % 2 == 0 { shake } else { 0.0 };
+                r[1] += noise() as f32;
+            }
+            of(e, &rows)
+        };
+        let mut all: Vec<Motion> = (0..10).map(|e| take(e, 0.0)).collect();
+        assert!(median(all.iter().map(|m| m.shake).collect()) > 1.2);
+        assert_eq!(review(&all, LIMITS), vec![]);
+        all.push(take(10, 0.2));
+        assert!(only(&all).reasons[0].starts_with("jerky"));
+    }
+
+    #[test]
+    fn the_unit_is_the_whole_arms_not_one_joints() {
+        // degrees, one joint barely used; radians, one wrist turned twice
+        assert!(!small_units([90.0, 80.0, 5.0].into_iter()));
+        assert!(small_units([1.5, 2.0, 12.0].into_iter()));
+        assert!(!small_units([].into_iter()));
+    }
+
+    #[test]
+    fn forces_alone_are_no_motion_to_judge() {
+        let c = [Channel::new(Kind::Effort, 10.0, false)];
+        let rows: Vec<Vec<f32>> = (0..60).map(|k| vec![k as f32]).collect();
+        assert_eq!(motion(0, "t".into(), &rows, &c, true, 30.0), None);
     }
 
     #[test]
@@ -549,8 +605,8 @@ mod tests {
     fn a_robot_that_drives_at_one_speed_moves() {
         // arm still, base at 0.3 m/s from the first frame to the last
         let c = [
-            Channel::new(Kind::Position, 90.0, 90.0),
-            Channel::new(Kind::Rate, 0.5, 0.5),
+            Channel::new(Kind::Position, 90.0, false),
+            Channel::new(Kind::Rate, 0.5, true),
         ];
         let take = |v: f32| motion(0, "t".into(), &vec![vec![10.0, v]; 60], &c, true, 30.0);
         let m = take(0.3).unwrap();
@@ -561,7 +617,7 @@ mod tests {
 
     #[test]
     fn small_and_large_motions_are_told_from_noise_by_size_not_by_range() {
-        let degrees = |range: f64| [Channel::new(Kind::Position, range, 90.0)];
+        let degrees = |range: f64| [Channel::new(Kind::Position, range, false)];
         // a careful 1.5° in a set whose other task sweeps 180°
         let fine: Vec<Vec<f32>> = (0..60).map(|k| vec![k as f32 * 0.025]).collect();
         assert!(

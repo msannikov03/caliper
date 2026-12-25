@@ -317,3 +317,65 @@ fn a_failed_seal_at_finalize_keeps_the_episodes_already_sealed() {
     assert!(err.contains("2 episode(s) from 0 on were lost"), "{err}");
     assert_eq!(assert_consistent(&dir), 0);
 }
+
+/// Not a simulation: a recorder in a process of its own, killed with SIGKILL
+/// at moments that fall anywhere in its commits, then resumed and killed
+/// again, over and over in one dataset.
+#[cfg(unix)]
+#[test]
+fn a_recorder_killed_again_and_again_loses_nothing() {
+    const ROOT: &str = "CALIPER_TEST_RECORD_INTO";
+    if let Some(root) = std::env::var_os(ROOT) {
+        // the child: record until killed, saying what is saved
+        let root = PathBuf::from(root);
+        let mut w = if root.join("meta/info.json").exists() {
+            DatasetWriter::append(&root, spec()).unwrap()
+        } else {
+            DatasetWriter::create(&root, spec()).unwrap()
+        };
+        w.set_commit_every_episode(true);
+        loop {
+            let n = w.total_episodes();
+            add(&mut w, 4, 100.0 * n as f64);
+            w.save_episode("t").unwrap();
+            let note = root.with_extension("note");
+            fs::write(&note, (n + 1).to_string()).unwrap();
+            fs::rename(note, root.with_extension("saved")).unwrap();
+        }
+    }
+
+    let dir = tmpdir("sigkill");
+    let saved_file = dir.with_extension("saved");
+    fs::write(&saved_file, "0").unwrap();
+    let saved = || -> usize { fs::read_to_string(&saved_file).unwrap().parse().unwrap() };
+    let mut least = 0;
+    for round in 0..12u64 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_recorder_killed_again_and_again_loses_nothing"])
+            .env(ROOT, &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while saved() <= least && start.elapsed().as_secs() < 60 {
+            assert!(child.try_wait().unwrap().is_none(), "round {round}: died");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(round * 3_700));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let n = assert_consistent(&dir);
+        // Killed between the commit and the note, the dataset has one more.
+        let told = saved();
+        assert!(told > least, "round {round}: nothing was recorded");
+        assert!(n == told || n == told + 1, "round {round}: {n}, not {told}");
+        let r = DatasetReader::open(&dir).unwrap();
+        for i in 0..n {
+            let d = r.read_episode(i).unwrap();
+            assert_eq!(d.features["observation.state"][0][0], 100.0 * i as f32);
+        }
+        least = n;
+    }
+}

@@ -8,9 +8,10 @@
 //! transformation applied and re-records it with [`DatasetWriter`] into a
 //! **sibling temp directory** (`<root>.caliper-edit-tmp`), then swaps:
 //!
-//! 1. build the full new dataset in `<root>.caliper-edit-tmp`
+//! 1. build the full new dataset in `<root>.caliper-edit-tmp` and push it to
+//!    the disk
 //! 2. `rename(<root> → <root>.caliper-edit-old)`
-//! 3. `rename(<root>.caliper-edit-tmp → <root>)`
+//! 3. `rename(<root>.caliper-edit-tmp → <root>)`, both names pushed to the disk
 //! 4. `remove_dir_all(<root>.caliper-edit-old)`
 //!
 //! **Crash behavior**: the original is untouched until step 2. A crash before
@@ -23,23 +24,45 @@
 //!
 //! # What the rewrite preserves — and what it doesn't
 //!
-//! Preserved: fps, `robot_type` (including `null`), feature set
-//! (dims/element names/per-feature fps), per-frame values and timestamps,
-//! per-frame `task_index` semantics, `data_files_size_in_mb` / `chunks_size`,
-//! any unknown top-level entries at the dataset root (README, `images/`,
-//! orphaned `videos/`, … — copied verbatim into the rewritten tree),
-//! and — via a raw-JSON merge, since [`Info`] itself **drops unknown fields**
-//! on deserialize — any unknown top-level `info.json` keys. Regenerated:
-//! episode/index numbering (dense), `meta/tasks.parquet` (unused tasks
-//! dropped, indices remapped first-seen), all per-episode stats bookkeeping in
-//! `meta/episodes`, aggregated `meta/stats.json`, totals, and `splits` (reset
-//! to `train: 0:N`). Image (`dtype: "image"`) features ride along
-//! byte-for-byte: episode transforms are index-level, so each surviving
-//! frame's encoded PNG streams through the writer verbatim (re-validated by
-//! decode on the way; image stats are recomputed with everything else). Not
-//! supported (rejected loudly, dataset untouched): any other feature layout —
-//! notably `dtype: "video"` datasets, whose frames live outside the data
-//! parquet where an index-level rewrite cannot carry them.
+//! Preserved: everything in `info.json` except the totals, `splits` and
+//! `data_path`; per-frame values and timestamps, per-frame `task_index`
+//! semantics; columns of `meta/episodes` this crate does not know (both halves
+//! of a split keep them, a merge keeps the first episode's); files under
+//! `meta/` it does not know, as they are (a sidecar that names episodes by
+//! number is not renumbered; the tags below are); any other entry of the
+//! dataset root (README, `images/`, …); and what a killed recording left under
+//! `data/`, where a parquet file no episode points at gets `.orphan` added to
+//! its name, because LeRobot would load it. Regenerated: episode/index
+//! numbering (dense), `meta/tasks.parquet` (unused tasks dropped, indices
+//! remapped first-seen), all per-episode stats bookkeeping in `meta/episodes`,
+//! aggregated `meta/stats.json`, totals, and `splits` (reset to `train: 0:N`).
+//! Image (`dtype: "image"`) features ride along byte-for-byte: episode
+//! transforms are index-level, so each surviving frame's encoded PNG streams
+//! through the writer verbatim (re-validated by decode on the way; image stats
+//! are recomputed with everything else). Any other feature layout is rejected
+//! loudly, dataset untouched.
+//!
+//! # Videos
+//!
+//! No mp4 is opened or re-encoded, only the time spans in `meta/episodes`
+//! change, and the files move over as hard links (copies where the filesystem
+//! has none), so an edit of a large dataset needs no second copy of its
+//! videos:
+//!
+//! - **delete**: the other episodes keep their spans. An mp4 that only deleted
+//!   episodes pointed at is left out of the rewritten dataset and so goes with
+//!   the original; one that a surviving episode shares stays whole.
+//! - **split**: two spans of the same mp4 that meet at `frame / fps` after the
+//!   episode's start.
+//! - **merge**: only where, for every camera, the second episode follows the
+//!   first in the same mp4 without a gap; anything else would need
+//!   re-encoding and is refused. A dataset with one mp4 per episode therefore
+//!   cannot be merged.
+//!
+//! The video entries of `meta/stats.json` are kept as they are: this crate
+//! decodes no video. After a delete they still include the deleted pixels,
+//! which makes them approximate; so are the per-episode video stats of the two
+//! halves of a split and of a merged episode.
 //!
 //! # Timestamp semantics
 //!
@@ -60,10 +83,15 @@
 //! loads. Edit ops remap tag keys alongside episode renumbering.
 
 use crate::Error;
-use crate::meta::Info;
-use crate::reader::DatasetReader;
-use crate::writer::{DatasetSpec, DatasetWriter, FeatureSpec, RESERVED_FEATURES};
-use std::collections::BTreeMap;
+use crate::fsops::{create_dirs, link_or_copy, rename, sync_dir, sync_file, with_suffix};
+use crate::meta::{Info, format_chunk_file_path, format_video_path};
+use crate::reader::{DatasetReader, VideoSpan};
+use crate::writer::{
+    DatasetSpec, DatasetWriter, EpisodeTable, FeatureSpec, RESERVED_FEATURES, element_names,
+    height_width_channels, read_json_object, video_fact,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -122,7 +150,8 @@ pub fn write_tags(root: impl AsRef<Path>, tags: &BTreeMap<u64, Vec<String>>) -> 
 /// `task_index` are all rewritten, now-unused tasks are dropped from
 /// `meta/tasks.parquet`, per-episode + aggregated stats are recomputed, and
 /// tags are remapped. Deleting every episode is refused (an episode-less
-/// dataset is not lerobot-loadable).
+/// dataset is not lerobot-loadable). An mp4 no surviving episode points at
+/// goes too; the [module docs](self) say what happens to videos in detail.
 pub fn delete_episodes(root: impl AsRef<Path>, episodes: &[usize]) -> Result<(), Error> {
     let root = dataset_root(root.as_ref())?;
     let reader = DatasetReader::open(&root)?;
@@ -161,7 +190,8 @@ pub fn delete_episodes(root: impl AsRef<Path>, episodes: &[usize]) -> Result<(),
 /// Split episode `episode` into two at local frame `frame` (`0 < frame < len`):
 /// frames `[0, frame)` and `[frame, len)` become adjacent episodes, both
 /// keeping the original episode's tasks and tags; the second half's
-/// timestamps are rebased to start at 0. Later episodes shift up by one.
+/// timestamps are rebased to start at 0. Its videos are not touched: the
+/// halves are two spans of the same mp4. Later episodes shift up by one.
 pub fn split_episode(root: impl AsRef<Path>, episode: usize, frame: usize) -> Result<(), Error> {
     let root = dataset_root(root.as_ref())?;
     let reader = DatasetReader::open(&root)?;
@@ -217,6 +247,10 @@ pub fn split_episode(root: impl AsRef<Path>, episode: usize, frame: usize) -> Re
 /// rebased to continue `1/fps` after `first`'s last frame, keeping the
 /// per-episode-relative timestamp invariant lerobot expects. Tags are the
 /// union of both episodes'; later episodes shift down by one.
+///
+/// With cameras stored as video this works only when, for each of them,
+/// `second` directly follows `first` in the same mp4 (as the halves of a split
+/// do); otherwise it is refused, saying which camera is in the way.
 pub fn merge_episodes(root: impl AsRef<Path>, first: usize, second: usize) -> Result<(), Error> {
     let root = dataset_root(root.as_ref())?;
     let reader = DatasetReader::open(&root)?;
@@ -229,6 +263,7 @@ pub fn merge_episodes(root: impl AsRef<Path>, first: usize, second: usize) -> Re
             "episodes {first} and {second} are not adjacent (need second == first + 1)"
         )));
     }
+    check_videos_touch(&reader, first, second)?;
     let mut plan = Vec::with_capacity(n - 1);
     for e in 0..n {
         if e == second {
@@ -319,49 +354,95 @@ fn dataset_root(root: &Path) -> Result<PathBuf, Error> {
     Ok(canon)
 }
 
+/// How far apart, in seconds, two spans may be and still count as touching:
+/// LeRobot's own tolerance when it looks up a video frame by time.
+const TOUCH_S: f64 = 1e-4;
+
+/// Refuse a merge that would need re-encoding: the frames of the merged
+/// episode are looked up at `from + i / fps` in one file, so those of `second`
+/// must be exactly where `first`'s would continue.
+fn check_videos_touch(reader: &DatasetReader, first: usize, second: usize) -> Result<(), Error> {
+    let (a, b) = (&reader.episodes()[first], &reader.episodes()[second]);
+    for (name, va) in &a.videos {
+        let Some(vb) = b.videos.get(name) else {
+            continue; // refused later, with the other missing videos
+        };
+        let why = if (va.chunk_index, va.file_index) != (vb.chunk_index, vb.file_index) {
+            format!(
+                "they are in different video files ({} and {})",
+                video_file(reader.info(), name, va)?,
+                video_file(reader.info(), name, vb)?
+            )
+        } else {
+            let end = va.from_timestamp + a.length as f64 / f64::from(reader.fps());
+            if (vb.from_timestamp - end).abs() <= TOUCH_S {
+                continue;
+            }
+            format!(
+                "in {} the first ends at {end:.4} s and the second starts at {:.4} s",
+                video_file(reader.info(), name, va)?,
+                vb.from_timestamp
+            )
+        };
+        return Err(Error::Edit(format!(
+            "episodes {first} and {second} cannot be merged: for camera '{name}' {why}, and \
+             joining them would mean encoding the video again. Keep them as two episodes"
+        )));
+    }
+    Ok(())
+}
+
+/// Dataset-relative path of the mp4 a span lies in.
+fn video_file(info: &Info, name: &str, span: &VideoSpan) -> Result<String, Error> {
+    let template = info
+        .video_path
+        .as_deref()
+        .ok_or_else(|| Error::Format("info.json has video features but no 'video_path'".into()))?;
+    format_video_path(template, name, span.chunk_index, span.file_index)
+}
+
 /// Rebuild `FeatureSpec`s from `info.json`. Editable features are flat
-/// `float32` vectors and `dtype: "image"` camera features (whose PNG bytes
-/// stream through the rewrite verbatim); anything else (video, multi-dim
-/// arrays) is rejected loudly — the rewrite would silently drop it otherwise.
-/// Vector element names survive when they are a plain string list
-/// (`names: null` otherwise).
+/// `float32` vectors, `dtype: "image"` camera features (whose PNG bytes
+/// stream through the rewrite verbatim) and videos (whose spans do); anything
+/// else is rejected loudly — the rewrite would silently drop it otherwise.
+/// These only drive the rewrite: `info.json` keeps its own feature entries.
 fn feature_specs(info: &Info) -> Result<Vec<FeatureSpec>, Error> {
     let mut specs = Vec::new();
     for (name, f) in &info.features {
         if RESERVED_FEATURES.contains(&name.as_str()) {
             continue;
         }
-        if f.dtype == "image" {
-            let &[h, w, c] = &f.shape[..] else {
+        if f.dtype == "image" || f.dtype == "video" {
+            let &[h, w, c] = &height_width_channels(f)[..] else {
                 return Err(Error::Edit(format!(
-                    "image feature '{name}' has shape {:?} — expected (height, width, channels)",
-                    f.shape
+                    "{} feature '{name}' has shape {:?} — expected (height, width, channels)",
+                    f.dtype, f.shape
                 )));
             };
-            specs.push(FeatureSpec::image(
-                name.clone(),
-                h as usize,
-                w as usize,
-                c as usize,
-            ));
+            let (h, w, c) = (h as usize, w as usize, c as usize);
+            specs.push(if f.dtype == "image" {
+                FeatureSpec::image(name.clone(), h, w, c)
+            } else {
+                let fact = |key| {
+                    video_fact(f, key)
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                };
+                FeatureSpec::video(name.clone(), h, w, c, fact("codec"), fact("pix_fmt"))
+            });
             continue;
         }
         if f.dtype != "float32" || f.shape.len() != 1 {
             return Err(Error::Edit(format!(
                 "feature '{name}' is dtype '{}' shape {:?} — edit ops only support flat float32 \
-                 vector and image features (video datasets are not editable)",
+                 vector, image and video features",
                 f.dtype, f.shape
             )));
         }
-        let names: Option<Vec<String>> = f.names.as_array().and_then(|a| {
-            a.iter()
-                .map(|v| v.as_str().map(String::from))
-                .collect::<Option<Vec<_>>>()
-        });
         specs.push(FeatureSpec::vector(
             name.clone(),
             f.shape[0] as usize,
-            names,
+            element_names(&f.names).filter(|n| n.len() as u64 == f.shape[0]),
         ));
     }
     if specs.is_empty() {
@@ -380,6 +461,7 @@ fn rewrite(
 ) -> Result<(), Error> {
     let info = reader.info();
     let specs = feature_specs(info)?;
+    check_videos_present(root, reader)?;
     let name = root
         .file_name()
         .and_then(|n| n.to_str())
@@ -407,21 +489,26 @@ fn rewrite(
         )));
     }
 
-    let result = build_into(&tmp, reader, info, specs, plan, tags)
-        .and_then(|()| preserve_unknown_root_entries(root, &tmp));
+    let result = carry_over(root, &tmp, reader, plan)
+        .and_then(|()| build_into(&tmp, reader, info, specs, plan, tags))
+        .and_then(|()| sync_tree(&tmp.join("data"), true))
+        .and_then(|()| sync_tree(&tmp.join("meta"), true))
+        .and_then(|()| sync_tree(&tmp, false));
     if let Err(e) = result {
         let _ = fs::remove_dir_all(&tmp); // best-effort cleanup; original untouched
         return Err(e);
     }
 
     // Swap. The original is untouched until this first rename.
-    fs::rename(root, &old)?;
-    if let Err(e) = fs::rename(&tmp, root) {
+    rename(root, &old)?;
+    if let Err(e) = rename(&tmp, root) {
         // Try to restore the original so the failure is not destructive.
-        let _ = fs::rename(&old, root);
+        let _ = rename(&old, root);
         let _ = fs::remove_dir_all(&tmp);
         return Err(e.into());
     }
+    // Only once the new names are on the disk may the original go.
+    sync_dir(parent)?;
     fs::remove_dir_all(&old)?;
     Ok(())
 }
@@ -438,7 +525,7 @@ fn build_into(
     let fps = info.fps;
     let vector_names: Vec<String> = specs
         .iter()
-        .filter(|s| !s.is_image())
+        .filter(|s| !s.is_image() && !s.is_video())
         .map(|s| s.name.clone())
         .collect();
     let image_names: Vec<String> = specs
@@ -449,7 +536,8 @@ fn build_into(
     let mut spec = DatasetSpec::new(fps, info.robot_type.clone().unwrap_or_default(), specs);
     spec.data_files_size_in_mb = info.data_files_size_in_mb;
     spec.chunks_size = info.chunks_size;
-    let mut writer = DatasetWriter::create(tmp, spec)?;
+    let table = EpisodeTable::load(reader.root(), reader)?;
+    let mut writer = DatasetWriter::replay(tmp, spec, reader, &table)?;
 
     let all_tasks = reader.tasks();
     for planned in plan {
@@ -525,46 +613,166 @@ fn build_into(
                 last_t = Some(t);
             }
         }
-        writer.save_episode_with_tasks(&planned.tasks, &frame_tasks)?;
+        for (name, span) in planned_videos(reader, planned) {
+            writer.register_replay(&name, span);
+        }
+        writer.save_episode_replay(&planned.tasks, &frame_tasks, planned.slices[0].episode)?;
     }
     writer.finalize()?;
 
-    preserve_unknown_info_fields(tmp, reader)?;
+    write_info(tmp, reader)?;
     write_tags(tmp, tags)?;
     Ok(())
 }
 
-/// The rewrite only creates `data/` and `meta/` — anything else at the
-/// dataset root (a README, an `images/` tree, `videos/` mp4s orphaned by a
-/// crashed attach, …) would silently vanish in the swap, because step 4
-/// deletes the whole original directory. Copy every unknown top-level entry
-/// into the rewritten tree verbatim; refuse loudly on entries a plain copy
-/// cannot preserve (symlinks, sockets, …) so an edit never destroys data it
-/// does not understand.
-fn preserve_unknown_root_entries(root: &Path, tmp: &Path) -> Result<(), Error> {
+/// Per camera, the stretch of video the planned episode covers.
+fn planned_videos(reader: &DatasetReader, planned: &PlannedEpisode) -> BTreeMap<String, VideoSpan> {
+    let fps = f64::from(reader.fps());
+    let mut out: BTreeMap<String, VideoSpan> = BTreeMap::new();
+    for slice in &planned.slices {
+        let source = &reader.episodes()[slice.episode];
+        for (name, span) in &source.videos {
+            let mut span = *span;
+            // The end is moved first: it is counted from the source's start.
+            if slice.range.end < source.length as usize {
+                span.to_timestamp = span.from_timestamp + slice.range.end as f64 / fps;
+            }
+            if slice.range.start > 0 {
+                span.from_timestamp += slice.range.start as f64 / fps;
+            }
+            out.entry(name.clone())
+                .and_modify(|joined| joined.to_timestamp = span.to_timestamp)
+                .or_insert(span);
+        }
+    }
+    out
+}
+
+/// Every mp4 the episodes point at must be there before anything is built: a
+/// dataset whose videos were not downloaded cannot be carried over.
+fn check_videos_present(root: &Path, reader: &DatasetReader) -> Result<(), Error> {
+    for (i, e) in reader.episodes().iter().enumerate() {
+        for (name, f) in &reader.info().features {
+            if f.dtype != "video" {
+                continue;
+            }
+            let span = e.videos.get(name).ok_or_else(|| {
+                Error::Format(format!(
+                    "episode {i} does not say where its '{name}' video is (no videos/{name}/* \
+                     columns in meta/episodes)"
+                ))
+            })?;
+            let rel = video_file(reader.info(), name, span)?;
+            if !root.join(&rel).is_file() {
+                return Err(Error::Edit(format!(
+                    "episode {i} points at {rel}, which is not there; download the dataset's \
+                     videos first (nothing was changed)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bring everything the rewrite does not make itself into the new tree: the
+/// swap removes the original folder, and an edit must not destroy what it does
+/// not understand. The only files left behind on purpose are mp4s that only
+/// episodes outside `plan` point at.
+fn carry_over(
+    root: &Path,
+    tmp: &Path,
+    reader: &DatasetReader,
+    plan: &[PlannedEpisode],
+) -> Result<(), Error> {
+    let info = reader.info();
+    let mut dropped: HashSet<PathBuf> = HashSet::new();
+    for e in reader.episodes() {
+        for (name, span) in &e.videos {
+            dropped.insert(root.join(video_file(info, name, span)?));
+        }
+    }
+    for slice in plan.iter().flat_map(|p| &p.slices) {
+        for (name, span) in &reader.episodes()[slice.episode].videos {
+            dropped.remove(&root.join(video_file(info, name, span)?));
+        }
+    }
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         if name == "data" || name == "meta" {
             continue;
         }
-        copy_tree(&entry.path(), &tmp.join(&name))?;
+        copy_tree(&entry.path(), &tmp.join(&name), &dropped)?;
+    }
+
+    // meta/: what the writer makes anew stays behind, with any staged copy of
+    // it a killed commit left.
+    let made = [
+        "info.json",
+        "stats.json",
+        "tasks.parquet",
+        "episodes",
+        "caliper_tags.json",
+    ];
+    create_dirs(&tmp.join("meta"), false)?;
+    for entry in fs::read_dir(root.join("meta"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let plain = name.to_string_lossy();
+        if !made.contains(&plain.strip_suffix(".partial").unwrap_or(&plain)) {
+            copy_tree(&entry.path(), &tmp.join("meta").join(&name), &dropped)?;
+        }
+    }
+
+    // data/: whatever is not an episode's file.
+    let used = reader
+        .episodes()
+        .iter()
+        .map(|e| {
+            let rel =
+                format_chunk_file_path(&info.data_path, e.data_chunk_index, e.data_file_index)?;
+            Ok(root.join(rel))
+        })
+        .collect::<Result<HashSet<_>, Error>>()?;
+    copy_leftovers(&root.join("data"), &tmp.join("data"), &used)
+}
+
+/// Copy the files under `src` that are not in `used`. A parquet file among
+/// them would be loaded by LeRobot as part of the dataset, so it is renamed.
+fn copy_leftovers(src: &Path, dst: &Path, used: &HashSet<PathBuf>) -> Result<(), Error> {
+    create_dirs(dst, false)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), dst.join(entry.file_name()));
+        if fs::symlink_metadata(&from)?.is_dir() {
+            copy_leftovers(&from, &to, used)?;
+        } else if !used.contains(&from) {
+            let to = if from.extension().is_some_and(|e| e == "parquet") {
+                with_suffix(&to, ".orphan")
+            } else {
+                to
+            };
+            copy_tree(&from, &to, &HashSet::new())?;
+        }
     }
     Ok(())
 }
 
-/// Recursive plain-file/directory copy for [`preserve_unknown_root_entries`];
-/// anything else (symlink, fifo, …) is a loud refusal, dataset untouched.
-fn copy_tree(src: &Path, dst: &Path) -> Result<(), Error> {
+/// Give everything under `src` a second name under `dst` (or copy it), except
+/// the files in `skip`; anything but plain files and directories (symlink,
+/// fifo, …) is a loud refusal, dataset untouched.
+fn copy_tree(src: &Path, dst: &Path, skip: &HashSet<PathBuf>) -> Result<(), Error> {
     let meta = fs::symlink_metadata(src)?;
     if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()), skip)?;
         }
     } else if meta.is_file() {
-        fs::copy(src, dst)?;
+        if !skip.contains(src) && link_or_copy(src, dst)? {
+            sync_file(dst)?;
+        }
     } else {
         return Err(Error::Edit(format!(
             "refusing to edit: {} is neither a plain file nor a directory — the rewrite \
@@ -575,25 +783,37 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// [`Info`] drops unknown `info.json` fields on deserialize, so preserving
-/// them goes through raw JSON: any top-level key present in the source file
-/// but absent from the rewritten one is copied over, and `robot_type` is
-/// copied verbatim (the writer cannot represent `null`). Everything the
-/// writer regenerates (totals, splits, data_path, features) is kept from the
-/// rewrite.
-fn preserve_unknown_info_fields(tmp: &Path, reader: &DatasetReader) -> Result<(), Error> {
-    let src_raw = fs::read_to_string(reader.root().join("meta/info.json"))?;
-    let src: serde_json::Value = serde_json::from_str(&src_raw)?;
-    let dst_path = tmp.join("meta/info.json");
-    let mut dst: serde_json::Value = serde_json::from_str(&fs::read_to_string(&dst_path)?)?;
-    let (Some(src_map), Some(dst_map)) = (src.as_object(), dst.as_object_mut()) else {
-        return Ok(());
-    };
-    for (k, v) in src_map {
-        if k == "robot_type" || !dst_map.contains_key(k) {
-            dst_map.insert(k.clone(), v.clone());
+/// Push a tree to the disk before the original is given up: its directories
+/// and, with `files`, the files too (those carried over by a hard link are
+/// where they were).
+fn sync_tree(dir: &Path, files: bool) -> Result<(), Error> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            sync_tree(&path, files)?;
+        } else if files {
+            sync_file(&path)?;
         }
     }
-    fs::write(&dst_path, serde_json::to_string_pretty(&dst)?)?;
+    Ok(sync_dir(dir)?)
+}
+
+/// `info.json` of the edited dataset: the source's, key for key, with what the
+/// rewrite changed taken from the file the writer made.
+fn write_info(tmp: &Path, reader: &DatasetReader) -> Result<(), Error> {
+    let mut info = read_json_object(&reader.root().join("meta/info.json"))?;
+    let path = tmp.join("meta/info.json");
+    let made = read_json_object(&path)?;
+    for key in [
+        "codebase_version",
+        "total_episodes",
+        "total_frames",
+        "total_tasks",
+        "splits",
+        "data_path",
+    ] {
+        info.insert(key.into(), made[key].clone());
+    }
+    fs::write(&path, serde_json::to_string_pretty(&info)?)?;
     Ok(())
 }

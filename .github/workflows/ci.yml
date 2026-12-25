@@ -5,6 +5,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A new push to a pull request makes the run for the one before it pointless;
+# everything else runs to its end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     runs-on: macos-15
@@ -78,6 +84,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # nasm builds the AV1 encoder's assembly; ffmpeg reads its videos back
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm ffmpeg
       - run: cargo test --workspace --exclude studio
       - uses: astral-sh/setup-uv@v5
       - run: uv venv -p 3.12 && uv pip install maturin pytest numpy scipy pyarrow

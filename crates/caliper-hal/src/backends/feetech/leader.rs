@@ -55,15 +55,16 @@ impl LeaderReading {
         (0..6).find_map(|i| {
             let went = (self.raw[i] - before.raw[i]).abs();
             let name = SO101_MOTORS[i];
-            if (went as f64) <= most {
-                None
-            } else if went > MAX_RAW / 2 {
+            // (half a turn between two readings is never a hand, however late the second)
+            if went > MAX_RAW / 2 {
                 Some(format!(
                     "{name} jumped: it was turned past its encoder's end, so turn it back first"
                 ))
-            } else {
+            } else if (went as f64) > most {
                 let deg = went as f64 / per_deg;
                 Some(format!("{name} jumped {deg:.0}° between two readings"))
+            } else {
+                None
             }
         })
     }
@@ -193,6 +194,11 @@ mod tests {
                 assert!(k > 5, "{k}");
                 // as long as a leader may be silent, a whole turn is still told
                 assert!(now.jumped(&before, Duration::from_millis(150)).is_some());
+                // and so is one that hides in how far a hand could turn it by then
+                let mut late = before;
+                late.raw[4] = now.raw[4] + 2526;
+                let why = now.jumped(&late, Duration::from_millis(145));
+                assert!(why.expect("said").contains("encoder's end"));
                 return;
             }
             assert_eq!(said, None, "{before:?} {now:?}");

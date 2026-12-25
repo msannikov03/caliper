@@ -9,7 +9,8 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../store";
 import { baseName } from "../commands";
-import { armMode } from "../hw/hwSlice";
+import { armMode, hwRunView } from "../hw/hwSlice";
+import { isFollowing } from "../hw/leader";
 import { behindDialog } from "../keys";
 import {
   faultLines,
@@ -21,6 +22,8 @@ import {
   openBlocker,
   recKey,
   recordingTake,
+  replayBlocker,
+  replayPace,
   startBlocker,
   takeLabel,
   takeTone,
@@ -346,6 +349,7 @@ function Takes({ d }: { d: RecDataset }) {
           {saving > 0 && `, ${saving} being saved`}
         </span>
       </div>
+      <Replay key={d.id} d={d} />
       <div className="btn-row">
         <button
           className="btn small"
@@ -371,6 +375,65 @@ function Takes({ d }: { d: RecDataset }) {
         </p>
       ))}
       {remarks.rest > 0 && <p className="hint">{remarks.rest} more kinds of remarks: see Data</p>}
+    </>
+  );
+}
+
+/** Run an episode again: it becomes a plan for the arm, and Run does the rest. */
+function Replay({ d }: { d: RecDataset }) {
+  const hw = useStore((s) => s.hw);
+  const followOn = useStore((s) => s.hwFollowOn);
+  const plan = useStore((s) => s.hwRunPlan);
+  const traj = useStore((s) => s.traj);
+  const hwJogSpeed = useStore((s) => s.hwJogSpeed);
+  const planning = useStore((s) => s.hwArmPlanning);
+  const load = useStore((s) => s.loadEpisode);
+  // (none picked: the newest, whichever that is by then)
+  const [picked, setPicked] = useState<number | null>(null);
+  const last = d.episodes - 1;
+  if (last < 0) return null;
+  const episode = Math.min(picked ?? last, last);
+  const why = replayBlocker({
+    d,
+    arm: !!hw?.seen && !!hw.jog,
+    following: followOn || isFollowing(hw),
+    running: !!hw?.jog?.run?.running,
+  });
+  const shown = plan?.traj.episode;
+  const v = hwRunView({ hw, hwRunPlan: plan, traj, hwJogSpeed, hwArmPlanning: planning });
+  let said: string | null = null;
+  if (why) said = `Replay is off: ${why}`;
+  else if (shown && v.state === "refused") said = `episode ${shown.index}: ${v.why}`;
+  else if (shown && v.state === "ready")
+    said = `episode ${shown.index} is on the arm: ${replayPace(v.secs, v.rate)} · hold Run to replay it`;
+  return (
+    <>
+      <div className="rec-line rec-replay">
+        <button
+          className="btn small"
+          disabled={!!why || !!planning}
+          title={why ?? "make this episode a plan for the arm, to Run: nothing moves yet"}
+          onClick={() => void load(d.id, episode)}
+        >
+          <Icon name="play" size={12} />
+          Replay
+        </button>
+        <label className="hint">
+          episode
+          <input
+            type="number"
+            aria-label="episode to replay"
+            min={0}
+            max={last}
+            value={episode}
+            onChange={(e) => {
+              const n = Math.round(Number(e.target.value));
+              setPicked(e.target.value === "" || n >= last ? null : Math.max(0, n));
+            }}
+          />
+        </label>
+      </div>
+      {said && <p className={`hint${!why && v.state === "refused" ? " warn" : ""}`}>{said}</p>}
     </>
   );
 }

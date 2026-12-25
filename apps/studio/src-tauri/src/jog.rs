@@ -2352,6 +2352,57 @@ mod tests {
         assert_eq!(j.press_run(2, 9, &start, &start), Ok(true));
     }
 
+    // The thing slips out while the arm is on its way: the gripper's goal goes after
+    // it at the speed, no faster.
+    #[test]
+    fn a_gripper_that_loses_its_thing_closes_at_the_speed() {
+        let mut j = picking(20.0);
+        let mut a = Rig::at(&pick()[0], 50.0, 0.35);
+        let mut lost = false;
+        for _ in 0..2_000 {
+            if a.sent[0] > 0.1 {
+                (a.thing, lost) = (-1.0, true);
+            }
+            let was = a.sent[G];
+            a.tick(&mut j, 1).unwrap();
+            assert!(
+                (a.sent[G] - was).abs() <= 0.5 * 0.01 + 1e-9,
+                "{was} {:?}",
+                a.sent
+            );
+            if lost && a.sent[G] == 0.0 {
+                return;
+            }
+        }
+        panic!("it never closed: {:?}", a.sent);
+    }
+
+    // What one hold knew of the gripper is not what the next goes by: the thing taken
+    // out and the gripper opened meanwhile, the arm waits for it to close again.
+    #[test]
+    fn a_new_hold_looks_at_the_gripper_anew() {
+        let mut j = picking(5.0);
+        let mut a = Rig::at(&pick()[0], 2.0, 0.35);
+        for _ in 0..2_000 {
+            if a.sent[0] >= 0.1 {
+                break;
+            }
+            a.tick(&mut j, 1).unwrap();
+        }
+        j.release(1);
+        a.thing = -1.0;
+        (a.sent[G], a.read[G]) = (0.5, 0.5);
+        let pan = a.sent[0];
+        for _ in 0..2_000 {
+            a.tick(&mut j, 2).unwrap();
+            if a.sent[0] > pan + 1e-9 {
+                assert!(a.read[G] < 6f64.to_radians(), "open at {}", a.read[G]);
+                return;
+            }
+        }
+        panic!("it never went on");
+    }
+
     // The arm joints are watched in such a run as in any, held or let go.
     #[test]
     fn a_blocked_arm_joint_latches_a_run_that_grips() {
@@ -2371,17 +2422,24 @@ mod tests {
     #[test]
     fn a_run_that_leaves_the_gripper_alone_is_as_ever() {
         let p = plan();
-        let mut with = grips(5.0);
+        let mut with = grips(3.0);
         with.load(9, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
         let sent = run_on(&mut with, 1, &p[0], 0.01);
         assert_eq!(sent, run_on(&mut loaded(), 1, &p[0], 0.01));
         with.release(1);
         with.load(9, plan(), DT, ARM.to_vec(), &[HARD; 6]).unwrap();
-        with.press_run(2, 9, &p[0], &p[0]).unwrap();
+        // it is where the plan has it, or there is no run: more open is off too
+        let mut open = p[0].clone();
+        open[G] += 5f64.to_radians();
+        let e = with.press_run(2, 9, &p[0], &open).unwrap_err();
+        assert!(e.contains("joint 6"), "{e}");
+        with.press_run(3, 9, &p[0], &p[0]).unwrap();
+        // read further above its goal than the grip's lead, that goal stays
+        assert_eq!(goal(with.tick(0.01, &p[0], &open))[G], p[0][G]);
         let mut read = p[0].clone();
         read[G] += 11f64.to_radians();
         assert!(matches!(with.tick(0.01, &p[0], &read), JogStep::Latch(_)));
-        let e = with.press_run(3, 9, &p[0], &p[0]).unwrap_err();
+        let e = with.press_run(4, 9, &p[0], &p[0]).unwrap_err();
         assert!(e.contains("clear it first"), "{e}");
     }
 

@@ -212,8 +212,26 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   run it again"). A program drives the gripper only if it moves it. Off its
   start, the Run bar says so and holds **Go to its start**. A run's report
   says which joints were held from the run itself (a program can drive the
-  gripper). **Tested against the virtual arm only**: a gripper that closes on
-  something stops the run, as any joint that cannot follow.
+  gripper). **Tested against the virtual arm only.**
+- Studio: a run that drives the gripper may close it on things, as Follow does,
+  with the same **Grip** (one number, remembered, with a slider in the Run bar of
+  such a plan). Tried on the virtual arm only.
+  - The gripper's goal stays within Grip of where it is, and its lag is no error.
+    The arm waits for a gripper that is still closing, and goes on once it has
+    stopped on something. It goes on squeezing after the run.
+  - Run held again goes on with the thing in the gripper: it may be more open than
+    the plan has it, never more than 2° more closed.
+  - The five body joints are watched as before: a blocked one latches. The report
+    says which gripper was gripping, and does not call it the joint that lagged
+    most.
+- Studio: **Replay**, in the Record card: an episode of the open dataset as a plan
+  for the arm, to go to its start and Run like any other. Tried on the virtual arm
+  only.
+  - It runs `action`, what the servos were sent, to within 0.25°, at the jog speed
+    at most; the card says how much slower than it was recorded that is.
+  - Refused, saying why: joints that are not this arm's, more than 1° past a soft
+    limit, a path the collision check refuses, a dataset closed meanwhile.
+  - With *Every run of a plan is a take* on, the take is of the episode's task.
 - Studio run report: Export says "saved <file>" beside the button once the
   session has written it (nothing showed it went through, 12 Dec drive).
 

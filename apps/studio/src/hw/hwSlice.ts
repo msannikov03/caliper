@@ -383,6 +383,8 @@ export type HwRunView =
       state: "ready" | "running" | "done";
       pct: number;
       secs: number;
+      /** the run's speed, of the plan's own (1: as fast) */
+      rate: number;
       refusal: string | null;
       /** ready, but a hold would be refused from where the arm is: the
        *  session's own words, before a press */
@@ -430,6 +432,7 @@ export function hwRunView(
     state,
     pct,
     secs: rate > 0 ? left / rate : 0,
+    rate,
     // a press refused for a Stop since cleared is not said over what blocks
     // it now (driven 12 Dec: it stayed through Clear stop and the torque
     // cycle, until the next press)

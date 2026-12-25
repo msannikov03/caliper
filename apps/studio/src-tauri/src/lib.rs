@@ -4123,7 +4123,7 @@ fn dataset_episode_clip_impl(
     }
 
     Ok(SimTrajectoryDto {
-        kind: "replay".into(),
+        kind: "episode".into(),
         duration: (n - 1) as f64 * dt,
         ndof: dim,
         dt,

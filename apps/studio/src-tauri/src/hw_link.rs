@@ -3867,6 +3867,36 @@ mod tests {
         assert!(why.contains("joint 3"), "{why}");
     }
 
+    // How hard it squeezes is what the press says, also from one press to the next.
+    #[test]
+    fn a_run_squeezes_as_hard_as_the_press_says() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        load_pick(&mut l, 1, 35.0, 30.0);
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        for (grip_deg, ticks) in [(3.0, 180), (8.0, 60)] {
+            for k in 0..ticks {
+                if k % 10 == 0 {
+                    let press = HwRequest::Run {
+                        hold: 2,
+                        id: 1,
+                        grip_deg,
+                    };
+                    l.serve(press, true).unwrap();
+                }
+                tick(&mut l, 1);
+            }
+            let read = q_now(&mut l)[GRIPPER];
+            let past = read - l.gate.as_ref().unwrap().monitor.last()[GRIPPER];
+            assert!(
+                (past.to_degrees() - grip_deg).abs() < 0.3,
+                "{grip_deg}: {past}"
+            );
+        }
+    }
+
     #[test]
     fn a_run_takes_the_grips_the_slider_has() {
         let (_, mut l) = jog_link();

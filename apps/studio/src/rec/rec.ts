@@ -176,6 +176,28 @@ export function startBlocker(d: RecDataset, task: string): string | null {
   return null;
 }
 
+/** Why no episode can be replayed now, or null. */
+export function replayBlocker(p: {
+  d: RecDataset;
+  /** the arm is read, and can take a plan */
+  arm: boolean;
+  following: boolean;
+  running: boolean;
+}): string | null {
+  if (recordingTake(p.d)) return "a take is being recorded: end it first";
+  if (p.following) return "Follow is on: switch it off first";
+  if (p.running) return "the arm is running a plan: let go of Run first";
+  if (!p.arm) return "the arm is not read yet";
+  return null;
+}
+
+/** How long a replay takes at the speed it runs at, and what that is of the speed it
+ *  was recorded at. */
+export function replayPace(secs: number, rate: number): string {
+  const pct = Math.max(1, Math.round(rate * 100));
+  return `${secs.toFixed(1)} s, ${pct === 100 ? "as fast as it was recorded" : `at ${pct}% of its speed`}`;
+}
+
 /** What is wrong with a take, one line per source. */
 export const faultLines = (t: RecTake): string[] => [
   ...(t.state.is === "failed" ? [`not saved: ${t.state.why}`] : []),

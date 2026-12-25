@@ -226,4 +226,84 @@ describe("RecordCard", () => {
     press(button("dismiss"));
     expect(S.recError).toBeNull();
   });
+
+  describe("Replay", () => {
+    const E = { duration: 2, episode: { index: 1, task: "pick" } };
+    const run = { id: 3, t: 0, duration: 2, running: false, peak: 1, off: null };
+    const arm = (p: object = {}) => ({ sessionId: 1, link: "arm", seen: true, jog: { run: null }, ...p });
+    const number = () => host.querySelector<HTMLInputElement>('input[aria-label="episode to replay"]')!;
+    const type = (v: string) =>
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(number(), v);
+        number().dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    beforeEach(() => {
+      Object.assign(S, { hw: arm(), hwJogSpeed: 30, loadEpisode: vi.fn(async () => {}) });
+      S.recStatus = { cameras: [], dataset: dataset({ episodes: 3 }) };
+    });
+
+    it("the newest episode, or the one picked, which stays picked; none without episodes", () => {
+      draw();
+      expect(number().value).toBe("2");
+      press(button("Replay"));
+      expect(S.loadEpisode).toHaveBeenLastCalledWith(1, 2);
+      // another one recorded: the newest is that
+      S.recStatus = { cameras: [], dataset: dataset({ episodes: 4 }) };
+      draw();
+      expect(number().value).toBe("3");
+      type("1");
+      S.recStatus = { cameras: [], dataset: dataset({ episodes: 5 }) };
+      draw();
+      press(button("Replay"));
+      expect(S.loadEpisode).toHaveBeenLastCalledWith(1, 1);
+      for (const [typed, is] of [["-4", "0"], ["99", "4"], ["", "4"]]) {
+        type(typed);
+        expect(number().value).toBe(is);
+      }
+      S.recStatus = { cameras: [], dataset: dataset({ episodes: 0 }) };
+      draw();
+      expect(host.querySelector(".rec-replay")).toBeNull();
+    });
+
+    it("is off, saying why, while following, recording by hand or running; and while one is being loaded", () => {
+      const off = (why: string) => {
+        draw();
+        expect(button("Replay").disabled).toBe(true);
+        expect(host.textContent).toContain(`Replay is off: ${why}`);
+      };
+      S.hwFollowOn = true;
+      off("Follow is on");
+      S.hwFollowOn = false;
+      S.hw = arm({ leader: { follow: { matched: true } } });
+      off("Follow is on");
+      S.hw = arm({ jog: { run: { ...run, running: true } } });
+      off("the arm is running a plan");
+      S.hw = arm({ jog: null });
+      off("the arm is not read yet");
+      S.hw = arm();
+      S.recStatus = { cameras: [], dataset: dataset({ takes: [take({ state: { is: "recording" } })] }) };
+      off("a take is being recorded");
+      S.recStatus = { cameras: [], dataset: dataset() };
+      S.hwArmPlanning = { seq: 1, sessionId: 1 };
+      draw();
+      expect(button("Replay").disabled).toBe(true);
+      S.hwArmPlanning = null;
+      draw();
+      expect(button("Replay").disabled).toBe(false);
+    });
+
+    it("loaded, says how long it takes and how fast that is; refused, why; another plan's is not its", () => {
+      const plan = { id: 3, traj: E, status: "ready", why: null, seen: true, refusal: null };
+      Object.assign(S, { traj: E, hwRunPlan: plan, hw: arm({ jog: { run } }) });
+      draw();
+      expect(host.textContent).toContain("episode 1 is on the arm: 3.8 s, at 52% of its speed · hold Run to replay it");
+      S.hwRunPlan = { ...plan, status: "refused", why: "the arm would hit the table at its end" };
+      draw();
+      expect(host.textContent).toContain("episode 1: the arm would hit the table at its end");
+      const other = { duration: 2 };
+      Object.assign(S, { traj: other, hwRunPlan: { ...plan, traj: other } });
+      draw();
+      expect(host.textContent).not.toContain("on the arm:");
+    });
+  });
 });

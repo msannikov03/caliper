@@ -41,6 +41,7 @@ import { graphProgramFor } from "../graph/program";
 import { EpisodeChart } from "../data/EpisodeChart";
 import { seriesColor } from "../data/episodes";
 import { holdToRun } from "../hw/holdToRun";
+import { replayPace } from "../rec/rec";
 import { GripSlider } from "./GripSlider";
 import { Icon } from "./icons";
 import {
@@ -967,13 +968,15 @@ const PLAN_FROM_HERE = ": plan from where it is";
 const PAST_AT_START = /^joint (\d+) reads (\S+), past its soft limit at (\S+): jog it inward \(or Go to a pose\), then plan again$/;
 
 /** The session's words for a plan made from where the arm is, said for a
- *  graph program (which starts where the graph says): its start is the
- *  graph's, so the way out is the program's start, not a new plan. The words
- *  are the session's (jog.rs `Run::off`, `Jog::load`; hw_link tests pin them). */
-export function programWords(text: string): string {
+ *  graph program (which starts where the graph says), or for an episode
+ *  replayed (`again`: how it is loaded once more): its start is its own, so
+ *  the way out is that start, not a new plan. The words are the session's
+ *  (jog.rs `Run::off`, `Jog::load`; hw_link tests pin them). A gripper that is
+ *  off is more closed than the start: more open, it closes to it. */
+export function programWords(text: string, again = "Load"): string {
   if (text.startsWith(NOT_AT_START) && text.endsWith(PLAN_FROM_HERE)) {
     const way = text.includes(`(joint ${GRIPPER + 1} `)
-      ? ": move the gripper to the program's start in Jog, then Load it again"
+      ? `: open the gripper that far in Jog, then ${again} it again`
       : ": go to its start first";
     return text.slice(0, -PLAN_FROM_HERE.length) + way;
   }
@@ -997,8 +1000,9 @@ function RunBar() {
   if (v.state === "none") return null;
   // a graph program starts where the graph says, not where the arm is: the
   // session's words for a plan made from the arm, said for it
-  const program = hwRunPlan?.traj.kind === "graph";
-  const words = (t: string) => (program ? programWords(t) : t);
+  const episode = hwRunPlan?.traj.episode;
+  const program = hwRunPlan?.traj.kind === "graph" || !!episode;
+  const words = (t: string) => (program ? programWords(t, episode ? "Replay" : "Load") : t);
   // a hold the session would refuse from where the arm is: said before a press
   const off = v.state === "ready" ? v.off : null;
   const blocked = hwMoveBlocked(hw) ?? (off === null ? null : words(off));
@@ -1020,7 +1024,7 @@ function RunBar() {
       note = "checking its path for collisions…";
       break;
     case "refused":
-      note = words(v.why);
+      note = (episode ? `episode ${episode.index}: ` : "") + words(v.why);
       bad = true;
       break;
     case "dropped":
@@ -1030,7 +1034,7 @@ function RunBar() {
     default: {
       pct = v.pct;
       const at = Math.round(pct * 100);
-      if (v.state === "done") note = "done · plan again for another run";
+      if (v.state === "done") note = `done · ${episode ? "Replay it" : "plan"} again for another run`;
       else if (v.state === "running") note = `${at}% · ${v.secs.toFixed(1)} s left`;
       else if (v.refusal) {
         note = words(v.refusal);
@@ -1039,6 +1043,7 @@ function RunBar() {
       // Run is off: why, not "hold Run"
       else if (blocked !== null) note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
       else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
+      else if (episode) note = `episode ${episode.index}: ${replayPace(v.secs, v.rate)} · hold Run, let go to stop`;
       // the fastest joint peaks at the speed: a smooth move averages less
       else note = `about ${v.secs.toFixed(1)} s, its fastest joint peaking at ${Number(peak.toFixed(1))}°/s · hold Run, let go to stop`;
     }
@@ -1062,7 +1067,7 @@ function RunBar() {
         {toStart && start && (
           <HoldButton
             className="btn small"
-            label="go to the program's start"
+            label={`go to the ${episode ? "episode" : "program"}'s start`}
             press={(h) => useStore.getState().hwMovePress(h, start)}
           >
             <Icon name="motion" size={13} />

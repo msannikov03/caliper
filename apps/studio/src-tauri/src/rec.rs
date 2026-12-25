@@ -12,7 +12,7 @@ use crate::AppState;
 use caliper::hal::backends::feetech::{ArmEvent, FeetechBackend, NormMode, SO101_MOTORS};
 use caliper::hal::So101Calibration;
 use caliper_camera::{Camera, CameraInfo, Format};
-use caliper_dataset::{AnalyzeOptions, DatasetReader, Severity};
+use caliper_dataset::{AnalyzeOptions, DatasetReader, EpisodeData, Severity};
 use caliper_record::{ArmTap, CameraSpec, CameraTap, Config, Limits, Recorder, State, Take};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -553,6 +553,23 @@ pub(crate) fn replay(
     dataset: u64,
     episode: usize,
 ) -> Result<crate::TrajectoryDto, String> {
+    replay_read(st, dataset, episode, |root| read_episode(root, episode))
+}
+
+pub(crate) type Read = Result<(EpisodeData, DatasetReader), caliper_dataset::Error>;
+
+pub(crate) fn read_episode(root: &Path, episode: usize) -> Read {
+    let set = DatasetReader::open(root)?;
+    Ok((set.read_episode(episode)?, set))
+}
+
+/// [`replay`], the files read by `read`.
+pub(crate) fn replay_read(
+    st: &AppState,
+    dataset: u64,
+    episode: usize,
+    read: impl FnOnce(&Path) -> Read,
+) -> Result<crate::TrajectoryDto, String> {
     /// (the lock on it is not kept while the files are read: the card asks how things
     /// are five times a second)
     fn ask<T>(st: &AppState, dataset: u64, f: impl FnOnce(&Open) -> T) -> Result<T, String> {
@@ -583,11 +600,7 @@ pub(crate) fn replay(
     let soft = crate::hw::soft_limits_of(st, session_id);
     let soft = soft.ok_or("the arm has no reading yet: try again")?;
     let named = |e: String| format!("episode {episode}: {e}");
-    let read = || -> Result<_, caliper_dataset::Error> {
-        let set = DatasetReader::open(&root)?;
-        Ok((set.read_episode(episode)?, set))
-    };
-    let (mut ep, set) = read().map_err(|e| named(e.to_string()))?;
+    let (mut ep, set) = read(&root).map_err(|e| named(e.to_string()))?;
     let names = set.info().features.get("action").map(|f| f.names.clone());
     let rows = ep.features.remove("action").unwrap_or_default();
     let fps = set.fps();

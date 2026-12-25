@@ -791,7 +791,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     const grip = "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is";
     S.hw = arm(run({ t: 0, off: grip }));
     render();
-    expect(note()).toMatch(/joint 6 is 9.0° off it\): move the gripper to the program's start in Jog/);
+    expect(note()).toMatch(/joint 6 is 9.0° off it\): open the gripper that far in Jog, then Load it again/);
     expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
     // a Motion plan (made from where the arm is): no button either
     S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
@@ -827,11 +827,43 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
   it("programWords: the gripper off its start is moved in Jog; other words pass", async () => {
     const { programWords } = await import("./Deck");
     expect(programWords("the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is")).toBe(
-      "the arm is not at the plan's start (joint 6 is 9.0° off it): move the gripper to the program's start in Jog, then Load it again",
+      "the arm is not at the plan's start (joint 6 is 9.0° off it): open the gripper that far in Jog, then Load it again",
     );
     for (const t of ["the arm left the plan's path (joint 1 is 3.4° off it): plan again", "Stop is latched: clear it first", ""]) {
       expect(programWords(t)).toBe(t);
     }
+  });
+
+  it("an episode replayed: how long and how fast against its recording, its start gone to, its own words", () => {
+    const move = vi.fn(async () => true);
+    const start = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+    const E = { ...T, kind: "replay", q: [start, start.map((v) => v + 0.1)], episode: { index: 3, task: "pick" } };
+    const plan = { id: 3, traj: E, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
+    Object.assign(S, { traj: E, hwMovePress: move, hwRunPlan: plan });
+    S.hw = arm(run({ off: null }));
+    render();
+    // 2 s recorded, its fastest joint at 1 rad/s, run at 30°/s
+    expect(note()).toBe("episode 3: 3.8 s, at 52% of its speed · hold Run, let go to stop");
+    S.hwJogSpeed = 90;
+    render();
+    expect(note()).toBe("episode 3: 2.0 s, as fast as it was recorded · hold Run, let go to stop");
+    S.hw = arm(run({ off: "the arm is not at the plan's start (joint 2 is 13.0° off it): plan from where it is" }));
+    render();
+    expect(runBtn().disabled).toBe(true);
+    expect(note()).toContain("go to its start first");
+    const go = host.querySelector<HTMLButtonElement>('button[aria-label="go to the episode\'s start"]')!;
+    act(() => void go.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
+    expect((move.mock.calls[0] as unknown as [number, number[]])[1]).toEqual(start);
+    act(() => void go.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 })));
+    S.hw = arm(run({ off: "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is" }));
+    render();
+    expect(note()).toContain("open the gripper that far in Jog, then Replay it again");
+    S.hw = arm(run({ t: 2 }));
+    render();
+    expect(note()).toBe("done · Replay it again for another run");
+    S.hwRunPlan = { ...plan, status: "refused", why: "the arm would hit itself at its pose 12" };
+    render();
+    expect(note()).toBe("episode 3: the arm would hit itself at its pose 12");
   });
 
   it("no tooltip over the note while Run can run, nor from its speed slider", () => {

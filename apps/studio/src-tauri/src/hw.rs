@@ -3246,6 +3246,22 @@ mod tests {
         no(first, 0, "not open any more");
         let second = id(&state);
         crate::rec::replay(&state, second, 0).unwrap();
+        // closed while it is read (which its lock does not keep from), or closed and
+        // opened again: what was read is not wanted any more
+        for again in [true, false] {
+            let now = id(&state);
+            let read = crate::rec::replay_read(&state, now, 0, |root| {
+                crate::rec::close_dataset(&state).unwrap();
+                if again {
+                    open_again(&state, sid, root);
+                }
+                crate::rec::read_episode(root, 0)
+            });
+            let e = read.err().expect("not open any more");
+            assert!(e.contains("not open any more"), "{again}: {e}");
+        }
+        open_again(&state, sid, &root);
+        let second = id(&state);
         // the arm gone, its limits and its calibration are not known
         ask(&state, Some(sid), HwRequest::TorqueOff).unwrap();
         disconnect(&state).unwrap();

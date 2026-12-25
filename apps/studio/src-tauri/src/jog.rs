@@ -2356,7 +2356,7 @@ mod tests {
     // it at the speed, no faster.
     #[test]
     fn a_gripper_that_loses_its_thing_closes_at_the_speed() {
-        let mut j = picking(20.0);
+        let mut j = picking(5.0);
         let mut a = Rig::at(&pick()[0], 50.0, 0.35);
         let mut lost = false;
         for _ in 0..2_000 {

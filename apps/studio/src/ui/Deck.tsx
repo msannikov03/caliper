@@ -1077,8 +1077,11 @@ function RunBar() {
       </div>
       {/* the run's speed, here too: going to Jog for it would drop the plan */}
       {/* no tooltip: it covered the estimate the slider changes (the note says what the speed is) */}
-      <JogSpeed title="" />
-      {hwRunPlan?.drive[GRIPPER] && <GripSlider />}
+      {/* (side by side: a row more, and the note under them was cut off at the deck's foot) */}
+      <div className="run-sliders">
+        <JogSpeed title="" />
+        {hwRunPlan?.drive[GRIPPER] && <GripSlider />}
+      </div>
       <div
         className="run-track"
         role="progressbar"

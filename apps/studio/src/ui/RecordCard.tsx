@@ -404,8 +404,11 @@ function Replay({ d }: { d: RecDataset }) {
   let said: string | null = null;
   if (why) said = `Replay is off: ${why}`;
   else if (shown && v.state === "refused") said = `episode ${shown.index}: ${v.why}`;
-  else if (shown && v.state === "ready")
-    said = `episode ${shown.index} is on the arm: ${replayPace(v.secs, v.rate)} · hold Run to replay it`;
+  else if (shown && v.state === "ready") {
+    // (which joint is off, and what else is in the way, the Run bar says)
+    const next = v.off === null ? "hold Run to replay it" : "take the arm to its start, then hold Run";
+    said = `episode ${shown.index} is on the arm: ${replayPace(v.secs, v.rate)} · ${next}`;
+  }
   return (
     <>
       <div className="rec-line rec-replay">

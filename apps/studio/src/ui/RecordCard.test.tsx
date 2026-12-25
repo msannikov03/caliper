@@ -297,6 +297,9 @@ describe("RecordCard", () => {
       Object.assign(S, { traj: E, hwRunPlan: plan, hw: arm({ jog: { run } }) });
       draw();
       expect(host.textContent).toContain("episode 1 is on the arm: 3.8 s, at 52% of its speed · hold Run to replay it");
+      S.hw = arm({ jog: { run: { ...run, off: "the arm is not at the plan's start" } } });
+      draw();
+      expect(host.textContent).toContain("take the arm to its start, then hold Run");
       S.hwRunPlan = { ...plan, status: "refused", why: "the arm would hit the table at its end" };
       draw();
       expect(host.textContent).toContain("episode 1: the arm would hit the table at its end");

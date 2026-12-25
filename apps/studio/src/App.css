@@ -456,6 +456,7 @@ label,
 .panel input[type="text"],
 .panel input[type="number"],
 .card input:not([type]),
+.card input[type="number"],
 .card input[type="text"],
 .card select {
   height: 28px;

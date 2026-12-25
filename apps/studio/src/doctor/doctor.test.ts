@@ -106,7 +106,10 @@ describe("dataReportView", () => {
     expect(v.findings.map((f) => f.code)).toEqual(["D017", "D019"]);
     expect(v.watch.map((w) => w.episode)).toEqual([7, 3]);
     // the tally counts the rows shown under it
-    expect(v.summary).toBe("1 warning · 1 info");
+    expect(v.summary).toBe("1 warning · 1 info · 2 to watch");
+    // takes to watch and nothing else is not "no findings"
+    const only = { reviewFirst: [{ episode: 7, reasons: ["jerky"], motionless: false }] };
+    expect(dataReportView(whole(only)).summary).toBe("1 to watch");
   });
 
   it("leaves a report with nothing to watch as it is", () => {

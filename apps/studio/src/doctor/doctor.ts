@@ -80,7 +80,12 @@ export function dataReportView(r: DataDoctorReport): {
   return {
     findings,
     watch: r.reviewFirst,
-    summary: doctorSummary(n("error"), n("warning"), n("info")),
+    summary: [
+      ...(findings.length > 0 || r.reviewFirst.length === 0
+        ? [doctorSummary(n("error"), n("warning"), n("info"))]
+        : []),
+      ...(r.reviewFirst.length > 0 ? [`${r.reviewFirst.length} to watch`] : []),
+    ].join(" · "),
   };
 }
 

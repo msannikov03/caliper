@@ -89,7 +89,9 @@ function DataDoctorPanel({ ds }: { ds: DatasetSummary }) {
                 disabled={w.episode < 0 || w.episode >= ds.episodes.length}
                 onClick={() => void selectEpisode(w.episode)}
               >
-                <span className="dd-watch-ep">ep {w.episode}</span>
+                <span className="dd-watch-ep">
+                  ep {ds.episodes[w.episode]?.number ?? "?"}
+                </span>
                 <span className="dd-msg">{w.reasons.join("; ")}</span>
               </button>
             ))}
@@ -196,7 +198,7 @@ function EpisodeTable({
                 className={sel === r.index ? "sel" : ""}
                 onClick={() => onSelect(r.index)}
               >
-                <td className="num">{v.index}</td>
+                <td className="num">{v.number}</td>
                 <td className="num">{v.length}</td>
                 <td className="num">{v.duration}</td>
                 <td className="tasks" title={v.tasks}>

@@ -32,6 +32,7 @@ export function fmtDuration(s: number): string {
 /** Episode-table row view: everything the table renders, pre-formatted. */
 export interface EpisodeRowView {
   index: number;
+  number: number;
   length: number;
   duration: string;
   tasks: string;
@@ -40,6 +41,7 @@ export interface EpisodeRowView {
 export function rowView(r: DatasetEpisodeRow): EpisodeRowView {
   return {
     index: r.index,
+    number: r.number,
     length: r.length,
     duration: fmtDuration(r.durationS),
     tasks: r.tasks.join(" · "),

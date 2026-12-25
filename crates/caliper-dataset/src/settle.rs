@@ -18,7 +18,7 @@
 //! same here, so nothing below names a cause.
 
 use crate::review::median;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The pose bands a joint's travel is split into.
 const BANDS: usize = 5;
@@ -146,16 +146,23 @@ pub(crate) fn judge(rests: &[Rest], lo: f64, hi: f64, limit: f64, share: f64) ->
             && (o - by).abs() <= limit.max(by.abs() / 2.0)
     };
 
-    // an end where the arm is off by what it is off elsewhere is one more pose
+    let steady = |poses: &[Vec<f64>], by: f64| {
+        poses.iter().all(|v| {
+            agrees(middle(v), by)
+                && v.iter().filter(|o| agrees(**o, by)).count() as f64 >= share * v.len() as f64
+        })
+    };
+
+    // an end where the arm is off by what every other pose shows is one more
     // that shows it; an end alone is a stop
     let inner = common(&poses);
+    let own = elsewhere && inner.abs() >= limit && steady(&poses, inner);
     let mut stops: Vec<Shown> = Vec::new();
     for end in [per_episode(&below), per_episode(&above)] {
         if !enough(&end) {
             continue;
         }
-        let by = middle(&end);
-        if elsewhere && inner.abs() >= limit && agrees(by, inner) {
+        if own && agrees(middle(&end), inner) {
             poses.push(end);
         } else {
             let past: Vec<f64> = end.into_iter().filter(|o| o.abs() >= limit).collect();
@@ -169,16 +176,15 @@ pub(crate) fn judge(rests: &[Rest], lo: f64, hi: f64, limit: f64, share: f64) ->
     }
 
     let by = common(&poses);
-    let steady = poses.iter().all(|v| {
-        agrees(middle(v), by)
-            && v.iter().filter(|o| agrees(**o, by)).count() as f64 >= share * v.len() as f64
-    });
-    let offset = (poses.len() >= 2 && by.abs() >= limit && steady).then(|| Shown {
+    let offset = (poses.len() >= 2 && by.abs() >= limit && steady(&poses, by)).then(|| Shown {
         by,
-        episodes: per_episode(&|_| true)
-            .into_iter()
-            .filter(|o| agrees(*o, by))
-            .count(),
+        // (whatever it reads at a stop besides)
+        episodes: rests
+            .iter()
+            .filter(|r| agrees(r.offset, by))
+            .map(|r| r.episode)
+            .collect::<BTreeSet<_>>()
+            .len(),
     });
     Joint {
         offset,
@@ -354,8 +360,13 @@ mod tests {
     fn a_stop_does_not_hide_an_arm_that_is_off() {
         // off by -6 in its working poses; folded, the command is past the stop
         let j = of(&at(10, &[(-100.0, 8.0), (10.0, -6.0), (60.0, -6.0)]));
-        assert_eq!(j.offset.unwrap().by, -6.0);
-        assert_eq!(j.past_stop, all_ten(8.0));
+        assert_eq!((j.offset, j.past_stop), (all_ten(-6.0), all_ten(8.0)));
+        // and an offset that some poses do not show does not hide the stop
+        let j = of(&at(
+            10,
+            &[(-100.0, 6.0), (-50.0, 6.0), (10.0, 6.0), (80.0, 0.0)],
+        ));
+        assert_eq!((j.offset, j.past_stop), (None, all_ten(6.0)));
     }
 
     #[test]

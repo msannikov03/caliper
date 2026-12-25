@@ -245,6 +245,8 @@ not releases); from `0.1.0` on, every release gets a proper entry.
     at most; the card says how much slower than it was recorded that is.
   - Refused, saying why: joints that are not this arm's, more than 1° past a soft
     limit, a path the collision check refuses, a dataset closed meanwhile.
+  - A plan, an episode's or any other, may start where the arm was sent to its start
+    and rests a few degrees below it, as a real arm does.
   - With *Every run of a plan is a take* on, the take is of the episode's task.
 - Studio run report: Export says "saved <file>" beside the button once the
   session has written it (nothing showed it went through, 12 Dec drive).

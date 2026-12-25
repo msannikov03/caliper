@@ -68,6 +68,18 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 - Dataset doctor: **D019**, a joint resting on the end of its travel while the
   command asks for more: usual when an arm folds to park, a wrong label
   anywhere else.
+- Studio: the **Record** card, for a connected and calibrated SO-101. Tick the
+  cameras (each with a live picture), choose or go on with a dataset, and record:
+  `R` begins and ends a take, `K` keeps it, `X` throws it away. A take in which
+  the arm or a camera went silent, or that Stop ended, says so and is kept only
+  with *Keep anyway*. After each episode the dataset doctor's remarks show on the
+  card. *Every run of a plan is a take* records each Run in Motion. While a
+  dataset is open the calibration cannot be changed. macOS asks once for the
+  camera. **Tried with the virtual arm and virtual cameras.** See
+  [Recording demonstrations](docs/book/src/capabilities/recording.md).
+- `caliper-hal` (`feetech`): `FeetechBackend::watch` tells a listener of every
+  reading and every goal as it was sent; `command_limited` carries what was asked
+  for along with it; `read_settings` reads what a servo is set to.
 - New crate `caliper-camera`: cameras for recording demonstrations, on Linux (V4L2) and
   macOS (AVFoundation). Every frame is a whole JPEG with the time the driver got
   it, not the time it was read (32 ms apart on the USB camera we measured), and

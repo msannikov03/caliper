@@ -14,6 +14,7 @@
   - [Collision](./capabilities/collision.md)
   - [Control & safety](./capabilities/control-safety.md)
   - [Calibration](./capabilities/calibration.md)
+  - [Recording demonstrations](./capabilities/recording.md)
   - [Doctors & trajectory lint](./capabilities/doctors.md)
   - [Studio dataflow graph](./capabilities/studio-graph.md)
   - [Learning sidecar](./capabilities/learning.md)

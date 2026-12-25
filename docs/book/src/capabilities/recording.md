@@ -1,0 +1,83 @@
+# Recording demonstrations
+
+Caliper records an SO-101 and its cameras into a
+[LeRobotDataset v3.0](https://github.com/huggingface/lerobot): the folder opens
+in LeRobot as it is, with nothing to convert. In Studio it is the **Record**
+card; in Rust it is the crate `caliper-record`.
+
+> Tried with the virtual arm and virtual cameras. A physical SO-101 has not been
+> recorded with it yet.
+
+## In Studio
+
+1. Connect the arm in the **Arm** card. It needs its calibration.
+2. Open the **Record** card (top right), tick the cameras, and give each the
+   name it should have in the dataset (`front`, `wrist`). The picture shows what
+   it sees.
+3. **New…** for a new dataset, **Go on with…** for one recorded before, then
+   **Open**.
+4. Say what the task is. **Record a take** (or `R`), move the arm, **End the
+   take** (`R` again).
+5. The card says whether the take is good. **Keep** (`K`) makes it an episode;
+   **Throw away** (`X`) deletes it.
+
+*Every run of a plan is a take* records each Run in Motion from its start until
+the arm is at rest.
+
+A take is **bad** when the arm or a camera went silent, when Stop or a latch ended
+the motion, or when the disk did not keep up. The card says which, and when. A
+bad take can only be kept by pressing **Keep anyway**.
+
+After each episode the [dataset doctor](./doctors.md) looks at the dataset, and
+the card shows what it finds, while there is still time to record again.
+
+## What a row means
+
+Rows lie on an even grid (30 a second in Studio). At its time `t` a row holds:
+
+| Column | What it is |
+|---|---|
+| `observation.state` | the newest reading of the arm, not later than `t` |
+| `observation.images.<name>` | the newest picture of each camera, not later than `t` |
+| `action` | the first goal *sent* after that reading, as the servos got it: after every limit, in their own steps |
+| `caliper.requested` | what was asked for, before the limits |
+| `caliper.timing` | which sitting and take it was, and how old the reading, the goal and each picture were, in ms |
+
+Angles are LeRobot's: degrees for the five body joints, 0 to 100 for the gripper.
+LeRobot gives a policy the features whose names begin with `observation` or
+`action`, so it never sees the two `caliper.` columns.
+
+Nothing old is quietly repeated. One picture lost now and then is counted and
+shown. If a camera shows nothing new for longer than 2.5 of its pictures (83 ms at
+30 a second), or the arm for longer than 50 ms, the take is bad.
+
+## What is on the disk
+
+```text
+pick-cube/            the dataset: only whole episodes
+pick-cube.takes/      takes not decided on, one folder each
+```
+
+A take is written to its own folder while it is recorded. It becomes an episode
+once its videos are finished and on the disk, and only then does its folder go.
+If the program or the computer dies, every episode still opens, and the take that
+was running is there the next time, marked as cut off.
+
+`meta/caliper_sessions.json` keeps what each sitting was recorded with: the
+calibration, the servos' settings, the cameras and their sizes. Going on with a
+dataset under another calibration or camera size is refused, and the message says
+what differs: such data would teach a policy two different arms.
+
+Video is AV1, LeRobot's default. Encoding runs after the take, on a few threads:
+about 60 to 90 pictures a second at 640×480 on an M-series Mac, two to three times
+as fast as one camera makes them. To measure your own computer:
+
+```sh
+cargo run --release -p caliper-record --example encode_speed -- FOLDER_OF_JPEGS 640 480
+```
+
+## Cameras
+
+Linux (V4L2) and macOS (AVFoundation). Two cameras of the same model with the same
+serial number are told apart by the USB port they are in. macOS asks once whether
+the app may use the camera; on Linux your user must be in the group `video`.

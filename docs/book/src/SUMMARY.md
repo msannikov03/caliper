@@ -15,6 +15,7 @@
   - [Control & safety](./capabilities/control-safety.md)
   - [Calibration](./capabilities/calibration.md)
   - [Recording demonstrations](./capabilities/recording.md)
+  - [Trials: how often does it work?](./capabilities/trials.md)
   - [Doctors & trajectory lint](./capabilities/doctors.md)
   - [Studio dataflow graph](./capabilities/studio-graph.md)
   - [Learning sidecar](./capabilities/learning.md)

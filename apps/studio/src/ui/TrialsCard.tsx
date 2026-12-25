@@ -41,9 +41,9 @@ function Rate({ s }: { s: Series }) {
   ].filter((t) => t !== null);
   return (
     <>
-      <p className="trials-rate">{rate}</p>
       {trust && (
         <>
+          <p className="trials-rate">{rate}</p>
           <div className="trials-range" aria-hidden="true">
             <span style={{ left: `${lo * 100}%`, width: `${(hi - lo) * 100}%` }} />
             <i style={{ left: `${(c.worked / c.judged) * 100}%` }} />
@@ -238,7 +238,7 @@ export function TrialsCard() {
                 )}
                 {on && <Again />}
                 <button className="btn small ghost" disabled={shown.tries.length === 0} onClick={() => void save()}>
-                  Save as CSV
+                  Save CSV
                 </button>
               </div>
             </>

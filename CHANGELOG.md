@@ -12,6 +12,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ## [Unreleased]
 
 ### Added
+- Studio: **Trials**. Each Run of a plan on the arm is a try, a person says
+  whether it worked, and the card says what so many tries can tell: the range the
+  true rate is in (Wilson), and whether two series really differ or only by chance
+  (Fisher's exact test). A plan that is done can be loaded again as it is. See
+  [the book](docs/book/src/capabilities/trials.md). Tried with the virtual arm.
 - New crate `caliper-record`: records demonstrations into LeRobotDataset v3.0.
   - One clock for the arm, its goals and every camera. A row shows what there
     was at its time: the newest reading and pictures, and the first goal *sent*

@@ -756,7 +756,7 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     render();
     expect(runBtn().disabled).toBe(true);
     expect(note()).toBe("the arm is not at the plan's start (joint 2 is 13.0° off it): go to its start first");
-    const go = host.querySelector<HTMLButtonElement>('button[aria-label="go to the program\'s start"]')!;
+    const go = host.querySelector<HTMLButtonElement>('button[aria-label="go to the plan\'s start"]')!;
     act(() => void go.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
     expect(move).toHaveBeenCalledTimes(1);
     expect((move.mock.calls[0] as unknown as [number, number[]])[1]).toEqual(start);
@@ -765,21 +765,22 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     S.hw = arm(run({ t: 0, off: null }));
     render();
     expect(runBtn().disabled).toBe(false);
-    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="go to the plan\'s start"]')).toBeNull();
     // off only at the gripper (a program driving it; Go to leaves it): no
     // button, the gripper moved in Jog
     const grip = "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is";
     S.hw = arm(run({ t: 0, off: grip }));
     render();
     expect(note()).toMatch(/joint 6 is 9.0° off it\): move the gripper to the program's start in Jog/);
-    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
-    // a Motion plan (made from where the arm is): no button either
+    expect(host.querySelector('button[aria-label="go to the plan\'s start"]')).toBeNull();
+    // a Motion plan, made from where the arm was then: to plan anew, or back
+    // there (the same plan loaded again, to try it again)
     S.hwRunPlan = { id: 3, traj: { ...G, kind: "moveJ" }, status: "ready", why: null, seen: true, refusal: null };
     S.traj = (S.hwRunPlan as { traj: unknown }).traj;
     S.hw = arm(run({ t: 0, off }));
     render();
-    expect(note()).toBe(off);
-    expect(host.querySelector('button[aria-label="go to the program\'s start"]')).toBeNull();
+    expect(note()).toBe(`${off}, or go to its start`);
+    expect(host.querySelector('button[aria-label="go to the plan\'s start"]')).not.toBeNull();
   });
 
   it("a program's refusals in its own words: its start, the gripper, a start past a soft limit", () => {

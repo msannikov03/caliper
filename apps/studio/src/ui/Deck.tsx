@@ -999,9 +999,10 @@ function RunBar() {
   // a hold the session would refuse from where the arm is: said before a press
   const off = v.state === "ready" ? v.off : null;
   const blocked = hwMoveBlocked(hw) ?? (off === null ? null : words(off));
-  // off its start, the arm goes there, held (Go to leaves the gripper: one
-  // off at the gripper is moved in Jog)
-  const start = program && off !== null ? hwRunPlan!.traj.q[0] : null;
+  // off its start (a program's, or that of a plan loaded once more), the arm
+  // goes there, held (Go to leaves the gripper: one off at the gripper is
+  // moved in Jog)
+  const start = off !== null ? (hwRunPlan!.traj.q?.[0] ?? null) : null;
   const toStart =
     start !== null &&
     hwMoveBlocked(hw) === null &&
@@ -1034,7 +1035,10 @@ function RunBar() {
         bad = true;
       }
       // Run is off: why, not "hold Run"
-      else if (blocked !== null) note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
+      else if (blocked !== null) {
+        note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
+        if (toStart && !program) note += ", or go to its start";
+      }
       else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
       // the fastest joint peaks at the speed: a smooth move averages less
       else note = `about ${v.secs.toFixed(1)} s, its fastest joint peaking at ${Number(peak.toFixed(1))}°/s · hold Run, let go to stop`;
@@ -1059,7 +1063,7 @@ function RunBar() {
         {toStart && start && (
           <HoldButton
             className="btn small"
-            label="go to the program's start"
+            label="go to the plan's start"
             press={(h) => useStore.getState().hwMovePress(h, start)}
           >
             <Icon name="motion" size={13} />

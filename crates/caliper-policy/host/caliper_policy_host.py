@@ -436,7 +436,9 @@ def start(directory, asked):
 
         import lerobot  # noqa: F401
     except ImportError as e:
-        raise Refused(f"{sys.executable} has no LeRobot: {e}") from e
+        if e.name in ("torch", "lerobot"):
+            raise Refused(f"{sys.executable} has no LeRobot: {e}") from e
+        raise Refused(f"{sys.executable}: its LeRobot does not start: {e}") from e
 
     device = pick_device(asked)
     try:

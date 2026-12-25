@@ -34,6 +34,8 @@ const LOOK: PilotLook = {
   ],
   units: "degrees",
   unitsSure: true,
+  fps: null,
+  dataset: null,
 };
 const FEEDS = [
   { id: "a", name: "front", width: 640, height: 480 },

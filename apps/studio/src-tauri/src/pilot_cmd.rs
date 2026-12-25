@@ -10,6 +10,7 @@ use std::time::Duration;
 use caliper::hal::backends::feetech::{NormMode, SO101_MOTORS};
 use caliper::model::Model;
 use caliper_policy::checkpoint::{self, Checkpoint};
+use caliper_policy::data::{self, Data};
 use caliper_policy::fit::{self, Arm, Camera, Severity, Units, UnitsGuess};
 use caliper_policy::host::{Chunk, Host, Picture};
 use caliper_policy::play::farthest;
@@ -119,6 +120,10 @@ pub struct LookDto {
     /// `None`: nothing in it tells.
     units: Option<UnitsDto>,
     units_sure: bool,
+    /// Actions a second; `None`: neither it nor its dataset tells.
+    fps: Option<f64>,
+    /// Its dataset, if that is on this computer.
+    dataset: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -168,6 +173,8 @@ pub struct CheckReq {
     session_id: Option<u64>,
     units: Option<UnitsDto>,
     cameras: Vec<CameraFor>,
+    /// The dataset at hand, in the Record card: it may be the one this was trained on.
+    dataset: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -179,6 +186,7 @@ pub struct TermsReq {
     task: String,
     floor_mm: f64,
     cameras: Vec<CameraFor>,
+    dataset: Option<PathBuf>,
 }
 
 // ===== what they do =====
@@ -208,9 +216,21 @@ fn name_of(dir: &Path) -> String {
     }
 }
 
-pub(crate) fn look(dir: &Path) -> Result<LookDto, String> {
+/// `c`, and the dataset it was trained on, which knows its rate.
+fn with_data(mut c: Checkpoint, at_hand: Option<&Path>) -> (Checkpoint, Option<Data>) {
+    let found = data::find(&c, at_hand, std::env::home_dir().as_deref());
+    c.fps = c.fps.or(found.as_ref().map(|d| d.fps));
+    (c, found)
+}
+
+pub(crate) fn look(dir: &Path, dataset: Option<&Path>) -> Result<LookDto, String> {
     let c = checkpoint::open(dir).map_err(|e| e.to_string())?;
+    let (c, found) = with_data(c, dataset);
     let (units, units_sure) = match fit::units(&c) {
+        // (Caliper records in degrees)
+        _ if found.as_ref().is_some_and(|d| d.calibration.is_some()) => {
+            (Some(UnitsDto::Degrees), true)
+        }
         UnitsGuess::Certain(u) => (Some(UnitsDto::of(u)), true),
         UnitsGuess::Likely(u) => (Some(UnitsDto::of(u)), false),
         UnitsGuess::Unknown => (None, false),
@@ -237,6 +257,8 @@ pub(crate) fn look(dir: &Path) -> Result<LookDto, String> {
             .collect(),
         units,
         units_sure,
+        fps: c.fps,
+        dataset: found.map(|d| d.name),
     })
 }
 
@@ -246,8 +268,10 @@ fn findings(
     c: &Checkpoint,
     session: Option<u64>,
     units: Option<UnitsDto>,
-    cameras: &[CameraFor],
+    (cameras, dataset): (&[CameraFor], Option<&Path>),
 ) -> Vec<PilotFindingDto> {
+    let (c, data) = with_data(c.clone(), dataset);
+    let c = &c;
     let arm = session.and_then(|sid| {
         let cal = crate::hw::calibration_of(st, sid).ok()?;
         let soft = crate::hw::soft_limits_of(st, sid)?;
@@ -282,7 +306,14 @@ fn findings(
     });
     // (said by the person: no guess is asked about)
     let settled = |code: &str| code == "F009" && units.is_some();
-    fit::findings(c, arm.as_ref())
+    let anew = session.zip(data).and_then(|(sid, data)| {
+        let cal = crate::hw::calibration_of(st, sid).ok()?;
+        data.calibrated_anew(&crate::rec::calibration_json(&cal).ok()?)
+    });
+    let mut found = fit::findings(c, arm.as_ref());
+    found.extend(anew);
+    found.sort_by_key(|f| f.severity);
+    found
         .into_iter()
         .filter(|f| !settled(f.code))
         .map(|f| PilotFindingDto {
@@ -299,7 +330,8 @@ fn findings(
 
 pub(crate) fn check(st: &AppState, req: &CheckReq) -> Result<Vec<PilotFindingDto>, String> {
     let c = checkpoint::open(&req.dir).map_err(|e| e.to_string())?;
-    Ok(findings(st, &c, req.session_id, req.units, &req.cameras))
+    let with = (&req.cameras[..], req.dataset.as_deref());
+    Ok(findings(st, &c, req.session_id, req.units, with))
 }
 
 /// Load it in the Python at `python`; what was loaded before is taken off first.
@@ -371,7 +403,8 @@ pub(crate) fn set_terms(
         let (c, print) = (o.checkpoint.clone(), o.print.clone());
         (c, print, o.feed.clone(), o.given)
     };
-    let found = findings(st, &c, Some(session), Some(req.units), &req.cameras);
+    let with = (&req.cameras[..], req.dataset.as_deref());
+    let found = findings(st, &c, Some(session), Some(req.units), with);
     if let Some(f) = found.iter().find(|f| f.severity == "error") {
         return Err(f.message.clone());
     }
@@ -475,7 +508,7 @@ fn shown(model: &Model, p: Preview, fps: f64) -> PreviewDto {
     }
 }
 
-/// Pythons here that have LeRobot, where people keep them.
+/// Pythons here that have LeRobot, where people keep them, the newest LeRobot first.
 pub(crate) fn pythons(home: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(v) = std::env::var_os("VIRTUAL_ENV") {
@@ -496,38 +529,47 @@ pub(crate) fn pythons(home: &Path) -> Vec<PathBuf> {
         let envs = std::fs::read_dir(home.join(conda).join("envs"));
         roots.extend(envs.into_iter().flatten().flatten().map(|e| e.path()));
     }
-    let mut found: Vec<PathBuf> = roots
+    let mut found: Vec<_> = roots
         .into_iter()
-        .filter(|r| has_lerobot(r))
-        .map(|r| r.join("bin/python"))
-        .filter(|p| p.is_file())
+        .filter_map(|r| Some((lerobot_in(&r)?, r.join("bin/python"))))
+        .filter(|(_, p)| p.is_file())
         .collect();
+    found.sort_by(|(a, _), (b, _)| b.cmp(a));
+    let mut found: Vec<PathBuf> = found.into_iter().map(|(_, p)| p).collect();
     found.dedup();
     found
 }
 
-/// `root` is an environment with LeRobot in it, installed or worked on.
-fn has_lerobot(root: &Path) -> bool {
-    let libs = std::fs::read_dir(root.join("lib"));
-    libs.into_iter().flatten().flatten().any(|lib| {
-        let packages = lib.path().join("site-packages");
-        packages.join("lerobot").is_dir()
-            || std::fs::read_dir(packages)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| {
-                    let name = e.file_name().to_string_lossy().to_lowercase();
-                    name.starts_with("lerobot-") && name.ends_with(".dist-info")
-                })
-    })
+/// The version of LeRobot in the environment `root`, installed or worked on; empty if there
+/// is one that does not say.
+fn lerobot_in(root: &Path) -> Option<Vec<u32>> {
+    let libs = std::fs::read_dir(root.join("lib")).ok()?;
+    let packages = libs.flatten().map(|lib| lib.path().join("site-packages"));
+    let of = |packages: PathBuf| {
+        let all = std::fs::read_dir(&packages).into_iter().flatten().flatten();
+        let said = all.filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let version = name.strip_prefix("lerobot-")?.strip_suffix(".dist-info")?;
+            Some(version.split('.').map_while(|n| n.parse().ok()).collect())
+        });
+        let unsaid = packages.join("lerobot").is_dir().then(Vec::new);
+        said.max().or(unsaid)
+    };
+    packages.filter_map(of).max()
 }
 
 // ===== commands =====
 
 #[tauri::command]
-pub async fn pilot_look(dir: PathBuf, app: tauri::AppHandle) -> Result<LookDto, String> {
-    blocking(app, move |_| crate::logged("pilot_look", look(&dir))).await
+pub async fn pilot_look(
+    dir: PathBuf,
+    dataset: Option<PathBuf>,
+    app: tauri::AppHandle,
+) -> Result<LookDto, String> {
+    blocking(app, move |_| {
+        crate::logged("pilot_look", look(&dir, dataset.as_deref()))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -697,6 +739,7 @@ mod tests {
             task: "pick".into(),
             floor_mm: 10.0,
             cameras: cameras(policy, ids),
+            dataset: None,
         }
     }
 
@@ -765,7 +808,7 @@ while line := sys.stdin.buffer.readline():
         let (dir, bin) = (Fixture::act("studio").write(), folder("python"));
         let python = stand_in(&bin);
 
-        let policy = look(&dir).unwrap();
+        let policy = look(&dir, None).unwrap();
         assert_eq!((policy.kind.as_str(), policy.chunk), ("act", 100));
         let check_in = |units, cameras| {
             let req = CheckReq {
@@ -773,6 +816,7 @@ while line := sys.stdin.buffer.readline():
                 session_id: Some(sid),
                 units,
                 cameras,
+                dataset: None,
             };
             check(&state, &req).unwrap()
         };
@@ -828,6 +872,72 @@ while line := sys.stdin.buffer.readline():
         crate::hw::ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
     }
 
+    // The dataset it was trained on is open here: its rate and units are known, and an arm
+    // that was calibrated anew since is told of.
+    #[test]
+    fn a_policys_dataset_says_what_the_checkpoint_does_not() {
+        use caliper_policy::fixture::Fixture;
+        let (state, _out, sid, _) = an_arm();
+        let f = Fixture::act("of-its-dataset");
+        let dir = f.write();
+        let set = std::env::temp_dir().join(format!("caliper-of-{}/pick", std::process::id()));
+        std::fs::create_dir_all(set.join("meta")).unwrap();
+        let write = |file: &str, v: serde_json::Value| {
+            std::fs::write(set.join("meta").join(file), v.to_string()).unwrap();
+        };
+        let row = |what: &str| f.stats[&format!("observation.state.{what}")].clone();
+        let (mean, std) = (row("mean"), row("std"));
+        write("info.json", serde_json::json!({ "fps": 15 }));
+        write(
+            "stats.json",
+            serde_json::json!({ "observation.state": { "mean": mean, "std": std } }),
+        );
+        let recorded_with = |cal: &serde_json::Value| {
+            let session = serde_json::json!({ "same": { "calibration": cal } });
+            write("caliper_sessions.json", serde_json::json!([session]));
+        };
+        let found = || {
+            let req = CheckReq {
+                dir: dir.to_path_buf(),
+                session_id: Some(sid),
+                units: Some(UnitsDto::Degrees),
+                cameras: Vec::new(),
+                dataset: Some(set.clone()),
+            };
+            check(&state, &req).unwrap()
+        };
+        let says = |code: &str| {
+            let f = found().into_iter().find(|f| f.code == code);
+            f.map(|f| f.message)
+        };
+
+        let l = look(&dir, Some(&set)).unwrap();
+        assert_eq!((l.fps, l.dataset.as_deref()), (Some(15.0), Some("pick")));
+        assert!(!l.units_sure, "it was not Caliper that recorded it");
+        assert_eq!((says("F016"), says("F018")), (None, None));
+
+        let cal = crate::hw::calibration_of(&state, sid).unwrap();
+        let mut cal = crate::rec::calibration_json(&cal).unwrap();
+        recorded_with(&cal);
+        let l = look(&dir, Some(&set)).unwrap();
+        assert!(l.units == Some(UnitsDto::Degrees) && l.units_sure);
+        assert_eq!(says("F018"), None);
+        let offset = &mut cal["shoulder_lift"]["homing_offset"];
+        *offset = (offset.as_i64().unwrap() - 114).into();
+        recorded_with(&cal);
+        let why = says("F018").unwrap();
+        assert!(
+            why.contains("\"pick\"") && why.contains("shoulder_lift by 10.0°"),
+            "{why}"
+        );
+        // (what keeps it from running is said first)
+        assert_eq!(found()[0].severity, "error");
+
+        // not at hand: as it was
+        assert_eq!(look(&dir, None).unwrap().fps, None);
+        std::fs::remove_dir_all(set.parent().unwrap()).unwrap();
+    }
+
     // The same with a real checkpoint in a real LeRobot, and what it costs. Moves only the
     // virtual arm.
     #[test]
@@ -836,7 +946,7 @@ while line := sys.stdin.buffer.readline():
         let of = |name: &str| PathBuf::from(std::env::var(name).unwrap());
         let dir = of("CALIPER_POLICY_DIR");
         let (state, out, sid, ids) = an_arm();
-        let policy = look(&dir).unwrap();
+        let policy = look(&dir, None).unwrap();
         println!("{policy:?}");
         let begun = std::time::Instant::now();
         let ready = load(&state, &dir, &of("CALIPER_POLICY_PYTHON")).unwrap();
@@ -892,14 +1002,16 @@ while line := sys.stdin.buffer.readline():
             std::fs::write(root.join("bin/python"), "").unwrap();
             root.join("bin/python")
         };
-        let worked_on = env("lerobot/.venv", "lerobot-0.7.1.dist-info");
-        let installed = env("miniforge3/envs/lerobot", "lerobot");
+        let old = env("lerobot/.venv", "lerobot-0.4.3.dist-info");
+        let new = env("miniforge3/envs/z", "lerobot-0.10.1.dist-info");
+        let between = env("miniconda3/envs/a", "lerobot-0.7.1.dev0.dist-info");
+        let unsaid = env("miniforge3/envs/lerobot", "lerobot");
         env("miniforge3/envs/other", "numpy");
         let found: Vec<_> = pythons(&home)
             .into_iter()
             .filter(|p| p.starts_with(&home))
             .collect();
         std::fs::remove_dir_all(&home).unwrap();
-        assert_eq!(found, [worked_on, installed]);
+        assert_eq!(found, [new, between, old, unsaid]);
     }
 }

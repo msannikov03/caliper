@@ -102,6 +102,8 @@ pub struct Checkpoint {
     /// Empty when the policy does not use LeRobot's own two steps.
     pub norm: BTreeMap<String, String>,
     pub trained_on: Option<String>,
+    /// The folder its dataset was in, on the computer it was trained on.
+    pub trained_in: Option<PathBuf>,
     pub train_steps: Option<u64>,
     /// Actions a second it was trained at. Most kinds do not say.
     pub fps: Option<f64>,
@@ -260,6 +262,7 @@ pub fn open(dir: &Path) -> Result<Checkpoint, Error> {
         action_stats_in: before.rows.remove(ACTION),
         norm,
         trained_on: train["dataset"]["repo_id"].as_str().map(String::from),
+        trained_in: train["dataset"]["root"].as_str().map(PathBuf::from),
         train_steps: step_of(&dir).or(train["steps"].as_u64()),
         fps: config["fps"].as_f64().filter(|fps| *fps > 0.0),
         weights,

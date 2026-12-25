@@ -15,7 +15,7 @@ import { useStore, type TrajectoryDto } from "../store";
 import { _resetHw } from "../hw/hwSlice";
 import { hwInfoFromConnect, type HwInfo } from "../hw/hw";
 import type { HwPolicy, PilotLook } from "./pilot";
-import { pilotBlocked, pilotSlice } from "./pilotSlice";
+import { pilotBlocked, pilotSlice, pilotTerms } from "./pilotSlice";
 
 const mockInvoke = vi.mocked(invoke);
 const sent = (cmd: string) => mockInvoke.mock.calls.filter(([c]) => c === cmd).map(([, a]) => a);
@@ -34,6 +34,8 @@ const LOOK: PilotLook = {
   cameras: [{ key: "observation.images.front", robot: "front", width: 640, height: 480 }],
   units: "degrees",
   unitsSure: true,
+  fps: null,
+  dataset: null,
 };
 const POLICY: HwPolicy = { run: 1, running: true, thinking: false, approaching: false, blocked: null, ended: null, report: null };
 const TRAJ = { kind: "policy", q: [[0]], times: [0], frames: [[]] } as unknown as TrajectoryDto;
@@ -68,6 +70,7 @@ beforeEach(() => {
   };
   mockInvoke.mockImplementation(async (cmd, args) => answer[cmd]?.((args ?? {}) as Record<string, unknown>));
   useStore.setState({
+    recRoot: null,
     ...pilotSlice(useStore.setState, useStore.getState),
     mode: "motion",
     hw: arm(),
@@ -95,17 +98,35 @@ describe("a policy", () => {
     expect(S().pilotLook?.dir).toBe("/p/act");
     expect(S().pilotSteps).toBe(50);
     expect(sent("pilot_check")).toEqual([
-      { req: { dir: "/p/act", sessionId: 7, units: "degrees", cameras: [{ key: "observation.images.front", id: "cam" }] } },
+      { req: { dir: "/p/act", sessionId: 7, units: "degrees", cameras: [{ key: "observation.images.front", id: "cam" }], dataset: null } },
     ]);
     expect(S().pilotFindings).toHaveLength(1);
     expect(pilotBlocked(S())).toBe("load the policy first");
+  });
+
+  it("is run at the rate its dataset was recorded at, which may be the one at hand", async () => {
+    useStore.setState({ recRoot: "/data/pick" });
+    const rate = async (fps: number | null) => {
+      answer.pilot_look = ({ dir }) => ({ ...LOOK, dir, fps, dataset: "pick" });
+      vi.mocked(open).mockResolvedValueOnce("/p/act");
+      await S().pilotChoose();
+      return S().pilotFps;
+    };
+    expect(await rate(25)).toBe(25);
+    expect(sent("pilot_look")).toEqual([{ dir: "/p/act", dataset: "/data/pick" }]);
+    expect(sent("pilot_check")).toMatchObject([{ req: { dataset: "/data/pick" } }]);
+    expect(pilotTerms(S())).toMatchObject({ fps: 25, dataset: "/data/pick" });
+    // one that nobody can run it at, or none: LeRobot's
+    expect(await rate(1000)).toBe(30);
+    S().pilotSet({ pilotFps: 12 });
+    expect(await rate(null)).toBe(30);
   });
 
   it("last time's is looked at again, quietly if it is gone", async () => {
     kept.set("caliper.pilot.dir", "/gone");
     answer.pilot_look = () => Promise.reject("no such folder");
     await S().pilotBegin();
-    await vi.waitFor(() => expect(sent("pilot_look")).toEqual([{ dir: "/gone" }]));
+    await vi.waitFor(() => expect(sent("pilot_look")).toEqual([{ dir: "/gone", dataset: null }]));
     expect(S().pilotError).toBeNull();
     expect(S().pilotPython).toBe("/envs/lerobot/bin/python");
   });

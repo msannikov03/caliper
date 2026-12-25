@@ -512,6 +512,11 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   sets it.
 
 ### Fixed
+- Studio: the arm could go on for seconds after a hold button held by Space or Enter was
+  let go of, on a computer that draws the window slowly (8 s held: 7 s on, on Linux without
+  a graphics card; by the mouse 0.13 s). The key's repeats lined up at the page, and its
+  release after them. On Linux they no longer reach the page, and everywhere a hold ends
+  once its keys arrive 0.3 s late.
 - `caliper-dataset`: a feature with one element (a gripper, say) was stored as a
   list of one, which LeRobot cannot load. It is a plain column now; editing an
   older dataset converts it.

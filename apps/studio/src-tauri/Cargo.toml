@@ -63,6 +63,8 @@ nalgebra = { workspace = true }
 # Linux: dlopen check for libGLESv2 before any webview starts (lib.rs, missing_gles)
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# (what tauri itself uses) a held key's repeats are kept from the page (held_keys.rs)
+gtk = "0.18"
 
 # Not to be slowed down while an arm is connected (awake.rs).
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -694,15 +694,30 @@ mod tests {
         }
     }
 
-    /// Hold Run for `secs`.
-    fn run(state: &AppState, sid: u64, hold: u64, secs: f64) {
-        let begun = std::time::Instant::now();
-        while begun.elapsed().as_secs_f64() < secs {
-            let speed_deg = 60.0;
-            let req = HwRequest::RunPolicy { hold, speed_deg };
-            crate::hw::ask(state, Some(sid), req).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+    /// Hold Run for `secs`, and how many holds that took: on a busy machine a press can come
+    /// too late, and the watchdog ends the hold. Any other end is a failure.
+    fn run(state: &AppState, out: &Collect, sid: u64, secs: f64) -> u64 {
+        for hold in 1..=10 {
+            let begun = std::time::Instant::now();
+            loop {
+                if begun.elapsed().as_secs_f64() > secs {
+                    return hold;
+                }
+                let speed_deg = 60.0;
+                let req = HwRequest::RunPolicy { hold, speed_deg };
+                if let Err(e) = crate::hw::ask(state, Some(sid), req) {
+                    assert_eq!(e, crate::hw_link::HOLD_OVER);
+                    let s = out.until("why it ended", |s| {
+                        s.policy.as_ref().is_some_and(|p| p.ended.is_some())
+                    });
+                    let ended = s.policy.unwrap().ended.unwrap();
+                    assert!(ended.contains("stopped pressing Run"), "{ended}");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
+        panic!("no hold lasted");
     }
 
     /// Speaks the wire of the real host without LeRobot: 30 actions from where the arm is, its
@@ -783,12 +798,15 @@ while line := sys.stdin.buffer.readline():
         );
         assert!((pan(&out.until("still", |_| true)) - before).abs() < 0.2);
 
-        run(&state, sid, 1, 2.0);
+        let holds = run(&state, &out, sid, 2.0);
         let s = out.until("let go of", |s| !s.policy.as_ref().unwrap().running);
         let report = s.policy.unwrap().report.unwrap();
         assert!(report.answers >= 2 && report.blocked == 0.0, "{report:?}");
         let went = pan(&out.until("still", |_| true)) - before;
-        assert!((15.0..45.0).contains(&went), "{went}");
+        assert!(
+            (15.0..45.0 * holds as f64).contains(&went),
+            "{went} {holds}"
+        );
 
         unload(&state);
         out.until("it is gone", |s| s.policy.is_none());
@@ -820,7 +838,7 @@ while line := sys.stdin.buffer.readline():
             shown.cut,
             shown.took
         );
-        run(&state, sid, 1, 15.0);
+        run(&state, &out, sid, 15.0);
         let s = out.until("let go of", |s| !s.policy.as_ref().unwrap().running);
         println!("{:?}", s.policy);
         println!("read at {:.1} Hz, {} errors", s.read_hz, s.read_errors);

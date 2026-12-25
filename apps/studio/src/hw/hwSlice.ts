@@ -1017,10 +1017,9 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         // without one the arm does not move
         if (get().recRuns && recordedHold !== hold) {
           recordedHold = hold;
-          if (!(await get().recRunBegins(hold))) {
-            note(get().recError ?? "the take could not begin");
-            return false;
-          }
+          const take = await get().recRunBegins(hold);
+          if (take === "refused") note(get().recError ?? "the take could not begin");
+          if (take !== "go") return false;
         }
         const on = await invoke<boolean>("hw_run", { sessionId: sid, hold, id: plan.id });
         if (on === true) note(null);

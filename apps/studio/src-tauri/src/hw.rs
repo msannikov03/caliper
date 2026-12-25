@@ -298,9 +298,12 @@ impl PartialEq for FactsOut {
     }
 }
 
-/// The recorder's end of the arm.
+/// The recorder's end of the arm, and the calibration its dataset is tied to.
 #[derive(Clone)]
-pub(crate) struct Tap(pub(crate) caliper_record::ArmTap);
+pub(crate) struct Tap(
+    pub(crate) caliper_record::ArmTap,
+    pub(crate) serde_json::Value,
+);
 
 impl PartialEq for Tap {
     // as [`PoseOut`]
@@ -2559,6 +2562,13 @@ mod tests {
         assert!(e.contains("holds no goal"), "{e}");
         let e = ask(&state, Some(sid), HwRequest::CalibrateStart).unwrap_err();
         assert!(e.contains("close the dataset first"), "{e}");
+        // nor is another one's tap taken: what is written would not be this arm's
+        let mut other = arm_facts_of(&state, sid).unwrap().calibration;
+        other["shoulder_pan"]["homing_offset"] = serde_json::json!(1234);
+        let arm = crate::rec::with(&state, first, |r| Ok(r.arm())).unwrap();
+        let tap = Some(Tap(arm, other));
+        let e = ask(&state, Some(sid), HwRequest::Record { tap }).unwrap_err();
+        assert!(e.contains("calibrated meanwhile"), "{e}");
 
         ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
         out.until("a jog ready", |s| s.enabled && s.jog.is_some());

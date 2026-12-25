@@ -53,6 +53,8 @@ export interface RecSlice {
   /** a request is out (starting and ending a take included) */
   recBusy: boolean;
   recError: string | null;
+  /** The dataset is being closed: what was kept is saved first. */
+  recClosing: boolean;
   /** every run of a plan on the arm is a take */
   recRuns: boolean;
   recLook: () => Promise<void>;
@@ -73,9 +75,10 @@ export interface RecSlice {
   recStop: () => Promise<void>;
   recKeep: (take: RecTake, evenIfBad: boolean) => Promise<void>;
   recDiscard: (take: RecTake) => Promise<void>;
-  /** A run is about to begin: with `recRuns`, so is a take. False: it could
-   *  not, and the arm should not move for nothing. */
-  recRunBegins: (hold: number) => Promise<boolean>;
+  /** A run is about to begin: with `recRuns`, so is a take. "refused": it could
+   *  not, and the arm should not move for nothing. "over": the button was let
+   *  go of meanwhile. */
+  recRunBegins: (hold: number) => Promise<"go" | "refused" | "over">;
   recRunEnded: (hold: number) => Promise<void>;
   /** Ask once, now. */
   recPoll: () => Promise<void>;
@@ -107,16 +110,29 @@ const isPicks = (v: unknown): v is RecPick[] =>
 
 /** Answers can overtake each other: only the newest one asked for counts. */
 let asked = 0;
+let newest: Promise<void> = Promise.resolve();
 let timer: ReturnType<typeof setTimeout> | undefined;
 let lettingGo = false;
-/** The take a run began, and the hold of the Run button it belongs to. */
-let auto: { hold: number; dataset: number; take: number } | null = null;
-/** The end of it: the arm still comes to rest. */
-let ending: Promise<void> | null = null;
 
 export function recSlice(set: Set, get: Get): RecSlice {
-  /** One request at a time; what goes wrong is said on the card. */
+  /** Requests that are out. */
+  let out = 0;
+  /** The take a run began, and the hold of the Run button it belongs to. */
+  let auto: { hold: number; dataset: number; take: number } | null = null;
+  /** The hold whose take is to begin, and whether it is over already. */
+  let begun = { hold: 0, over: false };
+  /** The runs' takes begin and end one after another. */
+  let turn: Promise<unknown> = Promise.resolve();
+  function inTurn<T>(f: () => Promise<T>): Promise<T> {
+    const mine = turn.then(f);
+    turn = mine.catch(() => {});
+    return mine;
+  }
+
+  /** What goes wrong is said on the card. Busy until how things are after it is
+   *  known too: a key pressed before that would act on how they were. */
   async function request<T>(cmd: string, args: Record<string, unknown>): Promise<T | undefined> {
+    out += 1;
     set({ recBusy: true, recError: null });
     try {
       return await invoke<T>(cmd, args);
@@ -124,9 +140,16 @@ export function recSlice(set: Set, get: Get): RecSlice {
       set({ recError: String(e) });
       return undefined;
     } finally {
-      set({ recBusy: false });
       await get().recPoll();
+      out -= 1;
+      set({ recBusy: out > 0 });
     }
+  }
+
+  async function close(): Promise<void> {
+    set({ recClosing: true });
+    await request("rec_close", {});
+    set({ recClosing: false });
   }
 
   /** Go on asking while there is something to ask about. */
@@ -149,7 +172,7 @@ export function recSlice(set: Set, get: Get): RecSlice {
     lettingGo = true; // (every request asks for the status, which leads here)
     try {
       const { dataset, cameras } = get().recStatus;
-      if (dataset) await request("rec_close", {});
+      if (dataset) await close();
       const failed = get().recError;
       for (const c of cameras) await request("rec_camera_stop", { id: c.id });
       const said = "the arm's session ended, so the dataset was closed: nothing kept is lost";
@@ -167,6 +190,7 @@ export function recSlice(set: Set, get: Get): RecSlice {
     recStatus: NOTHING,
     recBusy: false,
     recError: null,
+    recClosing: false,
     recRuns: false,
 
     async recLook() {
@@ -174,10 +198,23 @@ export function recSlice(set: Set, get: Get): RecSlice {
       const found = await request<RecCamera[]>("rec_cameras", { virtualToo });
       if (!found) return;
       set({ recCameras: found });
-      // the ones used last time are used again, if they are there
+      // the ones used last time are used again, if they are there; one that has
+      // gone could not be let go of any more
       const there = get().recPicks.filter((p) => found.some((c) => c.id === p.id));
       setPicks(there);
-      for (const p of there) if (!get().recStatus.cameras.some((c) => c.id === p.id)) await run(p);
+      const { cameras, dataset } = get().recStatus;
+      let failed: string | null = null;
+      if (!dataset) {
+        for (const c of cameras) {
+          if (!found.some((f) => f.id === c.id)) await request("rec_camera_stop", { id: c.id });
+        }
+      }
+      for (const p of there) {
+        if (cameras.some((c) => c.id === p.id)) continue;
+        await run(p);
+        failed ??= get().recError;
+      }
+      if (failed) set({ recError: failed });
     },
 
     async recPickCamera(camera, on) {
@@ -226,7 +263,7 @@ export function recSlice(set: Set, get: Get): RecSlice {
           ? await openDialog({ title: "Go on with a dataset", directory: true })
           : await saveDialog({ title: "Record a new dataset", defaultPath: "so101-demos" });
       } finally {
-        set({ recBusy: false });
+        set({ recBusy: out > 0 });
       }
       if (typeof picked !== "string") return;
       remember(ROOT_KEY, picked);
@@ -244,13 +281,11 @@ export function recSlice(set: Set, get: Get): RecSlice {
       await request("rec_open", { req: { sessionId: hw.sessionId, root, fps: REC_FPS, cameras } });
     },
 
-    async recClose() {
-      await request("rec_close", {});
-    },
+    recClose: close,
 
     async recShow() {
       const root = get().recStatus.dataset?.root ?? get().recRoot;
-      if (get().recStatus.dataset) await request("rec_close", {});
+      if (get().recStatus.dataset) await close();
       if (!root || get().recError) return;
       get().setMode("data");
       await get().openDataset(root);
@@ -283,51 +318,62 @@ export function recSlice(set: Set, get: Get): RecSlice {
       if (d) await request("rec_discard", { dataset: d.id, id: take.id });
     },
 
-    async recRunBegins(hold) {
-      // the end of the run before, if the arm is still coming to rest
-      await ending;
-      const { recRuns, recStatus } = get();
-      const d = recStatus.dataset;
-      // (a take begun by hand goes on through the run, and is ended by hand)
-      if (!recRuns || !d || recordingTake(d)) return true;
-      const take = await get().recStart();
-      if (take === null) return false;
-      auto = { hold, dataset: d.id, take };
-      return true;
+    recRunBegins(hold) {
+      const me = { hold, over: false };
+      begun = me;
+      // (after the end of the run before, if the arm is still coming to rest)
+      return inTurn(async () => {
+        if (me.over) return "over";
+        const d = openHere(get());
+        // (a take begun by hand goes on through the run, and is ended by hand)
+        if (!get().recRuns || !d || recordingTake(d)) return "go";
+        const take = await get().recStart();
+        if (take === null) return "refused";
+        if (!me.over) {
+          auto = { hold, dataset: d.id, take };
+          return "go";
+        }
+        await get().recStop();
+        return "over";
+      });
     },
 
-    async recRunEnded(hold) {
-      if (auto?.hold !== hold) return;
-      const mine = auto;
-      auto = null;
-      ending = new Promise((r) => setTimeout(r, REST_MS))
-        .then(async () => {
-          // only the take this run began: it may have been ended by hand, and
-          // another begun
-          const d = get().recStatus.dataset;
-          if (d?.id === mine.dataset && recordingTake(d)?.id === mine.take) await get().recStop();
-        })
-        .finally(() => (ending = null));
-      await ending;
+    recRunEnded(hold) {
+      if (begun.hold === hold) begun.over = true;
+      return inTurn(async () => {
+        if (auto?.hold !== hold) return;
+        const mine = auto;
+        auto = null;
+        await new Promise((r) => setTimeout(r, REST_MS));
+        // only the take this run began: it may have been ended by hand, and
+        // another begun
+        const d = get().recStatus.dataset;
+        if (d?.id === mine.dataset && recordingTake(d)?.id === mine.take) await get().recStop();
+      });
     },
 
-    async recPoll() {
+    recPoll() {
+      clearTimeout(timer);
       const mine = ++asked;
-      let failed = false;
-      try {
-        const s = await invoke<RecStatus>("rec_status");
-        if (mine !== asked) return;
-        const { hw, hwConnecting } = get();
-        set({ recStatus: s });
-        const orphaned = s.dataset
-          ? s.dataset.sessionId !== hw?.sessionId
-          : s.cameras.length > 0 && !hw && !hwConnecting;
-        if (orphaned && !lettingGo && !get().recBusy) await letGo();
-      } catch (e) {
-        failed = true;
-        set({ recError: String(e) });
-      }
-      if (mine === asked) schedule(failed);
+      newest = (async () => {
+        let failed = false;
+        try {
+          const s = await invoke<RecStatus>("rec_status");
+          if (mine !== asked) return newest;
+          const { hw, hwConnecting } = get();
+          set({ recStatus: s });
+          const orphaned = s.dataset
+            ? s.dataset.sessionId !== hw?.sessionId
+            : s.cameras.length > 0 && !hw && !hwConnecting;
+          if (orphaned && !lettingGo && !get().recBusy) await letGo();
+        } catch (e) {
+          if (mine !== asked) return newest;
+          failed = true;
+          set({ recError: String(e) });
+        }
+        if (mine === asked) schedule(failed);
+      })();
+      return newest;
     },
   };
 }

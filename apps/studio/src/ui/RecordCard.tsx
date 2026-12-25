@@ -40,16 +40,18 @@ function Preview({ id, name, error }: { id: string; name: string; error: string 
   const img = useRef<HTMLImageElement>(null);
   useEffect(() => {
     let on = true;
-    let url: string | null = null;
+    const urls: string[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     const look = async () => {
       try {
         const jpeg = await invoke<ArrayBuffer>("rec_picture", { id });
         if (on && img.current && jpeg.byteLength > 0) {
           const next = URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
-          const old = url;
-          url = next;
-          img.current.onload = () => old && URL.revokeObjectURL(old);
+          urls.push(next);
+          // those before it go once it is there (or cannot be shown)
+          img.current.onload = img.current.onerror = () => {
+            while (urls[0] !== next) URL.revokeObjectURL(urls.shift()!);
+          };
           img.current.src = next;
         }
       } catch {
@@ -61,7 +63,7 @@ function Preview({ id, name, error }: { id: string; name: string; error: string 
     return () => {
       on = false;
       clearTimeout(timer);
-      if (url) URL.revokeObjectURL(url);
+      urls.forEach((url) => URL.revokeObjectURL(url));
     };
   }, [id]);
   return (
@@ -280,6 +282,7 @@ function Takes({ d }: { d: RecDataset }) {
   const runs = useStore((s) => s.recRuns);
   const setRuns = useStore((s) => s.recSetRuns);
   const busy = useStore((s) => s.recBusy);
+  const closing = useStore((s) => s.recClosing);
   const start = useStore((s) => s.recStart);
   const stop = useStore((s) => s.recStop);
   const close = useStore((s) => s.recClose);
@@ -349,7 +352,7 @@ function Takes({ d }: { d: RecDataset }) {
           title="takes not decided on stay in the folder beside the dataset"
           onClick={() => void close()}
         >
-          Close
+          {closing ? (saving > 0 ? "Saving, then closing" : "Closing") : "Close"}
         </button>
         <button
           className="btn small ghost"

@@ -827,7 +827,7 @@ describe("a plan run on the arm", () => {
     await useStore.getState().planMoveJ([1, 1, 1, 1, 1, 1]);
     onArm({ id: loads()[0].id, t: 0, duration: 0.04, running: false, peak: 1 });
     const was = useStore.getState();
-    const begins = vi.fn(async (_hold: number) => true);
+    const begins = vi.fn(async (hold: number) => (hold === 24 ? "over" : "go") as "go" | "over");
     const ended = vi.fn(async (_hold: number) => {});
     useStore.setState({ recRuns: true, recRunBegins: begins, recRunEnded: ended });
     try {
@@ -845,6 +845,11 @@ describe("a plan run on the arm", () => {
       expect(ended.mock.calls).toHaveLength(2);
       useStore.getState().hwJogRelease(23);
       expect(ended.mock.calls[2]).toEqual([23]);
+      // let go of before its take began: the arm is not asked, and nothing is wrong
+      const asked = invoked("hw_run").length;
+      expect(await useStore.getState().hwRunPress(24)).toBe(false);
+      expect(invoked("hw_run")).toHaveLength(asked);
+      expect(useStore.getState().hwRunPlan?.refusal ?? null).toBeNull();
     } finally {
       useStore.setState({ recRuns: false, recRunBegins: was.recRunBegins, recRunEnded: was.recRunEnded });
     }

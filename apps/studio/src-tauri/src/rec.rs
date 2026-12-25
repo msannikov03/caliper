@@ -198,12 +198,15 @@ pub(crate) struct ArmFacts {
     pub(crate) settings: Value,
 }
 
+pub(crate) fn calibration_of(b: &FeetechBackend) -> Result<Value, String> {
+    serde_json::from_str(&b.calibration().to_calibration().to_json()).map_err(|e| e.to_string())
+}
+
 /// The arm as a dataset is told of it. Reads the servos' settings; the arm goes
 /// on holding.
 pub(crate) fn arm_facts(b: &mut FeetechBackend) -> Result<ArmFacts, String> {
-    let calibration = b.calibration().to_calibration().to_json();
     Ok(ArmFacts {
-        calibration: serde_json::from_str(&calibration).map_err(|e| e.to_string())?,
+        calibration: calibration_of(b)?,
         settings: json!(b.read_settings().map_err(|e| e.to_string())?),
     })
 }
@@ -464,6 +467,7 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         );
         ids.insert(c.name.clone(), json!(c.id));
     }
+    let calibration = facts.calibration.clone();
     let recorder = Recorder::open(Config {
         root: req.root,
         fps: req.fps,
@@ -479,7 +483,7 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         st,
         Some(req.session_id),
         HwRequest::Record {
-            tap: Some(crate::hw::Tap(recorder.arm())),
+            tap: Some(crate::hw::Tap(recorder.arm(), calibration)),
         },
     )?;
     for c in &req.cameras {
@@ -642,7 +646,8 @@ pub(crate) fn shut_down(app: &tauri::AppHandle) {
     if let Err(e) = close_dataset(&st) {
         log::error!(target: "studio::rec", "closing the dataset: {e}");
     }
-    lock(&st.rec.feeds).clear();
+    let feeds = std::mem::take(&mut *lock(&st.rec.feeds));
+    drop(feeds); // (waits for their threads, with the lock let go)
 }
 
 #[cfg(test)]

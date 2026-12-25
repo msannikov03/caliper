@@ -1045,6 +1045,10 @@ impl LinkState {
                 };
                 match tap {
                     Some(tap) => {
+                        // (between reading it and this, it can have been set anew)
+                        if crate::rec::calibration_of(b)? != tap.1 {
+                            return Err("the arm was calibrated meanwhile: open it again".into());
+                        }
                         crate::rec::watch_arm(b, tap.0.clone());
                         self.recording = Some(tap.0);
                     }
@@ -2125,8 +2129,6 @@ mod tests {
         assert!(deg(&arm)[0] < d2[0] - 10.0);
     }
 
-    // A press not renewed (the UI gone, a lost release) ends after the
-    // heartbeat; its hold is over.
     #[test]
     fn the_settings_are_not_read_while_the_arm_moves() {
         let (_arm, mut l) = jog_link();
@@ -2143,6 +2145,8 @@ mod tests {
         assert!(rx.try_recv().is_ok());
     }
 
+    // A press not renewed (the UI gone, a lost release) ends after the
+    // heartbeat; its hold is over.
     #[test]
     fn a_press_not_renewed_ends_after_the_heartbeat() {
         let (arm, mut l) = jog_link();

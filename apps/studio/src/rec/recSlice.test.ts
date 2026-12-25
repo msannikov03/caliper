@@ -238,13 +238,13 @@ describe("every run a take", () => {
     };
   });
   it("does nothing unless asked to", async () => {
-    expect(await S.recRunBegins(1)).toBe(true);
+    expect(await S.recRunBegins(1)).toBe("go");
     await S.recRunEnded(1);
     expect(did()).toEqual([]);
   });
   it("begins before the run and ends once the arm is at rest", async () => {
     S.recSetRuns(true);
-    expect(await S.recRunBegins(1)).toBe(true);
+    expect(await S.recRunBegins(1)).toBe("go");
     expect(did()).toEqual(["rec_start"]);
     const ended = S.recRunEnded(1);
     await vi.advanceTimersByTimeAsync(200);
@@ -253,7 +253,7 @@ describe("every run a take", () => {
     const next = S.recRunBegins(2);
     await vi.advanceTimersByTimeAsync(100);
     await ended;
-    expect(await next).toBe(true);
+    expect(await next).toBe("go");
     expect(did()).toEqual(["rec_start", "rec_stop", "rec_start"]);
     // ended once, though told twice, and only by its own hold
     void S.recRunEnded(1);
@@ -267,7 +267,7 @@ describe("every run a take", () => {
   it("leaves a take begun by hand to the hand", async () => {
     S.recSetRuns(true);
     await S.recStart();
-    expect(await S.recRunBegins(3)).toBe(true);
+    expect(await S.recRunBegins(3)).toBe("go");
     const ended = S.recRunEnded(3);
     await vi.advanceTimersByTimeAsync(300);
     await ended;
@@ -287,7 +287,114 @@ describe("every run a take", () => {
   it("keeps the arm still when the take cannot begin", async () => {
     S.recSetRuns(true);
     S.recTask = "";
-    expect(await S.recRunBegins(5)).toBe(false);
+    expect(await S.recRunBegins(5)).toBe("refused");
     expect(S.recError).toMatch(/task/);
+  });
+  it("ends the take of a run let go of before it had begun", async () => {
+    S.recSetRuns(true);
+    let go!: () => void;
+    const before = answer;
+    answer = (cmd, args) =>
+      cmd === "rec_start"
+        ? new Promise((r) => (go = () => r(before(cmd, args))))
+        : before(cmd, args);
+    const begins = S.recRunBegins(6);
+    await vi.advanceTimersByTimeAsync(0);
+    const ended = S.recRunEnded(6);
+    go();
+    expect(await begins).toBe("over");
+    await ended;
+    expect(did()).toEqual(["rec_start", "rec_stop"]);
+    expect(S.recStatus.dataset?.takes[0].state.is).toBe("waiting");
+    // and one let go of while it still waited for the run before begins none
+    answer = before;
+    await S.recRunBegins(7);
+    void S.recRunEnded(7);
+    const late = S.recRunBegins(8);
+    void S.recRunEnded(8);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(await late).toBe("over");
+    expect(did()).toEqual(["rec_start", "rec_stop", "rec_start", "rec_stop"]);
+  });
+  it("begins none in a dataset of the arm before", async () => {
+    S.recSetRuns(true);
+    S.hw = { ...S.hw!, sessionId: 8 };
+    expect(await S.recRunBegins(9)).toBe("go");
+    expect(did()).toEqual([]);
+  });
+});
+
+describe("while something is asked for", () => {
+  it("is busy until what came of it is known", async () => {
+    status.dataset = dataset([take()]);
+    await S.recPoll();
+    S.recTask = "pick";
+    let tell!: () => void;
+    answer = (cmd) => {
+      if (cmd === "rec_start") return 2;
+      return new Promise((r) => (tell = () => r(structuredClone(status))));
+    };
+    const start = S.recStart();
+    await vi.advanceTimersByTimeAsync(0);
+    // begun, but not known here yet: the key would discard the take before
+    expect(did()).toEqual(["rec_start"]);
+    recPress(() => S, "discard");
+    status.dataset = dataset([take(), take({ id: 2, state: { is: "recording" } })]);
+    tell();
+    await start;
+    expect(S.recBusy).toBe(false);
+    recPress(() => S, "discard");
+    expect(did()).toEqual(["rec_start"]);
+  });
+  it("stays busy until the last of several is answered", async () => {
+    const answers: Record<string, () => void> = {};
+    answer = (cmd) =>
+      cmd === "rec_status"
+        ? structuredClone(status)
+        : new Promise((r) => (answers[cmd] = () => r(undefined)));
+    const both = [S.recClose(), S.recPickCamera({ ...camera } as never, false)];
+    await vi.advanceTimersByTimeAsync(0);
+    expect(S.recClosing).toBe(true);
+    answers.rec_camera_stop();
+    await both[1];
+    expect(S.recBusy).toBe(true);
+    answers.rec_close();
+    await both[0];
+    expect([S.recBusy, S.recClosing]).toEqual([false, false]);
+  });
+  it("waits for the newest answer, and says no older failure", async () => {
+    const waiting: { yes: (s: RecStatus) => void; no: (e: string) => void }[] = [];
+    answer = () => new Promise((yes, no) => waiting.push({ yes: yes as never, no }));
+    let told = 0;
+    const polls = [S.recPoll(), S.recPoll(), S.recPoll()].map((p) => p.then(() => (told += 1)));
+    waiting[0].no("the older one");
+    waiting[1].yes(status);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([told, S.recError]).toEqual([0, null]);
+    waiting[2].yes({ ...status, dataset: dataset() as never });
+    await Promise.all(polls);
+    expect(S.recStatus.dataset?.id).toBe(5);
+  });
+  it("lets go of a camera that is not there any more, and keeps what went wrong first", async () => {
+    const other = { id: "usb-2", name: "Other", formats: [format] };
+    const gone = { id: "usb-3", name: "Gone", formats: [format] };
+    for (const c of [camera, other, gone]) await S.recPickCamera(c as never, true);
+    status.cameras = [{ id: "usb-3", format, rate: 0, error: "unplugged" } as never];
+    calls.length = 0;
+    answer = (cmd, args) => {
+      if (cmd === "rec_status") return structuredClone(status);
+      if (cmd === "rec_cameras") return [camera, other];
+      if (cmd === "rec_camera_start" && args.id === "usb-1") return Promise.reject("in use");
+      return undefined;
+    };
+    await S.recPoll();
+    await S.recLook();
+    expect(calls.map((c) => [c.cmd, c.args.id])).toEqual([
+      ["rec_cameras", undefined],
+      ["rec_camera_stop", "usb-3"],
+      ["rec_camera_start", "usb-1"],
+      ["rec_camera_start", "usb-2"],
+    ]);
+    expect(S.recError).toBe("in use");
   });
 });

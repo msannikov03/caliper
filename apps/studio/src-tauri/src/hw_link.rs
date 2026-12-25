@@ -24,8 +24,11 @@ use caliper::hal::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::follow::{Lead, LAG_S};
+use crate::grip::Grip;
 use crate::hw::{findings_dto, HwFindingDto, HwRequest, Reply};
 use crate::jog::{Jog, JogParams, JogStep};
+use crate::leader::LeaderFeed;
 use caliper_record::ArmTap;
 
 /// The wrist roll's slot: it has no stops (LeRobot gives it the whole encoder).
@@ -55,6 +58,27 @@ const JOG_LAG_LIMIT_DEG: f64 = 10.0;
 /// servo left pushing at its last goal stops soon, seldom enough that a dead
 /// bus does not hold up the loop that serves Stop.
 const HOLD_RETRY_S: f64 = 0.3;
+
+/// The most a joint turns while following a leader, °/s: the slider's range.
+pub(crate) const FOLLOW_SPEED_DEG: std::ops::RangeInclusive<f64> = 30.0..=240.0;
+/// How far past the measured gripper its goal may be when something closes it (a
+/// leader, a run, its button), degrees: the slider's range. The more, the harder it
+/// squeezes: a servo's torque grows with the way to its goal. The default, 5°, is a
+/// guess until a real arm is measured. The gripper's `overload_torque` is 25, and
+/// Feetech's tables read it as the load, in percent, above which 2 s make an alarm:
+/// at the virtual arm's 4 per mille a step (itself a guess) 5° stays under that, 10°
+/// does not. A small lead also slows the closing: a gripper 0.15 s late behind its
+/// goal closes at 33°/s with 5°.
+pub(crate) const GRIP_DEG: std::ops::RangeInclusive<f64> = 3.0..=30.0;
+/// The grip of a session that was not told another.
+const GRIP_DEFAULT_DEG: f64 = 5.0;
+
+fn grip(deg: f64) -> Grip {
+    Grip {
+        joint: GRIPPER,
+        lead: deg.to_radians(),
+    }
+}
 
 /// What the latch did to the arm.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,9 +170,21 @@ fn alarm_latch(readings: &[ServoReading]) -> Option<String> {
         Some(format!("joint {} ({name}) reports {what}", r.id))
     })
 }
+
+/// What is said of a torque that went off by itself: what a motor reports, if one
+/// does. (Read again if none did: the last reading may be from before it.)
+fn let_go(b: &mut FeetechBackend) -> String {
+    alarm_latch(b.readings())
+        .or_else(|| {
+            b.read_state().ok()?;
+            alarm_latch(b.readings())
+        })
+        .unwrap_or_else(|| "a motor's torque went off".into())
+}
+
 /// The gripper's joint: a "go to" leaves it as it is (decision pending: it
 /// would close the gripper on whatever it holds).
-const GRIPPER: usize = 5;
+pub(crate) const GRIPPER: usize = 5;
 /// A pose's joint held this far or more inside its soft limits stops short of
 /// it, rad (0.1°).
 const SHORT_RAD: f64 = 0.1 * std::f64::consts::PI / 180.0;
@@ -193,6 +229,12 @@ struct ArmGate {
     short: Vec<usize>,
     /// The pose read at the last tick.
     measured: Vec<f64>,
+    /// The gate and the servos may be at the follow speed, not the jog's.
+    raised: bool,
+    /// The last write of the servos' cap failed: some have it, some do not.
+    unsure: bool,
+    /// s since the gate's ceiling last came down.
+    lowered: f64,
 }
 
 impl ArmGate {
@@ -211,6 +253,7 @@ impl ArmGate {
         b: &mut FeetechBackend,
         limits: &[Option<(f64, f64)>],
         speed: f64,
+        grip: Grip,
         q: &[f64],
     ) -> Result<Self, String> {
         let cal = *b.calibration();
@@ -235,16 +278,78 @@ impl ArmGate {
             max_dt: JOG_MAX_DT_S,
             lag_limit: vec![Some(JOG_LAG_LIMIT_DEG.to_radians()); 6],
         };
+        let mut jog = Jog::new(params, hard.to_vec(), speed)?;
+        jog.set_grip(grip)?;
         Ok(ArmGate {
             monitor,
-            jog: Jog::new(params, hard.to_vec(), speed)?,
+            jog,
             armed: false,
             hold: LatchHold::No,
             soft: soft.to_vec(),
             short: Vec::new(),
             measured: q.to_vec(),
+            raised: false,
+            unsure: false,
+            lowered: f64::INFINITY,
         })
     }
+
+    /// The gate's ceiling and the servos' cap at the follow speed once the arm
+    /// follows, and back at the jog speed after; `dt` s since the last goal went
+    /// out (infinite: none is on its way). Up, the servos go first, down, last: no
+    /// goal outruns them, and a joint still on its way to a goal sent before has the
+    /// time to arrive. A write that fails is tried again at the next tick, the gate
+    /// staying at the lower speed.
+    fn set_speeds(&mut self, b: &mut FeetechBackend, dt: f64) {
+        let follows = self.jog.follow_speed();
+        if follows.is_none() && !self.raised {
+            return;
+        }
+        self.raised = true;
+        let v = follows.unwrap_or(self.jog.speed());
+        if self.monitor.ceiling().is_none_or(|c| c > v) {
+            let _ = self.monitor.set_ceiling(Some(v));
+            self.lowered = 0.0;
+        }
+        self.lowered += dt;
+        let has = b.speed_cap().filter(|_| !self.unsure);
+        if has != Some(v) {
+            if self.lowered < LAG_S && has.is_none_or(|cap| cap > v) {
+                return;
+            }
+            self.unsure = b.set_speed_cap(Some(v)).is_err();
+            if self.unsure {
+                return;
+            }
+        }
+        let _ = self.monitor.set_ceiling(Some(v));
+        self.raised = follows.is_some();
+    }
+}
+
+/// The leader and how following it goes, as the UI shows it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderDto {
+    pub(crate) port: String,
+    /// Reads a second.
+    pub(crate) read_hz: f64,
+    /// Why it cannot be followed now; null when it can.
+    pub(crate) problem: Option<String>,
+    /// While Follow is held.
+    pub(crate) follow: Option<FollowDto>,
+    /// Why following ended by itself, until it begins again.
+    pub(crate) ended: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowDto {
+    /// It follows; until then it is on its way to the leader's pose.
+    pub(crate) matched: bool,
+    /// The joint (0-based) farthest from the leader's pose, and how far.
+    pub(crate) joint: usize,
+    pub(crate) to_go_deg: f64,
 }
 
 /// The jog, as the UI shows it.
@@ -469,6 +574,8 @@ pub(crate) struct LinkState {
     gate_error: Option<String>,
     /// The jog speed, °/s: kept across calibrations.
     jog_speed_deg: f64,
+    /// The session's grip: see [`GRIP_DEG`].
+    grip_deg: f64,
     /// The highest hold that is over, across gates: a new gate's jog starts
     /// with every hold up to it over (a late press of one is not a press).
     hold_over: u64,
@@ -477,6 +584,13 @@ pub(crate) struct LinkState {
     all_hold: bool,
     /// The recorder listening to the arm, if one is.
     recording: Option<ArmTap>,
+    /// The leader arm to follow, if one is connected.
+    leader: Option<LeaderFeed>,
+    /// Why following ended by itself (not: Follow let go of, a latch, which says
+    /// it itself), until it begins again.
+    follow_end: Option<String>,
+    /// The leader's faults counted when the hold that follows began.
+    follow_faults: u64,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -513,9 +627,13 @@ impl LinkState {
             gate: None,
             gate_error: None,
             jog_speed_deg: JOG_SPEED_DEG,
+            grip_deg: GRIP_DEFAULT_DEG,
             hold_over: 0,
             all_hold: true,
             recording: None,
+            leader: None,
+            follow_end: None,
+            follow_faults: 0,
         }
     }
 
@@ -558,6 +676,26 @@ impl LinkState {
             g.armed = false;
             g.hold = LatchHold::No;
         }
+    }
+
+    fn following(&self) -> bool {
+        self.gate.as_ref().is_some_and(|g| g.jog.following())
+    }
+
+    pub(crate) fn leader(&self) -> Option<LeaderDto> {
+        let l = self.leader.as_ref()?;
+        let state = self.gate.as_ref().and_then(|g| g.jog.follow_state());
+        Some(LeaderDto {
+            port: l.port.to_string(),
+            read_hz: l.hz(),
+            problem: l.newest(std::time::Instant::now()).err(),
+            follow: state.map(|s| FollowDto {
+                matched: s.matched,
+                joint: s.joint,
+                to_go_deg: s.to_go.to_degrees(),
+            }),
+            ended: self.follow_end.clone(),
+        })
     }
 
     pub(crate) fn jog(&self) -> Option<JogDto> {
@@ -836,6 +974,11 @@ impl LinkState {
             // it may have been turned while limp: the next torque on clears
             // the turn counts again
             if let Some(Link::Arm(b)) = self.link.as_mut() {
+                // by itself: said to the take before it hears that the arm holds
+                // no goal, which it takes for an arm switched off
+                if let Some(tap) = self.recording.as_ref().filter(|_| b.is_enabled()) {
+                    tap.spoil(&let_go(b));
+                }
                 b.torque_seen_off();
             }
             if let Some(g) = &mut self.gate {
@@ -851,6 +994,37 @@ impl LinkState {
     }
 
     pub(crate) fn jog_tick(&mut self, dt: f64, q: &[f64], all_hold: bool) {
+        let followed = self.following();
+        self.move_tick(dt, q, all_hold);
+        if !followed || self.following() {
+            return;
+        }
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|g| g.jog.latched().is_some())
+        {
+            return; // the latch says why, here and to the recorder
+        }
+        let why = self.follow_end.take().unwrap_or_else(|| {
+            if all_hold {
+                "the window stopped pressing Follow".into()
+            } else {
+                "a motor's torque went off".into()
+            }
+        });
+        self.follow_ended(why);
+    }
+
+    /// Following ended by itself: said, and no demonstration goes on past it.
+    fn follow_ended(&mut self, why: String) {
+        if let Some(tap) = &self.recording {
+            tap.spoil(&why);
+        }
+        self.follow_end = Some(why);
+    }
+
+    fn move_tick(&mut self, dt: f64, q: &[f64], all_hold: bool) {
         self.set_all_hold(all_hold);
         let can = !self.latched
             && all_hold
@@ -875,7 +1049,10 @@ impl LinkState {
         }
         if self.gate.is_none() && self.gate_error.is_none() {
             let made = match &self.limits {
-                Some(limits) => ArmGate::new(b, limits, self.jog_speed_deg.to_radians(), q),
+                Some(limits) => {
+                    let speed = self.jog_speed_deg.to_radians();
+                    ArmGate::new(b, limits, speed, grip(self.grip_deg), q)
+                }
                 None => Err("the model's joint limits are not known".into()),
             };
             match made {
@@ -932,6 +1109,7 @@ impl LinkState {
         if !can {
             g.armed = false;
             g.jog.stop();
+            g.set_speeds(b, f64::INFINITY);
             return;
         }
         if !g.armed {
@@ -941,33 +1119,53 @@ impl LinkState {
             }
             g.armed = true;
         }
+        if g.jog.following() {
+            // the leader's pose: its own calibration made it LeRobot's numbers,
+            // this arm's makes them its angles
+            let now = match &self.leader {
+                Some(l) => l.since(std::time::Instant::now(), self.follow_faults),
+                None => Err("it was disconnected".into()),
+            };
+            let led = now.and_then(|r| {
+                let asked = b.calibration().lerobot_to_joint_rad(&r.units).to_vec();
+                let within = |(&q, &(lo, hi)): (&f64, &(f64, f64))| q.clamp(lo, hi);
+                let aim = asked.iter().zip(&g.soft).map(within).collect();
+                g.jog.lead(Lead { asked, aim })
+            });
+            if let Err(why) = led {
+                g.jog.end_follow();
+                self.follow_end = Some(format!("leader: {why}"));
+            }
+        }
+        g.set_speeds(b, dt);
         // a servo's alarm latches whatever the jog does: pressed, its next goal
         // would turn a tripped servo on again; let go against something, its
         // last goal keeps it pushing
-        match g.jog.tick(dt, g.monitor.last(), q) {
-            JogStep::Idle => {}
-            JogStep::Goal(goal) => {
-                // the gate's own step: the cap over this tick's time, as the
-                // jog's (a jog asking more, say its speed left higher by a
-                // speed change cut off part-way, is held to the cap)
-                let step = if dt.is_finite() {
-                    dt.clamp(0.0, JOG_MAX_DT_S)
-                } else {
-                    0.0
-                };
-                let (safe, verdict) = g.monitor.propose(&goal, step);
-                match b.command_limited(&safe, &goal) {
-                    Ok(()) => g.monitor.commit(&safe, &verdict),
-                    Err(e) => {
-                        let why = format!("a goal could not be sent ({e})");
-                        g.jog.fault(why.clone());
-                        g.armed = false;
-                        g.hold = hold_for_latch(b, &mut g.jog, self.recording.as_ref(), why, true);
-                    }
-                }
-            }
+        let (goal, asked) = match g.jog.tick(dt, g.monitor.last(), q) {
+            JogStep::Goal(goal) => (goal, None),
+            JogStep::Lead { goal, asked } => (goal, Some(asked)),
+            JogStep::Idle => return,
             // held where it is (goal = present): it stops pushing
             JogStep::Latch(why) => {
+                g.armed = false;
+                g.hold = hold_for_latch(b, &mut g.jog, self.recording.as_ref(), why, true);
+                return;
+            }
+        };
+        // the gate's own step: the cap over this tick's time, as the jog's (a
+        // jog asking more, say its speed left higher by a speed change cut off
+        // part-way, is held to the cap)
+        let step = if dt.is_finite() {
+            dt.clamp(0.0, JOG_MAX_DT_S)
+        } else {
+            0.0
+        };
+        let (safe, verdict) = g.monitor.propose(&goal, step);
+        match b.command_limited(&safe, asked.as_ref().unwrap_or(&goal)) {
+            Ok(()) => g.monitor.commit(&safe, &verdict),
+            Err(e) => {
+                let why = format!("a goal could not be sent ({e})");
+                g.jog.fault(why.clone());
                 g.armed = false;
                 g.hold = hold_for_latch(b, &mut g.jog, self.recording.as_ref(), why, true);
             }
@@ -1026,11 +1224,13 @@ impl LinkState {
             HwRequest::Stop => self.stop(),
             HwRequest::ArmFacts { out } => {
                 if self.moving() {
-                    return Err("let go of the arm's buttons first".into());
+                    return Err("let go of the arm's buttons (and Follow) first".into());
                 }
+                let leader = self.leader.as_ref().map(|l| (*l.facts).clone());
                 match self.link() {
                     Link::Arm(b) => {
-                        let facts = crate::rec::arm_facts(b)?;
+                        let mut facts = crate::rec::arm_facts(b)?;
+                        facts.leader = leader;
                         // the asker may have given up: nothing to send to then
                         let _ = out.0.send(facts);
                         Ok(Vec::new())
@@ -1267,6 +1467,22 @@ impl LinkState {
                 arm.let_go(slot);
                 Ok(Vec::new())
             }
+            HwRequest::Leader { feed } => {
+                if feed.is_some() && !matches!(self.link(), Link::Arm(_)) {
+                    return Err("calibrate the arm first".into());
+                }
+                let followed = self.following();
+                if let Some(g) = &mut self.gate {
+                    g.jog.end_follow();
+                }
+                self.follow_end = None;
+                if followed {
+                    self.follow_ended("leader: it was disconnected".into());
+                }
+                self.leader = feed.map(|f| f.0);
+                Ok(Vec::new())
+            }
+            HwRequest::Follow { hold, speed_deg } => self.follow_press(hold, speed_deg, holding),
             HwRequest::Jog { hold, joint, dir } => self.jog_press(hold, joint, dir, holding),
             HwRequest::MoveTo { hold, target } => self.move_press(hold, target, holding),
             HwRequest::RunLoad {
@@ -1282,6 +1498,14 @@ impl LinkState {
                 let _ = out.0.send(q.filter(|q| !q.is_empty()));
                 Ok(Vec::new())
             }
+            HwRequest::Calibration { out } => match self.link() {
+                Link::Arm(b) => {
+                    // the asker may have given up: nothing to send to then
+                    let _ = out.0.send(*b.calibration());
+                    Ok(Vec::new())
+                }
+                _ => Err("calibrate the arm first".into()),
+            },
             HwRequest::SoftLimits { out } => {
                 let soft = self.gate.as_ref().map(|g| g.soft.clone());
                 // the asker may have given up: nothing to send to then
@@ -1299,6 +1523,17 @@ impl LinkState {
                 Ok(Vec::new())
             }
             HwRequest::JogSpeed { deg_per_s } => self.jog_speed(deg_per_s),
+            HwRequest::Grip { deg } => {
+                if !GRIP_DEG.contains(&deg) {
+                    let (lo, hi) = (GRIP_DEG.start(), GRIP_DEG.end());
+                    return Err(format!("a grip is {lo} to {hi}°"));
+                }
+                if let Some(g) = &mut self.gate {
+                    g.jog.set_grip(grip(deg))?;
+                }
+                self.grip_deg = deg;
+                Ok(Vec::new())
+            }
             HwRequest::JogClear => {
                 if latched {
                     return refuse_latched();
@@ -1444,6 +1679,51 @@ impl LinkState {
         self.pressed(hold, pressed)
     }
 
+    /// Follow pressed: refused as any press, and with no leader that a hand can
+    /// move.
+    fn follow_press(&mut self, hold: u64, speed: f64, holding: bool) -> Reply {
+        // first: a hold that ended by itself said why, and its late presses
+        // have nothing to add
+        let over = match &self.gate {
+            Some(g) => g.jog.is_over(hold),
+            None => hold <= self.hold_over,
+        };
+        if over {
+            return Err(HOLD_OVER.into());
+        }
+        let begins = !self.following();
+        let refused = self.press_refused(holding).or_else(|| {
+            if !FOLLOW_SPEED_DEG.contains(&speed) {
+                let (lo, hi) = (FOLLOW_SPEED_DEG.start(), FOLLOW_SPEED_DEG.end());
+                return Some(format!("following goes at {lo} to {hi}°/s"));
+            }
+            // (one that goes on is judged at every tick)
+            match &self.leader {
+                None => Some("connect the leader first".into()),
+                Some(l) if begins => match l.begin(std::time::Instant::now()) {
+                    Ok(faults) => {
+                        self.follow_faults = faults;
+                        None
+                    }
+                    Err(why) => Some(format!("leader: {why}")),
+                },
+                Some(_) => None,
+            }
+        });
+        if let Some(why) = refused {
+            self.end_hold(hold);
+            return Err(why);
+        }
+        let Some(g) = self.gate.as_mut() else {
+            unreachable!("refused without a gate");
+        };
+        let pressed = g.jog.press_follow(hold, speed.to_radians());
+        if begins && pressed == Ok(true) {
+            self.follow_end = None;
+        }
+        self.pressed(hold, pressed)
+    }
+
     /// What a press came to: a refusal ends its hold.
     fn pressed(&mut self, hold: u64, pressed: Result<bool, String>) -> Reply {
         match pressed {
@@ -1521,7 +1801,10 @@ impl LinkState {
             return Err("calibrate the arm first".into());
         };
         let v = deg_per_s.to_radians();
-        if let Some(g) = &mut self.gate {
+        if let Some(g) = self.gate.as_mut().filter(|g| g.raised) {
+            // following: the gate and the servos come back to it after
+            g.jog.set_speed(v)?;
+        } else if let Some(g) = &mut self.gate {
             let lower = g.monitor.ceiling().map_or(v, |c| c.min(v));
             g.monitor.set_ceiling(Some(lower)).map_err(err)?;
             b.set_speed_cap(Some(v)).map_err(err)?;
@@ -2127,6 +2410,432 @@ mod tests {
         let d2 = deg(&arm);
         hold_for(&mut l, 2, 0, -1, 0.5).unwrap();
         assert!(deg(&arm)[0] < d2[0] - 10.0);
+    }
+
+    // ===== following a leader =====
+
+    use caliper::hal::LeaderReading;
+
+    fn leads(units: [f64; 6]) -> LeaderReading {
+        LeaderReading {
+            units,
+            raw: [2048; 6],
+            torque_on: [false; 6],
+        }
+    }
+
+    /// An arm under torque with a leader connected, the gripper half open.
+    fn follow_link() -> (VirtualArm, LinkState, LeaderFeed) {
+        let (arm, mut l) = jog_link();
+        let feed = LeaderFeed::by_hand();
+        let lead = Some(crate::hw::Lead(feed.clone()));
+        ok(&mut l, HwRequest::Leader { feed: lead });
+        (arm, l, feed)
+    }
+
+    fn follow(l: &mut LinkState, hold: u64) -> Reply {
+        follow_at(l, hold, 120.0)
+    }
+
+    fn follow_at(l: &mut LinkState, hold: u64, speed_deg: f64) -> Reply {
+        l.serve(HwRequest::Follow { hold, speed_deg }, true)
+    }
+
+    /// When a leader put by hand was heard from: just now, however slowly the
+    /// test runs (a busy machine is no silence).
+    fn heard() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(3_600)
+    }
+
+    /// Hold Follow for `secs`, the leader at `at(t)` in LeRobot's units.
+    fn follow_for(
+        l: &mut LinkState,
+        feed: &LeaderFeed,
+        secs: f64,
+        at: impl Fn(f64) -> [f64; 6],
+    ) -> Reply {
+        for k in 0..(secs / 0.01).round() as usize {
+            feed.put(heard(), leads(at(k as f64 * 0.01)));
+            if k % 10 == 0 {
+                follow(l, 1)?;
+            }
+            tick(l, 1);
+        }
+        Ok(Vec::new())
+    }
+
+    /// The arm's pose in LeRobot's units.
+    fn units(l: &mut LinkState) -> [f64; 6] {
+        let Some(Link::Arm(b)) = l.link.as_mut() else {
+            panic!("no arm");
+        };
+        b.read_state().unwrap();
+        let raw = std::array::from_fn(|i| b.readings()[i].position);
+        let cal = b.calibration();
+        cal.to_lerobot(&raw, caliper::hal::NormMode::Degrees)
+            .unwrap()
+    }
+
+    fn follow_dto(l: &LinkState) -> FollowDto {
+        l.leader().unwrap().follow.expect("following")
+    }
+
+    // The arm comes to the leader's numbers, whatever the calibrations: first at
+    // the jog speed with every cap there, then the caps go up to the follow
+    // speed; let go, it stops, and they come back down.
+    #[test]
+    fn the_arm_matches_the_leader_then_follows_it() {
+        let (arm, mut l, feed) = follow_link();
+        let jog_caps = goal_speeds(&arm);
+        let pose = [20.0, -15.0, 40.0, 10.0, -30.0, 80.0];
+        let before = deg(&arm);
+        follow_for(&mut l, &feed, 0.5, |_| pose).unwrap();
+        let f = follow_dto(&l);
+        assert!(!f.matched && f.joint == 2, "{f:?}");
+        let gone = deg(&arm)[2] - before[2];
+        assert!((13.0..15.1).contains(&gone), "at 30°/s: {gone}");
+        assert_eq!(goal_speeds(&arm), jog_caps);
+        follow_for(&mut l, &feed, 1.5, |_| pose).unwrap();
+        assert!(follow_dto(&l).matched);
+        for (u, p) in units(&mut l).iter().zip(pose) {
+            assert!((u - p).abs() < 0.3, "{u} for {p}");
+        }
+        // a servo's cap is in steps, rounded down
+        for (up, jog) in goal_speeds(&arm).into_iter().zip(&jog_caps) {
+            assert!((up - 4 * jog).abs() <= 4, "{up} {jog}");
+        }
+        // the leader turns its pan at 100°/s: with it, a servo's lag behind
+        let mut to = pose;
+        follow_for(&mut l, &feed, 0.5, |t| {
+            [pose[0] - 100.0 * t, to[1], to[2], to[3], to[4], to[5]]
+        })
+        .unwrap();
+        to[0] -= 49.0;
+        let u = units(&mut l);
+        assert!((u[0] - to[0]).abs() < 4.5, "{} for {}", u[0], to[0]);
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        assert_eq!(l.leader().unwrap().follow, None);
+        assert_eq!(l.leader().unwrap().ended, None, "let go of, not ended");
+        tick(&mut l, 30);
+        assert_eq!(goal_speeds(&arm), jog_caps);
+        let d = deg(&arm);
+        follow(&mut l, 1).unwrap_err();
+        tick(&mut l, 30);
+        assert_still(d, deg(&arm), None, 0.3);
+    }
+
+    // The follow speed changed while it follows. Lowered, the gate has it at once
+    // and the servos once a joint on its way has had the time to arrive; and
+    // servos that a failed write left at two speeds all get the one they should
+    // have, though it is the one they had before.
+    #[test]
+    fn a_follow_speed_lowered_reaches_the_servos() {
+        let (arm, mut l, feed) = follow_link();
+        let jog = goal_speeds(&arm); // at 30°/s
+        let hold = |l: &mut LinkState, speed: f64, n: usize| {
+            for k in 0..n {
+                feed.put(heard(), leads([0.0, 0.0, 0.0, 0.0, 0.0, 50.0]));
+                if k % 10 == 0 {
+                    follow_at(l, 1, speed).unwrap();
+                }
+                tick(l, 1);
+            }
+        };
+        let are = |deg_per_s: i64| {
+            goal_speeds(&arm)
+                .iter()
+                .zip(&jog)
+                .all(|(v, jog)| (v - jog * deg_per_s / 30).abs() <= deg_per_s / 30)
+        };
+        let ceiling = |l: &LinkState| {
+            let c = l.gate.as_ref().unwrap().monitor.ceiling().unwrap();
+            c.to_degrees().round()
+        };
+        hold(&mut l, 240.0, 200);
+        assert!(
+            follow_dto(&l).matched && are(240),
+            "{:?}",
+            goal_speeds(&arm)
+        );
+        hold(&mut l, 60.0, 1);
+        assert!(ceiling(&l) == 60.0 && are(240), "{:?}", goal_speeds(&arm));
+        hold(&mut l, 60.0, 16);
+        assert!(are(60), "{:?}", goal_speeds(&arm));
+        // up again, and the write fails part-way: the gate stays down
+        follow_at(&mut l, 1, 240.0).unwrap();
+        l.step(0.01).unwrap();
+        let q = l.read().unwrap().q.unwrap();
+        arm.corrupt_after(6 + 2, 1_000);
+        l.jog_tick(0.01, &q, true);
+        arm.corrupt_after(0, 0);
+        assert!(!are(60) && !are(240), "{:?}", goal_speeds(&arm));
+        assert_eq!(ceiling(&l), 60.0);
+        hold(&mut l, 60.0, 17);
+        assert!(are(60), "{:?}", goal_speeds(&arm));
+        // up, with nothing in the way, at once
+        hold(&mut l, 120.0, 1);
+        assert!(ceiling(&l) == 120.0 && are(120), "{:?}", goal_speeds(&arm));
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 1);
+        assert!(ceiling(&l) == 30.0 && are(120), "{:?}", goal_speeds(&arm));
+        tick(&mut l, 16);
+        assert_eq!(goal_speeds(&arm), jog);
+        assert_eq!(l.jog().unwrap().latched, None);
+    }
+
+    // The leader past this arm's range: it stops at its soft limits, matched as
+    // far as it goes, and the recorder is told where the leader was.
+    #[test]
+    fn a_leader_past_the_soft_limits_is_followed_up_to_them() {
+        let (arm, mut l, feed) = follow_link();
+        let pose = [0.0, 0.0, 130.0, 0.0, 0.0, 50.0];
+        follow_for(&mut l, &feed, 4.0, |_| pose).unwrap();
+        assert!(follow_dto(&l).matched, "{:?}", l.leader());
+        let hi = l.gate.as_ref().unwrap().soft[2].1;
+        let q = q_now(&mut l);
+        assert!((q[2] - hi).abs() < 0.01, "{q:?} {hi}");
+        assert_eq!(l.jog().unwrap().latched, None);
+        assert!(deg(&arm)[2] < 100.0);
+    }
+
+    // A joint of the follower something is in the way of: it latches, at any
+    // speed of the leader's, and following is over.
+    #[test]
+    fn a_blocked_joint_latches_the_following() {
+        for speed in [5.0, 60.0, 120.0] {
+            let (arm, mut l, feed) = follow_link();
+            arm.set_stops(0, -115.0, 8.0);
+            let e = follow_for(&mut l, &feed, 6.0, |t| {
+                [(speed * t).min(90.0), 0.0, 0.0, 0.0, 0.0, 50.0]
+            })
+            .unwrap_err();
+            // the hold ended with the latch: its next press is late
+            assert!(e == HOLD_OVER || e.contains("clear it"), "{e}");
+            let why = l.jog().unwrap().latched.expect("latched");
+            assert!(why.contains("joint 1"), "{speed}: {why}");
+            let s = arm.snapshot(0);
+            assert!((s.goal - s.present).abs() <= 2, "held where it is: {s:?}");
+            let d = l.leader().unwrap();
+            assert_eq!((d.follow, d.ended), (None, None), "the latch says it");
+        }
+    }
+
+    // The gripper closes on a thing and holds it for a minute: no overload, no
+    // latch, and Follow let go of, it holds it still.
+    #[test]
+    fn the_gripper_holds_a_thing_without_an_alarm() {
+        let (arm, mut l, feed) = follow_link();
+        follow_for(&mut l, &feed, 2.0, |_| [0.0, 0.0, 0.0, 0.0, 0.0, 80.0]).unwrap();
+        // a thing between the jaws: no further closed than this
+        let open = arm.joint_deg(GRIPPER);
+        arm.put_in_the_way(GRIPPER, Some(open - 30.0));
+        let held = follow_for(&mut l, &feed, 60.0, |_| [0.0; 6]);
+        let s = arm.snapshot(GRIPPER);
+        assert_eq!(held, Ok(vec![]), "{:?} {:?} {s:?}", l.jog(), l.leader());
+        assert!(!s.overloaded && s.load.abs() > 150.0, "it squeezes: {s:?}");
+        // under the servo's own line for an alarm, by the stricter reading of its
+        // register (the virtual arm alarms later, at its cap)
+        let mut probe = FeetechBus::virtual_so101(&arm);
+        let line = probe.read_register(6, "overload_torque").unwrap() * 10;
+        assert!(s.load.abs() < f64::from(line as i32), "{line}: {s:?}");
+        assert!(follow_dto(&l).matched);
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 500);
+        assert_eq!(l.jog().unwrap().latched, None);
+        assert!(
+            arm.snapshot(GRIPPER).load.abs() > 150.0,
+            "it holds it still"
+        );
+    }
+
+    // Should the gripper's servo alarm all the same (here it pushes at its cap),
+    // the arm latches and says so, instead of being followed on.
+    #[test]
+    fn a_gripper_that_alarms_latches_the_following() {
+        let (arm, mut l, feed) = follow_link();
+        follow_for(&mut l, &feed, 2.0, |_| [0.0, 0.0, 0.0, 0.0, 0.0, 80.0]).unwrap();
+        let open = arm.joint_deg(GRIPPER);
+        arm.set_stops(GRIPPER, open - 30.0, 55.0);
+        follow_for(&mut l, &feed, 10.0, |_| [0.0; 6]).unwrap_err();
+        assert!(!l.following());
+        let why = l.jog().unwrap().latched.unwrap();
+        assert!(why.contains("(gripper) reports an overload"), "{why}");
+    }
+
+    // The leader silent, held by its own torque, or disconnected: following ends,
+    // says why, the arm stays where it was sent, and it does not begin again.
+    #[test]
+    fn a_leader_that_is_not_there_ends_the_following() {
+        type Gone = fn(&mut LinkState, &LeaderFeed);
+        let cases: [(&str, Gone); 3] = [
+            ("nothing came from it", |l, f| {
+                let old = std::time::Instant::now() - std::time::Duration::from_millis(200);
+                f.put(old, leads([30.0; 6]));
+                tick(l, 1);
+            }),
+            ("torque is on (shoulder_pan)", |l, f| {
+                let mut r = leads([30.0; 6]);
+                r.torque_on[0] = true;
+                f.put(std::time::Instant::now(), r);
+                tick(l, 1);
+            }),
+            ("disconnected", |l, _| {
+                ok(l, HwRequest::Leader { feed: None });
+            }),
+        ];
+        for (what, gone) in cases {
+            let (arm, mut l, feed) = follow_link();
+            follow_for(&mut l, &feed, 0.5, |_| [30.0; 6]).unwrap();
+            let goal = arm.snapshot(0).goal;
+            gone(&mut l, &feed);
+            assert!(!l.following(), "{what}");
+            let said = l.follow_end.clone().unwrap();
+            assert!(
+                said.starts_with("leader: ") && said.contains(what),
+                "{said}"
+            );
+            // back again: a late press of the old hold starts nothing
+            feed.put(heard(), leads([30.0; 6]));
+            assert_eq!(follow(&mut l, 1).unwrap_err(), HOLD_OVER);
+            tick(&mut l, 20);
+            assert_eq!(arm.snapshot(0).goal, goal, "{what}: its last goal");
+            assert_eq!(l.jog().unwrap().latched, None);
+        }
+    }
+
+    // The arm's thread was held up while something happened to the leader, and by
+    // the time it looks the leader is fine: following ends all the same, says why,
+    // and only a new hold follows it.
+    #[test]
+    fn what_happened_between_two_ticks_ends_the_following() {
+        let ms = std::time::Duration::from_millis;
+        let rest = || leads([0.0, 0.0, 0.0, 0.0, 0.0, 50.0]);
+        let mut round = rest();
+        round.raw[4] = 0;
+        round.units[4] = -170.0;
+        let mut on = rest();
+        on.torque_on[0] = true;
+        let mut near = rest();
+        near.raw[4] = 4095;
+        let cases = [
+            ("wrist_roll jumped", vec![(0, near), (10, round)]),
+            ("for 0.17 s", vec![(0, rest()), (170, rest())]),
+            (
+                "torque is on (shoulder_pan)",
+                vec![(0, rest()), (10, on), (20, rest())],
+            ),
+        ];
+        for (what, came) in cases {
+            let (arm, mut l, feed) = follow_link();
+            let t = heard();
+            feed.hear(t, came[0].1);
+            follow(&mut l, 1).unwrap();
+            tick(&mut l, 5);
+            assert!(l.following());
+            let before = deg(&arm);
+            for &(at, r) in &came[1..] {
+                feed.hear(t + ms(at), r);
+            }
+            assert_eq!(l.leader().unwrap().problem, None, "{what}: fine again");
+            tick(&mut l, 1);
+            assert!(!l.following(), "{what}");
+            let said = l.follow_end.clone().unwrap();
+            assert!(
+                said.starts_with("leader: ") && said.contains(what),
+                "{said}"
+            );
+            assert_eq!(follow(&mut l, 1).unwrap_err(), HOLD_OVER);
+            tick(&mut l, 30);
+            assert_still(before, deg(&arm), None, 1.0);
+            follow(&mut l, 2).unwrap();
+            tick(&mut l, 5);
+            assert!(l.following(), "{what}: a new hold");
+        }
+    }
+
+    // Follow needs a leader a hand can move, and ends as any hold: Stop, torque
+    // off, a motor that let go, the window gone.
+    #[test]
+    fn follow_begins_and_ends_as_any_hold() {
+        let (_, mut l, feed) = follow_link();
+        let e = follow(&mut l, 1).unwrap_err();
+        assert!(e.contains("nothing has come from it"), "{e}");
+        let mut held = leads([0.0; 6]);
+        held.torque_on[2] = true;
+        feed.put(heard(), held);
+        let e = follow(&mut l, 2).unwrap_err();
+        assert!(e.contains("torque is on (elbow_flex)"), "{e}");
+        for speed in [20.0, 250.0, f64::NAN] {
+            feed.put(heard(), leads([0.0; 6]));
+            assert!(follow_at(&mut l, 3, speed).is_err(), "{speed}");
+        }
+        // Stop
+        feed.put(heard(), leads([0.0; 6]));
+        follow(&mut l, 4).unwrap();
+        tick(&mut l, 5);
+        ok(&mut l, HwRequest::Stop);
+        assert!(!l.following());
+        assert!(follow(&mut l, 5).unwrap_err().contains("Stop"));
+        ok(&mut l, HwRequest::ClearStop);
+        // the torque off
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        follow(&mut l, 6).unwrap();
+        ok(&mut l, HwRequest::TorqueOff);
+        assert!(!l.following());
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        // the window gone: no press for more than the heartbeat
+        follow(&mut l, 7).unwrap();
+        for _ in 0..32 {
+            feed.put(heard(), leads([0.0; 6]));
+            tick(&mut l, 1);
+        }
+        assert!(!l.following());
+        assert!(l.follow_end.as_ref().unwrap().contains("window"));
+        // a motor let go by itself
+        follow(&mut l, 8).unwrap();
+        assert_eq!(l.follow_end, None, "it follows again");
+        let q = q_now(&mut l);
+        l.jog_tick(0.01, &q, false);
+        assert!(!l.following());
+        assert!(l.follow_end.as_ref().unwrap().contains("torque went off"));
+        // no leader at all
+        ok(&mut l, HwRequest::Leader { feed: None });
+        ok(&mut l, HwRequest::TorqueOn);
+        tick(&mut l, 1);
+        assert!(follow(&mut l, 9)
+            .unwrap_err()
+            .contains("connect the leader"));
+    }
+
+    // While it follows, a jog, a Go and a plan are refused with the reason, and
+    // it goes on following.
+    #[test]
+    fn nothing_else_moves_the_arm_while_it_follows() {
+        let (_, mut l, feed) = follow_link();
+        let rest = [0.0, 0.0, 0.0, 0.0, 0.0, 50.0];
+        follow_for(&mut l, &feed, 0.2, |_| rest).unwrap();
+        let why = crate::jog::FOLLOWING;
+        assert_eq!(press(&mut l, 2, 0, 1).unwrap_err(), why);
+        ok(&mut l, HwRequest::JogRelease { hold: 2 });
+        assert_eq!(move_to(&mut l, 3, &[0.0; 6]).unwrap_err(), why);
+        assert_eq!(run(&mut l, 4, 1).unwrap_err(), why);
+        let q = q_now(&mut l);
+        let e = load_plan(&mut l, 1, eased(&q, [0.1; 5], 20)).unwrap_err();
+        assert!(e.contains("let go first"), "{e}");
+        assert!(l.following());
+        follow_for(&mut l, &feed, 1.0, |_| rest).unwrap();
+        // the jog speed changed meanwhile is the jog's again afterwards
+        assert!(follow_dto(&l).matched);
+        ok(&mut l, HwRequest::JogSpeed { deg_per_s: 60.0 });
+        tick(&mut l, 1);
+        let ceiling = |l: &LinkState| l.gate.as_ref().unwrap().monitor.ceiling().unwrap();
+        assert!((ceiling(&l).to_degrees() - 120.0).abs() < 1e-9);
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 30);
+        assert!((ceiling(&l).to_degrees() - 60.0).abs() < 1e-9);
+        press(&mut l, 5, 0, 1).unwrap();
     }
 
     #[test]
@@ -3215,6 +3924,141 @@ mod tests {
             (q[0] - end[0]).abs() < 2f64.to_radians(),
             "{q:?} vs {end:?}"
         );
+    }
+
+    /// Load a plan that drives every joint: from where the arm is, the gripper
+    /// closes by `close_deg` over 1 s, then the elbow goes up by `elbow_deg`.
+    fn load_pick(l: &mut LinkState, id: u64, close_deg: f64, elbow_deg: f64) {
+        let q0 = q_now(l);
+        let at = |grip: f64, elbow: f64| {
+            let mut q = q0.clone();
+            q[GRIPPER] -= (close_deg * grip).to_radians();
+            q[2] -= (elbow_deg * elbow).to_radians();
+            q
+        };
+        let mut samples: Vec<_> = (0..=50).map(|k| at(f64::from(k) / 50.0, 0.0)).collect();
+        samples.extend((1..=50).map(|k| at(1.0, f64::from(k) / 50.0)));
+        let drive = vec![true; 6];
+        let dt = 0.02;
+        ok(
+            l,
+            HwRequest::RunLoad {
+                id,
+                samples,
+                dt,
+                drive,
+            },
+        );
+    }
+
+    // On the arm: a run closes the gripper on a thing, goes on to its end, is let
+    // go of on the way and held again; it holds the thing for a minute after,
+    // with no alarm and no latch, its goal never past the lead.
+    #[test]
+    fn a_run_picks_a_thing_up_on_the_arm() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        load_pick(&mut l, 1, 35.0, 30.0);
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        let run_t = |l: &LinkState| l.jog().unwrap().run.unwrap();
+        let (mut hold, mut k) = (2, 0);
+        while run_t(&l).t < run_t(&l).duration {
+            if k == 200 {
+                // let go of on the way up, for a while
+                assert!(run_t(&l).t > 1.0, "{:?}", run_t(&l));
+                ok(&mut l, HwRequest::JogRelease { hold });
+                hold = 3;
+                tick(&mut l, 300);
+                assert_eq!(run_t(&l).off, None);
+            }
+            if k % 10 == 0 {
+                run(&mut l, hold, 1).unwrap();
+            }
+            let read = q_now(&mut l)[GRIPPER];
+            tick(&mut l, 1);
+            let past = read - l.gate.as_ref().unwrap().monitor.last()[GRIPPER];
+            assert!(past <= 5.1f64.to_radians(), "{}", past.to_degrees());
+            k += 1;
+            assert!(k < 3_000, "{:?} {:?}", l.jog(), arm.snapshot(GRIPPER));
+        }
+        ok(&mut l, HwRequest::JogRelease { hold });
+        tick(&mut l, 6_000);
+        let s = arm.snapshot(GRIPPER);
+        assert!(!s.overloaded && s.load.abs() > 150.0, "it holds it: {s:?}");
+        assert_eq!(l.jog().unwrap().latched, None);
+        let log = l.gate.as_ref().unwrap().jog.run_log(1).unwrap();
+        assert_eq!(log.gripped, Some(GRIPPER));
+    }
+
+    // The same run with the elbow blocked on the way up: it latches, by name.
+    #[test]
+    fn a_blocked_elbow_latches_a_run_that_grips() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        load_pick(&mut l, 1, 35.0, 30.0);
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        arm.set_stops(2, arm.joint_deg(2) - 5.0, 97.0);
+        run_plan_for(&mut l, 2, 1, 10.0).unwrap_err();
+        let why = l.jog().unwrap().latched.unwrap();
+        assert!(why.contains("joint 3"), "{why}");
+    }
+
+    // How hard it squeezes is the session's grip, changed while it does too.
+    #[test]
+    fn a_run_squeezes_as_hard_as_the_session_says() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        ok(&mut l, HwRequest::JogRelease { hold: 1 });
+        tick(&mut l, 50);
+        load_pick(&mut l, 1, 35.0, 30.0);
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        for (deg, ticks) in [(3.0, 180), (8.0, 60)] {
+            ok(&mut l, HwRequest::Grip { deg });
+            for k in 0..ticks {
+                if k % 10 == 0 {
+                    run(&mut l, 2, 1).unwrap();
+                }
+                tick(&mut l, 1);
+            }
+            let read = q_now(&mut l)[GRIPPER];
+            let past = read - l.gate.as_ref().unwrap().monitor.last()[GRIPPER];
+            assert!((past.to_degrees() - deg).abs() < 0.3, "{deg}: {past}");
+        }
+    }
+
+    // One grip for the session: 5° until it is told another, which is one of the
+    // slider's, and it outlives a gate (a new calibration's, here a new model's).
+    // With it the gripper's own button closes on a thing and holds it: no latch,
+    // no alarm.
+    #[test]
+    fn the_sessions_grip_holds_for_the_grippers_button_too() {
+        let (arm, mut l) = jog_link();
+        hold_for(&mut l, 1, GRIPPER, 1, 1.0).unwrap();
+        arm.put_in_the_way(GRIPPER, Some(arm.joint_deg(GRIPPER) - 15.0));
+        let past = |l: &mut LinkState| {
+            let read = q_now(l)[GRIPPER];
+            (read - l.gate.as_ref().unwrap().monitor.last()[GRIPPER]).to_degrees()
+        };
+        hold_for(&mut l, 2, GRIPPER, -1, 5.0).unwrap();
+        assert!((past(&mut l) - 5.0).abs() < 0.3, "{}", past(&mut l));
+        for bad in [2.9, 31.0, f64::NAN] {
+            let e = refused(&mut l, HwRequest::Grip { deg: bad });
+            assert_eq!(e, "a grip is 3 to 30°");
+        }
+        ok(&mut l, HwRequest::Grip { deg: 8.0 });
+        let limits = l.limits.clone().unwrap();
+        l.set_model_limits(limits);
+        tick(&mut l, 1);
+        hold_for(&mut l, 3, GRIPPER, -1, 5.0).unwrap();
+        assert!((past(&mut l) - 8.0).abs() < 0.3, "{}", past(&mut l));
+        ok(&mut l, HwRequest::JogRelease { hold: 3 });
+        tick(&mut l, 1_000);
+        assert_eq!(l.jog().unwrap().latched, None);
+        assert!(!arm.snapshot(GRIPPER).overloaded);
     }
 
     // A program that starts elsewhere (a graph's, from its own start): off

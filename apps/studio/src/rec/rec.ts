@@ -3,6 +3,8 @@
 // decisions the card and the store slice make from them. No I/O here.
 // ============================================================
 
+import { plainKey } from "../keys";
+
 export interface RecFormat {
   width: number;
   height: number;
@@ -174,6 +176,28 @@ export function startBlocker(d: RecDataset, task: string): string | null {
   return null;
 }
 
+/** Why no episode can be replayed now, or null. */
+export function replayBlocker(p: {
+  d: RecDataset;
+  /** the arm is read, and can take a plan */
+  arm: boolean;
+  following: boolean;
+  running: boolean;
+}): string | null {
+  if (recordingTake(p.d)) return "a take is being recorded: end it first";
+  if (p.following) return "Follow is on: switch it off first";
+  if (p.running) return "the arm is running a plan: let go of Run first";
+  if (!p.arm) return "the arm is not read yet";
+  return null;
+}
+
+/** How long a replay takes at the speed it runs at, and what that is of the speed it
+ *  was recorded at. */
+export function replayPace(secs: number, rate: number): string {
+  const pct = Math.max(1, Math.round(rate * 100));
+  return `${secs.toFixed(1)} s, ${pct === 100 ? "as fast as it was recorded" : `at ${pct}% of its speed`}`;
+}
+
 /** What is wrong with a take, one line per source. */
 export const faultLines = (t: RecTake): string[] => [
   ...(t.state.is === "failed" ? [`not saved: ${t.state.why}`] : []),
@@ -229,20 +253,7 @@ export type RecKey = "record" | "keep" | "discard";
 
 /** The recording keys, for hands that are busy with an arm: R begins and ends
  *  a take, K keeps the one that waits, X throws it away. Nothing while typing. */
-export function recKey(e: {
-  key: string;
-  repeat: boolean;
-  metaKey: boolean;
-  ctrlKey: boolean;
-  altKey: boolean;
-  defaultPrevented: boolean;
-  isComposing: boolean;
-  target: unknown;
-}): RecKey | null {
-  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return null;
-  if (e.defaultPrevented || e.isComposing) return null;
-  const at = e.target as Partial<Element> | null;
-  if (at?.closest?.("input, textarea, select, [contenteditable]")) return null;
+export function recKey(e: Parameters<typeof plainKey>[0]): RecKey | null {
   const keys: Record<string, RecKey> = { r: "record", k: "keep", x: "discard" };
-  return keys[e.key.toLowerCase()] ?? null;
+  return keys[plainKey(e) ?? ""] ?? null;
 }

@@ -361,6 +361,23 @@ impl So101Calibration {
         Ok(out)
     }
 
+    /// Values in LeRobot's units (the body in degrees, the gripper 0 to 100) as
+    /// this arm's joint angles, radians: how a follower takes a leader's pose.
+    /// The angle [`to_joint_rad`](Self::to_joint_rad) gives the raw position
+    /// they stand for, without LeRobot's rounding to a step on the way. Not
+    /// clamped.
+    pub fn lerobot_to_joint_rad(&self, v: &[f64; 6]) -> [f64; 6] {
+        let (lo, hi) = SO101_GRIPPER_LIMITS_RAD;
+        std::array::from_fn(|i| {
+            if i == GRIPPER {
+                // (a drive mode is in the 0 to 100 already)
+                lo + v[i] / 100.0 * (hi - lo)
+            } else {
+                v[i].to_radians() + self.joint_zero_rad[i]
+            }
+        })
+    }
+
     /// Raw positions as the SO-101 model's joint angles, radians (provisional rule,
     /// see the type).
     pub fn to_joint_rad(&self, raw: &[i64; 6]) -> Result<[f64; 6], Error> {
@@ -1091,6 +1108,31 @@ mod tests {
             "range_m100_100" => NormMode::RangeM100To100,
             "degrees" => NormMode::Degrees,
             _ => panic!("{s}"),
+        }
+    }
+
+    // LeRobot's numbers for a raw position give the angle the raw position has,
+    // a gripper inverted in software included.
+    #[test]
+    fn lerobots_units_and_the_raw_position_give_the_same_angle() {
+        for inverted in [false, true] {
+            let mut cal = calibrate_virtual(&VirtualArm::so101_leader()).unwrap();
+            cal.motors[GRIPPER].drive_mode = u8::from(inverted);
+            cal.joint_zero_rad[1] = 0.2;
+            for part in [0.0, 0.3, 1.0] {
+                let raw: [i64; 6] = std::array::from_fn(|i| {
+                    let m = cal.motors[i];
+                    m.range_min + ((m.range_max - m.range_min) as f64 * part) as i64
+                });
+                let units = cal.to_lerobot(&raw, NormMode::Degrees).unwrap();
+                let (a, b) = (
+                    cal.lerobot_to_joint_rad(&units),
+                    cal.to_joint_rad(&raw).unwrap(),
+                );
+                for i in 0..6 {
+                    assert!((a[i] - b[i]).abs() < 1e-12, "{inverted} {i}: {a:?} {b:?}");
+                }
+            }
         }
     }
 

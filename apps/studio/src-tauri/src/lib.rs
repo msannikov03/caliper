@@ -39,13 +39,17 @@ use tauri::Manager;
 
 mod awake;
 mod calib_files;
+mod follow;
+mod grip;
 mod hw;
 mod hw_link;
 // wired into the session thread in PR5's hw_link step
 mod jog;
+mod leader;
 mod live;
 mod policy;
 mod rec;
+mod replay;
 mod run_report;
 
 /// Loaded robot, shared across commands. `None` until `robot_info` succeeds.
@@ -71,6 +75,13 @@ struct AppState {
     /// The virtual SO-101 and its calibration, made on first connect and kept, so
     /// it is the same arm across reconnects.
     hw_virtual: crate::hw_link::VirtualCache,
+    /// The leader arm the connected arm follows, if one is connected. See
+    /// [`leader`].
+    hw_leader: Mutex<Option<leader::Leader>>,
+    /// The virtual leader, made on first connect and kept.
+    hw_virtual_leader: Mutex<Option<leader::VirtualLeader>>,
+    /// Held for the length of a leader's connect: they come one at a time.
+    hw_leader_gate: Mutex<()>,
     /// Held for the length of a connect, so connects come one at a time without
     /// holding `hw` (which Stop and quitting need) while a port opens.
     hw_gate: Mutex<()>,
@@ -1041,7 +1052,7 @@ fn governed_ik(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TrajectoryDto {
-    kind: String, // "moveJ" | "moveL"
+    kind: String, // "moveJ" | "moveL" | "graph" | "replay"
     duration: f64,
     ndof: usize,
     dt: f64,
@@ -1058,6 +1069,17 @@ struct TrajectoryDto {
     /// compact cycle-time / conditioning / utilization readout for the panel.
     /// `None` for clips without motion-limit context (graph terminal clips).
     report: Option<TrajReportDto>,
+    /// The recorded episode it replays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    episode: Option<EpisodeDto>,
+}
+
+/// Which episode a trajectory replays, and the task it showed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeDto {
+    index: usize,
+    task: String,
 }
 
 /// Compact path-quality report riding on every planned trajectory (OLP table
@@ -1218,6 +1240,7 @@ fn sample_to_dto(
         reached: traj.reached,
         max_jerk_ratio,
         report: Some(report),
+        episode: None,
     })
 }
 
@@ -3418,6 +3441,35 @@ fn clip_to_trajectory(model: &Model, clip: &caliper::graph::ClipData) -> Traject
         max_jerk_ratio: 0.0,
         // a graph clip carries no motion-limit context to report against
         report: None,
+        episode: None,
+    }
+}
+
+/// Recorded episode `index`, one pose per row at `fps`, as a trajectory: the shape a
+/// graph's clip has (see [`clip_to_trajectory`]).
+fn episode_to_trajectory(
+    model: &Model,
+    index: usize,
+    task: String,
+    q: Vec<Vec<f64>>,
+    fps: u32,
+) -> TrajectoryDto {
+    let dt = 1.0 / f64::from(fps);
+    let mut qd: Vec<Vec<f64>> = q
+        .windows(2)
+        .map(|w| w[0].iter().zip(&w[1]).map(|(a, b)| (b - a) / dt).collect())
+        .collect();
+    qd.push(vec![0.0; model.ndof]);
+    let clip = caliper::graph::ClipData {
+        times: (0..q.len()).map(|k| k as f64 * dt).collect(),
+        qs: q,
+        qds: qd,
+    };
+    TrajectoryDto {
+        kind: "replay".into(),
+        dt,
+        episode: Some(EpisodeDto { index, task }),
+        ..clip_to_trajectory(model, &clip)
     }
 }
 
@@ -4793,6 +4845,7 @@ pub fn run() {
             hw::hw_run_export,
             hw::hw_jog_release,
             hw::hw_jog_speed,
+            hw::hw_grip,
             hw::hw_jog_clear,
             hw::hw_connect,
             hw::hw_disconnect,
@@ -4811,6 +4864,10 @@ pub fn run() {
             hw::hw_check_end,
             hw::hw_hand,
             hw::hw_let_go,
+            hw::hw_leader_files,
+            hw::hw_leader_connect,
+            hw::hw_leader_disconnect,
+            hw::hw_follow,
             rec::rec_cameras,
             rec::rec_camera_start,
             rec::rec_camera_stop,
@@ -4821,7 +4878,8 @@ pub fn run() {
             rec::rec_start,
             rec::rec_stop,
             rec::rec_keep,
-            rec::rec_discard
+            rec::rec_discard,
+            rec::rec_replay
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

@@ -3,6 +3,7 @@ import wire from "./wire.fixture.json";
 import { goToNote, hwTarget } from "./hwSlice";
 import { checkRowView, type HwJointCheck } from "./calcheck";
 import { recordRowView, type HwRangeRow } from "./calrecord";
+import { followLine, type HwFollow, type HwLeader, type HwLeaderFiles } from "./leader";
 import {
   hwControls,
   hwEndedPatch,
@@ -49,10 +50,14 @@ const STATE = {
   unsaved: 1,
   notice: 1,
   jog: 1,
+  leader: 1,
 } satisfies Record<keyof HwStateEvent, 1>;
+const LEADER = { port: 1, readHz: 1, problem: 1, follow: 1, ended: 1 } satisfies Record<keyof HwLeader, 1>;
+const FOLLOW = { matched: 1, joint: 1, toGoDeg: 1 } satisfies Record<keyof HwFollow, 1>;
+const FILES = { folder: 1, files: 1 } satisfies Record<keyof HwLeaderFiles, 1>;
 const JOG = { speedDeg: 1, latched: 1, held: 1, joint: 1, target: 1, run: 1 } satisfies Record<keyof HwJog, 1>;
 const RUN = { id: 1, t: 1, duration: 1, running: 1, peak: 1, off: 1 } satisfies Record<keyof HwRun, 1>;
-const REPORT = { id: 1, rows: 1, held: 1, truncated: 1, drive: 1, joints: 1, series: 1 } satisfies Record<keyof HwRunReport, 1>;
+const REPORT = { id: 1, rows: 1, held: 1, truncated: 1, drive: 1, gripped: 1, joints: 1, series: 1 } satisfies Record<keyof HwRunReport, 1>;
 const JOINT_ERROR = { max: 1, rms: 1, atHeld: 1, atT: 1 } satisfies Record<keyof HwJointError, 1>;
 const SERIES = { held: 1, t: 1, goal: 1, measured: 1, starts: 1 } satisfies Record<keyof HwRunSeries, 1>;
 const TARGET = { arrived: 1, short: 1 } satisfies Record<keyof HwTarget, 1>;
@@ -82,7 +87,10 @@ const keys = (o: object) => Object.keys(o).sort();
 
 describe("the backend's wire shapes", () => {
   it("carry exactly the fields the UI types name", () => {
-    const states = [wire.state, wire.calibrating, wire.checking, wire.uncalibrated];
+    const states = [wire.state, wire.calibrating, wire.checking, wire.uncalibrated, wire.following];
+    expect(keys(wire.following.leader)).toEqual(keys(LEADER));
+    expect(keys(wire.following.leader.follow)).toEqual(keys(FOLLOW));
+    expect(keys(wire.leaderFiles)).toEqual(keys(FILES));
     for (const st of states) expect(keys(st)).toEqual(keys(STATE));
     expect(keys(wire.calibrating.calib!)).toEqual(keys(CALIB));
     for (const r of wire.calibrating.calib!.rows!) expect(keys(r)).toEqual(keys(RANGE));
@@ -143,6 +151,8 @@ describe("the backend's wire shapes", () => {
     expect(p.hw.file).toBe("/c/arm.json");
     expect(p.hw.jog).toEqual({ speedDeg: 30, latched: null, held: true, joint: 2, target: null, run: null });
     expect(hwStatePatch(hw, wire.running as HwStateEvent).hw.jog?.run).toEqual({ id: 5, t: 0.25, duration: 1, running: true, peak: 2, off: null });
+    const led = hwStatePatch(hw, wire.following as HwStateEvent).hw.leader!;
+    expect(followLine(led).text).toBe("matching: 34° to go (elbow_flex)");
     // a "go to" held whose pose the shoulder lift cannot reach
     const moving = hwStatePatch(hw, wire.moving as HwStateEvent).hw;
     expect(hwTarget(moving)).toEqual({ arrived: false, short: [1] });

@@ -287,6 +287,27 @@ describe("every run a take", () => {
     await Promise.all(again);
     expect(did()).toEqual(["rec_start", "rec_stop", "rec_start", "rec_stop"]);
   });
+  it("a replay's take is of the episode's task; any other's, of the card's", async () => {
+    S.recSetRuns(true);
+    S.recTask = "wipe";
+    const plan = (episode?: object) => ({ traj: { kind: "replay", episode } }) as never;
+    S.hwRunPlan = plan({ index: 2, task: "pick the red cube" });
+    await S.recRunBegins(1);
+    expect(calls[calls.length - 1]).toMatchObject({ cmd: "rec_start", args: { task: "pick the red cube" } });
+    const ended = S.recRunEnded(1);
+    await vi.advanceTimersByTimeAsync(300);
+    await ended;
+    // (an episode with no task has nothing to say)
+    for (const p of [plan({ index: 2, task: "" }), plan()]) {
+      S.hwRunPlan = p;
+      calls.length = 0;
+      await S.recRunBegins(2);
+      expect(calls[0]).toMatchObject({ cmd: "rec_start", args: { task: "wipe" } });
+      const over = S.recRunEnded(2);
+      await vi.advanceTimersByTimeAsync(300);
+      await over;
+    }
+  });
   it("leaves a take begun by hand to the hand", async () => {
     S.recSetRuns(true);
     await S.recStart();

@@ -10,9 +10,10 @@
 use crate::hw::HwRequest;
 use crate::AppState;
 use caliper::hal::backends::feetech::{ArmEvent, FeetechBackend, NormMode, SO101_MOTORS};
+use caliper::hal::So101Calibration;
 use caliper_camera::{Camera, CameraInfo, Format};
-use caliper_dataset::{AnalyzeOptions, Severity};
-use caliper_record::{ArmTap, CameraSpec, CameraTap, Config, Limits, Recorder, Take};
+use caliper_dataset::{AnalyzeOptions, DatasetReader, EpisodeData, Severity};
+use caliper_record::{ArmTap, CameraSpec, CameraTap, Config, Limits, Recorder, State, Take};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -196,10 +197,16 @@ fn camera_dto(c: CameraInfo) -> CameraDto {
 pub(crate) struct ArmFacts {
     pub(crate) calibration: Value,
     pub(crate) settings: Value,
+    /// The leader's calibration and settings, if one is connected.
+    pub(crate) leader: Option<Value>,
 }
 
 pub(crate) fn calibration_of(b: &FeetechBackend) -> Result<Value, String> {
-    serde_json::from_str(&b.calibration().to_calibration().to_json()).map_err(|e| e.to_string())
+    calibration_json(b.calibration())
+}
+
+pub(crate) fn calibration_json(cal: &So101Calibration) -> Result<Value, String> {
+    serde_json::from_str(&cal.to_calibration().to_json()).map_err(|e| e.to_string())
 }
 
 /// The arm as a dataset is told of it. Reads the servos' settings; the arm goes
@@ -208,6 +215,7 @@ pub(crate) fn arm_facts(b: &mut FeetechBackend) -> Result<ArmFacts, String> {
     Ok(ArmFacts {
         calibration: calibration_of(b)?,
         settings: json!(b.read_settings().map_err(|e| e.to_string())?),
+        leader: None,
     })
 }
 
@@ -479,6 +487,12 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         );
         ids.insert(c.name.clone(), json!(c.id));
     }
+    let mut notes = json!({"servos": facts.settings, "cameraIds": ids});
+    if let Some(leader) = facts.leader {
+        // only written down: another leader does not make another dataset, the
+        // actions are this arm's either way
+        notes["leader"] = leader;
+    }
     let calibration = facts.calibration.clone();
     let recorder = Recorder::open(Config {
         root: req.root,
@@ -487,7 +501,7 @@ pub(crate) fn open_dataset(st: &AppState, req: RecOpenReq) -> Result<(), String>
         joints: SO101_MOTORS.iter().map(|m| format!("{m}.pos")).collect(),
         cameras,
         same: json!({"calibration": facts.calibration, "cameras": seen}),
-        notes: json!({"servos": facts.settings, "cameraIds": ids}),
+        notes,
         limits: limits(),
     })
     .map_err(|e| e.to_string())?;
@@ -542,6 +556,71 @@ pub(crate) fn with<T>(
     let o = slot.as_ref().filter(|o| o.id == dataset);
     let o = o.ok_or("that dataset is not open any more")?;
     f(&o.recorder).map_err(|e| e.to_string())
+}
+
+/// Episode `episode` of the open dataset, if it is still `dataset`, as a plan for its
+/// arm: nothing moves, and nothing is loaded.
+pub(crate) fn replay(
+    st: &AppState,
+    dataset: u64,
+    episode: usize,
+) -> Result<crate::TrajectoryDto, String> {
+    replay_read(st, dataset, episode, |root| read_episode(root, episode))
+}
+
+pub(crate) type Read = Result<(EpisodeData, DatasetReader), caliper_dataset::Error>;
+
+pub(crate) fn read_episode(root: &Path, episode: usize) -> Read {
+    let set = DatasetReader::open(root)?;
+    Ok((set.read_episode(episode)?, set))
+}
+
+/// [`replay`], the files read by `read`.
+pub(crate) fn replay_read(
+    st: &AppState,
+    dataset: u64,
+    episode: usize,
+    read: impl FnOnce(&Path) -> Read,
+) -> Result<crate::TrajectoryDto, String> {
+    /// (the lock on it is not kept while the files are read: the card asks how things
+    /// are five times a second)
+    fn ask<T>(st: &AppState, dataset: u64, f: impl FnOnce(&Open) -> T) -> Result<T, String> {
+        let slot = lock(&st.rec.open);
+        let o = slot.as_ref().filter(|o| o.id == dataset);
+        Ok(f(o.ok_or("that dataset is not open any more")?))
+    }
+    let (root, session_id, same, recording) = ask(st, dataset, |o| {
+        let (c, takes) = (o.recorder.config(), o.recorder.takes());
+        let recording = takes.iter().any(|t| t.state == State::Recording);
+        (c.root.clone(), o.session_id, c.same.clone(), recording)
+    })?;
+    if recording {
+        return Err("a take is being recorded: end it first".into());
+    }
+    let model = {
+        let guard = st.model.lock().map_err(|_| "state lock poisoned")?;
+        guard.clone().ok_or("no robot loaded")?
+    };
+    let cal = crate::hw::calibration_of(st, session_id)?;
+    let soft = crate::hw::soft_limits_of(st, session_id);
+    let soft = soft.ok_or("the arm has no reading yet: try again")?;
+    let named = |e: String| format!("episode {episode}: {e}");
+    let (mut ep, set) = read(&root).map_err(|e| named(e.to_string()))?;
+    let names = set.info().features.get("action").map(|f| f.names.clone());
+    let rows = ep.features.remove("action").unwrap_or_default();
+    let fps = set.fps();
+    let q = crate::replay::poses(
+        &names.unwrap_or_default(),
+        &rows,
+        (&cal, &same["calibration"]),
+        &soft,
+        fps,
+    );
+    let q = q.map_err(named)?;
+    let task = ep.tasks.into_iter().next().unwrap_or_default();
+    let plan = crate::episode_to_trajectory(&model, episode, task, q, fps);
+    // closed, or another one opened, while this was read: it is not wanted any more
+    ask(st, dataset, |_| plan)
 }
 
 // ===== commands =====
@@ -648,6 +727,20 @@ pub async fn rec_keep(
 pub async fn rec_discard(dataset: u64, id: u64, app: tauri::AppHandle) -> Result<(), String> {
     crate::hw::blocking(app, move |st| {
         crate::logged("rec_discard", with(st, dataset, |r| r.discard(id)))
+    })
+    .await
+}
+
+/// An episode of the open dataset as a plan for the arm: what its servos were sent,
+/// for the UI to show and load like any other plan. Moves nothing.
+#[tauri::command]
+pub(crate) async fn rec_replay(
+    dataset: u64,
+    episode: usize,
+    app: tauri::AppHandle,
+) -> Result<crate::TrajectoryDto, String> {
+    crate::hw::blocking(app, move |st| {
+        crate::logged("rec_replay", replay(st, dataset, episode))
     })
     .await
 }

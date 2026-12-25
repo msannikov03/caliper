@@ -470,9 +470,27 @@
 .run-bar .deck-speed {
   margin-top: 8px;
 }
+.run-sliders {
+  display: flex;
+  gap: 12px;
+}
+.run-sliders .deck-speed {
+  flex: 1;
+  min-width: 0;
+}
+.run-sliders .deck-speed:first-child:not(:only-child) {
+  flex: 1.4;
+}
 .run-bar .deck-speed input {
   flex: 1;
   width: auto;
+  min-width: 0;
+}
+.run-sliders .deck-speed:not(:only-child) {
+  gap: 6px;
+}
+.run-sliders .deck-speed:not(:only-child) .mono {
+  min-width: 0;
 }
 .run-track {
   margin-top: 8px;
@@ -655,6 +673,21 @@
 }
 .deck-speed .mono {
   min-width: 4.5em;
+}
+.deck-speed.grip .mono {
+  min-width: 2em;
+}
+/* two of them beside a jogged arm's title and its hint: in a narrow window they
+   give way, not the buttons after them */
+.deck-head .deck-speed {
+  flex: 0 1 210px;
+}
+.deck-head .deck-speed.grip {
+  flex-basis: 160px;
+}
+.deck-head .deck-speed input {
+  flex: 1;
+  width: 36px;
 }
 
 /* the jog latched: why, while the arm holds where it is */

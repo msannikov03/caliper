@@ -19,6 +19,15 @@
   justify-content: space-between;
   gap: 8px;
 }
+.rec-replay label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rec-card .rec-replay input {
+  width: 56px;
+  padding: 4px 6px;
+}
 .rec-label {
   font-size: 11px;
   font-weight: 600;

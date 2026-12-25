@@ -215,8 +215,29 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   run it again"). A program drives the gripper only if it moves it. Off its
   start, the Run bar says so and holds **Go to its start**. A run's report
   says which joints were held from the run itself (a program can drive the
-  gripper). **Tested against the virtual arm only**: a gripper that closes on
-  something stops the run, as any joint that cannot follow.
+  gripper). **Tested against the virtual arm only.**
+- Studio: the gripper may close on things, whatever closes it: Follow, a run of a
+  plan that drives it, its own − button. Tried on the virtual arm only.
+  - Its goal stays within **Grip** of where it is (5°, 3 to 30), and that much lag
+    more is no error. Grip is one number of the session, remembered, with a slider
+    beside the jog speed. The default is a guess until a real gripper is measured.
+    Held closed on a thing, the − button squeezes no harder and does not latch.
+  - A gripper that cannot open latches, as any joint does.
+  - In a run the arm waits for a gripper that is still closing, and goes on once it has
+    stopped on something. It goes on squeezing after the run.
+  - Run held again goes on with the thing in the gripper: it may be more open than
+    the plan has it, never more than 2° more closed.
+  - The five body joints are watched as in any run: a blocked one latches. The report
+    says which gripper was gripping, and does not call it the joint that lagged
+    most.
+- Studio: **Replay**, in the Record card: an episode of the open dataset as a plan
+  for the arm, to go to its start and Run like any other. Tried on the virtual arm
+  only.
+  - It runs `action`, what the servos were sent, to within 0.25°, at the jog speed
+    at most; the card says how much slower than it was recorded that is.
+  - Refused, saying why: joints that are not this arm's, more than 1° past a soft
+    limit, a path the collision check refuses, a dataset closed meanwhile.
+  - With *Every run of a plan is a take* on, the take is of the episode's task.
 - Studio run report: Export says "saved <file>" beside the button once the
   session has written it (nothing showed it went through, 12 Dec drive).
 
@@ -254,6 +275,28 @@ not releases); from `0.1.0` on, every release gets a proper entry.
   Torque on only keeps the hold: if it is gone, it changes nothing and says
   so (the full cycle is then Torque off, then on). A session that ends latched,
   with a hold owed, or whose final hold failed leaves nothing to take over.
+- Studio: the arm follows a leader arm moved by hand. Tried on the virtual arms
+  only: no real leader or follower has been moved with it yet.
+  - A second SO-101 is connected under the Arm card, with its own LeRobot
+    calibration, and is only ever read. It is not connected if its motors hold
+    another calibration, and not followed while its torque is on.
+  - Follow (F) is a hold that a switch keeps pressing. The arm first goes to the
+    leader's pose at the jog speed, then follows at up to 120°/s (30 to 240). It
+    ends, and does not begin again by itself, with Stop, a latch, the torque off,
+    the window gone, or a leader that was silent for 0.15 s, held by its own torque
+    for a moment, or whose wrist was turned past its encoder's end (it would send
+    the arm's wrist all the way round). Jog, Go and Run are refused meanwhile.
+  - A blocked joint still latches: it must be within 10° of where its goals have been
+    in the last 0.15 s. The arm goes at the follow speed only once each of its joints
+    is within 10° of the leader's.
+  - Recorded, `action` is what the arm was sent and `caliper.requested` the
+    leader's own pose; the leader's calibration and settings go into the session's
+    notes. A leader lost during a take makes the take bad, by name. So does a motor
+    whose torque goes off by itself, with what it reports.
+  - A virtual leader, moved by a made-up hand, for the virtual arm.
+- `caliper-hal`: `So101Leader`, a leader arm that can only be read (and
+  `LeaderReading::jumped`, a joint that went further than a hand can turn it), and
+  `VirtualArm::so101_leader` and `VirtualArm::put_in_the_way`.
 
 ### Changed
 - `caliper-dataset`: with `set_commit_every_episode(true)` (what live recorders

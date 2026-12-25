@@ -70,8 +70,9 @@ export interface RecSlice {
   recClose: () => Promise<void>;
   /** Close it and look at it in Data mode (which ends the arm's session). */
   recShow: () => Promise<void>;
-  /** The number of the take begun, or null. */
-  recStart: () => Promise<number | null>;
+  /** Begin a take of `task` (without one, the card's). The number of the take
+   *  begun, or null. */
+  recStart: (task?: string) => Promise<number | null>;
   recStop: () => Promise<void>;
   recKeep: (take: RecTake, evenIfBad: boolean) => Promise<void>;
   recDiscard: (take: RecTake) => Promise<void>;
@@ -300,16 +301,17 @@ export function recSlice(set: Set, get: Get): RecSlice {
       await get().openDataset(root);
     },
 
-    async recStart() {
+    async recStart(given) {
       const { recStatus, recTask, recBusy } = get();
       if (!recStatus.dataset || recBusy) return null;
-      const why = startBlocker(recStatus.dataset, recTask);
+      const task = given?.trim() || recTask.trim();
+      const why = startBlocker(recStatus.dataset, task);
       if (why) {
         set({ recError: why });
         return null;
       }
       const dataset = recStatus.dataset.id;
-      return (await request<number>("rec_start", { dataset, task: recTask.trim() })) ?? null;
+      return (await request<number>("rec_start", { dataset, task })) ?? null;
     },
 
     async recStop() {
@@ -336,7 +338,8 @@ export function recSlice(set: Set, get: Get): RecSlice {
         const d = openHere(get());
         // (a take begun by hand goes on through the run, and is ended by hand)
         if (!get().recRuns || !d || recordingTake(d)) return "go";
-        const take = await get().recStart();
+        // (an episode run again shows what it showed)
+        const take = await get().recStart(get().hwRunPlan?.traj.episode?.task);
         if (take === null) return "refused";
         if (!me.over) {
           auto = { hold, dataset: d.id, take };

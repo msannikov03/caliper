@@ -1,0 +1,85 @@
+/* --- how often it works (TrialsCard.tsx) --- */
+.trials-card .h-toggle {
+  width: 20px;
+  height: 20px;
+  margin: -2px -6px -2px auto;
+}
+.trials-card .h-toggle svg {
+  transition: transform 0.15s ease;
+}
+.trials-card .h-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.trials-card[data-asks] {
+  border-color: var(--accent);
+}
+.trials-card select {
+  min-width: 0;
+  width: 100%;
+}
+.trials-new {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.trials-name,
+.trials-rate {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.trials-tries {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.trials-try {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--track);
+  cursor: pointer;
+}
+.trials-try.worked {
+  background: var(--good);
+}
+.trials-try.failed {
+  background: var(--danger);
+}
+.trials-try.void {
+  background: none;
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+}
+.trials-try.on {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.trials-range {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--track);
+}
+.trials-range span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 3px;
+  background: var(--accent);
+  opacity: 0.45;
+}
+.trials-range i {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+}
+.trials-card .btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}

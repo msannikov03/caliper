@@ -79,7 +79,10 @@ mod tests {
         assert!(!path.exists());
         let aside = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
         assert!(e.contains(&aside.path().display().to_string()), "{e}");
-        assert_eq!(std::fs::read(aside.path()).unwrap(), b"{\"version\":1,\"ser");
+        assert_eq!(
+            std::fs::read(aside.path()).unwrap(),
+            b"{\"version\":1,\"ser"
+        );
         assert_eq!(load(&path), Ok(None));
         std::fs::remove_dir_all(&dir).unwrap();
     }

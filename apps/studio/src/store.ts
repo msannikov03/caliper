@@ -2078,6 +2078,11 @@ export const useStore = create<StudioState>((set, get) => ({
   },
 }));
 
+// (a try begins and ends with what the arm does, whatever is on screen)
+useStore.subscribe((s, was) => {
+  if (s.hw !== was.hw) s.trialsWatch();
+});
+
 /// The store's verdict slice is the detected document PLUS where it came from.
 /// Written as a switch rather than a spread so the kind↔doc correlation of the
 /// discriminated union survives (a spread widens both halves independently).

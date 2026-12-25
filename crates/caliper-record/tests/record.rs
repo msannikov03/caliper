@@ -497,6 +497,14 @@ fn takes_left_behind_are_there_again() {
         "{takes:?}"
     );
     assert!(r.keep(takes[1].id, false).is_err());
+    // killed once more, while it was being saved: that makes it no better
+    drop(r);
+    let file = takes_folder(&root).join("take-0002/take.json");
+    let info = std::fs::read_to_string(&file).unwrap();
+    assert!(info.contains("\"recording\""), "{info}");
+    std::fs::write(&file, info.replace("\"recording\"", "\"saving\"")).unwrap();
+    let r = Recorder::open(config(&root, &["front"])).unwrap();
+    assert!(r.keep(takes[1].id, false).is_err());
     r.keep(takes[1].id, true).unwrap();
     r.keep(takes[0].id, false).unwrap();
     assert_eq!((saved(&r, takes[1].id), saved(&r, takes[0].id)), (0, 1));
@@ -766,9 +774,28 @@ fn killed_between_the_episode_and_its_clean_up_it_is_not_saved_twice() {
         assert!(info.contains("saving") && !info.contains("null"), "{info}");
         std::fs::write(dir.join("take.json"), info).unwrap();
     }
-    let r = Recorder::open(config(&root, &[])).unwrap();
-    let left: Vec<u64> = r.takes().iter().map(|t| t.id).collect();
-    assert_eq!((left, r.episodes()), (vec![2], 2));
+    let left = || {
+        let r = Recorder::open(config(&root, &[])).unwrap();
+        let left: Vec<u64> = r.takes().iter().map(|t| t.id).collect();
+        (left, r.episodes())
+    };
+    assert_eq!(left(), (vec![2], 2));
+    // the first take of another day has the first one's number, not its rows
+    let dir = takes.join("take-0001");
+    copy_take(&aside.join("1"), &dir);
+    let info = std::fs::read(dir.join("take.json")).unwrap();
+    let mut info: serde_json::Value = serde_json::from_slice(&info).unwrap();
+    info["stage"] = json!("saving");
+    info["episode"] = json!(0);
+    let write = |info| std::fs::write(dir.join("take.json"), json!(info).to_string()).unwrap();
+    info["session"]["started"] = json!(1);
+    write(&info);
+    let file = root.join("meta/caliper_sessions.json");
+    let all = std::fs::read(&file).unwrap();
+    let mut all: Vec<serde_json::Value> = serde_json::from_slice(&all).unwrap();
+    all.push(info["session"].clone());
+    std::fs::write(&file, json!(all).to_string()).unwrap();
+    assert_eq!(left(), (vec![1, 2], 2));
 }
 
 /// A volume with next to no room: `CALIPER_SMALL_DISK` names its folder.

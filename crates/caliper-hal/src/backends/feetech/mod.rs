@@ -27,6 +27,7 @@ mod calibration;
 mod doctor;
 mod setup;
 mod virtual_arm;
+mod watch;
 
 pub use backend::{FeetechBackend, SO101_BAUD, check_so101_model};
 pub use bus::{
@@ -40,3 +41,4 @@ pub use calibration::{
 pub use doctor::{HwFinding, HwReport, HwSeverity, diagnose, diagnose_port, hw_codes};
 pub use setup::{MotorSetup, configure, setup_motor};
 pub use virtual_arm::{ServoSnapshot, VirtualArm, VirtualPort, WireStats};
+pub use watch::ArmEvent;

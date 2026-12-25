@@ -287,9 +287,50 @@ impl PartialEq for LimitsOut {
     }
 }
 
+/// Where the session sends what a dataset has to know of its arm.
+#[derive(Clone, Debug)]
+pub(crate) struct FactsOut(pub(crate) mpsc::Sender<crate::rec::ArmFacts>);
+
+impl PartialEq for FactsOut {
+    // as [`PoseOut`]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The recorder's end of the arm, and the calibration its dataset is tied to.
+#[derive(Clone)]
+pub(crate) struct Tap(
+    pub(crate) caliper_record::ArmTap,
+    pub(crate) serde_json::Value,
+);
+
+impl PartialEq for Tap {
+    // as [`PoseOut`]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Tap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tap")
+    }
+}
+
 /// What a command asks of the session thread.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HwRequest {
+    /// The arm's calibration and its servos' settings, sent to `out`. Only
+    /// reads.
+    ArmFacts {
+        out: FactsOut,
+    },
+    /// Report every reading and every goal to a recorder (`None`: no more).
+    /// While one listens, the calibration cannot change.
+    Record {
+        tap: Option<Tap>,
+    },
     /// Hold where the arm is.
     TorqueOn,
     /// Take over the hold this app keeps (the torque kept on): refused, with
@@ -467,7 +508,10 @@ impl HwSession {
         let flags = (stop.clone(), superseded.clone(), dead.clone());
         let join = std::thread::Builder::new()
             .name(format!("hw-{id}"))
-            .spawn(move || run(link, model, robot, id, inbox, flags, emitter))
+            .spawn(move || {
+                let _awake = crate::awake::Awake::new("an arm is connected");
+                run(link, model, robot, id, inbox, flags, emitter)
+            })
             .map_err(|e| format!("failed to start the hardware thread: {e}"))?;
         Ok(HwSession {
             id,
@@ -1054,7 +1098,7 @@ fn called_off() -> String {
 /// Send `req` to the session `session_id`: a command sent for a session that
 /// has ended since is not carried out on the one after it. `None` (Stop only):
 /// whichever session there is, so a Stop is never lost.
-fn ask(state: &AppState, session_id: Option<u64>, req: HwRequest) -> Reply {
+pub(crate) fn ask(state: &AppState, session_id: Option<u64>, req: HwRequest) -> Reply {
     // the request is sent with no lock held: the thread may take a while
     let requester = {
         let slot = state.hw.lock().map_err(|_| "state lock poisoned")?;
@@ -1090,7 +1134,7 @@ pub(crate) fn disconnect(state: &AppState) -> Result<(), String> {
 // blocking thread: an `async` command's body would otherwise hold one of the
 // runtime's few workers for as long as it waits.
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     app: tauri::AppHandle,
     f: impl FnOnce(&AppState) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -1464,6 +1508,18 @@ fn measured_of(st: &AppState, session_id: u64) -> Option<Vec<f64>> {
     .ok()?;
     // sent before the reply: here by now, or never
     rx.try_recv().ok().flatten()
+}
+
+/// What a dataset has to know of the arm of session `session_id`.
+pub(crate) fn arm_facts_of(st: &AppState, session_id: u64) -> Result<crate::rec::ArmFacts, String> {
+    let (tx, rx) = mpsc::channel();
+    ask(
+        st,
+        Some(session_id),
+        HwRequest::ArmFacts { out: FactsOut(tx) },
+    )?;
+    // sent before the reply: here by now, or never
+    rx.try_recv().map_err(|_| "the arm gave no answer".into())
 }
 
 /// The soft limits of session `session_id` (where its plans' driven joints
@@ -2440,6 +2496,193 @@ mod tests {
         out2.until("wrist_roll still at -40°", |s| {
             (s.q.as_ref().unwrap()[4].to_degrees() + 40.0).abs() < 1.0
         });
+        let s = state.hw.lock().unwrap().take().unwrap();
+        s.end(false);
+    }
+
+    // The whole way: the virtual arm and a camera, takes with the jog, into a
+    // dataset on disk; what spoils a take, and what the open dataset forbids.
+    #[test]
+    fn the_connected_arm_and_a_camera_record_a_dataset() {
+        use caliper_record::State;
+        let dir = std::env::temp_dir().join(format!("caliper-studio-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("set");
+        let state = AppState::default();
+        *state.model.lock().unwrap() = Some((*so101()).clone());
+        let out = Collect::default();
+        let connect = HwConnectReq {
+            port: VIRTUAL.into(),
+            calibration: None,
+        };
+        let sid = connect_on(&state, connect, out.clone())
+            .unwrap()
+            .session_id
+            .unwrap();
+        out.until("a first state", |_| true);
+        let camera = caliper_camera::list_virtual().remove(0);
+        let format = camera.formats[0];
+        crate::rec::start_camera(&state, camera.id.clone(), format).unwrap();
+        let req = || crate::rec::RecOpenReq {
+            session_id: sid,
+            root: root.clone(),
+            fps: 30,
+            cameras: vec![crate::rec::PickedCamera {
+                id: camera.id.clone(),
+                name: "front".into(),
+            }],
+        };
+        crate::rec::open_dataset(&state, req()).unwrap();
+        let e = crate::rec::open_dataset(&state, req()).unwrap_err();
+        assert!(e.contains("close it first"), "{e}");
+        assert!(crate::rec::start_camera(&state, camera.id.clone(), format).is_err());
+        assert!(crate::rec::stop_camera(&state, &camera.id).is_err());
+        let first = crate::rec::status(&state.rec).dataset.unwrap().id;
+        let wait = |what: &str, f: &dyn Fn(&crate::rec::RecStatusDto) -> bool| {
+            let begun = Instant::now();
+            while !f(&crate::rec::status(&state.rec)) {
+                assert!(begun.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let json = |s: &crate::rec::RecStatusDto| serde_json::to_value(s).unwrap();
+        wait("arm and camera to be heard", &|s| {
+            let v = json(s);
+            let sources = v["dataset"]["sources"].as_array().unwrap();
+            sources.len() == 2 && sources.iter().all(|s| s["ok"] == true)
+        });
+        let rec = |f: &dyn Fn(
+            &caliper_record::Recorder,
+        )
+            -> Result<Option<caliper_record::Take>, caliper_record::Error>| {
+            let id = crate::rec::status(&state.rec).dataset.unwrap().id;
+            crate::rec::with(&state, id, f)
+        };
+
+        // limp, there is no action to record; the calibration stays as it is
+        let e = rec(&|r| r.start("wave").map(|_| None)).unwrap_err();
+        assert!(e.contains("holds no goal"), "{e}");
+        let e = ask(&state, Some(sid), HwRequest::CalibrateStart).unwrap_err();
+        assert!(e.contains("close the dataset first"), "{e}");
+        // nor is another one's tap taken: what is written would not be this arm's
+        let mut other = arm_facts_of(&state, sid).unwrap().calibration;
+        other["shoulder_pan"]["homing_offset"] = serde_json::json!(1234);
+        let arm = crate::rec::with(&state, first, |r| Ok(r.arm())).unwrap();
+        let tap = Some(Tap(arm, other));
+        let e = ask(&state, Some(sid), HwRequest::Record { tap }).unwrap_err();
+        assert!(e.contains("calibrated meanwhile"), "{e}");
+
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |s| s.enabled && s.jog.is_some());
+        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        for hold in 1..=12 {
+            let dir = 1;
+            let _ = ask(
+                &state,
+                Some(sid),
+                HwRequest::Jog {
+                    hold,
+                    joint: 0,
+                    dir,
+                },
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ask(&state, Some(sid), HwRequest::JogRelease { hold: 12 }).unwrap();
+        let good = rec(&|r| r.stop().map(Some)).unwrap().unwrap();
+        assert_eq!(good.faults, vec![]);
+        rec(&|r| r.keep(good.id, false).map(|()| None)).unwrap();
+        wait("the take to be saved and checked", &|s| {
+            json(s)["dataset"]["checked"] == 1
+        });
+
+        // Stop is no part of a demonstration
+        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        ask(&state, Some(sid), HwRequest::Stop).unwrap();
+        let bad = rec(&|r| r.stop().map(Some)).unwrap().unwrap();
+        assert_eq!(bad.faults[0].what, "Stop was pressed", "{bad:?}");
+        assert!(rec(&|r| r.keep(bad.id, false).map(|()| None)).is_err());
+        let takes = rec(&|r| Ok(r.takes().into_iter().next())).unwrap().unwrap();
+        assert_eq!(takes.state, State::Saved { episode: 0 });
+
+        // nor is a joint that ran into something
+        ask(&state, Some(sid), HwRequest::ClearStop).unwrap();
+        ask(&state, Some(sid), HwRequest::TorqueOn).unwrap();
+        out.until("a jog ready", |s| s.enabled && s.jog.is_some());
+        rec(&|r| r.start("wave").map(|_| None)).unwrap();
+        let arm = state.hw_virtual.lock().unwrap().as_ref().unwrap().0.clone();
+        arm.set_stops(0, -115.0, arm.joint_deg(0) + 5.0);
+        let pan = HwRequest::Jog {
+            hold: 20,
+            joint: 0,
+            dir: 1,
+        };
+        let begun = Instant::now();
+        while ask(&state, Some(sid), pan.clone()).is_ok() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "never latched");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let bad = rec(&|r| r.stop().map(Some)).unwrap().unwrap();
+        let what = &bad.faults[0].what;
+        assert!(what.contains("held where it was: joint 1"), "{bad:?}");
+        // kept all the same, and closed at once: whoever closes it (the button,
+        // quitting) goes on only when it is saved
+        rec(&|r| r.keep(bad.id, true).map(|()| None)).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| crate::rec::close_dataset(&state).unwrap());
+            std::thread::sleep(Duration::from_millis(30));
+            crate::rec::close_dataset(&state).unwrap();
+            let set = caliper_dataset::DatasetReader::open(&root).unwrap();
+            assert_eq!(set.info().total_episodes, 2);
+        });
+
+        // gone on with: what is in it is not news, and another camera under the
+        // same name is another dataset
+        crate::rec::open_dataset(&state, req()).unwrap();
+        let v = json(&crate::rec::status(&state.rec));
+        assert_eq!(
+            (&v["dataset"]["checked"], &v["dataset"]["episodes"]),
+            (&2.into(), &2.into())
+        );
+        // what was meant for the opening before does nothing to this one
+        let e = crate::rec::with(&state, first, |r| r.start("wave")).unwrap_err();
+        assert!(e.contains("not open any more"), "{e}");
+        crate::rec::close_dataset(&state).unwrap();
+        let another = caliper_camera::list_virtual().remove(1);
+        crate::rec::start_camera(&state, another.id.clone(), another.formats[0]).unwrap();
+        let mut other = req();
+        other.cameras[0].id = another.id;
+        let e = crate::rec::open_dataset(&state, other).unwrap_err();
+        assert!(e.contains("cameras.front"), "{e}");
+        // no dataset is open, so nothing is tied to this calibration
+        ask(&state, Some(sid), HwRequest::TorqueOff).unwrap();
+        ask(&state, Some(sid), HwRequest::CalibrateStart).unwrap();
+        ask(&state, Some(sid), HwRequest::CalibrateCancel).unwrap();
+
+        let set = caliper_dataset::DatasetReader::open(&root).unwrap();
+        let ep = set.read_episode(0).unwrap();
+        let col = |name: &str| ep.features[name].clone();
+        let (q, a, asked) = (
+            col("observation.state"),
+            col("action"),
+            col("caliper.requested"),
+        );
+        assert!(ep.len() > 12, "{}", ep.len());
+        // in LeRobot's units: the pan turned some 15 degrees, led by its goal,
+        // which is a whole step of the servo (360/4096 of a turn)
+        let turned = q.last().unwrap()[0] - q[0][0];
+        assert!((3.0..25.0).contains(&turned), "{turned}");
+        let k = q.len() / 2;
+        assert!(a[k][0] > q[k][0] && a[k][0] - q[k][0] < 10.0);
+        for (a, r) in a.iter().zip(&asked) {
+            assert!((a[0] - r[0]).abs() < 0.5, "{a:?} {r:?}");
+            assert!((0.0..=100.0).contains(&a[5]), "the gripper: {a:?}");
+        }
+        let said = std::fs::read_to_string(root.join("meta/caliper_sessions.json")).unwrap();
+        for word in ["homing_offset", "p_coefficient", "front", "shoulder_pan"] {
+            assert!(said.contains(word), "{word}: {said}");
+        }
         let s = state.hw.lock().unwrap().take().unwrap();
         s.end(false);
     }

@@ -654,6 +654,8 @@ const still = (get: Get, sid: number) => get().hw?.sessionId === sid;
 /** Ids of plans loaded to run, rising: a load that lands late is not taken
  *  for a newer one. */
 let reportSeq = 0;
+/** The newest hold of Run a take was asked for. */
+let recordedHold = 0;
 let runSeq = 0;
 
 /** A hold-to-run press out to the session: never waits for busy (like Stop)
@@ -1011,14 +1013,24 @@ export function hwSlice(set: Set, get: Get): HwSlice {
         set({ hwRunPlan: { ...cur, refusal }, ...(said ? { hwError: null } : {}) });
       };
       try {
+        // its first press: with every run a take, the take comes first, and
+        // without one the arm does not move
+        if (get().recRuns && recordedHold !== hold) {
+          recordedHold = hold;
+          const take = await get().recRunBegins(hold);
+          if (take === "refused") note(get().recError ?? "the take could not begin");
+          if (take !== "go") return false;
+        }
         const on = await invoke<boolean>("hw_run", { sessionId: sid, hold, id: plan.id });
         if (on === true) note(null);
+        else void get().recRunEnded(hold); // let go of before the arm heard of it
         return still(get, sid) && on === true;
       } catch (e) {
         // a reply for a plan since replaced, or an older hold, is not said
         // (nothing would clear it)
         if (!older() && still(get, sid) && get().hwRunPlan?.id === plan.id) set({ hwError: String(e) });
         note(String(e));
+        void get().recRunEnded(hold);
         return false;
       }
     },
@@ -1052,6 +1064,8 @@ export function hwSlice(set: Set, get: Get): HwSlice {
     },
 
     hwJogRelease(hold) {
+      // however a hold ends, it ends here: with it, the take it began
+      void get().recRunEnded(hold);
       const sid = get().hw?.sessionId;
       if (sid === undefined) return;
       // a release lost on the way is covered by the heartbeat: the press dies

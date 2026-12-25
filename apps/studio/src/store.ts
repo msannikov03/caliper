@@ -30,6 +30,7 @@ import type { TaskInfo, TaskSpecDto } from "./sim/task";
 import { armMode, endHwNow, hwArmPlans, hwOwnsPose, hwSlice, planDrive } from "./hw/hwSlice";
 import { GRIPPER } from "./hw/tipDrag";
 import type { HwSlice } from "./hw/hwSlice";
+import { recSlice, type RecSlice } from "./rec/recSlice";
 import {
   classifyLiveState,
   classifyPolicyEvent,
@@ -289,7 +290,7 @@ export const REC_FPS_CHOICES = [25, 50, 100] as const;
 /** Default of those (and of `live_record_start` itself). */
 export const DEFAULT_REC_FPS = 50;
 
-export interface StudioState extends HwSlice {
+export interface StudioState extends HwSlice, RecSlice {
   // robot + configuration
   robot: RobotInfo | null;
   q: number[]; // length ndof — the single source of truth for configuration
@@ -658,6 +659,7 @@ export function freeSpot(
 
 export const useStore = create<StudioState>((set, get) => ({
   ...hwSlice(set, get),
+  ...recSlice(set, get),
   robot: null,
   q: [],
   frames: [],

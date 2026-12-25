@@ -83,6 +83,16 @@ opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3
 
+# Two of Studio's tests plan around obstacles for minutes unoptimised.
+[profile.dev.package.caliper-collision]
+opt-level = 3
+[profile.dev.package.caliper-planning]
+opt-level = 3
+[profile.dev.package.caliper-kinematics]
+opt-level = 3
+[profile.dev.package.caliper-spatial]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

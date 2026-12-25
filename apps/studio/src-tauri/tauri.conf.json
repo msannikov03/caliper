@@ -26,6 +26,9 @@
     "targets": "all",
     "publisher": "Caliper contributors",
     "category": "DeveloperTool",
+    "macOS": {
+      "entitlements": "entitlements.plist"
+    },
     "license": "Apache-2.0",
     "homepage": "https://github.com/msannikov03/caliper",
     "shortDescription": "A desktop workbench for robot arms",

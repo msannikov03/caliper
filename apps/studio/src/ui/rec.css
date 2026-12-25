@@ -1,0 +1,120 @@
+/* --- recording demonstrations (RecordCard.tsx) --- */
+.rec-card .h-toggle {
+  width: 20px;
+  height: 20px;
+  margin: -2px -6px -2px auto;
+}
+.rec-card .h-toggle svg {
+  transition: transform 0.15s ease;
+}
+.rec-card .h-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.rec-card[data-recording] {
+  border-color: var(--danger);
+}
+.rec-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rec-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.rec-cam {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rec-cam label,
+.rec-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+.rec-cam-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rec-set {
+  display: grid;
+  grid-template-columns: 112px 1fr;
+  gap: 8px;
+  align-items: center;
+}
+.rec-fields {
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.rec-root {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rec-views {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 6px;
+}
+.rec-view {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  border-radius: 6px;
+  background: #000;
+}
+.rec-view img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.rec-view.off img {
+  opacity: 0.25;
+}
+.rec-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.rec-sources small {
+  font-weight: 400;
+  color: var(--muted);
+}
+.rec-main {
+  width: 100%;
+  justify-content: center;
+}
+.rec-verdict {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg-2, rgb(127 127 127 / 0.08));
+}
+.rec-note {
+  padding-left: 8px;
+  border-left: 2px solid var(--caution);
+}
+.rec-note.warn {
+  border-color: var(--danger);
+}
+.rec-note span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.rec-note small {
+  color: var(--muted);
+}

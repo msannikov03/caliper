@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hw::{findings_dto, HwFindingDto, HwRequest, Reply};
 use crate::jog::{Jog, JogParams, JogStep};
+use caliper_record::ArmTap;
 
 /// The wrist roll's slot: it has no stops (LeRobot gives it the whole encoder).
 const WRIST_ROLL: usize = 4;
@@ -91,7 +92,18 @@ enum Redo {
 /// failure said in the latch's text.
 /// The next try is counted from when this one ended: a dead bus's timeouts
 /// must not run the tries back to back (the loop serves Stop between them).
-fn hold_for_latch(b: &mut FeetechBackend, jog: &mut Jog, why: String, resume: bool) -> LatchHold {
+/// A take being recorded is told first: a demonstration in which a joint hit
+/// something, or a servo raised an alarm, is no good one.
+fn hold_for_latch(
+    b: &mut FeetechBackend,
+    jog: &mut Jog,
+    recording: Option<&ArmTap>,
+    why: String,
+    resume: bool,
+) -> LatchHold {
+    if let Some(tap) = recording {
+        tap.spoil(&format!("the arm was held where it was: {why}"));
+    }
     let t0 = std::time::Instant::now();
     match b.disable() {
         Ok(()) => {
@@ -463,6 +475,8 @@ pub(crate) struct LinkState {
     /// No motor's torque is known to be off (as last read): one that went off
     /// by itself (an overload) is not driven on again by a jog's goals.
     all_hold: bool,
+    /// The recorder listening to the arm, if one is.
+    recording: Option<ArmTap>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -501,6 +515,7 @@ impl LinkState {
             jog_speed_deg: JOG_SPEED_DEG,
             hold_over: 0,
             all_hold: true,
+            recording: None,
         }
     }
 
@@ -876,7 +891,7 @@ impl LinkState {
                         .as_ref()
                         .and_then(|m| m.lock().ok()?.clone());
                     if let Some(why) = kept {
-                        g.hold = hold_for_latch(b, &mut g.jog, why, false);
+                        g.hold = hold_for_latch(b, &mut g.jog, self.recording.as_ref(), why, false);
                     }
                     self.gate = Some(g);
                 }
@@ -892,7 +907,7 @@ impl LinkState {
             *in_s -= if dt.is_finite() { dt.max(0.0) } else { 0.0 };
             if *in_s <= 0.0 {
                 let (why, resume) = (std::mem::take(why), *resume);
-                g.hold = hold_for_latch(b, &mut g.jog, why, resume);
+                g.hold = hold_for_latch(b, &mut g.jog, self.recording.as_ref(), why, resume);
             }
         }
         // a servo's alarm latches whatever the jog does, and whether or not it
@@ -911,7 +926,7 @@ impl LinkState {
             g.jog.log_run_row(dt, g.monitor.last(), q);
             g.jog.fault(why.clone());
             g.armed = false;
-            g.hold = hold_for_latch(b, &mut g.jog, why, all_hold);
+            g.hold = hold_for_latch(b, &mut g.jog, self.recording.as_ref(), why, all_hold);
             return;
         }
         if !can {
@@ -941,20 +956,20 @@ impl LinkState {
                     0.0
                 };
                 let (safe, verdict) = g.monitor.propose(&goal, step);
-                match b.command_joint_positions(&safe) {
+                match b.command_limited(&safe, &goal) {
                     Ok(()) => g.monitor.commit(&safe, &verdict),
                     Err(e) => {
                         let why = format!("a goal could not be sent ({e})");
                         g.jog.fault(why.clone());
                         g.armed = false;
-                        g.hold = hold_for_latch(b, &mut g.jog, why, true);
+                        g.hold = hold_for_latch(b, &mut g.jog, self.recording.as_ref(), why, true);
                     }
                 }
             }
             // held where it is (goal = present): it stops pushing
             JogStep::Latch(why) => {
                 g.armed = false;
-                g.hold = hold_for_latch(b, &mut g.jog, why, true);
+                g.hold = hold_for_latch(b, &mut g.jog, self.recording.as_ref(), why, true);
             }
         }
     }
@@ -1009,6 +1024,49 @@ impl LinkState {
         let refuse_latched = || -> Reply { Err("Stop is latched: clear it first".to_string()) };
         match req {
             HwRequest::Stop => self.stop(),
+            HwRequest::ArmFacts { out } => {
+                if self.moving() {
+                    return Err("let go of the arm's buttons first".into());
+                }
+                match self.link() {
+                    Link::Arm(b) => {
+                        let facts = crate::rec::arm_facts(b)?;
+                        // the asker may have given up: nothing to send to then
+                        let _ = out.0.send(facts);
+                        Ok(Vec::new())
+                    }
+                    _ => Err("calibrate the arm first".into()),
+                }
+            }
+            HwRequest::Record { tap } => {
+                let Link::Arm(b) = self.link() else {
+                    self.recording = None;
+                    return Err("calibrate the arm first".into());
+                };
+                match tap {
+                    Some(tap) => {
+                        // (between reading it and this, it can have been set anew)
+                        if crate::rec::calibration_of(b)? != tap.1 {
+                            return Err("the arm was calibrated meanwhile: open it again".into());
+                        }
+                        crate::rec::watch_arm(b, tap.0.clone());
+                        self.recording = Some(tap.0);
+                    }
+                    None => {
+                        b.watch(None);
+                        self.recording = None;
+                    }
+                }
+                Ok(Vec::new())
+            }
+            // the calibration is part of what is being recorded
+            HwRequest::CalibrateStart
+            | HwRequest::CalibrationWrite { .. }
+            | HwRequest::CheckStart
+                if self.recording.is_some() =>
+            {
+                Err("close the dataset first: it is tied to this calibration".into())
+            }
             HwRequest::ClearStop => {
                 self.latched = false;
                 if let Link::Arm(b) = self.link() {
@@ -1475,6 +1533,9 @@ impl LinkState {
     }
 
     fn stop(&mut self) -> Reply {
+        if let Some(tap) = &self.recording {
+            tap.spoil("Stop was pressed");
+        }
         // latch first: whatever fails below, nothing is accepted after a Stop
         // (and the next connect starts stopped, until it is cleared)
         self.latched = true;
@@ -2066,6 +2127,22 @@ mod tests {
         let d2 = deg(&arm);
         hold_for(&mut l, 2, 0, -1, 0.5).unwrap();
         assert!(deg(&arm)[0] < d2[0] - 10.0);
+    }
+
+    #[test]
+    fn the_settings_are_not_read_while_the_arm_moves() {
+        let (_arm, mut l) = jog_link();
+        press(&mut l, 1, 0, 1).unwrap();
+        tick(&mut l, 5);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let facts = || HwRequest::ArmFacts {
+            out: crate::hw::FactsOut(tx.clone()),
+        };
+        let e = l.serve(facts(), true).unwrap_err();
+        assert!(e.contains("let go"), "{e}");
+        l.serve(HwRequest::JogRelease { hold: 1 }, true).unwrap();
+        l.serve(facts(), true).unwrap();
+        assert!(rx.try_recv().is_ok());
     }
 
     // A press not renewed (the UI gone, a lost release) ends after the

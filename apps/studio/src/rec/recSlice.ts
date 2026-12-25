@@ -168,19 +168,44 @@ export function recSlice(set: Set, get: Get): RecSlice {
     remember(PICKS_KEY, recPicks);
     set({ recPicks });
   };
-  /** The arm has gone: close the dataset and let go of the cameras. */
+  /** The arm has gone: close the dataset, and let go of the cameras unless there is
+   *  an arm again (a new session's card shows them). */
   async function letGo(): Promise<void> {
     lettingGo = true; // (every request asks for the status, which leads here)
     try {
       const { dataset, cameras } = get().recStatus;
       if (dataset) await close();
       const failed = get().recError;
-      for (const c of cameras) await request("rec_camera_stop", { id: c.id });
+      for (const c of cameras) if (!get().hw) await request("rec_camera_stop", { id: c.id });
       const said = "the arm's session ended, so the dataset was closed: nothing kept is lost";
       if (dataset) set({ recError: failed ?? said });
     } finally {
       lettingGo = false;
     }
+  }
+  let looking: Promise<void> | null = null;
+  async function lookOnce(): Promise<void> {
+    const virtualToo = get().hw?.port === VIRTUAL_PORT;
+    const found = await request<RecCamera[]>("rec_cameras", { virtualToo });
+    if (!found) return;
+    set({ recCameras: found });
+    // the ones used last time are used again, if they are there; one that has
+    // gone could not be let go of any more
+    const there = get().recPicks.filter((p) => found.some((c) => c.id === p.id));
+    setPicks(there);
+    const { cameras, dataset } = get().recStatus;
+    let failed: string | null = null;
+    if (!dataset) {
+      for (const c of cameras) {
+        if (!found.some((f) => f.id === c.id)) await request("rec_camera_stop", { id: c.id });
+      }
+    }
+    for (const p of there) {
+      if (cameras.some((c) => c.id === p.id)) continue;
+      await run(p);
+      failed ??= get().recError;
+    }
+    if (failed) set({ recError: failed });
   }
 
   return {
@@ -194,28 +219,12 @@ export function recSlice(set: Set, get: Get): RecSlice {
     recClosing: false,
     recRuns: false,
 
-    async recLook() {
-      const virtualToo = get().hw?.port === VIRTUAL_PORT;
-      const found = await request<RecCamera[]>("rec_cameras", { virtualToo });
-      if (!found) return;
-      set({ recCameras: found });
-      // the ones used last time are used again, if they are there; one that has
-      // gone could not be let go of any more
-      const there = get().recPicks.filter((p) => found.some((c) => c.id === p.id));
-      setPicks(there);
-      const { cameras, dataset } = get().recStatus;
-      let failed: string | null = null;
-      if (!dataset) {
-        for (const c of cameras) {
-          if (!found.some((f) => f.id === c.id)) await request("rec_camera_stop", { id: c.id });
-        }
-      }
-      for (const p of there) {
-        if (cameras.some((c) => c.id === p.id)) continue;
-        await run(p);
-        failed ??= get().recError;
-      }
-      if (failed) set({ recError: failed });
+    recLook() {
+      // (one at a time: two would each start a camera)
+      looking ??= lookOnce().finally(() => {
+        looking = null;
+      });
+      return looking;
     },
 
     async recPickCamera(camera, on) {

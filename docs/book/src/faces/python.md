@@ -74,7 +74,7 @@ fixed = rep["repair"]["out"]                   # rep's findings describe the ORI
 left = caliper.doctor(fixed)["findings"]       # re-run for what repair cannot fix
 assert not any(f["auto_fixable"] for f in left)  # (e.g. A005 stays: not auto-fixable)
 
-# Dataset doctor: D001–D016 over a LeRobotDataset v3.0 root. Also returns the
+# Dataset doctor: D001–D019 over a LeRobotDataset v3.0 root. Also returns the
 # recomputed per-feature stats {dim, mean, std, min, max, bin_occupancy}.
 dr = caliper.data_doctor("data/pick_place")   # paths are taken literally (no ~)
 for f in dr["findings"]:

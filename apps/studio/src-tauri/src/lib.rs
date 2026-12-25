@@ -3683,6 +3683,9 @@ fn read_verdict_file(path: String) -> Result<String, String> {
 #[serde(rename_all = "camelCase")]
 struct DatasetEpisodeRow {
     index: usize,
+    /// The episode's number in the dataset: `index`, unless the dataset was
+    /// filtered and has gaps.
+    number: i64,
     length: u64,
     tasks: Vec<String>,
     /// Free-form tags from the caliper sidecar (`meta/caliper_tags.json`).
@@ -3811,6 +3814,7 @@ fn dataset_summary_impl(root: &Path) -> Result<DatasetSummary, String> {
         .enumerate()
         .map(|(i, m)| DatasetEpisodeRow {
             index: i,
+            number: m.episode_index,
             length: m.length,
             tasks: m.tasks.clone(),
             tags: tags.get(&(i as u64)).cloned().unwrap_or_default(),
@@ -4410,11 +4414,12 @@ fn inside_bundle(path: &Path, resource_dir: Option<&Path>) -> bool {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DataFindingDto {
-    /// Stable check code, `D001`…`D015`.
+    /// Stable check code, `D001`…`D019`.
     code: String,
     /// `"error"` | `"warning"` | `"info"`.
     severity: String,
     feature: Option<String>,
+    /// The episode's row in the table.
     episode: Option<i64>,
     dof: Option<usize>,
     /// Frame inside `episode` the check fired at, when it localizes one
@@ -4436,6 +4441,25 @@ struct DataDoctorDto {
     warnings: usize,
     infos: usize,
     findings: Vec<DataFindingDto>,
+    /// The takes to watch first, furthest out first.
+    review_first: Vec<EpisodeReviewDto>,
+}
+
+/// A take worth watching, and why.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeReviewDto {
+    /// Its row in the table.
+    episode: i64,
+    reasons: Vec<String>,
+    /// Nothing moves in it.
+    motionless: bool,
+}
+
+/// The row of an episode in the table: its place among the dataset's own
+/// (ascending) episode numbers, -1 when there is none.
+fn episode_row(ids: &[i64], episode: i64) -> i64 {
+    ids.binary_search(&episode).map_or(-1, |row| row as i64)
 }
 
 fn dataset_doctor_impl(path: &str) -> Result<DataDoctorDto, String> {
@@ -4444,6 +4468,11 @@ fn dataset_doctor_impl(path: &str) -> Result<DataDoctorDto, String> {
         .map_err(|e| e.to_string())?;
     let count =
         |s: caliper_dataset::Severity| report.findings.iter().filter(|f| f.severity == s).count();
+    // the report names episodes as the dataset does; the panel's table goes by
+    // row, and a filtered dataset has gaps in its numbers
+    let reader = caliper_dataset::DatasetReader::open(&root).map_err(|e| e.to_string())?;
+    let ids: Vec<i64> = reader.episodes().iter().map(|e| e.episode_index).collect();
+    let row = |episode: i64| episode_row(&ids, episode);
     Ok(DataDoctorDto {
         total_episodes: report.total_episodes,
         total_frames: report.total_frames,
@@ -4458,18 +4487,27 @@ fn dataset_doctor_impl(path: &str) -> Result<DataDoctorDto, String> {
                 code: f.code.clone(),
                 severity: f.severity.to_string(),
                 feature: f.feature.clone(),
-                episode: f.episode,
+                episode: f.episode.map(row),
                 dof: f.dof,
                 frame: f.frame,
                 message: f.message.clone(),
                 fix_hint: f.fix_hint.clone(),
             })
             .collect(),
+        review_first: report
+            .review_first
+            .into_iter()
+            .map(|r| EpisodeReviewDto {
+                episode: row(r.episode),
+                reasons: r.reasons,
+                motionless: r.motionless,
+            })
+            .collect(),
     })
 }
 
 /// Pre-training diagnostics over the open LeRobotDataset v3.0 (stable codes
-/// D001–D015): two streaming passes over every episode, so expect seconds —
+/// D001–D019): two streaming passes over every episode, so expect seconds —
 /// not milliseconds — on a large dataset. Deterministic (seeded subsampling).
 #[tauri::command]
 fn dataset_doctor(path: String) -> Result<DataDoctorDto, String> {
@@ -6919,6 +6957,14 @@ mod tests {
     }
 
     /// An unreadable root is an Err (the report is never fabricated).
+    #[test]
+    fn a_finding_points_at_the_row_not_the_number_of_its_episode() {
+        // a dataset filtered down to episodes 0, 2 and 3
+        let ids = [0, 2, 3];
+        assert_eq!([0, 2, 3].map(|e| episode_row(&ids, e)), [0, 1, 2]);
+        assert_eq!(episode_row(&ids, 1), -1);
+    }
+
     #[test]
     fn dataset_doctor_rejects_missing_root() {
         assert!(dataset_doctor_impl("/definitely/not/a/dataset").is_err());

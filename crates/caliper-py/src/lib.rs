@@ -2873,14 +2873,17 @@ fn doctor(
 /// Pre-training diagnostics over the LeRobotDataset v3.0 at `root`: variance
 /// collapse, stale stats, saturated/echo/tiny/contradictory actions, coverage
 /// holes, corridor-shaped data, length/timestamp anomalies, frozen tails,
-/// dead cameras, duplicate episodes (stable codes D001–D015, engineering
-/// default thresholds — a healthy dataset reports zero findings).
+/// dead cameras, duplicate episodes, joints that rest beside their command,
+/// takes that stand out (stable codes D001–D019, engineering default
+/// thresholds — a healthy dataset reports no errors or warnings).
 ///
 /// Returns `{root, total_episodes, total_frames, fps, features, findings,
-/// clean}`; each finding is `{code, severity ("error"|"warning"|"info"),
+/// review_first, clean}`; each finding is `{code, severity ("error"|"warning"|"info"),
 /// feature, episode, dof, frame, message, fix_hint}` (anchors are None when the
 /// finding is dataset-wide), and `features` maps every float32 vector feature
-/// to its recomputed `{dim, mean, std, min, max, bin_occupancy}`. Findings
+/// to its recomputed `{dim, mean, std, min, max, bin_occupancy}`.
+/// `review_first` lists the takes to watch first, furthest out first:
+/// `{episode, score, reasons, motionless}`. Findings
 /// are data, never exceptions; a `ValueError` means the dataset itself could
 /// not be read. Deterministic: repeated runs return the same dict.
 #[pyfunction]
@@ -2919,6 +2922,16 @@ fn data_doctor(py: Python<'_>, root: &str) -> PyResult<Py<PyDict>> {
         findings.append(fd)?;
     }
     d.set_item("findings", findings)?;
+    let first = PyList::empty(py);
+    for r in &rep.review_first {
+        let rd = PyDict::new(py);
+        rd.set_item("episode", r.episode)?;
+        rd.set_item("score", r.score)?;
+        rd.set_item("reasons", r.reasons.clone())?;
+        rd.set_item("motionless", r.motionless)?;
+        first.append(rd)?;
+    }
+    d.set_item("review_first", first)?;
     d.set_item("clean", rep.findings.is_empty())?;
     Ok(d.into())
 }

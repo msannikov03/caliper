@@ -226,7 +226,7 @@ dataset doctor — demo_ds
 ...
 ```
 
-Fifteen checks (`D001`–`D015`) stream the dataset in two passes: per-dof
+Nineteen checks (`D001`–`D019`) stream the dataset in two passes: per-dof
 variance collapse, stale `stats.json` (the silent normalization killer),
 saturated/echoed actions, contradictory demos, coverage holes, frozen tails,
 dead cameras, duplicate episodes. Same contract as every doctor: findings are

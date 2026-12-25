@@ -17,7 +17,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { replayingEpisode, useStore } from "../store";
 import type { DatasetEpisodeSeries, DatasetSummary } from "../store";
 import {
-  doctorSummary,
+  dataReportView,
   findingEpisode,
   findingLocation,
   findingRefs,
@@ -65,24 +65,45 @@ function DataDoctorPanel({ ds }: { ds: DatasetSummary }) {
   const selectEpisode = useStore((s) => s.selectDatasetEpisode);
   const viewFrame = useStore((s) => s.viewFindingFrame);
   if (!dd) return null;
+  const { findings, watch, summary } = dataReportView(dd);
 
   return (
     <div className="data-doctor">
       <div className="dd-head">
         <span className="eyebrow strong">Doctor</span>
-        <span className="dd-sum">{doctorSummary(dd.errors, dd.warnings, dd.infos)}</span>
+        <span className="dd-sum">{summary}</span>
         <button className="dd-close" aria-label="dismiss doctor report" onClick={clear}>
           ×
         </button>
       </div>
       <div className="dd-list">
-        {dd.findings.length === 0 && (
+        {watch.length > 0 && (
+          <div className="dd-watch">
+            <div className="dd-watch-head">
+              Watch {watch.length === 1 ? "this take" : `these ${watch.length} takes`} first
+            </div>
+            {watch.map((w) => (
+              <button
+                className={`dd-watch-row${w.motionless ? " bad" : ""}`}
+                key={w.episode}
+                disabled={w.episode < 0 || w.episode >= ds.episodes.length}
+                onClick={() => void selectEpisode(w.episode)}
+              >
+                <span className="dd-watch-ep">
+                  ep {ds.episodes[w.episode]?.number ?? "?"}
+                </span>
+                <span className="dd-msg">{w.reasons.join("; ")}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        {findings.length === 0 && watch.length === 0 && (
           <div className="data-empty">
             No problems found — {dd.totalEpisodes} episodes / {dd.totalFrames} frames look
             healthy for training.
           </div>
         )}
-        {dd.findings.map((f, i) => {
+        {findings.map((f, i) => {
           const jump = findingEpisode(f, ds.episodes.length);
           const at = findingLocation(f, ds.episodes);
           return (
@@ -177,7 +198,7 @@ function EpisodeTable({
                 className={sel === r.index ? "sel" : ""}
                 onClick={() => onSelect(r.index)}
               >
-                <td className="num">{v.index}</td>
+                <td className="num">{v.number}</td>
                 <td className="num">{v.length}</td>
                 <td className="num">{v.duration}</td>
                 <td className="tasks" title={v.tasks}>

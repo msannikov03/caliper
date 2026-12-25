@@ -201,7 +201,7 @@ def doctor(
 def data_doctor(root: str) -> dict[str, Any]:
     """Pre-training diagnostics over a LeRobotDataset v3.0 at `root`.
 
-    Runs the dataset doctor (stable codes D001-D015: variance collapse,
+    Runs the dataset doctor (stable codes D001-D019: variance collapse,
     stale stats, saturated/echo/tiny/contradictory actions, coverage holes,
     corridor data, length/timestamp anomalies, frozen tails, dead cameras,
     duplicate episodes). Returns `{root, total_episodes, total_frames, fps,

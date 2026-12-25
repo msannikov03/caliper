@@ -12,6 +12,20 @@ not releases); from `0.1.0` on, every release gets a proper entry.
 ## [Unreleased]
 
 ### Added
+- Dataset doctor: **D017**, a joint that comes to rest beside its command by the
+  same amount in every pose. A policy learns that offset as part of the task,
+  the training loss does not show it, and the arm then misses by it (LeRobot
+  issue #3758). Measured only where command and reading both stand still, so
+  the lag of a moving arm does not count, and only when it shows in different
+  poses. The report says how large it is, and that the data cannot say why.
+- Dataset doctor: **D018**, the takes that stand out from the others of their
+  task by length, roughness, standing still or where they end, worst first, as
+  `review_first` in the report and *Watch these first* in Studio; a take in
+  which nothing moves is a warning. On 24 public SO-101 sets (3,123 episodes)
+  it found 16 takes in which the arm never moves.
+- Dataset doctor: **D019**, a joint resting on the end of its travel while the
+  command asks for more: usual when an arm folds to park, a wrong label
+  anywhere else.
 - `caliper-hal` feature `feetech`: a serial bus for Feetech STS3215 servos, the
   SO-101's, built on `rustypot` (the bus layer LeRobot uses), and a virtual
   SO-101: six emulated servos that answer on the wire like real ones, for

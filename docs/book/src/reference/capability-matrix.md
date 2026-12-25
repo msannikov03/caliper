@@ -83,7 +83,7 @@ Faces: [CLI](../faces/cli.md) · [Python](../faces/python.md) ·
 | Dataset replay through a sim backend | `caliper-dataset` + `caliper-hal` | `replay` | ✗ (readers only) | ✗ |
 | Dataset read / browse / plot | `caliper-dataset` | ✗ | `DatasetReaderV3` / `DatasetReader` (incl. images) | Data mode (table, channel plots, thumbnails) |
 | Dataset edit: delete / split / merge / tags | `caliper-dataset::edit` | `data delete` / `data split` / `data merge` / `data tag` | `dataset_delete_episodes` / `dataset_split_episode` / `dataset_merge_episodes` / `dataset_read_tags` / `dataset_write_tags` | Data mode edit bar + tag chips |
-| **Dataset doctor** `D001`–`D016` | [`caliper-dataset::analyze`](../capabilities/doctors.md) | `data doctor` | `data_doctor` | Data mode: Doctor button (episode-jump findings) |
+| **Dataset doctor** `D001`–`D019` | [`caliper-dataset::analyze`](../capabilities/doctors.md) | `data doctor` | `data_doctor` | Data mode: Doctor button (episode-jump findings) |
 | Joint-offset calibration (Gauss-Newton) | [`caliper-calib`](../capabilities/calibration.md) | `calibrate` (incl. `--self-test`) | `calibrate_joint_offsets` | ✗ |
 | lerobot calibration-file export | Python interop | ✗ | `export_lerobot_calibration` | ✗ |
 | robomimic HDF5 export | Python interop | ✗ | `export_robomimic_hdf5` | ✗ |

@@ -7,7 +7,7 @@ pay for them:
 | Doctor | Input | Codes | Catches |
 |---|---|---|---|
 | **Asset doctor** (`caliper-doctor`) | a `.urdf` / `.xacro` file | `A001`–`A017` | CAD-export defects that break loading, physics, or collision coverage |
-| **Dataset doctor** (`caliper-dataset::analyze`) | a LeRobotDataset v3.0 root | `D001`–`D016` | data defects that are invisible at record time and fatal to a trained policy |
+| **Dataset doctor** (`caliper-dataset::analyze`) | a LeRobotDataset v3.0 root | `D001`–`D019` | data defects that are invisible at record time and fatal to a trained policy |
 | **Trajectory lint** (`caliper-kinematics::lint_path` + face-side collision lint) | a sampled trajectory | `T001`–`T009` | limit violations and path-quality hazards before a trajectory runs |
 
 Shared contract, all three:
@@ -205,7 +205,7 @@ ignore it, silently. Nothing is invented: repair with `compute_inertials`
 give it a measured `<inertial>`.
 
 
-## Dataset doctor (`D001`–`D016`)
+## Dataset doctor (`D001`–`D019`)
 
 Pre-training diagnostics over a native LeRobotDataset v3.0. Every check
 targets a failure mode that is **invisible at record time, silent during
@@ -214,7 +214,7 @@ streaming passes (one episode resident at a time), recomputes all statistics
 from the raw bytes, and is fully deterministic (seeded subsampling): a report
 is a pure function of the dataset bytes and the options. The default
 thresholds (`AnalyzeOptions::default`) are tuned so a healthy teleop dataset
-produces **zero findings**.
+produces **no errors or warnings** (an Info may still point at a take to watch).
 
 Checks relating actions to observations key off lerobot's conventional
 feature names `action` and `observation.state`; when either is absent those
@@ -325,6 +325,38 @@ normalization) silently propagates NaN — a single poisoned frame can zero an
 entire training run. The writer now rejects non-finite values at `add_frame`,
 so this fires only on datasets produced elsewhere. Fix: drop or repair the
 poisoned episodes (`delete` via the edit ops).
+
+**D017 — a joint rests beside its command** *(Warning)*. While an arm moves,
+its reading trails its command; once both stand still that lag is gone, and
+what is left is an offset. When every pose a joint rests in shows the same one
+(at least two parts of its travel, three episodes each), it is the arm's own:
+3° or 2 % of the joint's range, whichever is larger, in 80 % of the episodes of
+each pose. A policy learns such an offset as part of the task, the training
+loss never shows it, and it misses by that much on an arm that does not have
+it. The message gives its size at 30 cm from the joint, *if* the numbers are
+angles: a dataset does not say its unit. **The data cannot say
+why**: a leader and follower calibrated differently and a joint sagging under
+load look the same, so the hint is a test to tell them apart, not a diagnosis.
+Grippers are left out (one closed on something rests off its command by
+design), as are channels that are not positions, by their names (`x.vel`,
+`elbow.torque`) and by whether the reading follows the command at all.
+
+**D018 — takes that stand out** *(Info; Warning for a motionless one)*. Every
+take is measured against the others of its task: how long it ran, how rough
+the motion is, how much of it stands still, and how far it ends from where the
+others end. One that lies far outside the usual spread is listed with the
+reason. **Standing out is a reason to watch it, not a verdict**: a rare but
+good demonstration stands out too. A take in which nothing moves from start to
+end is a Warning whatever the others do. The ten furthest out become findings;
+`review_first` in the report (JSON, Python, Studio's *Watch these first* list)
+has them all.
+
+**D019 — commanded past the end of its travel** *(Info)*. The joint rests on
+the end of its travel while the command asks for more, by an amount its other
+poses do not show, in at least a fifth of the episodes. Usual for an arm folded to park, and harmless there; at the end
+the task works at, it means the labels ask for a pose the arm never reaches.
+When the joint rests nowhere else, the message says that this cannot be told
+from an arm that is off everywhere.
 
 
 ## Trajectory lint (`T001`–`T009`)

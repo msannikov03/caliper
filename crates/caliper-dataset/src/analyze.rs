@@ -5,7 +5,7 @@
 //! contradictory demonstrations, echo/lag action labels, coverage holes,
 //! frozen tails, dead cameras, accidental double-records, non-finite
 //! values/timestamps (which every other numeric check compares through
-//! silently).
+//! silently), and joints that come to rest beside their command.
 //!
 //! Entry point: [`analyze`] → [`DataReport`], a serde-serializable list of
 //! [`Finding`]s (stable `D0xx` codes, plain-English messages naming the
@@ -22,7 +22,8 @@
 //!    image-frame diagnostics, and a seeded reservoir subsample of
 //!    (state, action) frames;
 //! 2. per-dof histograms and action-saturation counts, which need the pass-1
-//!    min/max as bin bounds.
+//!    min/max as bin bounds, and the rests and motion measures (D017–D019),
+//!    which need each joint's range.
 //!
 //! All subsampling is driven by a splitmix64 RNG seeded from
 //! [`AnalyzeOptions::seed`], so a report is a pure function of the dataset
@@ -37,8 +38,10 @@
 
 use crate::Error;
 use crate::reader::DatasetReader;
+use crate::review::{self, Channel, EpisodeReview, Kind};
+use crate::settle::{self, Follow, Rest};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -51,6 +54,9 @@ const ACTION_FEATURE: &str = "action";
 const MAX_CORR_DIM: usize = 32;
 /// Cap on emitted cross-episode duplicate-pair findings.
 const MAX_DUP_PAIRS: usize = 8;
+
+/// Cap on emitted D018 findings (the report's `review_first` holds them all).
+const MAX_STANDOUTS: usize = 10;
 
 /// How bad a [`Finding`] is for training.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -123,6 +129,10 @@ pub struct DataReport {
     pub features: BTreeMap<String, FeatureSummary>,
     /// Sorted most-severe first, then by code / feature / episode / dof.
     pub findings: Vec<Finding>,
+    /// The episodes that stand out from the others of their task, furthest out
+    /// first: where to start looking when there are too many to watch.
+    #[serde(default)]
+    pub review_first: Vec<EpisodeReview>,
 }
 
 impl DataReport {
@@ -205,6 +215,25 @@ pub struct AnalyzeOptions {
     /// D014: total start→end brightness drift (on the [0, 1] scale) above
     /// which an episode's camera stream is flagged.
     pub brightness_drift: f64,
+    /// D017/D019: how long command and reading must both stand still before a
+    /// frame counts as at rest, seconds.
+    pub settle_seconds: f64,
+    /// D017/D019: an offset at rest below this fraction of the joint's range
+    /// is ordinary.
+    pub settle_offset_frac: f64,
+    /// D017/D019: and below this many degrees (or normalized units; data in radians
+    /// is recognized and the limit converted).
+    pub settle_offset_deg: f64,
+    /// D017: fraction of the episodes resting in a part of the joint's travel
+    /// that must be off the same way there.
+    pub settle_same_way: f64,
+    /// D017/D019: episodes with a rest needed before anything is said.
+    pub settle_min_episodes: usize,
+    /// D018: robust (MAD-based) z-score above which an episode stands out
+    /// within its task.
+    pub standout_z: f64,
+    /// D018: episodes of one task needed before they are compared.
+    pub standout_min_episodes: usize,
     /// Seed for the deterministic reservoir subsample.
     pub seed: u64,
 }
@@ -230,6 +259,13 @@ impl Default for AnalyzeOptions {
             frozen_tail_frames: 5,
             dup_frame_frac: 0.25,
             brightness_drift: 0.25,
+            settle_seconds: 0.2,
+            settle_offset_frac: 0.02,
+            settle_offset_deg: 3.0,
+            settle_same_way: 0.8,
+            settle_min_episodes: 5,
+            standout_z: 5.0,
+            standout_min_episodes: 8,
             seed: 0xCA11_9E12,
         }
     }
@@ -256,6 +292,11 @@ struct Welford {
     m2: f64,
     min: f64,
     max: f64,
+}
+
+/// A gripper, by its name.
+fn is_gripper(name: &str) -> bool {
+    name.to_lowercase().contains("gripper")
 }
 
 impl Welford {
@@ -288,6 +329,11 @@ impl Welford {
         } else {
             (self.m2 / self.n as f64).sqrt()
         }
+    }
+
+    /// The largest absolute value.
+    fn largest(&self) -> f64 {
+        self.min.abs().max(self.max.abs())
     }
 
     fn range(&self) -> f64 {
@@ -384,6 +430,13 @@ struct Analyzer<'a> {
     histograms: BTreeMap<String, Vec<HistDof>>,
     /// Action-dof saturation counts (pass 2): (at_min, at_max).
     action_saturation: Vec<(u64, u64)>,
+    /// Per joint: where it came to rest (pass 2).
+    rests: Vec<Vec<Rest>>,
+    /// Per joint: does the reading follow the command (pass 2).
+    follow: Vec<Follow>,
+    /// Per episode: its motion in numbers (pass 2).
+    motions: Vec<review::Motion>,
+    review_first: Vec<EpisodeReview>,
     has_state: bool,
     has_action: bool,
 }
@@ -448,6 +501,10 @@ impl<'a> Analyzer<'a> {
             rng: SplitMix(opts.seed),
             histograms: BTreeMap::new(),
             action_saturation: Vec::new(),
+            rests: Vec::new(),
+            follow: Vec::new(),
+            motions: Vec::new(),
+            review_first: Vec::new(),
             has_state,
             has_action,
         })
@@ -833,6 +890,7 @@ impl<'a> Analyzer<'a> {
         }
         for idx in 0..self.reader.total_episodes() {
             let ep = self.reader.read_episode(idx)?;
+            self.measure_motion(idx, &ep);
             for (name, acc) in &self.feats {
                 let hist = self.histograms.get_mut(name).expect("pre-inserted");
                 let rows = ep.features.get(name).ok_or_else(|| {
@@ -867,6 +925,79 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
+    /// The joints whose command and reading can be compared: both features
+    /// there, the same size, and the same names where both have names.
+    fn paired(&self) -> bool {
+        self.has_state && self.has_action && {
+            let (s, a) = (&self.feats[STATE_FEATURE], &self.feats[ACTION_FEATURE]);
+            s.dim == a.dim && (s.names.is_empty() || a.names.is_empty() || s.names == a.names)
+        }
+    }
+
+    /// Whether an arm's joints are in radians, not degrees: judged over all of
+    /// them, and not over its grippers, which are often in percent beside
+    /// joints in radians.
+    fn in_radians(acc: &FeatAcc) -> bool {
+        review::small_units(acc.dims.iter().enumerate().filter_map(|(j, w)| {
+            let name = acc.names.get(j).map_or("", String::as_str);
+            (Kind::of(name) == Kind::Position && !is_gripper(name)).then(|| w.largest())
+        }))
+    }
+
+    /// The channels of one feature, by name and range.
+    fn channels(acc: &FeatAcc) -> Vec<Channel> {
+        let radians = Self::in_radians(acc);
+        acc.dims
+            .iter()
+            .enumerate()
+            .map(|(j, w)| {
+                let name = acc.names.get(j).map_or("", String::as_str);
+                let kind = Kind::of(name);
+                let small = if kind == Kind::Position && !is_gripper(name) {
+                    radians
+                } else {
+                    review::small_units(std::iter::once(w.largest()))
+                };
+                Channel::new(kind, w.range(), small)
+            })
+            .collect()
+    }
+
+    /// D017–D019, per episode: where it rests, and its motion in numbers.
+    fn measure_motion(&mut self, idx: usize, ep: &crate::EpisodeData) {
+        let fps = f64::from(self.reader.fps());
+        if self.paired() {
+            let (s, a) = (&ep.features[STATE_FEATURE], &ep.features[ACTION_FEATURE]);
+            let channels = Self::channels(&self.feats[ACTION_FEATURE]);
+            let window = ((self.opts.settle_seconds * fps).round() as usize).max(3);
+            self.rests.resize(channels.len(), Vec::new());
+            self.follow.resize(channels.len(), Follow::default());
+            for (j, c) in channels.iter().enumerate() {
+                // half a percent of its range, but never less than its flicker
+                let tol = (0.005 * c.range).max(c.noise);
+                self.rests[j].extend(settle::rests(idx, a, s, j, tol, window));
+                for (s, a) in s.iter().zip(a) {
+                    self.follow[j].push(f64::from(a[j]), f64::from(s[j]));
+                }
+            }
+        }
+        let name = if self.has_state {
+            STATE_FEATURE
+        } else if self.has_action {
+            ACTION_FEATURE
+        } else {
+            return;
+        };
+        self.motions.extend(review::motion(
+            ep.episode_index,
+            ep.tasks.join(" / "),
+            &ep.features[name],
+            &Self::channels(&self.feats[name]),
+            self.has_state,
+            fps,
+        ));
+    }
+
     // ---- post-pass evaluation ----
 
     fn evaluate(&mut self) -> Result<(), Error> {
@@ -878,6 +1009,8 @@ impl<'a> Analyzer<'a> {
         self.eval_coverage();
         self.eval_corridor();
         self.eval_length_outliers();
+        self.eval_settled_offset();
+        self.eval_standouts();
         self.eval_duplicates()?;
         Ok(())
     }
@@ -1403,6 +1536,178 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// D017/D019 — a joint that comes to rest beside its command: in every
+    /// pose (the arm's own offset), or on the end of its travel (commanded
+    /// past its stop).
+    fn eval_settled_offset(&mut self) {
+        if self.rests.is_empty() {
+            return;
+        }
+        let mut found = Vec::new();
+        let (state, action) = (&self.feats[STATE_FEATURE], &self.feats[ACTION_FEATURE]);
+        let radians = Self::in_radians(state);
+        for (j, rests) in self.rests.iter().enumerate() {
+            let (s, a) = (state, action);
+            let named = if a.names.is_empty() { s } else { a };
+            let label = Self::dof_label(named, j);
+            let n = rests
+                .iter()
+                .map(|r| r.episode)
+                .collect::<BTreeSet<_>>()
+                .len();
+            // a gripper closed on something rests off its command by design,
+            // and only a position has an offset
+            if n < self.opts.settle_min_episodes.max(1)
+                || is_gripper(&label)
+                || named
+                    .names
+                    .get(j)
+                    .is_some_and(|n| Kind::of(n) != Kind::Position)
+                || self.follow[j].r() < 0.9
+            {
+                continue;
+            }
+            let (s, a) = (&s.dims[j], &a.dims[j]);
+            let largest = s.largest().max(a.largest());
+            let floor = if radians {
+                self.opts.settle_offset_deg.to_radians()
+            } else {
+                self.opts.settle_offset_deg
+            };
+            let size = |by: f64| {
+                if radians {
+                    format!("{:.3}", by.abs())
+                } else {
+                    format!("{:.1}", by.abs())
+                }
+            };
+            let said = settle::judge(
+                rests,
+                s.min,
+                s.max,
+                floor.max(self.opts.settle_offset_frac * a.range()),
+                self.opts.settle_same_way,
+            );
+            let mut push = |code: &str, severity, message, fix_hint: &str| {
+                found.push(Finding {
+                    code: code.into(),
+                    severity,
+                    feature: Some(STATE_FEATURE.into()),
+                    episode: None,
+                    dof: Some(j),
+                    frame: None,
+                    message,
+                    fix_hint: fix_hint.into(),
+                });
+            };
+            if let Some(o) = said.offset {
+                let side = if o.by > 0.0 { "above" } else { "below" };
+                // the numbers do not say their unit (LeRobot also writes
+                // -100..100), so what it comes to at the fingertip is an "if";
+                // beyond a turn they are no angle at all
+                let reach = if largest > 400.0 {
+                    String::new()
+                } else {
+                    let (unit, turn) = if radians {
+                        ("radians", o.by.abs())
+                    } else {
+                        ("degrees", o.by.abs().to_radians())
+                    };
+                    format!(
+                        "; if these are {unit}, about {:.0} mm at 30 cm from the joint",
+                        turn * 300.0
+                    )
+                };
+                push(
+                    "D017",
+                    Severity::Warning,
+                    format!(
+                        "{label}: at rest the arm reads about {} {side} its command, in every \
+                         pose it rests in and in {} of {n} episodes{reach} — a policy learns this \
+                         offset as part of the task and can miss by it on an arm that does not \
+                         have it",
+                        size(o.by),
+                        o.episodes,
+                    ),
+                    "the data cannot say why: a leader and follower calibrated differently, or a \
+                     joint sagging under load, both look like this. Put both arms in one marked \
+                     pose and compare their readings; recalibrate the one that is off, or check \
+                     the joint's load and gains if they agree",
+                );
+            }
+            // (now and then an arm brushes its stop: only a habit is worth a line)
+            if let Some(p) = said.past_stop.filter(|p| p.episodes * 5 >= n) {
+                push(
+                    "D019",
+                    Severity::Info,
+                    format!(
+                        "{label}: rests on the end of its travel while the command goes {} \
+                         further, in {} of {n} episodes — these labels ask for a pose the arm \
+                         does not reach, and the motor may be pushing against its stop{}",
+                        size(p.by),
+                        p.episodes,
+                        if said.elsewhere {
+                            ""
+                        } else {
+                            ". It rests nowhere else, so an arm that reads off everywhere would \
+                             look the same"
+                        }
+                    ),
+                    if said.elsewhere {
+                        "usual for an arm folded to park: harmless if it is only the start and \
+                         end pose. If the task works at this end, compare the two arms' ranges \
+                         and recalibrate"
+                    } else {
+                        "usual for an arm folded to park. To rule out an arm that is off, hold \
+                         both arms in one marked pose away from the stop and compare their \
+                         readings"
+                    },
+                );
+            }
+        }
+        self.findings.extend(found);
+    }
+
+    /// D018 — episodes whose motion stands out from their task's others.
+    fn eval_standouts(&mut self) {
+        self.review_first = review::review(
+            &self.motions,
+            review::Limits {
+                z: self.opts.standout_z,
+                min_episodes: self.opts.standout_min_episodes,
+            },
+        );
+        for r in self.review_first.iter().take(MAX_STANDOUTS) {
+            self.findings.push(Finding {
+                code: "D018".into(),
+                severity: if r.motionless {
+                    Severity::Warning
+                } else {
+                    Severity::Info
+                },
+                feature: None,
+                episode: Some(r.episode),
+                dof: None,
+                frame: None,
+                message: if r.motionless {
+                    format!(
+                        "episode {}: nothing moves in it from start to end — it teaches the \
+                         policy to stand still",
+                        r.episode
+                    )
+                } else {
+                    format!(
+                        "episode {} stands out from the other takes of its task: {}",
+                        r.episode,
+                        r.reasons.join("; ")
+                    )
+                },
+                fix_hint: "watch it: delete it if it went wrong, keep it if it is only unusual"
+                    .into(),
+            });
+        }
+    }
+
     /// D015 — cross-episode duplicates: identical state sequences.
     fn eval_duplicates(&mut self) -> Result<(), Error> {
         // No vector features (image-only dataset): the signature covers only
@@ -1549,6 +1854,7 @@ impl<'a> Analyzer<'a> {
             fps: self.reader.fps(),
             features,
             findings: self.findings,
+            review_first: self.review_first,
         }
     }
 }

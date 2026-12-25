@@ -48,6 +48,7 @@ describe("episodes — pure helpers", () => {
   it("rowView pre-formats duration and joins tasks", () => {
     const v = rowView({
       index: 3,
+      number: 5,
       length: 120,
       durationS: 4,
       tasks: ["reach", "hold"],
@@ -55,6 +56,7 @@ describe("episodes — pure helpers", () => {
     });
     expect(v).toEqual({
       index: 3,
+      number: 5,
       length: 120,
       duration: "4.0s",
       tasks: "reach · hold",

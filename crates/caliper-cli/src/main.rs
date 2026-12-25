@@ -463,7 +463,7 @@ enum DataCmd {
     /// Pre-training diagnostics over a LeRobotDataset v3.0: variance
     /// collapse, stale stats, saturated/echo/tiny/contradictory actions,
     /// coverage holes, corridor data, length/timestamp anomalies, frozen
-    /// tails, dead cameras, duplicate episodes (stable codes D001–D015).
+    /// tails, dead cameras, duplicate episodes (stable codes D001–D019).
     /// Findings never change the exit code; an unreadable dataset errors out.
     Doctor {
         /// Dataset root directory (the one containing meta/ and data/).

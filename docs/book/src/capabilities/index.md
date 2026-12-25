@@ -20,7 +20,7 @@ trust map is collected in the [verification chapter](../verification.md).
   computed-torque control loop, the safety monitor, teleop, dataset record.
 - [Calibration](./calibration.md) — joint-offset (zero) calibration.
 - [Doctors & trajectory lint](./doctors.md) — the asset doctor
-  (`A001`–`A014`, with mechanical repair), the dataset doctor (`D001`–`D015`),
+  (`A001`–`A014`, with mechanical repair), the dataset doctor (`D001`–`D019`),
   and the trajectory lint (`T001`–`T009`).
 - [Studio dataflow graph](./studio-graph.md) — the Phase-8 serde IR and
   deterministic executor.

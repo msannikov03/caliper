@@ -63,7 +63,7 @@ and hopes for the best*. Caliper replaces hope with reports:
   dropped, meshes that don't resolve, limits that can't move: diagnosed in one
   pass, mechanically repaired into a *copy* on request. Runs automatically on
   every Studio load.
-- **Dataset doctor** (`caliper data doctor`, `D001`–`D016`) — variance
+- **Dataset doctor** (`caliper data doctor`, `D001`–`D019`) — variance
   collapse, stale normalization stats, contradictory demos, dead cameras —
   caught *before* the GPU bill, not after.
 - **Trajectory lint** (`caliper report`, `T001`–`T009`) — limit violations,

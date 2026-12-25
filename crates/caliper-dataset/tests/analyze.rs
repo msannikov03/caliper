@@ -882,3 +882,293 @@ fn one_nan_frame_does_not_hide_the_echo_finding() {
     assert!(has_code(&r, "D016"), "{}", r.render_text());
     assert!(has_code(&r, "D004"), "{}", r.render_text());
 }
+
+// ---- D017 / D018 ----
+
+/// How the takes of [`reach_dataset`] go wrong.
+#[derive(Clone, Copy, Default)]
+struct Wrong {
+    /// Added to joint 2's reading, in the episodes below `offset_eps`.
+    offset: f64,
+    offset_eps: usize,
+    /// The gripper stops this far short of its command.
+    grip: f64,
+    /// Command deltas instead of positions, and joint 2 always well above 0.
+    deltas: bool,
+    /// This episode shakes.
+    shaky: Option<usize>,
+    /// This episode holds no motion.
+    dead: Option<usize>,
+    /// Joint 2's command goes this far past where the arm stops, folded, in
+    /// the episodes below `past_eps`.
+    past: f64,
+    past_eps: usize,
+}
+
+/// Teleop-style takes in degrees: a smooth reach and back with rests, the
+/// reading trailing the command by three frames.
+fn reach_dataset(dir: &Path, unit: f64, wrong: Wrong) -> PathBuf {
+    let names = || {
+        Some(vec![
+            "shoulder_pan.pos".to_string(),
+            "shoulder_lift.pos".into(),
+            "gripper.pos".into(),
+        ])
+    };
+    let spec = DatasetSpec::new(
+        30,
+        "so101_follower",
+        vec![
+            FeatureSpec::vector("observation.state", 3, names()),
+            FeatureSpec::vector("action", 3, names()),
+        ],
+    );
+    let in_unit = |[pan, lift, grip]: [f64; 3]| [pan * unit, lift * unit, grip];
+    let mut w = DatasetWriter::create(dir, spec).unwrap();
+    let mut seed = 5;
+    for ep in 0..18usize {
+        let n = 120 + 2 * ep;
+        let low = if wrong.deltas { 20.0 } else { -40.0 };
+        let (pan, lift) = (60.0 + 6.0 * noise(&mut seed), 80.0 + 6.0 * noise(&mut seed));
+        // half way, a rest, all the way, a rest, back, a rest
+        let u = |k: usize| -> f64 {
+            let t = k as f64 / n as f64;
+            let ease = |x: f64| {
+                let x = x.clamp(0.0, 1.0);
+                x * x * (3.0 - 2.0 * x)
+            };
+            0.5 * ease((t - 0.05) / 0.2) + 0.5 * ease((t - 0.38) / 0.2) - ease((t - 0.7) / 0.2)
+        };
+        for k in 0..n {
+            let shake = match wrong.shaky {
+                Some(e) if e == ep && k % 2 == 0 => 1.5,
+                _ => 0.0,
+            };
+            let at = |k: usize| [pan * u(k) + shake, lift * u(k) + low, 30.0 * u(k)];
+            let mut state = at(k.saturating_sub(3));
+            if wrong.dead == Some(ep) {
+                state = at(0);
+            }
+            if ep < wrong.offset_eps {
+                state[1] += wrong.offset;
+            }
+            state[2] -= wrong.grip;
+            let mut action = at(k);
+            if wrong.dead == Some(ep) {
+                action = at(0);
+            }
+            // folded (joint 2 at its low end): the command goes on
+            if u(k) == 0.0 && ep < wrong.past_eps {
+                action[1] -= wrong.past;
+            }
+            if wrong.deltas {
+                let before = at(k.saturating_sub(1));
+                for j in 0..3 {
+                    action[j] -= before[j];
+                }
+            }
+            w.add_frame(&[
+                ("observation.state", &in_unit(state)),
+                ("action", &in_unit(action)),
+            ])
+            .unwrap();
+        }
+        w.save_episode("pick").unwrap();
+    }
+    w.finalize().unwrap()
+}
+
+fn codes(r: &DataReport, code: &str) -> Vec<(Option<usize>, String)> {
+    r.findings
+        .iter()
+        .filter(|f| f.code == code)
+        .map(|f| (f.dof, f.message.clone()))
+        .collect()
+}
+
+#[test]
+fn d017_flags_a_joint_that_rests_beside_its_command() {
+    let wrong = Wrong {
+        offset: -6.2,
+        offset_eps: 18,
+        ..Wrong::default()
+    };
+    let r = run(&reach_dataset(&tmpdir("d017"), 1.0, wrong));
+    let d = codes(&r, "D017");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].0, Some(1));
+    for part in [
+        "'shoulder_lift.pos'",
+        "reads about 6.2 below its command, in every pose",
+        "in 18 of 18 episodes",
+        "if these are degrees, about 32 mm at 30 cm",
+    ] {
+        assert!(d[0].1.contains(part), "{part}: {}", d[0].1);
+    }
+    // the same arm in radians, its gripper in percent: the limit is converted,
+    // not 57 times too wide
+    let r = run(&reach_dataset(
+        &tmpdir("d017_rad"),
+        1f64.to_radians(),
+        wrong,
+    ));
+    let d = codes(&r, "D017");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].1.contains("reads about 0.108 below"), "{}", d[0].1);
+}
+
+#[test]
+fn d017_says_nothing_of_a_lag_a_grip_a_small_or_an_inconsistent_offset() {
+    let none = |tag: &str, unit: f64, wrong: Wrong| {
+        let r = run(&reach_dataset(&tmpdir(tag), unit, wrong));
+        assert_eq!(codes(&r, "D017"), vec![], "{tag}");
+    };
+    // only the lag of the motion
+    none("d017_lag", 1.0, Wrong::default());
+    // the gripper closed on something: meant to rest off its command
+    let grip = Wrong {
+        grip: 12.0,
+        ..Wrong::default()
+    };
+    none("d017_grip", 1.0, grip);
+    // an ordinary arm's degree, in either unit
+    let small = Wrong {
+        offset: 1.5,
+        offset_eps: 18,
+        ..Wrong::default()
+    };
+    none("d017_small", 1.0, small);
+    none("d017_small_rad", 1f64.to_radians(), small);
+    // some episodes only: not a property of the arm
+    let some = Wrong {
+        offset: 8.0,
+        offset_eps: 12,
+        ..Wrong::default()
+    };
+    none("d017_some", 1.0, some);
+    // commands that are not positions have no offset to speak of
+    let deltas = Wrong {
+        deltas: true,
+        offset: 8.0,
+        offset_eps: 18,
+        ..Wrong::default()
+    };
+    none("d017_deltas", 1.0, deltas);
+}
+
+/// Two arms and a base: 12 takes of rests at three poses. The right shoulder
+/// reads `off` above its command; the left arm and both grippers never rest;
+/// the base holds a speed it does not quite reach.
+fn two_arms_on_a_base(dir: &Path, off: f64) -> PathBuf {
+    let names: Vec<String> = [
+        "left_shoulder.pos",
+        "left_gripper.pos",
+        "right_shoulder.pos",
+        "right_gripper.pos",
+        "theta.vel",
+    ]
+    .map(String::from)
+    .to_vec();
+    let feat = |n: &str| FeatureSpec::vector(n, 5, Some(names.clone()));
+    let spec = DatasetSpec::new(30, "bi", vec![feat("observation.state"), feat("action")]);
+    let mut w = DatasetWriter::create(dir, spec).unwrap();
+    for ep in 0..12usize {
+        for k in 0..90usize {
+            let pose = [0.2, 0.8, 1.4][k / 30];
+            let sway = (k as f64 * 0.2 + ep as f64).sin();
+            let turn = [20.0, 40.0, 60.0][k / 30];
+            let flick = if k % 2 == 0 { 0.3 } else { 0.0 };
+            let action = [sway, 50.0 + 40.0 * sway, pose, 30.0, turn];
+            let state = [
+                sway,
+                50.0 + 40.0 * sway,
+                pose + off,
+                30.0 + flick,
+                0.8 * turn,
+            ];
+            w.add_frame(&[("observation.state", &state), ("action", &action)])
+                .unwrap();
+        }
+        w.save_episode("carry").unwrap();
+    }
+    w.finalize().unwrap()
+}
+
+#[test]
+fn d017_judges_each_joint_by_itself_and_only_positions() {
+    // 0.12 rad on one shoulder, beside grippers in percent, a second arm that
+    // never stops and a base whose speed is 20 % off by nature
+    let r = run(&two_arms_on_a_base(&tmpdir("d017_two"), 0.12));
+    let d = codes(&r, "D017");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].0, Some(2));
+    assert!(d[0].1.contains("if these are radians"), "{}", d[0].1);
+    let r = run(&two_arms_on_a_base(&tmpdir("d017_two_ok"), 0.0));
+    assert_eq!(codes(&r, "D017"), vec![]);
+    assert_eq!(codes(&r, "D019"), vec![]);
+}
+
+#[test]
+fn d019_an_arm_folded_past_its_stop_is_not_a_calibration_fault() {
+    let wrong = |past_eps| Wrong {
+        past: 6.4,
+        past_eps,
+        ..Wrong::default()
+    };
+    let r = run(&reach_dataset(&tmpdir("d019"), 1.0, wrong(18)));
+    assert_eq!(codes(&r, "D017"), vec![]);
+    let d = codes(&r, "D019");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].0, Some(1));
+    assert!(
+        d[0].1
+            .contains("the command goes 6.4 further, in 18 of 18 episodes"),
+        "{}",
+        d[0].1
+    );
+    // it rests in its working pose too, where it is not off
+    assert!(!d[0].1.contains("nowhere else"), "{}", d[0].1);
+    // never, and in 3 of 18: no habit
+    for (tag, eps) in [("d019_clean", 0), ("d019_some", 3)] {
+        let r = run(&reach_dataset(&tmpdir(tag), 1.0, wrong(eps)));
+        assert_eq!(codes(&r, "D019"), vec![], "{tag}");
+    }
+}
+
+#[test]
+fn d018_warns_of_a_take_in_which_nothing_moves() {
+    let wrong = Wrong {
+        dead: Some(4),
+        ..Wrong::default()
+    };
+    let r = run(&reach_dataset(&tmpdir("d018_dead"), 1.0, wrong));
+    let f: Vec<_> = r.findings.iter().filter(|f| f.code == "D018").collect();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!((f[0].episode, f[0].severity), (Some(4), Severity::Warning));
+    assert!(f[0].message.contains("nothing moves in it"));
+    assert!(r.review_first[0].motionless);
+}
+
+#[test]
+fn d018_names_the_take_to_watch_first() {
+    let clean = run(&reach_dataset(&tmpdir("d018_clean"), 1.0, Wrong::default()));
+    assert_eq!(clean.review_first, vec![]);
+    assert_eq!(codes(&clean, "D018"), vec![]);
+
+    let wrong = Wrong {
+        shaky: Some(7),
+        ..Wrong::default()
+    };
+    let r = run(&reach_dataset(&tmpdir("d018"), 1.0, wrong));
+    assert_eq!(r.review_first.len(), 1, "{:?}", r.review_first);
+    assert_eq!(r.review_first[0].episode, 7);
+    assert!(r.review_first[0].reasons[0].starts_with("jerky"));
+    let d = codes(&r, "D018");
+    assert_eq!(d.len(), 1);
+    assert!(d[0].1.contains("episode 7 stands out"), "{}", d[0].1);
+    // a report written before `review_first` still reads
+    let mut old: serde_json::Value = serde_json::to_value(&r).unwrap();
+    old.as_object_mut().unwrap().remove("review_first");
+    let back: DataReport = serde_json::from_value(old).unwrap();
+    assert_eq!(back.review_first, vec![]);
+}

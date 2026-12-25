@@ -241,6 +241,8 @@ export interface DatasetFeature {
 /** One episode row of the dataset table. */
 export interface DatasetEpisodeRow {
   index: number;
+  /** the episode's number in the dataset: `index`, unless it has gaps */
+  number: number;
   length: number;
   tasks: string[];
   /** free-form tags from the caliper sidecar (meta/caliper_tags.json) */

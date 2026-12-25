@@ -91,6 +91,34 @@ describe("RecordCard", () => {
     expect(host.textContent).toBe("");
   });
 
+  it("open while the arm was gone, it turns the ticked cameras on again once it is back", () => {
+    const feed = { id: "usb-1", name: "front", format, seq: 1, error: null };
+    S.recPicks = [{ id: "usb-1", name: "front", format }];
+    S.recStatus = { cameras: [feed], dataset: null };
+    draw();
+    press(button("record demonstrations"));
+    expect(S.recLook).toHaveBeenCalledOnce();
+    Object.assign(S, { hw: null, recStatus: { cameras: [], dataset: null } });
+    draw();
+    // the dataset of the session before is closed first
+    Object.assign(S, {
+      hw: { sessionId: 2, link: "arm", port: "/dev/ttyACM0" },
+      recStatus: { cameras: [], dataset: dataset() },
+    });
+    draw();
+    expect(S.recLook).toHaveBeenCalledOnce();
+    S.recStatus = { cameras: [], dataset: null };
+    draw();
+    expect(S.recLook).toHaveBeenCalledTimes(2);
+    // on already: left alone
+    Object.assign(S, {
+      hw: { sessionId: 3, link: "arm", port: "/dev/ttyACM0" },
+      recStatus: { cameras: [feed], dataset: null },
+    });
+    draw();
+    expect(S.recLook).toHaveBeenCalledTimes(2);
+  });
+
   it("looks for cameras when it is opened, not before, and shows why it cannot begin", () => {
     draw();
     expect(S.recLook).not.toHaveBeenCalled();

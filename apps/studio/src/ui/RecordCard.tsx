@@ -160,7 +160,16 @@ function SetUp() {
   const busy = useStore((s) => s.recBusy);
   const choose = useStore((s) => s.recChoose);
   const open = useStore((s) => s.recOpen);
+  // (one left by the session before is closed first)
+  const left = useStore((s) => s.recStatus.dataset !== null);
   const why = openBlocker({ arm: hw?.link === "arm", root, picks, feeds });
+  // the cameras ticked are on whenever this is shown: also once an arm that had gone,
+  // which lets go of them, is back
+  useEffect(() => {
+    const s = useStore.getState();
+    const dark = s.recPicks.some((p) => !s.recStatus.cameras.some((c) => c.id === p.id));
+    if (dark && !left) void s.recLook();
+  }, [hw?.sessionId, left]);
   return (
     <>
       <Cameras />

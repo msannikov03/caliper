@@ -32,8 +32,11 @@
 //!   off it in between (a jog, a hand while limp, a latch) means planning again.
 //! - Following a leader arm ([`crate::follow`]) is a hold too, and no other press
 //!   replaces it: they are refused until it ends. A joint that moves fast lags
-//!   more while healthy, so its limit grows with what its goal just moved; the
-//!   gripper, which closes on things, is not watched.
+//!   more while healthy, so its limit counts from anywhere its goals have been in
+//!   the last [`LAG_S`](crate::follow::LAG_S).
+//! - The gripper closes on things ([`crate::grip`]), whatever closes it: its goal
+//!   stays within the grip of where it is, and it may be that much further open
+//!   than any joint may lag. Opening, it is watched as every joint is.
 
 use crate::follow::{Follow, FollowState, Lead, Trail};
 use crate::grip::{Grip, Hand};

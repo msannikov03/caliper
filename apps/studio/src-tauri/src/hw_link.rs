@@ -1251,7 +1251,10 @@ impl LinkState {
                     serde_json::json!({ "by": if g.jog.running() { "plan" } else { "jog" } })
                 }
                 Source::Leader => serde_json::json!({ "by": "leader" }),
-                Source::Policy => self.policy.as_ref().map_or_else(Default::default, |p| p.who()),
+                Source::Policy => self
+                    .policy
+                    .as_ref()
+                    .map_or_else(Default::default, |p| p.who()),
             });
         }
         match b.command_limited(&safe, asked.as_ref().unwrap_or(&goal)) {
@@ -2782,16 +2785,14 @@ mod tests {
         let Link::Arm(b) = l.link() else {
             unreachable!()
         };
-        let tap = Some(Tap(
-            recorder.arm(),
-            crate::rec::calibration_of(b).unwrap(),
-        ));
+        let tap = Some(Tap(recorder.arm(), crate::rec::calibration_of(b).unwrap()));
         ok(&mut l, HwRequest::Record { tap });
         // (the recorder's clock is the real one)
         let mut hold = |l: &mut LinkState, who: u64, leader: bool| {
             let here = units(l);
             for k in 0..60 {
                 feed.put(heard(), leads(here));
+                tick(l, 1);
                 if k % 10 == 0 {
                     let pressed = if leader {
                         follow(l, who)
@@ -2800,7 +2801,6 @@ mod tests {
                     };
                     pressed.unwrap();
                 }
-                tick(l, 1);
                 asker.turn();
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
@@ -2815,7 +2815,10 @@ mod tests {
         let said = caliper_record::drivers::read(&root.join("set")).unwrap();
         let said: Vec<_> = said[0].drivers.iter().collect();
         assert_eq!(said.len(), 2, "{said:?}");
-        assert_eq!((said[0].row, &said[0].driver["fingerprint"]), (0, &"ab12".into()));
+        assert_eq!(
+            (said[0].row, &said[0].driver["fingerprint"]),
+            (0, &"ab12".into())
+        );
         assert_eq!(said[1].driver, serde_json::json!({ "by": "leader" }));
         // (half of about a second)
         assert!((8..25).contains(&said[1].row), "{said:?}");

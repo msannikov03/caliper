@@ -7,7 +7,6 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../store";
-import { baseName } from "../commands";
 import {
   FLOOR,
   FPS,

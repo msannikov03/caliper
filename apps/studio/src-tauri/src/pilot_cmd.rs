@@ -197,12 +197,10 @@ fn name_of(dir: &Path) -> String {
     if let Some(hub) = parts.iter().rev().find_map(|p| p.strip_prefix("models--")) {
         return hub.replace("--", "/");
     }
-    let mut parts = &parts[..];
-    if let [rest @ .., last] = parts
-        && last == "pretrained_model"
-    {
-        parts = rest;
-    }
+    let parts = match &parts[..] {
+        [rest @ .., last] if last == "pretrained_model" => rest,
+        all => all,
+    };
     match parts {
         [.., run, at, step] if at == "checkpoints" => format!("{run}/{step}"),
         [.., last] => last.to_string(),

@@ -107,6 +107,9 @@ describe("what tries can say", () => {
     expect(p(2, 6, 0, 19)).toBeCloseTo(0.16293, 4);
     expect(p(11, 20, 18, 20)).toBeCloseTo(0.03848, 4);
     expect(p(10, 10, 6, 10)).toBeCloseTo(0.11532, 4);
+    // the top of this one is between two of the rates tried first
+    expect(p(1, 1, 24, 342)).toBeGreaterThan(0.05);
+    expect(p(1, 1, 24, 342)).toBeCloseTo(0.0500009, 6);
     expect(p(9, 10, 9, 10)).toBe(1);
     expect(p(3, 6, 5, 10)).toBe(1);
     expect(p(150, 300, 200, 300)).toBeLessThan(0.001);

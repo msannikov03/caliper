@@ -807,6 +807,8 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     render();
     expect(note()).toBe(`${off}, or plan to its start`);
     expect(planTo()).toBeDefined();
+    // Run is the last of the row: it does not move when the others go
+    expect(host.querySelector(".run-head")!.lastElementChild!.textContent).toBe("Run");
   });
 
   it("the way to a start says where it leads, and goes back without moving", () => {

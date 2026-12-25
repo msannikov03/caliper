@@ -126,6 +126,12 @@ describe("counting", () => {
     arm(3, 0.6);
     arm(3, 0.7);
     expect(tries()[0].with.speeds).toEqual([30, 60]);
+    // held so shortly that no state said it ran
+    speedDeg = 20;
+    arm(3, 0.7, { running: false });
+    expect(tries()[0].with.speeds).toHaveLength(2);
+    arm(3, 0.8, { running: false });
+    expect(tries()[0].with.speeds).toEqual([30, 60, 20]);
   });
 
   it("ends a try whose plan was put away, and counts no way to a start", async () => {
@@ -135,11 +141,19 @@ describe("counting", () => {
     S.traj = null;
     arm(3, 0.5, { running: false });
     expect(tries()[0].end).toContain("left before it was done");
+    // the next one could not be made: the one before is not gone on with either
+    S.traj = traj as never;
+    S.hwRunPlan = { ...S.hwRunPlan!, id: 6 };
+    arm(6, 0.5, { running: false });
+    expect(tries()[1].end).toBeNull();
+    S.hwRunPlan = { ...S.hwRunPlan!, status: "refused" };
+    arm(6, 0.5, { running: false });
+    expect(tries()[1].end).toContain("left before it was done");
     S.traj = { ...traj, then: traj } as never;
-    S.hwRunPlan = { ...S.hwRunPlan!, id: 4, traj: S.traj! };
-    arm(4, 0.5);
-    arm(4, 2);
-    expect(tries()).toHaveLength(1);
+    S.hwRunPlan = { ...S.hwRunPlan!, id: 7, traj: S.traj!, status: "ready" };
+    arm(7, 0.5);
+    arm(7, 2);
+    expect(tries()).toHaveLength(2);
   });
 
   it("keeps the arm's reason when a try is cut short", async () => {
@@ -177,7 +191,7 @@ describe("the file", () => {
   it("of a newer version, or that cannot be read now, is left alone: nothing is counted", async () => {
     kept = { is: "kept", doc: { version: 2, series: [] } };
     await S.trialsRead();
-    expect(S.trialsError).toContain("a newer Caliper");
+    expect(S.trialsError).toContain("a newer one's?");
     S.trialsBegin("cube");
     expect([S.trials, S.trialsOn]).toEqual([null, false]);
     fails = "the trials could not be read: permission denied";

@@ -1059,25 +1059,14 @@ function RunBar() {
   return (
     <div className="run-bar">
       <div className="run-head">
-        <span className="deck-label">Run on the arm</span>
-        <HoldButton
-          className="btn primary small"
-          label="run the plan"
-          disabled={!can}
-          // no tooltip while it can run: it covered the note under it
-          title={blocked ?? ""}
-          press={(h) => useStore.getState().hwRunPress(h)}
-        >
-          <Icon name="play" size={13} />
-          Run
-        </HoldButton>
+        <span className="deck-label">{toStart || next ? "On the arm" : "Run on the arm"}</span>
+        {/* (before Run, which stays where it is when they come and go: it is held) */}
         {toStart && (
           <button
             className="btn small"
             title="plan a move there, checked for collisions, to Run; then this one is loaded again"
             onClick={() => void useStore.getState().planToStart()}
           >
-            <Icon name="motion" size={13} />
             Plan to its start
           </button>
         )}
@@ -1090,6 +1079,17 @@ function RunBar() {
             Back to {next}
           </button>
         )}
+        <HoldButton
+          className="btn primary small"
+          label="run the plan"
+          disabled={!can}
+          // no tooltip while it can run: it covered the note under it
+          title={blocked ?? ""}
+          press={(h) => useStore.getState().hwRunPress(h)}
+        >
+          <Icon name="play" size={13} />
+          Run
+        </HoldButton>
       </div>
       {/* the run's speed, here too: going to Jog for it would drop the plan */}
       {/* no tooltip: it covered the estimate the slider changes (the note says what the speed is) */}

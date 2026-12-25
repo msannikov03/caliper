@@ -130,10 +130,8 @@ export function chance(a: Pick<Count, "worked" | "judged">, b: Pick<Count, "work
     Array.from({ length: size + 1 }, (_, k) =>
       Math.exp(logs[size] - logs[k] - logs[size - k] + k * Math.log(p) + (size - k) * Math.log(1 - p)),
     );
-  let most = 0;
-  // (a rate and its opposite give the same)
-  for (let step = 1; step <= RATES; step++) {
-    const p = step / (2 * RATES);
+  /** How often, if both work at rate `p`. */
+  const at = (p: number) => {
     const upTo = [0];
     for (const v of of(m, p)) upTo.push(upTo[upTo.length - 1] + v);
     let sum = 0;
@@ -143,8 +141,23 @@ export function chance(a: Pick<Count, "worked" | "judged">, b: Pick<Count, "work
       if (low >= 0) sum += v * upTo[low + 1];
       if (high <= m) sum += v * (upTo[m + 1] - upTo[high]);
     });
-    most = Math.max(most, sum);
-  }
+    return sum;
+  };
+  // (a rate and its opposite give the same)
+  const grid = Array.from({ length: RATES + 1 }, (_, k) => (k === 0 ? 0 : at(k / (2 * RATES))));
+  let most = Math.max(...grid);
+  // the top is between two of them: closed in on, at every peak that could hold it
+  grid.forEach((v, k) => {
+    if (k === 0 || v < 0.98 * most || v < grid[k - 1] || v < (grid[k + 1] ?? 0)) return;
+    let [lo, hi] = [(k - 1) / (2 * RATES), (k + 1) / (2 * RATES)];
+    for (let turn = 0; turn < 24; turn++) {
+      const [a, b] = [lo + (hi - lo) / 3, hi - (hi - lo) / 3];
+      const [x, y] = [at(a), at(b)];
+      most = Math.max(most, x, y);
+      if (x < y) lo = a;
+      else hi = b;
+    }
+  });
   return Math.min(1, most);
 }
 const RATES = 500;

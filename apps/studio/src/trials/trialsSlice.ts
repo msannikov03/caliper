@@ -53,6 +53,8 @@ export interface TrialsSlice {
 export function trialsSlice(set: Set, get: Get): TrialsSlice {
   let on: OnArm | null = null;
   let spent = -1;
+  /** How far into the plan the arm was last seen. */
+  let far = 0;
   let reading: Promise<void> | null = null;
   /** Saves are numbered: an older one that arrives late is not written. */
   let saves = 0;
@@ -91,7 +93,7 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
           const file = await invoke<TrialsFile>("trials_load");
           const kept = file.is === "kept" ? fromFile(file.doc) : [];
           if (!kept) {
-            set({ trialsError: "the trials kept here are of a newer Caliper: update it to see them and to count more" });
+            set({ trialsError: "this Caliper cannot read the trials kept here (a newer one's?): they stay as they are, and nothing is counted" });
             return;
           }
           set({
@@ -171,7 +173,7 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
     trialsWatch() {
       const s = get();
       const plan = s.hwRunPlan;
-      const offered = plan && plan.traj === s.traj ? plan.id : null;
+      const offered = plan && plan.traj === s.traj && plan.status !== "refused" ? plan.id : null;
       const look = () => step(on, spent, get().hw, offered);
       const what = look();
       if (what?.is === "begins") {
@@ -199,8 +201,11 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
         change((tries) => [...tries, made]);
       }
       const speed = s.hw?.jog?.speedDeg;
+      const run = s.hw?.jog?.run;
+      const moving = !!run && (run.running || run.t > far);
+      far = run?.t ?? 0;
       const last = on ? shown()?.tries.slice(-1)[0] : undefined;
-      if (last && speed !== undefined && s.hw?.jog?.run?.running && last.with.speeds.slice(-1)[0] !== speed) {
+      if (last && speed !== undefined && moving && last.with.speeds.slice(-1)[0] !== speed) {
         changeLast((t) => ({ ...t, with: { ...t.with, speeds: [...t.with.speeds, speed] } }));
       }
       // (a short one has ended by the time it is seen)

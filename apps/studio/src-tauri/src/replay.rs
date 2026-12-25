@@ -10,7 +10,9 @@ use crate::hw_link::GRIPPER;
 
 /// An episode may go this far past a soft limit, rad (1°), and is kept at it: the
 /// limits of the day it was recorded, and a servo's step, are not quite these. One
-/// that goes further is refused: the rest of it was made for where it went.
+/// that goes further is refused: the rest of it was made for where it went. Not so a
+/// gripper that closes: LeRobot's 0 is the stop itself, past the limit, and it only
+/// closes less far.
 const PAST: f64 = std::f64::consts::PI / 180.0;
 
 /// The path run is this near to every row recorded, rad (0.25°, three steps of a
@@ -74,7 +76,8 @@ pub(crate) fn poses(
         if j == GRIPPER && !used {
             continue; // (it stays where the arm has it)
         }
-        let past = |v: f64| (lo - v).max(v - hi);
+        let below = |v: f64| if j == GRIPPER { 0.0 } else { lo - v };
+        let past = |v: f64| below(v).max(v - hi);
         let far = (0..q.len()).max_by(|&a, &b| past(q[a][j]).total_cmp(&past(q[b][j])));
         if let Some(k) = far.filter(|&k| past(q[k][j]) > PAST) {
             let v = q[k][j];
@@ -178,6 +181,17 @@ mod tests {
         soft[GRIPPER] = (-0.1, 0.1);
         assert!(still(&turn(31, 1.9), &soft));
         assert!(of(&turn(31, 2.1), &soft).unwrap_err().contains("gripper"));
+    }
+
+    // Closed onto its stop, as LeRobot's 0 is, the gripper closes to its limit.
+    #[test]
+    fn a_gripper_closed_all_the_way_closes_to_its_limit() {
+        let rad = |v: f64| cal().lerobot_to_joint_rad(&[0.0, 0.0, 0.0, 0.0, 0.0, v])[GRIPPER];
+        let mut soft = [(-3.0, 3.0); 6];
+        soft[GRIPPER].0 = rad(0.0) + 3f64.to_radians();
+        let q = of(&turn(31, 60.0), &soft).unwrap();
+        assert!((q[0][GRIPPER] - rad(60.0)).abs() < 1e-3);
+        assert_eq!(q[30][GRIPPER], soft[GRIPPER].0);
     }
 
     // Up to a degree past a soft limit it is kept at it; further, it is refused, by

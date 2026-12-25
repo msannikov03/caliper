@@ -209,23 +209,29 @@ pub fn undriven_moves(samples: &[Vec<f64>], drive: &[bool]) -> Option<String> {
 }
 
 impl Run {
-    /// Off the plan where it stands, the first joint past [`RUN_TOL`]: from
-    /// the start, every joint by `measured`; going on, a driven joint by
-    /// `start` (the gate's goal, left on the path by the run: a reading
-    /// lagging, or sagging, behind it is no reason to refuse), the others by
-    /// `measured`. A driven `gripper` may be more open than the plan, by any
+    /// Off the plan where it stands, the first joint past [`RUN_TOL`]. A driven
+    /// joint is judged by `start` (the gate's goal, left on the path by a run, or
+    /// at the plan's start by the way there: a reading lagging, or sagging, behind
+    /// it is no reason to refuse), at the plan's start by `measured` too (a plan
+    /// made from there): either will do. The others by `measured`. A driven `gripper` may be more open than the plan, by any
     /// amount (it holds something, or closes first), never more closed.
     fn off(&self, start: &[f64], measured: &[f64], gripper: Option<usize>) -> Option<String> {
         let at = self.at(self.t);
         let resume = self.t > 0.0;
         for j in 0..at.len() {
-            let from = if resume && self.drive[j] {
-                start[j]
-            } else {
-                measured[j]
+            let gap = |from: f64| {
+                let closes = self.drive[j] && gripper == Some(j) && from >= at[j];
+                if closes {
+                    0.0
+                } else {
+                    (at[j] - from).abs()
+                }
             };
-            let closes = self.drive[j] && gripper == Some(j) && from >= at[j];
-            let off = if closes { 0.0 } else { (at[j] - from).abs() };
+            let off = match (self.drive[j], resume) {
+                (true, true) => gap(start[j]),
+                (true, false) if measured[j].is_finite() => gap(measured[j]).min(gap(start[j])),
+                _ => gap(measured[j]),
+            };
             // a NaN reading is refused, not passed
             if off.is_nan() || off > RUN_TOL {
                 return Some(if resume {
@@ -1996,12 +2002,12 @@ mod tests {
         let mut off = p[0].clone();
         off[0] += 3f64.to_radians();
         off[1] += 8f64.to_radians();
-        let said = j.run_off(&p[0], &off).unwrap();
+        let said = j.run_off(&off, &off).unwrap();
         assert_eq!(
             said,
             "the arm is not at the plan's start (joint 1 is 3.0° off it): plan from where it is"
         );
-        assert_eq!(j.press_run(1, 9, &p[0], &off), Err(said));
+        assert_eq!(j.press_run(1, 9, &off, &off), Err(said));
         assert_eq!(j.run_off(&p[0], &p[0]), None);
         j.press_run(2, 9, &p[0], &p[0]).unwrap();
         let mut last = p[0].clone();
@@ -2041,16 +2047,17 @@ mod tests {
         assert_eq!(jog().run_off(&p[0], &p[0]), None);
     }
 
-    // A run starts only within 2° of the plan's start, every joint by its
-    // reading (the plan was made from it): goals the servos rest short of do
-    // not refuse it. A renewed hold is not checked again.
+    // A run starts only within 2° of the plan's start: a joint it drives by its
+    // reading (a plan made from there) or by where it was sent (the way there: a
+    // real arm rests a few degrees below that, however often it goes there again),
+    // the others by their reading. A renewed hold is not checked again.
     #[test]
     fn a_run_starts_only_at_the_plans_start() {
         let mut j = loaded();
         let p = plan();
         let mut off = p[0].clone();
         off[0] += 2.5f64.to_radians();
-        let e = j.press_run(1, 9, &p[0], &off).unwrap_err();
+        let e = j.press_run(1, 9, &off, &off).unwrap_err();
         assert!(
             e.contains("not at the plan's start") && e.contains("joint 1"),
             "{e}"
@@ -2061,6 +2068,13 @@ mod tests {
             .press_run(2, 9, &p[0], &grip)
             .unwrap_err()
             .contains("joint 6"));
+        // sent there, and resting 6° below: it goes
+        let mut sag = p[0].clone();
+        sag[1] -= 6f64.to_radians();
+        assert_eq!(j.run_off(&p[0], &sag), None);
+        assert_eq!(j.press_run(30, 9, &p[0], &sag), Ok(true));
+        j.release(30);
+        let mut j = loaded();
         // the goals 2.5° and 3° off, the reading on the plan: it goes
         let mut goals = off.clone();
         goals[5] = grip[5];
@@ -2072,6 +2086,9 @@ mod tests {
         nan[5] = f64::NAN;
         j.release(3);
         assert!(j.press_run(4, 9, &p[0], &nan).is_err());
+        let mut nan = p[0].clone();
+        nan[0] = f64::NAN;
+        assert!(j.press_run(5, 9, &p[0], &nan).is_err());
     }
 
     // Run to its end, a plan takes no new hold; loading it again starts over.

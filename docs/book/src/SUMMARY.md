@@ -14,6 +14,7 @@
   - [Collision](./capabilities/collision.md)
   - [Control & safety](./capabilities/control-safety.md)
   - [Calibration](./capabilities/calibration.md)
+  - [Following a leader arm](./capabilities/leader.md)
   - [Recording demonstrations](./capabilities/recording.md)
   - [Trials: how often does it work?](./capabilities/trials.md)
   - [Doctors & trajectory lint](./capabilities/doctors.md)

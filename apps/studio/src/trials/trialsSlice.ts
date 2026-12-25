@@ -4,10 +4,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { StudioState } from "../store";
+import { pilotTerms } from "../pilot/pilotSlice";
 import {
   csv,
   fingerprint,
   fromFile,
+  policyStep,
   step,
   toFile,
   unjudged,
@@ -16,6 +18,15 @@ import {
   type Try,
   type Verdict,
 } from "./trials";
+
+/** What a policy's tries have to share to be of one kind, besides its files. */
+function howRun(s: StudioState): string {
+  const terms = pilotTerms(s);
+  if (typeof terms === "string") return "";
+  const { units, fps, steps, task, floorMm } = terms;
+  const parts = [`${fps} actions/s`, `${steps} steps`, units === "degrees" ? "degrees" : "-100 to 100", `${floorMm} mm`];
+  return [...parts, ...(s.pilotLook?.takesTask ? [task] : [])].join(", ");
+}
 
 type Set = (p: Partial<StudioState>) => void;
 type Get = () => StudioState;
@@ -53,6 +64,8 @@ export interface TrialsSlice {
 export function trialsSlice(set: Set, get: Get): TrialsSlice {
   let on: OnArm | null = null;
   let spent = -1;
+  /** The policy's last hold that had its try. */
+  let held = 0;
   /** How far into the plan the arm was last seen. */
   let far = 0;
   let reading: Promise<void> | null = null;
@@ -74,9 +87,51 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
   function end(why: string, verdict?: Verdict): void {
     if (!on) return;
     const seconds = Math.round((Date.now() - on.began) / 100) / 10;
-    spent = on.run;
+    if (on.policy) held = on.run;
+    else spent = on.run;
     on = null;
     changeLast((t) => ({ ...t, seconds, end: why, verdict: verdict ?? t.verdict }));
+  }
+
+  /** The same for a policy: see `policyStep`. */
+  function policyWatch(): void {
+    if (on && !on.policy) return;
+    const look = () => policyStep(on, held, get().hw);
+    // (another one loaded: its holds are counted from the start again)
+    if ((get().hw?.policy?.run ?? 0) < held) held = 0;
+    const over = look();
+    if (over?.is === "ends") end(over.end);
+    const what = look();
+    if (what?.is === "begins") {
+      const s = get();
+      // (one already under way when counting begins is not a whole try)
+      if (!s.trialsOn) {
+        held = what.run;
+        return;
+      }
+      on = { policy: true, run: what.run, began: Date.now() };
+      const made: Try = {
+        at: new Date().toISOString(),
+        seconds: null,
+        end: null,
+        verdict: null,
+        with: {
+          plan: `policy ${s.pilotLook?.name ?? ""}`.trim(),
+          print: s.pilotReady?.print ?? "",
+          how: howRun(s),
+          speeds: [s.pilotSpeed],
+        },
+      };
+      change((tries) => [...tries, made]);
+    }
+    const speed = get().pilotSpeed;
+    const last = on?.policy ? shown()?.tries.slice(-1)[0] : undefined;
+    if (last && last.with.speeds.slice(-1)[0] !== speed) {
+      changeLast((t) => ({ ...t, with: { ...t.with, speeds: [...t.with.speeds, speed] } }));
+    }
+    // (a short one has ended by the time it is seen)
+    const then = look();
+    if (then?.is === "ends") end(then.end);
   }
 
   return {
@@ -148,6 +203,10 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
       const tries = shown()?.tries;
       if (!tries?.[i]) return;
       if (on && i === tries.length - 1) {
+        if (on.policy) {
+          end("judged while it still ran", verdict);
+          return;
+        }
         const run = get().hw?.jog?.run;
         const at = run && run.duration > 0 ? Math.round((run.t / run.duration) * 100) : 0;
         end(`ended by hand at ${at} %`, verdict);
@@ -171,6 +230,8 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
     },
 
     trialsWatch() {
+      policyWatch();
+      if (on?.policy) return;
       const s = get();
       const plan = s.hwRunPlan;
       const offered = plan && plan.traj === s.traj && plan.status !== "refused" ? plan.id : null;
@@ -186,7 +247,7 @@ export function trialsSlice(set: Set, get: Get): TrialsSlice {
           spent = what.run;
           return;
         }
-        on = { run: what.run, began: Date.now() };
+        on = { policy: false, run: what.run, began: Date.now() };
         const ran = plan?.id === what.run ? plan : null;
         const kind = ran?.traj.kind;
         const episode = ran?.traj.episode;

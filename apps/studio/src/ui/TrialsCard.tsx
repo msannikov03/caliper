@@ -61,7 +61,7 @@ function Rate({ s }: { s: Series }) {
 function Tries({ s, picked, pick }: { s: Series; picked: number | null; pick: (i: number | null) => void }) {
   const judge = useStore((st) => st.trialsJudge);
   const n = s.tries.length;
-  if (n === 0) return <p className="hint">no try yet: hold Run, and each run of a plan is one</p>;
+  if (n === 0) return <p className="hint">no try yet: hold Run, and each run of a plan, or of a policy, is one</p>;
   const i = Math.min(picked ?? n - 1, n - 1);
   const t = s.tries[i];
   const say = (verdict: Verdict, text: string, title: string) => (

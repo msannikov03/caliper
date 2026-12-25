@@ -50,6 +50,77 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
+describe("counting a policy's holds", () => {
+  const LOOK = { name: "act_pick/last", chunk: 100, takesTask: false, units: "degrees", cameras: [] };
+  /** The arm's next state: hold `run` of the policy, `time` s in. */
+  function hold(run: number, time: number, p: object = {}): void {
+    const policy = { run, running: true, ended: null, report: { time }, ...p };
+    S.hw = { sessionId: 1, estopped: false, jog: { latched: null, run: null, speedDeg }, policy } as never;
+    S.trialsWatch();
+  }
+  beforeEach(async () => {
+    Object.assign(S, { hwRunPlan: null, traj: null, pilotLook: LOOK, pilotReady: { print: "14297124ebd4" } });
+    Object.assign(S, { pilotUnits: null, pilotSaid: {}, pilotFps: 30, pilotSteps: 50, pilotTask: "", pilotFloorMm: 10 });
+    Object.assign(S, { pilotSpeed: 60, recPicks: [], recStatus: { cameras: [], dataset: null } });
+    await S.trialsRead();
+  });
+  it("each is a try, with the policy it was and how it was run", () => {
+    S.trialsBegin("cube");
+    hold(1, 0);
+    expect(tries()).toEqual([]);
+    hold(1, 0.1);
+    vi.advanceTimersByTime(12_300);
+    S.pilotSpeed = 90;
+    hold(1, 12.4);
+    hold(1, 12.4, { running: false });
+    expect(tries()).toMatchObject([
+      {
+        end: "Run was let go of",
+        seconds: 12.3,
+        verdict: null,
+        with: {
+          plan: "policy act_pick/last",
+          print: "14297124ebd4",
+          how: "30 actions/s, 50 steps, degrees, 10 mm",
+          speeds: [60, 90],
+        },
+      },
+    ]);
+    expect(trialsPress(() => S, "worked")).toBe(true);
+    hold(1, 12.4, { running: false });
+    expect(tries()).toHaveLength(1);
+    // the next one judged before its end
+    hold(2, 1);
+    trialsPress(() => S, "failed");
+    hold(2, 1.5);
+    expect(tries()).toHaveLength(2);
+    expect(tries()[1]).toMatchObject({ verdict: "failed", end: "judged while it still ran" });
+  });
+  it("one under way when counting begins is none; another policy's first is one", () => {
+    hold(1, 3);
+    S.trialsBegin("cube");
+    hold(1, 4);
+    hold(1, 4, { running: false });
+    expect(tries()).toEqual([]);
+    hold(2, 1, { running: false });
+    expect(tries()).toHaveLength(1);
+    // taken off, and another loaded: its holds count from 1 again
+    S.hw = { sessionId: 1, estopped: false, jog: { latched: null, run: null }, policy: null } as never;
+    S.trialsWatch();
+    hold(1, 1, { running: false });
+    expect(tries()).toHaveLength(2);
+  });
+  it("a plan's run after it is counted as before", () => {
+    S.trialsBegin("cube");
+    hold(1, 1, { running: false });
+    S.hwRunPlan = { id: 3, traj, drive: [true] } as never;
+    S.traj = traj as never;
+    arm(3, 0.5);
+    arm(3, 2);
+    expect(tries().map((t) => t.end)).toEqual(["Run was let go of", "done"]);
+  });
+});
+
 describe("counting", () => {
   it("makes a try of each run, and asks whether it worked", async () => {
     await S.trialsRead();

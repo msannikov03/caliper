@@ -325,7 +325,8 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
           // with every run a take, the take comes first
           if (get().recRuns && recorded !== hold) {
             recorded = hold;
-            const take = await get().recRunBegins(hold);
+            const task = get().pilotLook?.takesTask ? get().pilotTask : "";
+            const take = await get().recRunBegins(hold, { task });
             if (take === "refused") set({ pilotError: get().recError ?? "the take could not begin" });
             if (take !== "go") return false;
           }

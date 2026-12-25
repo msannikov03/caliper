@@ -37,6 +37,10 @@ pub fn check_text(c: &Checkpoint) -> String {
         }
     );
 
+    if let Some(fps) = c.fps {
+        let _ = writeln!(s, "  rate: {fps} actions a second");
+    }
+
     let findings = findings(c, None);
     let grouped = [
         (Severity::Error, "ERROR"),
@@ -144,6 +148,7 @@ mod tests {
             action_stats_in: Some(stats),
             norm: [("STATE".into(), "MEAN_STD".into())].into(),
             trained_on: Some("someone/cubes".into()),
+            trained_in: None,
             train_steps: Some(40000),
             fps: None,
             weights: vec!["/policies/cubes/model.safetensors".into()],

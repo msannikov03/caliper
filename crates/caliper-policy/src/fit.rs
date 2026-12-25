@@ -20,6 +20,7 @@
 //! | F015 | Info/Error | it is an adapter: its base model is needed too (Error: it does not say which, or that was a directory which is not here) |
 //! | F016 | Info | nothing says how many actions a second it was trained at |
 //! | F017 | Error | its weights are missing |
+//! | F018 | Warning | the arm was calibrated anew since its dataset was recorded ([`crate::data`]) |
 
 use std::path::Path;
 

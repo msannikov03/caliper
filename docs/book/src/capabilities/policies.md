@@ -14,7 +14,8 @@ checkpoint without an arm.
 - An SO-101, connected and calibrated, and the cameras the policy was trained with.
 - The checkpoint: the folder with `config.json`, the two processor files and
   `model.safetensors` (LeRobot's `checkpoints/last/pretrained_model`).
-- A Python that has LeRobot 0.4.4 or newer. Caliper uses it as it is and installs
+- A Python that has LeRobot 0.4.4 or newer; as new as the one it was trained with, as an
+  older one does not read a newer one's files. Caliper uses it as it is and installs
   nothing. It looks for one where people keep them, and you can choose another.
 
 ## Before it moves
@@ -30,6 +31,16 @@ checkpoint without an arm.
 4. **What would it do?** It looks once, and the see-through arm shows the whole answer.
    If the arm would be stopped on the way, the card says when and why. Nothing moves.
 
+### Its dataset
+
+If the dataset it was trained on is on this computer, Caliper reads from it what the
+checkpoint does not say: the rate, and, if Caliper recorded it, how the arm was calibrated
+then. A policy knows poses only as numbers. After a new calibration the same numbers are
+other poses, and it will be off by the difference: the card says by how much (F018).
+
+It looks at the dataset in the **Record** card, at the folder the checkpoint names, and in
+LeRobot's cache, and believes one only if its training numbers agree with the checkpoint's.
+
 ## Running
 
 Hold **Run**. The arm goes slowly to where the policy starts, then does what it says.
@@ -37,8 +48,9 @@ Let go, and it stops where it is and holds.
 
 - **Speed** is the most a joint turns. A policy that asks for more goes the same way,
   slower.
-- **Actions a second** must be what the dataset was recorded at. The checkpoint does not
-  say, so check it: at another rate the same motion is played too fast or too slowly.
+- **Actions a second** must be what the dataset was recorded at: at another rate the same
+  motion is played too fast or too slowly. The checkpoint does not say, but
+  [its dataset](#its-dataset) does. Where that is not at hand, check this yourself.
 - **Looks again after** is how many of an answer's actions are done before it looks
   again. Fewer reacts sooner; the next answer is asked for while this one is still played.
 - **Surface** is how far below the table's surface it may send the arm. Pressing on the
@@ -91,6 +103,7 @@ arm's limits, where it stands, and the cameras.
 | F013, F014 | its files with training numbers disagree, or are missing: a base model |
 | F015, F017 | an adapter without its base model, or no weights |
 | F016 | nothing says how many actions a second it was trained at |
+| F018 | the arm was calibrated anew since [its dataset](#its-dataset) was recorded |
 
 ## What does not run yet
 

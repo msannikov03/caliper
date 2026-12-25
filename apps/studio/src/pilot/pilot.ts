@@ -38,6 +38,10 @@ export interface PilotLook {
   units: PilotUnits | null;
   /** certain of it, not only likely */
   unitsSure: boolean;
+  /** actions a second; null: neither it nor its dataset tells */
+  fps: number | null;
+  /** its dataset's folder, if that is on this computer */
+  dataset: string | null;
 }
 
 export interface PilotFinding {
@@ -162,6 +166,8 @@ export interface PilotTerms {
   task: string;
   floorMm: number;
   cameras: { key: string; id: string | null }[];
+  /** the dataset at hand, in the Record card: it may be the one it was trained on */
+  dataset: string | null;
 }
 
 export interface PilotSaid {
@@ -175,7 +181,7 @@ export interface PilotSaid {
 }
 
 /** All of it said, or what is missing. */
-export function termsOf(s: PilotSaid): PilotTerms | string {
+export function termsOf(s: PilotSaid): Omit<PilotTerms, "dataset"> | string {
   const open = s.look.cameras.find((c) => !(c.key in s.cameras));
   if (open) return `say which camera is its "${open.robot}"`;
   if (!s.units) return "say how it counts its joints: degrees, or −100 to 100";
@@ -196,7 +202,7 @@ export function termsOf(s: PilotSaid): PilotTerms | string {
  *  [`termsOf`] said. */
 export function runBlocker(s: {
   loaded: boolean;
-  terms: PilotTerms | string;
+  terms: object | string;
   findings: PilotFinding[];
   moveBlocked: string | null;
 }): string | null {

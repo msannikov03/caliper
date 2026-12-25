@@ -1972,7 +1972,10 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Policy { action } => match action {
             PolicyCmd::Check { dir, json } => {
-                let c = caliper_policy::checkpoint::open(&dir)?;
+                let mut c = caliper_policy::checkpoint::open(&dir)?;
+                let home = std::env::home_dir();
+                let data = caliper_policy::data::find(&c, None, home.as_deref());
+                c.fps = c.fps.or(data.map(|d| d.fps));
                 if json {
                     println!("{}", serde_json::to_string_pretty(&policy::check_json(&c))?);
                 } else {

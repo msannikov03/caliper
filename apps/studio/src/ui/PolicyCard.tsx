@@ -169,7 +169,13 @@ function HowToRun({ look, running }: { look: PilotLook; running: boolean }) {
       )}
       <Whole
         label="Actions a second"
-        title="as the dataset it was trained on was recorded: the checkpoint does not say"
+        title={
+          look.dataset !== null
+            ? `its dataset "${look.dataset}" was recorded at ${look.fps}`
+            : look.fps !== null
+              ? `it was trained at ${look.fps}`
+              : "as the dataset it was trained on was recorded: the checkpoint does not say"
+        }
         value={fps}
         lo={FPS.min}
         hi={FPS.max}

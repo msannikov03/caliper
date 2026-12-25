@@ -24,7 +24,7 @@ if mode == "refuses":
 if mode == "no-steps":
     ready["steps"] = 0
 if mode == "tells-where":
-    ready["lerobot"] = json.dumps([__file__, os.environ["TMPDIR"], sys.flags.isolated, sys.argv[1]])
+    ready["lerobot"] = json.dumps([__file__, os.environ["TMPDIR"], [sys.flags.ignore_environment, sys.flags.no_user_site], sys.argv[1]])
 if mode == "junk-first":
     say("Loading weights from local directory")
 if mode == "talks-without-end":

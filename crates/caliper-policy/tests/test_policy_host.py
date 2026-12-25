@@ -6,6 +6,7 @@ random weights, which is all it takes to compare numbers.
 with a PYTHON that has LeRobot (0.4.4 to 0.7.1). CALIPER_REAL_POLICY=DIR also runs a real checkpoint.
 """
 
+import builtins
 import importlib.util
 import io
 import json
@@ -160,7 +161,7 @@ class Process:
     policy does on request."""
 
     def __init__(self, directory, device="cpu", patch=None, tmp=None, options=(), **env):
-        command = [sys.executable, "-I", "-u", *options]
+        command = [sys.executable, "-E", "-u", *options]
         if patch:
             load = f"import importlib.util as u; s = u.spec_from_file_location('h', {str(HOST)!r})\n"
             load += "h = u.module_from_spec(s); s.loader.exec_module(h)\n"
@@ -628,7 +629,9 @@ def test_nothing_is_downloaded_or_written(act, tmp_path):
         assert p.child.wait(10) == 0
     assert not [f for f in (tmp_path / "home").rglob("*") if f.is_file()]
     # (What Python compiles before the script's first line is out of its hands.)
-    assert not [f for f in (tmp_path / "pycache").rglob("*") if "lerobot" in str(f) or "torch" in str(f)]
+    # (An environment may itself be called "lerobot".)
+    compiled = (str(f).rpartition("site-packages")[2] for f in (tmp_path / "pycache").rglob("*"))
+    assert not [f for f in compiled if f.startswith(("/lerobot", "/torch"))]
     # LeRobot's own leftover, which is why the app gives it a directory that goes away.
     assert {f.suffix for f in (tmp_path / "tmp").iterdir()} <= {".json"}
 
@@ -718,6 +721,21 @@ def test_a_python_without_lerobot_says_so(copy_of_act, monkeypatch):
     monkeypatch.setitem(sys.modules, "lerobot", None)
     with pytest.raises(host.Refused, match="has no LeRobot"):
         host.start(copy_of_act, "cpu")
+
+
+def test_a_lerobot_that_lacks_something_is_not_a_missing_one(copy_of_act, monkeypatch):
+    monkeypatch.setitem(sys.modules, "lerobot", None)
+    lacks = ModuleNotFoundError("No module named 'typing_extensions'", name="typing_extensions")
+    real = builtins.__import__
+    monkeypatch.setattr(
+        builtins, "__import__", lambda name, *a, **k: raises(lacks) if name == "lerobot" else real(name, *a, **k)
+    )
+    with pytest.raises(host.Refused, match="its LeRobot does not start: No module named 'typing_extensions'"):
+        host.start(copy_of_act, "cpu")
+
+
+def raises(e):
+    raise e
 
 
 # ---- the device, and how long it takes ----

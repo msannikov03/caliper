@@ -244,8 +244,10 @@ impl Host {
 
         let mut command = Command::new(python);
         command
-            // -I: nothing from the environment, the current directory or the user's own packages.
-            .args(["-I", "-u"])
+            // -E: no PYTHONPATH, which may be for another Python (ROS sets one). Packages in the
+            // user's own folder (~/.local) stay: pip takes them for installed, and leaves
+            // them out of an environment.
+            .args(["-E", "-u"])
             .arg(&file)
             .arg(std::path::absolute(dir)?)
             .args(["--device", device])

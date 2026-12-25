@@ -97,6 +97,7 @@ type Now = Pick<
   | "pilotFloorMm"
   | "recPicks"
   | "recStatus"
+  | "recRoot"
 >;
 
 export const pilotCameras = (s: Pick<Now, "pilotLook" | "pilotSaid" | "recPicks" | "recStatus">): CameraMap =>
@@ -105,7 +106,7 @@ export const pilotCameras = (s: Pick<Now, "pilotLook" | "pilotSaid" | "recPicks"
 export function pilotTerms(s: Now): PilotTerms | string {
   const look = s.pilotLook;
   if (!look) return "choose a policy first";
-  return termsOf({
+  const terms = termsOf({
     look,
     units: s.pilotUnits ?? look.units,
     cameras: pilotCameras(s),
@@ -114,7 +115,12 @@ export function pilotTerms(s: Now): PilotTerms | string {
     task: s.pilotTask,
     floorMm: s.pilotFloorMm,
   });
+  return typeof terms === "string" ? terms : { ...terms, dataset: s.recRoot };
 }
+
+/** What it was trained at, if that is known and can be. */
+const rateOf = (look: PilotLook): number =>
+  look.fps !== null && look.fps >= FPS.min && look.fps <= FPS.max ? Math.round(look.fps) : FPS.default;
 
 /** How it is run, on a line: "front, wrist · 30 a second · looks again after 50". */
 export function setUpLine(s: Now): string {
@@ -165,13 +171,14 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
   async function look(dir: string, quiet: boolean): Promise<void> {
     const mine = ++looks;
     try {
-      const pilotLook = await invoke<PilotLook>("pilot_look", { dir });
+      const pilotLook = await invoke<PilotLook>("pilot_look", { dir, dataset: get().recRoot });
       if (mine !== looks) return;
       remember(DIR_KEY, dir);
       set({
         pilotLook,
         pilotSaid: {},
         pilotUnits: null,
+        pilotFps: rateOf(pilotLook),
         pilotSteps: pilotLook.steps,
         pilotFindings: [],
         pilotPreview: null,
@@ -274,6 +281,7 @@ export function pilotSlice(set: Set, get: Get): PilotSlice {
             sessionId: s.hw?.sessionId ?? null,
             units: s.pilotUnits ?? s.pilotLook.units,
             cameras: Object.entries(cameras).map(([key, id]) => ({ key, id })),
+            dataset: s.recRoot,
           },
         });
         if (mine === checks) set({ pilotFindings });

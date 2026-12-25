@@ -84,10 +84,11 @@ fn an_ask_gets_its_chunk() {
 #[test]
 fn the_script_is_ours_alone_and_goes_with_the_host() {
     let (host, ready) = start("tells-where").unwrap();
-    let (file, tmp, isolated, dir): (PathBuf, PathBuf, u32, PathBuf) =
+    let (file, tmp, flags, dir): (PathBuf, PathBuf, [u32; 2], PathBuf) =
         serde_json::from_str(&ready.lerobot).unwrap();
     assert_eq!(file.parent().unwrap(), tmp);
-    assert_eq!(isolated, 1);
+    // no PYTHONPATH, but the user's own packages
+    assert_eq!(flags, [1, 0]);
     assert!(dir.is_absolute());
     assert!(file.is_file());
     #[cfg(unix)]

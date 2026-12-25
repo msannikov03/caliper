@@ -2892,9 +2892,10 @@ async function planForArm(
   const sid = s.hw!.sessionId;
   const seq = ++armPlanSeq;
   const qStart = s.q.slice();
-  const qGoal = goal.map((v, i) => (i === GRIPPER ? qStart[i] : v));
-  // the arm joints; the gripper stays, as with Go to
-  const drive = qStart.map((_, i) => i !== GRIPPER);
+  // the arm joints; the gripper stays, as with Go to, but on the way to the start of
+  // a plan that uses it (it may end closed, and begin open)
+  const drive = then ? planDrive(then) : qStart.map((_, i) => i !== GRIPPER);
+  const qGoal = goal.map((v, i) => (drive[i] ? v : qStart[i]));
   // the plan on screen is not the one asked for now: Run is off while this
   // one is made (a way around takes seconds; a run under way stops), and
   // this one's refusal is said on it
@@ -2915,7 +2916,7 @@ async function planForArm(
     // a refusal said for an earlier one goes with it
     set({ traj, simTraj: null, playhead: 0, playing: false, hwArmPlanning: null, error: null });
     get().play();
-    await get().hwRunLoad(traj, drive);
+    await get().hwRunLoad(traj, planDrive(traj));
   } catch (e) {
     if (!mine() || !hwArmPlans(get())) return drop();
     const cur = get().hwRunPlan;

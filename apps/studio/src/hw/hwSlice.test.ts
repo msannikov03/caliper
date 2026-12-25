@@ -744,6 +744,18 @@ describe("a plan run on the arm", () => {
       expect(st().hwRunPlan).toMatchObject({ status: "ready" });
       expect(st().hwRunPlan!.traj.then).toBeUndefined();
     });
+    it("moves the gripper too if the plan does, and leaves it if not", async () => {
+      const drives = () => invoked("plan_for_arm").map(([, a]) => (a as { req: { drive: boolean[] } }).req.drive[5]);
+      await st().planToStart();
+      const open = [...START.slice(0, 5), 1.2];
+      const E = { ...episode(), q: [open, READ, READ] };
+      answers({ rec_replay: () => E, plan_for_arm: () => ({ ...way(), q: [READ, open] }) });
+      await st().loadEpisode(5, 4);
+      await st().planToStart();
+      expect(plans()[1].qGoal).toEqual(open);
+      expect(drives()).toEqual([false, true]);
+      expect(loads().map((l) => l.drive[5])).toEqual([false, false, true, true]);
+    });
     it("planned again on the way leads to the same plan, and Back loads that one", async () => {
       const program = st().traj!;
       await st().planToStart();

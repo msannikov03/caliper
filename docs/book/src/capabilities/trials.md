@@ -18,7 +18,8 @@ what so many tries can tell.
    offers **Plan to its start**: the way back is planned and checked like any plan,
    and you hold Run for it (straight back, the arm could meet what the plan went
    around). Once the arm is there, the plan loads itself; let go, and hold Run for
-   it. The way back is not a try.
+   it. The way back is not a try. It opens the gripper again if the plan began
+   with it open, and lets go of what it holds.
 
 ## What the numbers mean
 

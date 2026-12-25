@@ -29,7 +29,8 @@ the arm is at rest.
 type. It moves nothing by itself. The episode becomes a plan for the arm, shown in
 Motion as the see-through arm, and its path is checked for collisions; then **Plan to
 its start** and hold **Run** (the way there is checked too, and the episode loads itself
-again once the arm is there), and hold **Run** once more. What is run is `action`, what the servos were
+again once the arm is there), and hold **Run** once more. On that way the gripper goes
+back too, if the episode used it: it opens, and lets go of what it holds. What is run is `action`, what the servos were
 sent, as LeRobot's own replay does, to within 0.25° (the flicker between neighbouring
 servo steps is left out). It goes at the jog speed at most, and the card says how much
 slower than it was recorded that is. A gripper that was used in the episode closes on

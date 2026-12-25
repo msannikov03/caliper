@@ -971,16 +971,12 @@ const PAST_AT_START = /^joint (\d+) reads (\S+), past its soft limit at (\S+): j
 
 /** The session's words for a plan made from where the arm is, said for a
  *  graph program (which starts where the graph says), or for an episode
- *  replayed (`again`: how it is loaded once more): its start is its own, so
- *  the way out is that start, not a new plan. The words are the session's
- *  (jog.rs `Run::off`, `Jog::load`; hw_link tests pin them). A gripper that is
- *  off is more closed than the start: more open, it closes to it. */
-export function programWords(text: string, again = "Load"): string {
+ *  replayed: its start is its own, so the way out is that start, not a new
+ *  plan. The words are the session's (jog.rs `Run::off`, `Jog::load`; hw_link
+ *  tests pin them). */
+export function programWords(text: string): string {
   if (text.startsWith(NOT_AT_START) && text.endsWith(PLAN_FROM_HERE)) {
-    const way = text.includes(`(joint ${GRIPPER + 1} `)
-      ? `: open the gripper that far in Jog, then ${again} it again`
-      : ": plan to its start first";
-    return text.slice(0, -PLAN_FROM_HERE.length) + way;
+    return `${text.slice(0, -PLAN_FROM_HERE.length)}: plan to its start first`;
   }
   const m = PAST_AT_START.exec(text);
   if (m) {
@@ -1005,19 +1001,18 @@ function RunBar() {
   const then = hwRunPlan?.traj.then;
   const episode = hwRunPlan?.traj.episode;
   const program = hwRunPlan?.traj.kind === "graph" || !!episode;
-  const words = (t: string) => (program ? programWords(t, episode ? "Replay" : "Load") : t);
+  const words = (t: string) => (program ? programWords(t) : t);
   // a hold the session would refuse from where the arm is: said before a press
   const off = v.state === "ready" ? v.off : null;
   const blocked = hwMoveBlocked(hw) ?? (off === null ? null : words(off));
   // off its start, the way there is planned as any is: straight there, the arm
-  // may go through what the plan went around (a plan leaves the gripper: one
-  // off at the gripper is moved in Jog)
-  const toStart =
-    hwMoveBlocked(hw) === null &&
-    !!off?.startsWith(NOT_AT_START) &&
-    !off.includes(`(joint ${GRIPPER + 1} `);
+  // may go through what the plan went around
+  const toStart = hwMoveBlocked(hw) === null && !!off?.startsWith(NOT_AT_START);
   // the plan the one shown leads to
   const next = then && (then.episode ? `episode ${then.episode.index}` : then.kind === "graph" ? "the program" : "the plan");
+  // (what it holds is let go of: said before)
+  const way = next ? hwRunPlan!.traj.q.map((q) => q[GRIPPER]) : [0];
+  const opens = way[way.length - 1] - way[0] > 0.05 ? ", the gripper opening on the way" : "";
   // run no faster than its own timing: a slow plan peaks below the speed
   const peak = Math.min(hwJogSpeed, ((hw?.jog?.run?.peak ?? Infinity) * 180) / Math.PI);
   let note: string;
@@ -1050,7 +1045,7 @@ function RunBar() {
         note = at > 0 ? `stopped at ${at}% · ${blocked}` : blocked;
         if (toStart && !program) note += ", or plan to its start";
       } else if (at > 0) note = `stopped at ${at}% · hold Run to go on`;
-      else if (next) note = `about ${v.secs.toFixed(1)} s to the start of ${next} · hold Run, let go to stop`;
+      else if (next) note = `about ${v.secs.toFixed(1)} s to the start of ${next}${opens} · hold Run, let go to stop`;
       else if (episode) note = `episode ${episode.index}: ${replayPace(v.secs, v.rate)} · hold Run, let go to stop`;
       // the fastest joint peaks at the speed: a smooth move averages less
       else note = `about ${v.secs.toFixed(1)} s, its fastest joint peaking at ${Number(peak.toFixed(1))}°/s · hold Run, let go to stop`;

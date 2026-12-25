@@ -796,13 +796,13 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(runBtn().disabled).toBe(false);
     expect(note()).toContain("hold Run, let go to stop");
     expect(planTo()).toBeUndefined();
-    // off only at the gripper (a program driving it; a plan leaves it): moved in Jog
+    // off at the gripper: the same
     S.hwRunPlan = { ...(S.hwRunPlan as object), refusal: null };
     const grip = "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is";
     S.hw = arm(run({ t: 0, off: grip }));
     render();
-    expect(note()).toMatch(/joint 6 is 9.0° off it\): open the gripper that far in Jog, then Load it again/);
-    expect(planTo()).toBeUndefined();
+    expect(note()).toBe("the arm is not at the plan's start (joint 6 is 9.0° off it): plan to its start first");
+    expect(planTo()).toBeDefined();
     // latched: nothing is offered before the Stop is cleared
     S.hw = { ...arm(run({ t: 0, off })), estopped: true };
     render();
@@ -821,12 +821,18 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
   it("the way to a start says where it leads, and goes back without moving", () => {
     const again = vi.fn(async () => {});
     const G = { ...T, kind: "graph" };
-    const W = { ...T, then: G };
+    const W = { ...T, q: [[0, 0, 0, 0, 0, 0.8], [0, 0, 0, 0, 0, 0.1]], then: G };
     Object.assign(S, { traj: W, loadPlanAgain: again });
     S.hwRunPlan = { id: 4, traj: W, status: "ready", why: null, seen: true, refusal: null, drive: ARM_ONLY };
     S.hw = arm({ ...run({ off: null }), id: 4 });
     render();
     expect(note()).toMatch(/s to the start of the program · hold Run, let go to stop/);
+    // it opens the gripper, which may hold something
+    const O = { ...W, q: [[0, 0, 0, 0, 0, 0.1], [0, 0, 0, 0, 0, 0.8]] };
+    S.traj = O;
+    S.hwRunPlan = { ...(S.hwRunPlan as object), traj: O };
+    render();
+    expect(note()).toContain("to the start of the program, the gripper opening on the way · hold Run");
     const back = [...host.querySelectorAll<HTMLButtonElement>(".run-bar button")].find((b) => b.textContent === "Back to the program")!;
     act(() => back.click());
     expect(again).toHaveBeenCalledTimes(1);
@@ -860,11 +866,8 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(note()).toBe(past);
   });
 
-  it("programWords: the gripper off its start is moved in Jog; other words pass", async () => {
+  it("programWords: other words pass", async () => {
     const { programWords } = await import("./Deck");
-    expect(programWords("the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is")).toBe(
-      "the arm is not at the plan's start (joint 6 is 9.0° off it): open the gripper that far in Jog, then Load it again",
-    );
     for (const t of ["the arm left the plan's path (joint 1 is 3.4° off it): plan again", "Stop is latched: clear it first", ""]) {
       expect(programWords(t)).toBe(t);
     }
@@ -889,9 +892,6 @@ describe("the Run bar (a plan run on the arm, hold-to-run)", () => {
     expect(note()).toContain("plan to its start first");
     act(() => planTo()!.click());
     expect(way).toHaveBeenCalledTimes(1);
-    S.hw = arm(run({ off: "the arm is not at the plan's start (joint 6 is 9.0° off it): plan from where it is" }));
-    render();
-    expect(note()).toContain("open the gripper that far in Jog, then Replay it again");
     S.hw = arm(run({ t: 2 }));
     render();
     expect(note()).toBe("done · Replay it again for another run");

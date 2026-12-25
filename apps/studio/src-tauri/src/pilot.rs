@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use caliper::hal::backends::feetech::NormMode;
 use caliper::hal::So101Calibration;
 use caliper_policy::fit;
-use caliper_policy::host::{Chunk, Picture};
+use caliper_policy::host::{Chunk, Moment, Picture};
 use caliper_policy::play::{farthest, Player, Rows, Speeds, NEAR};
 use serde::Serialize;
 
@@ -48,13 +48,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What answers for the policy: the process that runs it.
 pub(crate) trait Brain: Send {
-    fn ask(
-        &mut self,
-        state: &[f64],
-        task: &str,
-        pictures: &[Picture],
-        stop: &AtomicBool,
-    ) -> Result<Chunk, String>;
+    fn ask(&mut self, moments: &[Moment], task: &str, stop: &AtomicBool) -> Result<Chunk, String>;
 
     /// What comes next has nothing to do with what was before.
     fn reset(&mut self) -> Result<(), String>;
@@ -71,6 +65,8 @@ pub(crate) struct Terms {
     pub(crate) fps: f64,
     /// How many of a chunk's actions are played before it looks again.
     pub(crate) steps: usize,
+    /// How many earlier moments it looks at with the present one, an action apart.
+    pub(crate) back: usize,
     pub(crate) task: String,
     /// What a dataset recorded with it says of who drove.
     pub(crate) who: serde_json::Value,
@@ -437,7 +433,7 @@ impl Asker {
             }) => {
                 let fresh = n != self.hold;
                 self.hold = n;
-                if self.drive(n, asked, &seen, &terms, fresh) {
+                if self.drive(n, asked, seen, &terms, fresh) {
                     IDLE
                 } else {
                     AGAIN
@@ -445,8 +441,10 @@ impl Asker {
             }
             Some(Job::Preview(to, seen, terms)) => {
                 self.hold = 0;
-                let _ = to.send(self.preview(&seen, &terms));
+                let answer = self.preview(seen, &terms);
+                // (first: who hears it may press Run at once)
                 lock(&self.live).preview = None;
+                let _ = to.send(answer);
                 IDLE
             }
         }
@@ -469,9 +467,18 @@ impl Asker {
     }
 
     /// One answer for hold `n`. False: it leads nowhere.
-    fn drive(&mut self, n: u64, asked: f64, seen: &Seen, terms: &Terms, fresh: bool) -> bool {
+    fn drive(
+        &mut self,
+        n: u64,
+        mut asked: f64,
+        mut seen: Seen,
+        terms: &Terms,
+        fresh: bool,
+    ) -> bool {
         let begun = Instant::now();
-        let rows = self.answer(seen, terms, fresh);
+        let rows = self
+            .look(n, &mut asked, &mut seen, terms)
+            .and_then(|moments| self.answer(&moments, &seen, terms, fresh));
         let live = self.live.clone();
         let mut l = lock(&live);
         // (let go of meanwhile, or held anew: this answer is for nobody)
@@ -532,9 +539,10 @@ impl Asker {
         somewhere
     }
 
-    fn preview(&mut self, seen: &Seen, terms: &Terms) -> Result<Preview, String> {
+    fn preview(&mut self, mut seen: Seen, terms: &Terms) -> Result<Preview, String> {
         let begun = Instant::now();
-        let rows = self.answer(seen, terms, true)?;
+        let moments = self.look(0, &mut 0.0, &mut seen, terms)?;
+        let rows = self.answer(&moments, &seen, terms, true)?;
         let took = begun.elapsed().as_secs_f64();
         let from = seen.clamp(&seen.goal);
         let mut rows: Vec<_> = rows.iter().map(|r| seen.clamp(r)).collect();
@@ -547,21 +555,49 @@ impl Asker {
         })
     }
 
-    /// Look, ask, and the answer as this arm's joint angles, rad: at least one row.
-    fn answer(&mut self, seen: &Seen, terms: &Terms, fresh: bool) -> Result<Vec<Vec<f64>>, String> {
+    /// What there is to see: for a policy that looks back, as many times as it wants, an
+    /// action's time apart. `seen` and `asked`, hold `n`'s clock, are then the last look's.
+    fn look(
+        &self,
+        n: u64,
+        asked: &mut f64,
+        seen: &mut Seen,
+        terms: &Terms,
+    ) -> Result<Vec<Moment>, String> {
+        let mut at = Instant::now();
+        let mut moments = Vec::new();
+        loop {
+            let state = seen.cal.to_lerobot(&seen.raw, terms.body);
+            moments.push(Moment {
+                state: state.map_err(|e| e.to_string())?.to_vec(),
+                pictures: terms.looks.iter().map(|l| l()).collect::<Result<_, _>>()?,
+            });
+            if moments.len() > terms.back {
+                return Ok(moments);
+            }
+            at += Duration::from_secs_f64(1.0 / terms.fps);
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            let l = lock(&self.live);
+            let now = l.seen.clone().filter(|s| s.at.elapsed() < SILENT);
+            *seen = now.ok_or("the arm is not read")?;
+            if let Some(h) = l.hold.as_ref().filter(|h| h.n == n) {
+                *asked = h.player.time();
+            }
+        }
+    }
+
+    /// The answer to that as this arm's joint angles, rad: at least one row.
+    fn answer(
+        &mut self,
+        moments: &[Moment],
+        seen: &Seen,
+        terms: &Terms,
+        fresh: bool,
+    ) -> Result<Vec<Vec<f64>>, String> {
         if fresh {
             self.brain.reset()?;
         }
-        let state = seen
-            .cal
-            .to_lerobot(&seen.raw, terms.body)
-            .map_err(|e| e.to_string())?;
-        let pictures: Vec<_> = terms
-            .looks
-            .iter()
-            .map(|look| look())
-            .collect::<Result<_, _>>()?;
-        let chunk = self.brain.ask(&state, &terms.task, &pictures, &self.stop)?;
+        let chunk = self.brain.ask(moments, &terms.task, &self.stop)?;
         let rows: Vec<Vec<f64>> = chunk
             .actions
             .iter()

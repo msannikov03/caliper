@@ -12,7 +12,7 @@ use caliper::model::Model;
 use caliper_policy::checkpoint::{self, Checkpoint};
 use caliper_policy::data::{self, Data};
 use caliper_policy::fit::{self, Arm, Camera, Severity, Units, UnitsGuess};
-use caliper_policy::host::{Chunk, Host, Picture};
+use caliper_policy::host::{Chunk, Host, Moment, Picture};
 use caliper_policy::play::farthest;
 use serde::{Deserialize, Serialize};
 
@@ -53,15 +53,9 @@ struct Open {
 struct HostBrain(Host);
 
 impl Brain for HostBrain {
-    fn ask(
-        &mut self,
-        state: &[f64],
-        task: &str,
-        pictures: &[Picture],
-        stop: &AtomicBool,
-    ) -> Result<Chunk, String> {
+    fn ask(&mut self, moments: &[Moment], task: &str, stop: &AtomicBool) -> Result<Chunk, String> {
         self.0
-            .ask(state, task, pictures, ANSWER, stop)
+            .ask(moments, task, ANSWER, stop)
             .map_err(|e| e.to_string())
     }
 
@@ -417,6 +411,7 @@ pub(crate) fn set_terms(
         body: req.units.mode(),
         fps: req.fps,
         steps,
+        back: c.history - 1,
         who: serde_json::json!({
             "by": "policy",
             "name": name_of(&c.dir),

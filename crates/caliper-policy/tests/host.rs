@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use caliper_policy::host::{Error, Host, Picture, Ready};
+use caliper_policy::host::{Chunk, Error, Host, Moment, Picture, Ready};
 
 const STAND_IN: &str = include_str!("stand_in.py");
 /// Longer than anything takes that goes well, also on a busy machine.
@@ -40,6 +40,22 @@ fn alive(pid: u32) -> bool {
     ps.status.success()
 }
 
+/// Asked with the present moment alone.
+fn ask(
+    host: &mut Host,
+    state: &[f64],
+    task: &str,
+    pictures: &[Picture],
+    patience: Duration,
+    stop: &AtomicBool,
+) -> Result<Chunk, Error> {
+    let now = Moment {
+        state: state.to_vec(),
+        pictures: pictures.to_vec(),
+    };
+    host.ask(&[now], task, patience, stop)
+}
+
 fn picture(key: &str, width: u32, height: u32, bytes: &[u8]) -> Picture {
     Picture {
         key: format!("observation.images.{key}"),
@@ -71,14 +87,26 @@ fn an_ask_gets_its_chunk() {
         picture("b", 2, 1, &[200; 70_000]),
     ];
     let sum = f64::from(b'\n') * 2.0 + f64::from(b'{') + 200.0 * 70_000.0;
-    let chunk = host.ask(&STATE, "pick", &pictures, LONG, &GO).unwrap();
+    let chunk = ask(&mut host, &STATE, "pick", &pictures, LONG, &GO).unwrap();
     assert_eq!(chunk.actions[0], [1.0, 0.0, 2.0, sum, 4.0, 0.0]);
     assert_eq!(chunk.actions[2], [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     assert_eq!((chunk.policy_ms, chunk.total_ms), (2.5, 4.0));
 
     host.reset().unwrap();
-    let chunk = host.ask(&STATE, "", &pictures, LONG, &GO).unwrap();
+    let chunk = ask(&mut host, &STATE, "", &pictures, LONG, &GO).unwrap();
     assert_eq!(chunk.actions[0][..2], [2.0, 1.0]);
+
+    // Earlier moments go first, and so do their pictures.
+    let moment = |state: f64, byte: u8| Moment {
+        state: vec![state; 6],
+        pictures: vec![picture("a", 4, 3, &[byte]), picture("b", 2, 1, &[byte; 2])],
+    };
+    let all = [moment(7.0, 1), moment(8.0, 10), moment(9.0, 100)];
+    let chunk = host.ask(&all, "", LONG, &GO).unwrap();
+    assert_eq!(chunk.actions[0], [3.0, 1.0, 2.0, 300.0, 0.0, 0.0]);
+    assert_eq!(chunk.actions[1], [7.0, 3.0, 8.0, 30.0, 0.0, 0.0]);
+    assert_eq!(chunk.actions[2], [11.0; 6]);
+    assert!(matches!(host.ask(&[], "", LONG, &GO), Err(Error::Ask(_))));
 }
 
 #[test]
@@ -178,7 +206,7 @@ fn an_answer_that_comes_too_late_is_not_taken_for_the_next() {
     let mut host = host("slow");
     let began = Instant::now();
     let patience = Duration::from_millis(100);
-    let e = host.ask(&STATE, "", &[], patience, &GO).unwrap_err();
+    let e = ask(&mut host, &STATE, "", &[], patience, &GO).unwrap_err();
     assert!(
         matches!(e, Error::Late { waited, .. } if waited == patience),
         "{e:?}"
@@ -186,7 +214,7 @@ fn an_answer_that_comes_too_late_is_not_taken_for_the_next() {
     assert!(e.can_go_on());
     assert!(began.elapsed() < Duration::from_millis(500));
 
-    let chunk = host.ask(&[7.0; 6], "", &[], LONG, &GO).unwrap();
+    let chunk = ask(&mut host, &[7.0; 6], "", &[], LONG, &GO).unwrap();
     assert_eq!(chunk.actions[0], [7.0; 6]);
 }
 
@@ -200,13 +228,16 @@ fn stop_ends_a_wait_and_the_host() {
             stop.store(true, Ordering::Relaxed);
             Instant::now()
         });
-        let e = host.ask(&STATE, "", &[], LONG, &stop).unwrap_err();
+        let e = ask(&mut host, &STATE, "", &[], LONG, &stop).unwrap_err();
         let late = set.join().unwrap().elapsed();
         assert_eq!(e, Error::Stopped);
         assert!(!e.can_go_on());
         assert!(late < Duration::from_millis(250), "{late:?}");
     });
-    assert_eq!(host.ask(&STATE, "", &[], LONG, &GO), Err(Error::Stopped));
+    assert_eq!(
+        ask(&mut host, &STATE, "", &[], LONG, &GO),
+        Err(Error::Stopped)
+    );
     assert_eq!(host.reset(), Err(Error::Stopped));
 }
 
@@ -222,12 +253,12 @@ fn a_process_that_dies_is_noticed_at_once() {
     ] {
         let mut host = host(mode);
         let began = Instant::now();
-        let e = host.ask(&STATE, "", &[], LONG, &GO).unwrap_err();
+        let e = ask(&mut host, &STATE, "", &[], LONG, &GO).unwrap_err();
         assert!(began.elapsed() < Duration::from_secs(3), "{mode}");
         assert!(!e.can_go_on());
         let text = e.to_string();
         assert!(text.contains(how) && text.contains(why), "{mode}: {text}");
-        assert_eq!(host.ask(&STATE, "", &[], LONG, &GO), Err(e));
+        assert_eq!(ask(&mut host, &STATE, "", &[], LONG, &GO), Err(e));
     }
 }
 
@@ -235,7 +266,7 @@ fn a_process_that_dies_is_noticed_at_once() {
 fn a_process_is_gone_even_when_one_it_started_is_not() {
     let mut host = host("leaves-one");
     let began = Instant::now();
-    let e = host.ask(&STATE, "", &[], LONG, &GO).unwrap_err();
+    let e = ask(&mut host, &STATE, "", &[], LONG, &GO).unwrap_err();
     assert!(e.to_string().contains("exit status: 3"), "{e}");
     drop(host);
     assert!(began.elapsed() < Duration::from_secs(3));
@@ -244,22 +275,22 @@ fn a_process_is_gone_even_when_one_it_started_is_not() {
 #[test]
 fn an_ask_that_fails_is_only_that() {
     let mut host = host("fails-once");
-    let e = host.ask(&STATE, "", &[], LONG, &GO).unwrap_err();
+    let e = ask(&mut host, &STATE, "", &[], LONG, &GO).unwrap_err();
     assert_eq!(e, Error::Ask("no picture front".into()));
     assert!(e.can_go_on());
     // Never sent: JSON has no such number.
-    let e = host.ask(&[f64::NAN; 6], "", &[], LONG, &GO).unwrap_err();
+    let e = ask(&mut host, &[f64::NAN; 6], "", &[], LONG, &GO).unwrap_err();
     assert!(matches!(e, Error::Ask(_)));
-    host.ask(&STATE, "", &[], LONG, &GO).unwrap();
+    ask(&mut host, &STATE, "", &[], LONG, &GO).unwrap();
 }
 
 #[test]
 fn an_error_without_an_id_is_the_end() {
     let mut host = host("gives-up");
-    let e = host.ask(&STATE, "", &[], LONG, &GO).unwrap_err();
+    let e = ask(&mut host, &STATE, "", &[], LONG, &GO).unwrap_err();
     assert_eq!(e.to_string(), "the GPU is gone");
     assert!(!e.can_go_on());
-    assert_eq!(host.ask(&STATE, "", &[], LONG, &GO), Err(e));
+    assert_eq!(ask(&mut host, &STATE, "", &[], LONG, &GO), Err(e));
 }
 
 #[test]
@@ -274,11 +305,11 @@ fn nothing_wrong_is_taken_for_an_answer() {
         ("from-the-future", "an answer to nothing"),
     ] {
         let mut host = host(mode);
-        let e = host.ask(&STATE, "", &[], LONG, &GO).unwrap_err();
+        let e = ask(&mut host, &STATE, "", &[], LONG, &GO).unwrap_err();
         assert!(matches!(e, Error::Wire(_)), "{mode}: {e:?}");
         assert!(e.to_string().contains(why), "{mode}: {e}");
         assert!(!e.can_go_on());
-        assert_eq!(host.ask(&STATE, "", &[], LONG, &GO), Err(e), "{mode}");
+        assert_eq!(ask(&mut host, &STATE, "", &[], LONG, &GO), Err(e), "{mode}");
     }
 }
 
@@ -288,13 +319,13 @@ fn a_process_that_does_not_listen_or_only_talks_blocks_nobody() {
     let began = Instant::now();
     let big = [picture("a", 1, 1, &[0; 1 << 20])];
     for _ in 0..3 {
-        let e = deaf.ask(&STATE, "", &big, Duration::from_millis(100), &GO);
+        let e = ask(&mut deaf, &STATE, "", &big, Duration::from_millis(100), &GO);
         assert!(matches!(e, Err(Error::Late { .. })), "{e:?}");
     }
     assert!(began.elapsed() < Duration::from_secs(2));
 
     let mut talker = host("talks-without-end");
-    let e = talker.ask(&STATE, "", &[], LONG, &GO);
+    let e = ask(&mut talker, &STATE, "", &[], LONG, &GO);
     assert!(matches!(e, Err(Error::Wire(_))), "{e:?}");
     let (pid, dropped) = (talker.pid(), Instant::now());
     drop(talker);
@@ -363,18 +394,18 @@ actions = t.lerobots_own(to, [seen] * 8).tolist()
         (ready.kind.as_str(), ready.chunk, ready.steps),
         ("act", 12, 8)
     );
-    let chunk = host.ask(&state, "pick", &pictures, LONG, &GO).unwrap();
+    let chunk = ask(&mut host, &state, "pick", &pictures, LONG, &GO).unwrap();
     assert_eq!(chunk.actions.len(), 12);
     for (ours, theirs) in chunk.actions.iter().zip(&own) {
         for (a, b) in ours.iter().zip(theirs) {
             assert!((a - b).abs() < 2e-3, "{ours:?} is not {theirs:?}");
         }
     }
-    let e = host.ask(&state, "pick", &pictures[..1], LONG, &GO);
+    let e = ask(&mut host, &state, "pick", &pictures[..1], LONG, &GO);
     let why = "the policy also needs the picture observation.images.wrist";
     assert_eq!(e, Err(Error::Ask(why.into())));
     host.reset().unwrap();
-    let again = host.ask(&state, "pick", &pictures, LONG, &GO).unwrap();
+    let again = ask(&mut host, &state, "pick", &pictures, LONG, &GO).unwrap();
     assert_eq!(again.actions, chunk.actions);
 
     let (pid, dropped) = (host.pid(), Instant::now());

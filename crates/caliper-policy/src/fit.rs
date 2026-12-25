@@ -229,6 +229,10 @@ pub fn hardly_moved(spread: &[f64], went: &[(f64, f64)]) -> bool {
             .all(|(s, (min, max))| max - min < s / 2.0)
 }
 
+/// The kinds that can be given earlier moments with the present one: as in
+/// `host/caliper_policy_host.py`.
+const LOOK_BACK: [&str; 1] = ["diffusion"];
+
 struct Out(Vec<Finding>);
 
 impl Out {
@@ -366,11 +370,11 @@ fn inputs(c: &Checkpoint, out: &mut Out) {
             ),
         );
     }
-    if c.history > 1 {
+    if c.history > 1 && !LOOK_BACK.contains(&c.kind.as_str()) {
         out.error(
             "F004",
             format!(
-                "It looks at the last {} moments together, and is only given the present one here: it cannot be run.",
+                "It looks at the last {} moments together, and of its kind only the present one can be given here: it cannot be run.",
                 c.history
             ),
         );
@@ -815,6 +819,8 @@ mod tests {
         let (severity, _, says) = one(&all, "F004");
         assert_eq!(severity, Severity::Error);
         assert!(says.contains("last 2 moments"), "{says}");
+        f.at(CONFIG)["type"] = json!("diffusion");
+        assert!(on(&f, &arm()).iter().all(|f| f.code != "F004"));
     }
 
     #[test]

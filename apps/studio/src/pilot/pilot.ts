@@ -232,6 +232,16 @@ export function pilotLine(p: HwPolicy | null | undefined): { text: string; tone:
   return { text: "hold Run: the arm goes slowly to where it starts, then does what it says", tone: "idle" };
 }
 
+/** Said once it is loaded, of one that thinks longer than it acts; null: it keeps up. */
+export function slowLine(look: PilotLook, warmMs: number, fps: number | null): string | null {
+  const [thinks, acts] = [warmMs / 1000, look.chunk / (fps ?? FPS.default)];
+  if (thinks <= acts) return null;
+  const why = `An answer takes ${thinks.toFixed(1)} s here and is ${acts.toFixed(1)} s of motion: the arm will stand in between.`;
+  return look.kind === "diffusion"
+    ? `${why} Fewer denoising steps are faster: in its config.json, "noise_scheduler_type": "DDIM" and "num_inference_steps": 10.`
+    : `${why} A faster GPU helps.`;
+}
+
 /** A Python in its list: the environment it is of, not the way there. */
 export function pythonName(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);

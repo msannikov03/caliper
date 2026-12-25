@@ -53,6 +53,7 @@ Let go, and it stops where it is and holds.
   [its dataset](#its-dataset) does. Where that is not at hand, check this yourself.
 - **Looks again after** is how many of an answer's actions are done before it looks
   again. Fewer reacts sooner; the next answer is asked for while this one is still played.
+  [How long it thinks](#how-long-it-thinks) matters here.
 - **Surface** is how far below the table's surface it may send the arm. Pressing on the
   table is part of many tasks.
 
@@ -78,6 +79,25 @@ pose, and a camera that sees something else than in training.
 
 **[Trials](trials.md)** counts each hold as a try, together with a fingerprint of the
 policy's files: two checkpoints of one name are not the same policy.
+
+### How long it thinks
+
+A policy that needs longer for an answer than the answer lasts leaves the arm standing in
+between. The card says so once it is loaded, before anything runs. Measured, one answer
+with two 640×480 cameras (Diffusion) or its own (the others):
+
+| Policy | Where | An answer takes | and is |
+|---|---|---|---|
+| ACT | GTX 1080 Ti | 0.02 s | 3.3 s of motion |
+| SmolVLA | Apple GPU (mps) | 0.25 s | 1.7 s |
+| SmolVLA | the same Mac's CPU | 1.9 s | 1.7 s |
+| Diffusion, 100 steps | GTX 1080 Ti | 2.2 s | 0.5 s |
+| Diffusion, DDIM with 10 steps | GTX 1080 Ti | 0.23 s | 0.5 s |
+
+LeRobot saves a Diffusion policy with 100 denoising steps unless told otherwise. Fewer are
+two lines in the checkpoint's `config.json`, without training it anew:
+`"noise_scheduler_type": "DDIM"` and `"num_inference_steps": 10`. Diffusion also needs
+`pip install 'lerobot[diffusion]'`; it is given two looks, one action apart, as in training.
 
 ## Taking over
 
@@ -113,8 +133,8 @@ arm's limits, where it stands, and the cameras.
 
 ## What does not run yet
 
-- Policies that look at several past moments (`n_obs_steps` over 1, the default of
-  Diffusion Policy), at depth, or at a simulation's state.
+- Policies that look at depth, or at a simulation's state, and policies other than
+  Diffusion that look at several past moments (`n_obs_steps` over 1).
 - Processors that need code from outside LeRobot. A checkpoint is read as data: weights as
   safetensors, never pickle.
 - `temporal_ensemble_coeff` is not applied: an answer is played as it came.

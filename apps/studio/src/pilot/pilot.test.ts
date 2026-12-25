@@ -9,6 +9,7 @@ import {
   pilotLine,
   pythonName,
   reportLines,
+  slowLine,
   runBlocker,
   termsOf,
   wholeNumber,
@@ -134,6 +135,17 @@ describe("what is said of it", () => {
     expect(bad[5]).toBe("gripper was for 4.0 s where it never was in training");
     expect(reportLines({ ...r, still: true })[1]).toContain("the arm hardly moved");
     expect(reportLines({ ...r, answers: 0 })).toEqual([]);
+  });
+
+  it("says beforehand that it thinks longer than it acts", () => {
+    expect(slowLine(LOOK, 3300, 30)).toBeNull();
+    expect(slowLine(LOOK, 3400, 30)).toBe(
+      "An answer takes 3.4 s here and is 3.3 s of motion: the arm will stand in between. A faster GPU helps.",
+    );
+    expect(slowLine(LOOK, 3400, 25)).toBeNull();
+    const diffusion = { ...LOOK, kind: "diffusion", chunk: 15 };
+    expect(slowLine(diffusion, 230, 30)).toBeNull();
+    expect(slowLine(diffusion, 2150, null)).toMatch(/2\.1 s here and is 0\.5 s.*DDIM/);
   });
 
   it("calls a Python by its environment", () => {

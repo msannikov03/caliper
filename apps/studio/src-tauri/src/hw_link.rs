@@ -2540,7 +2540,7 @@ mod tests {
 
     use crate::hw::Tap;
     use crate::pilot::{Asker, Brain, Terms};
-    use caliper_policy::host::{Chunk, Picture};
+    use caliper_policy::host::{Chunk, Moment};
     use std::sync::{Arc, Mutex};
 
     /// A stand-in for a policy: what it answers to a state, and the states it was asked at;
@@ -2553,12 +2553,13 @@ mod tests {
     impl<F: FnMut(&[f64]) -> Result<Vec<[f64; 6]>, String> + Send> Brain for StandIn<F> {
         fn ask(
             &mut self,
-            state: &[f64],
+            moments: &[Moment],
             _: &str,
-            _: &[Picture],
             _: &std::sync::atomic::AtomicBool,
         ) -> Result<Chunk, String> {
-            self.asked.lock().unwrap().push(state.to_vec());
+            let state = &moments[moments.len() - 1].state;
+            let all: Vec<f64> = moments.iter().flat_map(|m| m.state.clone()).collect();
+            self.asked.lock().unwrap().push(all);
             Ok(Chunk {
                 actions: (self.answer)(state)?.iter().map(|a| a.to_vec()).collect(),
                 policy_ms: 1.0,
@@ -2598,6 +2599,7 @@ mod tests {
             body: caliper::hal::NormMode::Degrees,
             fps: 30.0,
             steps: usize::MAX,
+            back: 0,
             task: "pick".into(),
             who: serde_json::json!({ "by": "policy", "fingerprint": "ab12" }),
             looks: Vec::new(),
@@ -2683,6 +2685,49 @@ mod tests {
         let asked = asked.lock().unwrap();
         let forgot: Vec<_> = (0..asked.len()).filter(|&n| asked[n].is_empty()).collect();
         assert_eq!(forgot, [0, 1 + r.answers as usize], "{asked:?}");
+    }
+
+    // One that looks back is shown where the arm was an action before as well, and what it
+    // answers counts from the later look. The arm and the policy each go at their own time.
+    #[test]
+    fn a_policy_that_looks_back_sees_two_moments() {
+        let (arm, mut l) = jog_link();
+        let asked = Asked::default();
+        let brain = StandIn {
+            answer: |s: &[f64]| Ok(pans(s, 40.0)),
+            asked: asked.clone(),
+        };
+        let (_pilot, feed) = crate::pilot::Pilot::start(Box::new(brain), 0.0).unwrap();
+        let mut terms = policy_terms();
+        terms.back = 1;
+        feed.set_terms(terms).unwrap();
+        let feed = Some(crate::hw::Driver(feed));
+        ok(&mut l, HwRequest::Policy { feed });
+        let (before, begun) = (deg(&arm)[0], std::time::Instant::now());
+        for k in 1..=200 {
+            tick(&mut l, 1);
+            if k % 10 == 1 {
+                run_policy(&mut l, 1).unwrap();
+            }
+            let next = std::time::Duration::from_millis(10 * k);
+            std::thread::sleep(next.saturating_sub(begun.elapsed()));
+        }
+        let gone = deg(&arm)[0] - before;
+        let asked = asked.lock().unwrap();
+        let apart: Vec<f64> = (asked.iter().filter(|a| !a.is_empty()))
+            .map(|a| a[6] - a[0])
+            .collect();
+        assert!(
+            asked.iter().all(|a| [0, 12].contains(&a.len())),
+            "{asked:?}"
+        );
+        assert!(apart.len() >= 2 && apart[0].abs() < 0.2, "{apart:?}");
+        // 40 °/s for a thirtieth of a second, and what a busy machine makes of it
+        assert!(
+            apart[1..].iter().all(|d| (0.6..4.0).contains(d)),
+            "{apart:?}"
+        );
+        assert!((55.0..82.0).contains(&gone), "{gone}");
     }
 
     // A policy that has collapsed to one pose says nothing wrong, and the arm stands. That
@@ -2952,7 +2997,9 @@ mod tests {
         };
         hold(&mut l, 1, false);
         let id = recorder.start("pick").unwrap();
+        let began = std::time::Instant::now();
         hold(&mut l, 1, false);
+        let took = began.elapsed().as_secs_f64();
         hold(&mut l, 2, true);
         recorder.stop().unwrap();
         recorder.keep(id, true).unwrap();
@@ -2965,8 +3012,9 @@ mod tests {
             (0, &"ab12".into())
         );
         assert_eq!(said[1].driver, serde_json::json!({ "by": "leader" }));
-        // (half of about a second)
-        assert!((8..25).contains(&said[1].row), "{said:?}");
+        // (a leader's first goal comes a tick after it is pressed)
+        let row = said[1].row as f64;
+        assert!((row - took * 30.0).abs() < 6.0, "{took} s: {said:?}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

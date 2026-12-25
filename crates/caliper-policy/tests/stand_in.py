@@ -49,10 +49,14 @@ while line := pipe.readline():
         resets += 1
         continue
     n, state = message["id"], message["state"]
+    before = [(m["state"], [pipe.read(image["bytes"]) for image in m["images"]]) for m in message.get("before", [])]
     pictures = [pipe.read(image["bytes"]) for image in message["images"]]
     rows = [[v + step for v in state] for step in range(3)]
     if mode == "echoes":
         rows[0] = [n, resets, len(pictures), sum(map(sum, pictures)), len(message["task"]), 0]
+        if before:
+            pixels = [sum(map(sum, pictures)) for _, pictures in before]
+            rows[1] = [before[0][0][0], pixels[0], before[1][0][0], pixels[1], 0, 0]
         assert [i["key"] for i in message["images"]] == ["observation.images.a", "observation.images.b"]
         assert [(i["width"], i["height"]) for i in message["images"]] == [(4, 3), (2, 1)]
     if mode == "slow":

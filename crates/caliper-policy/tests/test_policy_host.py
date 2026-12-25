@@ -38,6 +38,7 @@ SIZE = (128, 96)
 JOINTS = [f"{j}.pos" for j in "shoulder_pan shoulder_lift elbow_flex wrist_flex wrist_roll gripper".split()]
 MPS = torch.backends.mps.is_available()
 DEVICES = ["cpu", pytest.param("mps", marks=pytest.mark.skipif(not MPS, reason="no mps"))]
+CUDA = pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no cuda"))
 
 spec = importlib.util.spec_from_file_location("caliper_policy_host", HOST)
 host = importlib.util.module_from_spec(spec)
@@ -151,7 +152,8 @@ def lerobots_own(directory, observations, device="cpu", policy=None, before=lamb
         frame = {"observation.state": np.array(obs["state"], dtype=np.float32)}
         for key, data in obs["pictures"].items():
             frame[key] = np.array(Image.open(io.BytesIO(data)))
-        with torch.inference_mode():
+        amp = device == "cuda" and getattr(config, "use_amp", False)
+        with torch.inference_mode(), torch.autocast("cuda", enabled=amp):
             frame = prepare_observation_for_inference(frame, torch.device(device), "pick", "so101_follower")
             actions.append(post(policy.select_action(pre(frame))).squeeze(0).cpu().numpy())
     return np.array(actions)
@@ -204,8 +206,8 @@ class Process:
         line = self.lines.get(timeout=seconds)
         return json.loads(line) if line else None
 
-    def ask(self, n, obs, before=(), **more):
-        asked = message(obs, n, before=before)
+    def ask(self, n, obs, before=(), size=SIZE, **more):
+        asked = message(obs, n, size=size, before=before)
         pictures = []
         for moment in [*asked["before"], asked]:
             for image, data in zip(moment["images"], moment["pictures"], strict=True):
@@ -822,14 +824,14 @@ def test_the_warm_up_reports_its_second_ask_and_leaves_nothing(act, monkeypatch)
 
 
 @pytest.mark.skipif("CALIPER_REAL_POLICY" not in os.environ, reason="no CALIPER_REAL_POLICY")
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", [*DEVICES, CUDA])
 def test_a_real_checkpoint(device):
     directory = Path(os.environ["CALIPER_REAL_POLICY"])
     config = json.loads((directory / "config.json").read_text())
     keys = [k for k, f in config["input_features"].items() if f["type"] == "VISUAL"]
     size = tuple(config["input_features"][keys[0]]["shape"][:0:-1])
     observations = [observation(n, size, keys) for n in range(4)]
-    steps = config["n_action_steps"]
+    steps, back = config["n_action_steps"], config.get("n_obs_steps", 1) - 1
     # (some start each answer from noise: the same on both sides)
     seeded = "a = h.Runner.answer\nh.Runner.answer = lambda self, m: (h.seed(), a(self, m))[1]\n"
     seeded += "h.seed = lambda: __import__('torch').manual_seed(7)"
@@ -839,14 +841,16 @@ def test_a_real_checkpoint(device):
         print(f"\n{device}: ready after {time.perf_counter() - began:.1f} s, warmMs {ready['warmMs']}")
         took = []
         for n in range(20):
-            asked = message(observations[n % 4], n, size=size)
+            now, last = observations[n % 4], observations[n % 4 - 1]
             began = time.perf_counter()
-            chunk = p.answer(n, observations[n % 4], images=[
-                {**i, "bytes": len(b)} for i, b in zip(asked["images"], asked["pictures"], strict=True)
-            ])  # fmt: skip
+            chunk = p.answer(n, now, before=[last] * back, size=size)
             took.append([*chunk["ms"].values(), (time.perf_counter() - began) * 1000])
             if n < 4:
-                own = lerobots_own(directory, [observations[n]] * steps, device, before=lambda k: k or torch.manual_seed(7))
-                np.testing.assert_allclose(chunk["actions"][:steps], own, atol=5e-3)
+                # (its second answer, for one that looks back: the first has nothing before it)
+                played, first = [last] * steps * bool(back) + [now] * steps, steps * bool(back)
+                own = lerobots_own(
+                    directory, played, device, before=lambda k: k == first and torch.manual_seed(7)
+                )
+                np.testing.assert_allclose(chunk["actions"][:steps], own[first:], atol=5e-3)
         for name, column in zip(["pictures", "policy", "total", "there and back"], np.array(took).T, strict=True):
             print(f"{device}: {name}: median {np.median(column):.1f} ms, worst {column.max():.1f} ms")

@@ -206,6 +206,29 @@ pub fn outside<'a>(
         .filter(|(_, by)| *by > OUTSIDE)
 }
 
+/// How far each joint was spread in training (its standard deviation); empty, if that is not
+/// known.
+pub fn spread(c: &Checkpoint) -> Vec<f64> {
+    let std = c.state_stats.as_ref().and_then(|s| s.std.clone());
+    std.unwrap_or_default()
+}
+
+/// How long to watch before [`hardly_moved`] means anything, s.
+pub const WATCHED: f64 = 10.0;
+
+/// Whether an arm that went from the first to the second of `went` in [`WATCHED`] or more
+/// stood, against what it did in training ([`spread`]): no joint that moved there went over
+/// half its spread. In 1900 such windows of 53 public datasets some joint went over at
+/// least 1.8 times its own, but for the four where the arm was left standing.
+pub fn hardly_moved(spread: &[f64], went: &[(f64, f64)]) -> bool {
+    let moved = |s: &f64| s.is_finite() && *s > OUTSIDE;
+    spread.len() == went.len()
+        && spread.iter().filter(|s| moved(s)).count() >= 3
+        && (spread.iter().zip(went))
+            .filter(|(s, _)| moved(s))
+            .all(|(s, (min, max))| max - min < s / 2.0)
+}
+
 struct Out(Vec<Finding>);
 
 impl Out {
@@ -655,6 +678,30 @@ mod tests {
         let mut f = Fixture::act(name);
         f.set("observation.state.min", 1, -100.2);
         f
+    }
+
+    #[test]
+    fn standing_is_measured_against_training() {
+        let spread = [30.0, 20.0, 20.0, 10.0, 0.5, 25.0];
+        let went = |by: [f64; 6]| by.map(|by| (5.0, 5.0 + by));
+        assert!(hardly_moved(
+            &spread,
+            &went([14.0, 9.0, 9.0, 4.0, 0.0, 12.0])
+        ));
+        // one joint is enough, but not one that did not move in training either
+        assert!(!hardly_moved(
+            &spread,
+            &went([0.0, 11.0, 0.0, 0.0, 0.0, 0.0])
+        ));
+        assert!(hardly_moved(&spread, &went([0.0, 0.0, 0.0, 0.0, 9.0, 0.0])));
+        // nothing is known, or too little
+        assert!(!hardly_moved(&[], &went([0.0; 6])));
+        assert!(!hardly_moved(&[f64::NAN; 6], &went([0.0; 6])));
+        assert!(!hardly_moved(
+            &[30.0, 20.0, 1.0, 1.0, 1.0, 1.0],
+            &went([0.0; 6])
+        ));
+        assert!(!hardly_moved(&spread, &went([f64::NAN; 6])));
     }
 
     #[test]

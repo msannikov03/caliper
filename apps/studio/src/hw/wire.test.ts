@@ -56,7 +56,7 @@ const STATE = {
 } satisfies Record<keyof HwStateEvent, 1>;
 const LEADER = { port: 1, readHz: 1, problem: 1, follow: 1, ended: 1 } satisfies Record<keyof HwLeader, 1>;
 const POLICY = { run: 1, running: 1, thinking: 1, approaching: 1, blocked: 1, ended: 1, report: 1 } satisfies Record<keyof HwPolicy, 1>;
-const PILOT_REPORT = { time: 1, waited: 1, blocked: 1, slowed: 1, answers: 1, slowest: 1, heldBack: 1, outside: 1 } satisfies Record<keyof PilotReport, 1>;
+const PILOT_REPORT = { time: 1, waited: 1, blocked: 1, slowed: 1, answers: 1, slowest: 1, heldBack: 1, outside: 1, still: 1 } satisfies Record<keyof PilotReport, 1>;
 const FOLLOW = { matched: 1, joint: 1, toGoDeg: 1 } satisfies Record<keyof HwFollow, 1>;
 const FILES = { folder: 1, files: 1 } satisfies Record<keyof HwLeaderFiles, 1>;
 const JOG = { speedDeg: 1, latched: 1, held: 1, joint: 1, target: 1, run: 1 } satisfies Record<keyof HwJog, 1>;

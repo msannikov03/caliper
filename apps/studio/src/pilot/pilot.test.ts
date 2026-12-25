@@ -126,12 +126,13 @@ describe("what is said of it", () => {
   });
 
   it("reports only what went another way than it meant", () => {
-    const r: PilotReport = { time: 20, waited: 0, blocked: 0, slowed: 0.05, answers: 6, slowest: 0.214, heldBack: [0, 0, 0, 0, 0, 0], outside: [0, 0, 0, 0, 0, 0.1] };
+    const r: PilotReport = { time: 20, waited: 0, blocked: 0, slowed: 0.05, answers: 6, slowest: 0.214, heldBack: [0, 0, 0, 0, 0, 0], outside: [0, 0, 0, 0, 0, 0.1], still: false };
     expect(reportLines(r)).toEqual(["20.0 s: 6 answers, the slowest 0.21 s"]);
     const bad = reportLines({ ...r, waited: 3, blocked: 1, slowed: 2, heldBack: [0, 1.5, 0, 0, 0, 0], outside: [0, 0, 0, 0, 0, 4] });
     expect(bad).toHaveLength(6);
     expect(bad[4]).toBe("shoulder_lift was held at its limit for 1.5 s");
     expect(bad[5]).toBe("gripper was for 4.0 s where it never was in training");
+    expect(reportLines({ ...r, still: true })[1]).toContain("the arm hardly moved");
     expect(reportLines({ ...r, answers: 0 })).toEqual([]);
   });
 

@@ -599,7 +599,7 @@ impl Jog {
             return Ok(false);
         }
         let Some(run) = self.run.as_ref().filter(|r| r.id == id) else {
-            return Err("that plan is not loaded: plan again".into());
+            return self.refuse(hold, "that plan is not loaded: plan again");
         };
         if self
             .press
@@ -619,10 +619,10 @@ impl Jog {
             ));
         }
         if run.t >= run.duration() {
-            return Err("the plan has run to its end: plan again".into());
+            return self.refuse(hold, "the plan has run to its end: plan again");
         }
         if let Some(why) = run.off(start, measured, self.grip.map(|g| g.joint)) {
-            return Err(why);
+            return self.refuse(hold, why);
         }
         if let Some(run) = &mut self.run {
             run.hand = Hand::default();
@@ -686,12 +686,17 @@ impl Jog {
             return Ok(false);
         }
         if let Some(why) = &self.latched {
-            // refused, so this hold is over: a heartbeat of it that comes in
-            // after the latch is cleared does not start it
-            self.over = self.over.max(hold);
-            return Err(format!("{why}; clear it first"));
+            let why = format!("{why}; clear it first");
+            return self.refuse(hold, why);
         }
         Ok(true)
+    }
+
+    /// Hold `hold` refused: it is over. A heartbeat of it that comes in late, once
+    /// what refused it is gone, does not start it.
+    fn refuse<T>(&mut self, hold: u64, why: impl Into<String>) -> Result<T, String> {
+        self.over = self.over.max(hold);
+        Err(why.into())
     }
 
     fn hold(&mut self, hold: u64, motion: Motion) {
@@ -733,8 +738,7 @@ impl Jog {
     /// Refused while following, and hold `hold` over.
     fn not_following(&mut self, hold: u64) -> Result<(), String> {
         if self.following() {
-            self.over = self.over.max(hold);
-            return Err(FOLLOWING.into());
+            return self.refuse(hold, FOLLOWING);
         }
         Ok(())
     }
@@ -766,7 +770,7 @@ impl Jog {
             }) => Follow::new(speed, self.params.lag_limit.clone()),
             Some(other) => {
                 self.press = Some(other);
-                return Err("let go of the arm's buttons first".into());
+                return self.refuse(hold, "let go of the arm's buttons first");
             }
         };
         self.hold(hold, Motion::Follow(follow));
@@ -2291,6 +2295,63 @@ mod tests {
             let gripped = j.run_log(9).unwrap().gripped;
             assert_eq!(gripped, (thing > 0.0).then_some(G));
         }
+    }
+
+    // The arm goes to the thing with the gripper open, which then closes fast, its
+    // servo 0.12 s late: at rest before, it has not met anything, and is waited for.
+    #[test]
+    fn a_run_waits_for_a_gripper_late_to_close() {
+        // (ticks of 10 ms, as the plan's rows)
+        const LATE: usize = 12;
+        let pose = |pan: f64, grip: f64| vec![pan, 0.0, 0.0, 0.0, 0.0, grip];
+        let mut plan: Vec<_> = (0..=100).map(|k| pose(0.003 * f64::from(k), 0.6)).collect();
+        plan.extend((1..=30).map(|k| pose(0.3, 0.6 - 0.02 * f64::from(k))));
+        plan.extend((1..=100).map(|k| pose(0.3 - 0.003 * f64::from(k), 0.0)));
+        let mut j = grips(5.0);
+        j.set_speed(2.0).unwrap();
+        j.load(9, plan.clone(), 0.01, vec![true; 6], &[HARD; 6])
+            .unwrap();
+        let mut sent = vec![plan[0].clone(); LATE + 1];
+        let mut n = 0;
+        while j.run().unwrap().t < j.run().unwrap().duration {
+            let last = sent[sent.len() - 1].clone();
+            let mut read = last.clone();
+            read[G] = sent[sent.len() - 1 - LATE][G];
+            assert_eq!(j.press_run(1, 9, &last, &read), Ok(true));
+            match j.tick(0.01, &last, &read) {
+                JogStep::Goal(g) | JogStep::Lead { goal: g, .. } => sent.push(g),
+                other => panic!("{other:?}"),
+            }
+            let back = j.run().unwrap().t > 1.32;
+            assert!(!back || read[G] < 0.2, "it goes back open at {}", read[G]);
+            n += 1;
+            assert!(n < 2_000, "it stands at {:?}", j.run());
+        }
+        assert_eq!(j.run_log(9).unwrap().gripped, None);
+    }
+
+    // A press refused does not start later: once what refused it is gone, its hold is
+    // over, and a heartbeat of it that comes in late does nothing.
+    #[test]
+    fn a_refused_hold_never_starts() {
+        let mut j = picking(5.0);
+        let at = pick()[0].clone();
+        let mut off = at.clone();
+        off[0] += 0.1;
+        assert!(j.press_run(1, 9, &off, &off).is_err());
+        assert_eq!(j.press_run(1, 9, &at, &at), Ok(false));
+        assert!(j.press_run(2, 8, &at, &at).is_err());
+        assert_eq!(j.press_run(2, 9, &at, &at), Ok(false));
+        assert_eq!(j.press_run(3, 9, &at, &at), Ok(true));
+        assert!(j.press_follow(4, 1.0).is_err());
+        assert_eq!(
+            j.press_run(3, 9, &at, &at),
+            Ok(true),
+            "the one held goes on"
+        );
+        j.release(3);
+        assert_eq!(j.press_follow(4, 1.0), Ok(false));
+        assert_eq!(j.press_follow(5, 1.0), Ok(true));
     }
 
     // Let go while it holds something, it goes on squeezing (no latch, though

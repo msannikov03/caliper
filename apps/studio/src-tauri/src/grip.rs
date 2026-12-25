@@ -13,8 +13,8 @@
 
 use crate::follow::LAG_S;
 
-/// A gripper that moved less than this in [`STOPPED_S`] is stopped by something,
-/// rad (0.5°: the slowest jog speed covers more).
+/// A gripper that moved less than this in [`STOPPED_S`] with its goal well past it
+/// ([`HOLDS`]) is stopped by something, rad (0.5°: the slowest jog speed covers more).
 const STOPPED: f64 = 0.5 * std::f64::consts::PI / 180.0;
 
 /// s: a servo as late as [`LAG_S`] has not begun to move before that, and has
@@ -55,7 +55,7 @@ impl Grip {
 /// What a hold knows of the gripper it closes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hand {
-    /// Where it has been for how long, rad and s.
+    /// Where it has been, sent on past [`HOLDS`], for how long, rad and s.
     rests: (f64, f64),
     stopped: bool,
 }
@@ -73,7 +73,10 @@ impl Hand {
     /// `dt` s on, with the gripper read at `measured`, its goal at `last`, and
     /// wanted at `aim`: where it may be sent.
     pub fn step(&mut self, grip: Grip, dt: f64, aim: f64, last: f64, measured: f64) -> f64 {
-        self.rests = if (measured - self.rests.0).abs() > STOPPED {
+        // (one at rest where it was sent has nowhere to go: when it is closed, its
+        // time begins, or a servo's delay would look like a thing in its way)
+        let sent_on = measured - last > HOLDS;
+        self.rests = if !sent_on || (measured - self.rests.0).abs() > STOPPED {
             (measured, 0.0)
         } else {
             (self.rests.0, self.rests.1 + dt)
@@ -126,7 +129,7 @@ mod tests {
         let (mut h, mut last) = (Hand::default(), 0.5);
         hold(&mut h, STOPPED_S - 0.05, 0.0, &mut last, 0.5);
         assert!(!h.stopped(), "too early to say");
-        hold(&mut h, 0.1, 0.0, &mut last, 0.5);
+        hold(&mut h, 0.15, 0.0, &mut last, 0.5);
         assert!(h.stopped() && (last - 0.4).abs() < 1e-9);
         hold(&mut h, DT, 0.0, &mut last, 0.5 - 3.0 * STOPPED);
         assert!(h.stopped());
@@ -145,9 +148,35 @@ mod tests {
         let (mut h, mut last) = (Hand::default(), 0.2);
         hold(&mut h, 1.0, 0.2, &mut last, 0.2 + 0.8 * HOLDS);
         assert!(!h.holds(last, 0.2 + 0.8 * HOLDS));
+        hold(&mut h, 1.0, 0.2, &mut last, 0.2 + 1.2 * HOLDS);
         assert!(h.holds(last, 0.2 + 1.2 * HOLDS));
         let (mut h, mut last) = (Hand::default(), 0.2);
         hold(&mut h, DT, 0.1, &mut last, 0.2);
         assert!(!h.holds(last, 0.2), "it has only begun");
+    }
+
+    // Open and at rest while the arm goes to the thing, then closed fast: its servo is
+    // late, and that is not a thing in its way, for as long as it is on its way.
+    #[test]
+    fn a_gripper_late_to_close_is_not_stopped() {
+        for speed in [0.5, 2.0] {
+            for late in [0.1, 0.9 * LAG_S] {
+                let (mut h, mut last) = (Hand::default(), 1.0);
+                let mut sent = vec![last; (late / DT).round() as usize];
+                let (mut read, mut aim) = (1.0, 1.0);
+                for k in 0..600 {
+                    if k >= 100 {
+                        aim = f64::max(aim - speed * DT, 0.0);
+                    }
+                    let to = h.step(GRIP, DT, aim, last, read);
+                    assert!(!h.stopped(), "{speed} {late}: step {k}, at {read}");
+                    assert!(!h.holds(last, read), "{speed} {late}: step {k}, at {read}");
+                    last = to.max(last - speed * DT);
+                    sent.push(last);
+                    read = sent[sent.len() - 1 - (late / DT).round() as usize];
+                }
+                assert!(read < 1e-9, "closed: {read}");
+            }
+        }
     }
 }

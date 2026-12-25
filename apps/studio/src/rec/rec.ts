@@ -208,9 +208,19 @@ export function takeTone(t: RecTake): "ok" | "warn" | "danger" | "idle" {
   return t.faults.length > 0 ? "danger" : "ok";
 }
 
-/** The doctor's word on the newest episodes first, and on the dataset. */
-export function newestNotes(d: RecDataset, most = 3): RecNote[] {
-  return [...d.notes].sort((a, b) => (b.episode ?? -1) - (a.episode ?? -1)).slice(0, most);
+/** What the doctor says, short enough for the card: the newest episode first,
+ *  then the dataset; a kind of remark once (six joints that rest are one
+ *  remark), with how many more there are of it. `rest`: kinds left out. */
+export function newestNotes(d: RecDataset, most = 2): { notes: (RecNote & { more: number })[]; rest: number } {
+  const kinds = new Map<string, RecNote & { more: number }>();
+  for (const n of [...d.notes].sort((a, b) => (b.episode ?? -1) - (a.episode ?? -1))) {
+    const kind = `${n.code} ${n.severity}`;
+    const seen = kinds.get(kind);
+    if (seen) seen.more += 1;
+    else kinds.set(kind, { ...n, more: 0 });
+  }
+  const all = [...kinds.values()];
+  return { notes: all.slice(0, most), rest: Math.max(0, all.length - most) };
 }
 
 export type RecKey = "record" | "keep" | "discard";

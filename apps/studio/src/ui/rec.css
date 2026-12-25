@@ -102,3 +102,19 @@
   border-radius: 8px;
   background: var(--bg-2, rgb(127 127 127 / 0.08));
 }
+.rec-note {
+  padding-left: 8px;
+  border-left: 2px solid var(--caution);
+}
+.rec-note.warn {
+  border-color: var(--danger);
+}
+.rec-note span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.rec-note small {
+  color: var(--muted);
+}

@@ -157,6 +157,15 @@ describe("RecordCard", () => {
     expect(S.recDiscard).toHaveBeenCalledWith(bad);
   });
 
+  it("says what the doctor found in few words", () => {
+    const note = (code: string, message: string) => ({ code, severity: "warning", episode: null, message });
+    const rest = [note("D005", "joint 2 never moves"), note("D005", "joint 3 never moves")];
+    S.recStatus = { cameras: [], dataset: dataset({ notes: rest }) };
+    draw();
+    expect(host.textContent).toContain("joint 2 never movesand 1 more like it");
+    expect(host.textContent).not.toContain("joint 3");
+  });
+
   it("has keys while a dataset is open, and none after", () => {
     const key = (k: string) => act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: k })));
     draw();

@@ -288,6 +288,7 @@ function Takes({ d }: { d: RecDataset }) {
   const why = startBlocker(d, task);
   const waiting = d.takes.filter((t) => t.state.is === "waiting" || t.state.is === "failed");
   const newest = waitingTake(d);
+  const remarks = newestNotes(d);
   const saving = d.takes.filter((t) => t.state.is === "saving").length;
   const cameras = d.sources.slice(1).map((s) => s.name);
   return (
@@ -334,11 +335,13 @@ function Takes({ d }: { d: RecDataset }) {
         <input type="checkbox" checked={runs} onChange={(e) => setRuns(e.target.checked)} />
         Every run of a plan is a take
       </label>
-      {newestNotes(d).map((n) => (
-        <p key={`${n.code}-${n.episode}-${n.message}`} className="hint warn">
-          {n.message}
+      {remarks.notes.map((n) => (
+        <p key={`${n.code} ${n.severity}`} className={`hint rec-note${n.severity === "error" ? " warn" : ""}`} title={n.message}>
+          <span>{n.message}</span>
+          {n.more > 0 && <small>and {n.more} more like it</small>}
         </p>
       ))}
+      {remarks.rest > 0 && <p className="hint">{remarks.rest} more kinds of remarks: see Data</p>}
       <div className="rec-line">
         <span className="hint" title={d.root}>
           {d.episodes} episode{d.episodes === 1 ? "" : "s"} in {baseName(d.root)}

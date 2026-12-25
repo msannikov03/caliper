@@ -114,10 +114,21 @@ describe("what a take is worth", () => {
       "pictures lost on the way: 3 of wrist",
     );
   });
-  it("puts the newest episode's notes first", () => {
-    const note = (episode: number | null) => ({ code: "D018", severity: "info", episode, message: `${episode}` });
-    const d = dataset({ notes: [note(null), note(1), note(4), note(2)] });
-    expect(newestNotes(d).map((n) => n.episode)).toEqual([4, 2, 1]);
+  it("says each kind of remark once, the newest episode's first", () => {
+    const note = (code: string, episode: number | null) => ({
+      code,
+      severity: "warning",
+      episode,
+      message: `${code} ${episode}`,
+    });
+    const notes = [note("D005", null), note("D018", 1), note("D005", null), note("D018", 4), note("D008", 2)];
+    const said = newestNotes(dataset({ notes }));
+    expect(said.notes.map((n) => [n.message, n.more])).toEqual([
+      ["D018 4", 1],
+      ["D008 2", 0],
+    ]);
+    expect(said.rest).toBe(1);
+    expect(newestNotes(dataset()).rest).toBe(0);
   });
 });
 

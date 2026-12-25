@@ -16,7 +16,7 @@
 //! ```
 
 use crate::Error;
-use crate::align::{Events, Fault, Goal, Limits, Picture, Reading, Stamp};
+use crate::align::{Events, Fault, Goal, Limits, Picture, Reading, SECOND, Stamp};
 use crate::live::Beginning;
 use crate::session::Session;
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,9 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Make the names in a folder last: a rename is only on disk once its folder is.
 pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     if cfg!(unix) {
-        File::open(dir)?.sync_all()?;
+        // (the parent of a bare name is no name at all)
+        let here = dir.as_os_str().is_empty();
+        File::open(if here { Path::new(".") } else { dir })?.sync_all()?;
     }
     Ok(())
 }
@@ -264,7 +266,20 @@ pub(crate) fn save_info(dir: &Path, info: &TakeInfo) -> std::io::Result<()> {
 
 /// `take.json` of a take folder.
 pub(crate) fn read_info(dir: &Path) -> Result<TakeInfo, Error> {
-    Ok(serde_json::from_slice(&fs::read(dir.join(INFO))?)?)
+    let info: TakeInfo = serde_json::from_slice(&fs::read(dir.join(INFO))?)?;
+    possible(&[info.start, info.stop.unwrap_or(0)])?;
+    Ok(info)
+}
+
+/// Refuse a number no take can have, before anything is calculated with it.
+fn possible(numbers: &[u64]) -> Result<(), Error> {
+    const YEAR: Stamp = 366 * 24 * 3600 * SECOND;
+    if numbers.iter().all(|n| *n <= YEAR) {
+        Ok(())
+    } else {
+        let what = "a time or a count in it is impossible";
+        Err(serde_json::Error::io(std::io::Error::other(what)).into())
+    }
 }
 
 /// What a take saw. One that was cut off gives everything up to the cut: a
@@ -289,16 +304,22 @@ pub(crate) fn read_events(dir: &Path, info: &TakeInfo) -> Result<Events, Error> 
             return Ok(out);
         }
         match serde_json::from_slice(&text)? {
-            Line::Reading { asked, got, state } => out.readings.push(Reading { asked, got, state }),
+            Line::Reading { asked, got, state } => {
+                possible(&[asked, got])?;
+                out.readings.push(Reading { asked, got, state });
+            }
             Line::Goal {
                 sent,
                 action,
                 requested,
-            } => out.goals.push(Goal {
-                sent,
-                action,
-                requested,
-            }),
+            } => {
+                possible(&[sent])?;
+                out.goals.push(Goal {
+                    sent,
+                    action,
+                    requested,
+                });
+            }
             Line::Picture {
                 cam,
                 taken,
@@ -306,8 +327,9 @@ pub(crate) fn read_events(dir: &Path, info: &TakeInfo) -> Result<Events, Error> 
                 at,
                 len,
             } => {
+                possible(&[taken, seq])?;
                 if let Some(list) = out.pictures.get_mut(cam)
-                    && at + len <= sizes[cam]
+                    && at.checked_add(len).is_some_and(|end| end <= sizes[cam])
                 {
                     list.push(Picture {
                         taken,
@@ -452,6 +474,35 @@ pub(crate) mod tests {
             .unwrap();
         let e = read_events(&dir, &info()).unwrap();
         assert_eq!((e.pictures[0].len(), e.pictures[1].len()), (2, 3));
+    }
+
+    #[test]
+    fn numbers_no_take_can_have_are_refused() {
+        let dir = folder("take-numbers").join("take-0001");
+        let mut w = TakeWriter::create(dir.clone(), info()).unwrap();
+        write(&mut w, 2);
+        w.finish(100).2.unwrap();
+        let whole = fs::read_to_string(dir.join(EVENTS)).unwrap();
+        let pictures = || read_events(&dir, &info()).map(|e| e.pictures[0].len());
+        let before = pictures().unwrap();
+        let picture = |taken: u64, at: u64, len: u64| json!({"cam": 0, "taken": taken, "seq": 9, "at": at, "len": len});
+        // a picture that ends past the largest number there is
+        let line = picture(5, 10, u64::MAX - 5);
+        fs::write(dir.join(EVENTS), format!("{whole}{line}\n")).unwrap();
+        assert_eq!(pictures().unwrap(), before);
+        let line = picture(u64::MAX - 5, 0, 1);
+        fs::write(dir.join(EVENTS), format!("{whole}{line}\n")).unwrap();
+        let e = pictures().unwrap_err().to_string();
+        assert!(e.contains("damaged"), "{e}");
+        let mut late = info();
+        late.stop = Some(u64::MAX);
+        save_info(&dir, &late).unwrap();
+        assert!(read_info(&dir).unwrap_err().to_string().contains("damaged"));
+    }
+
+    #[test]
+    fn a_folder_named_without_its_parent_is_in_this_one() {
+        sync_dir(Path::new("pick.takes").parent().unwrap()).unwrap();
     }
 
     #[test]

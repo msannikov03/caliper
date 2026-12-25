@@ -166,7 +166,8 @@ pub fn align(
     // where all of them have begun
     let mut from = start;
     for (source, thing, limit, times) in sources {
-        if times.is_empty() {
+        // (nothing from the take itself: older things are not what it shows)
+        if times.iter().all(|t| *t < start) {
             let what = "nothing came from it".into();
             fault(&mut out.faults, source, start, what);
         } else if let Some((since, gap)) = silence(&times, limit, start, stop) {
@@ -531,6 +532,30 @@ mod tests {
 
         let a = run(&Events::default(), &[], SECOND);
         assert_eq!(a.faults[0].source, "arm");
+    }
+
+    #[test]
+    fn what_came_only_before_the_take_is_nothing() {
+        // too short a take for its silence to be too long
+        let (start, stop) = (SECOND, SECOND + 70 * MS);
+        for source in ["front", "arm"] {
+            let mut e = healthy(2, 2);
+            if source == "arm" {
+                e.readings.retain(|r| r.got < 900 * MS);
+            } else {
+                e.pictures[0].retain(|p| p.taken < 100 * MS);
+            }
+            let limits = Limits {
+                reading: SECOND / 10,
+                ..Limits::default()
+            };
+            let a = align(&e, &two(), 30, &limits, start, stop);
+            assert_eq!(a.faults.len(), 1, "{:?}", a.faults);
+            assert_eq!(
+                (&*a.faults[0].source, &*a.faults[0].what),
+                (source, "nothing came from it")
+            );
+        }
     }
 
     #[test]
